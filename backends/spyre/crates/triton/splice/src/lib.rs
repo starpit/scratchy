@@ -1844,7 +1844,7 @@ pub struct BatchChunking {
 
 impl BatchChunking {
     /// `spyre_attn_bucketer._SPYRE_CORE_COUNT`: the cores a chunk's entries are sized to.
-    pub const CORES: u32 = 32;
+    pub const CORES: u32 = 64;
     /// Triton's gather floor.
     pub const GATHER_FLOOR: u32 = 8;
 
