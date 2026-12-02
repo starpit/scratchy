@@ -7017,7 +7017,7 @@ impl GroupSize {
     /// constant-ification of a bare `cargo build` and of CI — no bundle fingerprint moves for them.
     /// ⛔ It is NOT what the pod wrappers were exporting, so pod headline numbers taken at 512 do not
     /// describe this build and must be re-measured, not carried over.
-    pub const PRODUCTION: Self = Self::new(128);
+    pub const PRODUCTION: Self = Self::new(256);
 
     /// Const-evaluated, so an out-of-range group is `error[E0080]` at build time rather than a
     /// part-way dxp death or a silently different partition.
