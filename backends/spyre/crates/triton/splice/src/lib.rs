@@ -2308,7 +2308,8 @@ pub fn window_walk_blocks(
     per_request: u32,
     block: u32,
 ) -> u32 {
-    ((window.get() + per_request - 1).div_ceil(block) + 1).min(pages)
+    // EXPERIMENT: the window's walk rounded up to whole four-page trips.
+    (((window.get() + per_request - 1).div_ceil(block) + 1).div_ceil(4) * 4).min(pages)
 }
 
 /// ⭐ A DECODE BATCH'S CHUNK FITS ITS POOL — it gathers fewer pages than the pool holds: a gather of
