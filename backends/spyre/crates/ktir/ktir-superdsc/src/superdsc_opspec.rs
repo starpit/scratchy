@@ -206,7 +206,7 @@ pub const FP16_BYTES: u64 = 2;
 /// fallthroughs, which must agree about which of them takes a node). `EW_LX_ELEMS` f16
 /// elements ≈ 2 MB = `LX_CAPACITY_BYTES`; the SAME reasoning as a per-core tile fit,
 /// applied to the tiles a pointwise program holds resident together.
-pub const EW_LX_ELEMS: u64 = 1024 * 1024;
+pub const EW_LX_ELEMS: u64 = 8 * 1024 * 1024;
 
 /// How many `[rows, cols]` tiles of one elementwise lowering are LIVE AT ONCE — what
 /// `EW_LX_ELEMS` is divided by. Silu's decomposition is the worst case (`x`, `neg`,
