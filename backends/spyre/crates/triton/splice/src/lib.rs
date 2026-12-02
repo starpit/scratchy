@@ -2458,9 +2458,15 @@ impl TripWalk {
         if rows == 1 || kv >= floor || !floor.is_multiple_of(kv) {
             return page_at_a_time;
         }
+        // EXPERIMENT: twice the floor's head-pages a trip where the walk divides by them.
+        let j = if walk.get().is_multiple_of(2 * floor / kv) {
+            2 * floor / kv
+        } else {
+            floor / kv
+        };
         match (
-            std::num::NonZeroU32::new(floor / kv),
-            std::num::NonZeroU32::new(walk.get() / (floor / kv)),
+            std::num::NonZeroU32::new(j),
+            std::num::NonZeroU32::new(walk.get() / j),
         ) {
             (Some(blocks), Some(trips)) if walk.get().is_multiple_of(blocks.get()) => {
                 TripWalk { blocks, trips }
