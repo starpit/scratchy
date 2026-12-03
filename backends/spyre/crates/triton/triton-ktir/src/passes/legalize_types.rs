@@ -870,11 +870,10 @@ module {
             format!(
                 "\
 module {{
-  tt.func public @k(%q: !tt.ptr<f16>) attributes {{noinline = false}} {{
+  tt.func public @k(%x: tensor<1x64xf32>) attributes {{noinline = false}} {{
     %c0 = arith.constant 0 : i32
     %c4 = arith.constant 4 : i32
     %c1 = arith.constant 1 : i32
-    %x = arith.constant dense<1.0> : tensor<1x64xf32>
     %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%a = %x) -> (tensor<1x64xf32>)  : i32 {{
       %b = {body} : tensor<1x64xf32>
       scf.yield %b : tensor<1x64xf32>

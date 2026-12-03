@@ -9267,7 +9267,7 @@ pub fn splat_fill_values(
         // The operands the walk reads DENSE, each with the operand a scalar side would sit beside:
         // a float binary's two, a comparison's two (`lesserthan`/`equal` read both as tensors), and
         // a select's two arms (`where3`'s value operands; its condition is the comparison).
-        let dense: Vec<(Ssa, Option<Ssa>)> = match (op.op_type, &op.operands[..]) {
+        let dense: Vec<(Ssa, Option<Ssa>)> = match (op.op_type, op.operands) {
             (
                 OpKind::ArithMulf
                 | OpKind::ArithMinnumf

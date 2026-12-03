@@ -2713,7 +2713,7 @@ mod tests {
             filter_keep(&x, 1.0, k, p)
                 .iter()
                 .enumerate()
-                .filter(|(_, &on)| on)
+                .filter(|(_, on)| **on)
                 .map(|(i, _)| i)
                 .collect()
         };
