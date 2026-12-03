@@ -199,6 +199,11 @@ impl RowBand {
     pub fn height(&self) -> u32 {
         self.stride * self.positions
     }
+
+    /// The launch positions the band stacks — one band row block per program of the launch.
+    pub fn positions(&self) -> u32 {
+        self.positions
+    }
 }
 
 impl Region {

@@ -3735,6 +3735,24 @@ fn windowed_region(
     Ok(r)
 }
 
+/// The launch positions a program's FLUSH ROW BANDS stack — `Some` when any load reads a per-core
+/// uniform row band ([`RowBand`], the batched sampler's `pid`-cornered rows), the same resolution
+/// every load's region takes ([`region_for_operand`]); `None` for a program that reads none.
+fn flush_band_positions(k: &KtirNode, layout: Option<&BundleLayout>) -> Result<Option<u32>, Error> {
+    for load in k
+        .func
+        .operations
+        .iter()
+        .filter(|o| o.op_type == OpKind::KtdpLoad)
+    {
+        let Some(v) = load.result else { continue };
+        if let Some(band) = region_for_operand(k, v, layout)?.and_then(|r| r.band) {
+            return Ok(Some(band.positions()));
+        }
+    }
+    Ok(None)
+}
+
 /// The rows a banded op's minted intermediate must hold: a WINDOWED input's band (`r_len`), or
 /// `logical` when every input is whole-view. See the mint's own doc for the full argument.
 ///
@@ -5142,6 +5160,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             ));
         };
         let def_of = |v: Ssa| f.operations.iter().find(|o| o.result == Some(v));
+        let band_positions = flush_band_positions(k, Some(layout))?;
         for c in &fold.carried {
             let init = def_of(c.init);
             let dims: Vec<i64> = init
@@ -5155,10 +5174,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name, c.arg.0
                 ));
             }
-            // THE BUFFER IS THE FRAME OF WHAT THE TRIPS WRITE INTO IT — the yielded value's. A seed
-            // splatted from a constant states one row whatever the grid, while a program run over
-            // `B` rows yields `B` rows of state; the fill sprays the seed over all of them.
-            let frame = frames.frame_of_exts(f, c.yielded, &stated_exts(k, c.yielded)?)?;
+            // ⭐ ONE PROGRAM'S STATE PER BAND ROW BLOCK. In a launch whose loads read FLUSH ROW
+            // BANDS ([`RowBand`] — the batched sampler's `pid`-cornered rows), every value a
+            // program computes is stacked over the launch's positions, and so is its carried
+            // state: the seed, splatted from a constant, states ONE program's rows, and the
+            // buffer holds them for every position. The fill sprays the seed over all of them.
+            let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
+            let frame = match band_positions {
+                Some(p) => [frame[0].times(crate::extent::Extent::lit(p)), frame[1]],
+                None => frame,
+            };
             let tid = mint_inter(k, layout, floor, c.arg);
             layout.synth_df(
                 crate::place::SynthId::Act(tid),
