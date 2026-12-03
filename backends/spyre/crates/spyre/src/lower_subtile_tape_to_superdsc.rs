@@ -9332,10 +9332,15 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     // body addresses there is read `trip · step` past its placement: right for the page table and the
     // mask stack, whose pitch IS the step, and a wrong address for anything else — a registry
     // constant, a staged input. The walk's lowering fills its constants before the body for exactly
-    // this reason; this is the bake's proof that nothing else slipped in.
+    // this reason; this is the bake's proof that nothing else slipped in. A walk whose step is ZERO
+    // (a recurrence over values the program holds — no tile moves) shifts nothing, so every read
+    // stays where it is placed.
     if let Some(l) = layout {
         let act = SegRole::Activation.segment();
-        for e in sdsc_ops.iter().filter(|e| e.walk.is_some()) {
+        for e in sdsc_ops
+            .iter()
+            .filter(|e| e.walk.is_some_and(|w| w.step_bytes != 0))
+        {
             for b in &e.arg_bindings {
                 let Some(ktir_superdsc::place::PlaceId::Act(tid)) = l.id_of(&b.buffer) else {
                     continue;

@@ -5155,7 +5155,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name, c.arg.0
                 ));
             }
-            let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
+            // THE BUFFER IS THE FRAME OF WHAT THE TRIPS WRITE INTO IT — the yielded value's. A seed
+            // splatted from a constant states one row whatever the grid, while a program run over
+            // `B` rows yields `B` rows of state; the fill sprays the seed over all of them.
+            let frame = frames.frame_of_exts(f, c.yielded, &stated_exts(k, c.yielded)?)?;
             let tid = mint_inter(k, layout, floor, c.arg);
             layout.synth_df(
                 crate::place::SynthId::Act(tid),
