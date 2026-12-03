@@ -1126,22 +1126,15 @@ pub fn run_vf(dir: &Path, input: &[String], output: &[String]) -> Result<()> {
         .map_err(|e| anyhow!("launch lists: {e}"))?;
     let plan = crate::plan::DevicePlan::of(parsed.code, &lists, &seg_borrowed)
         .map_err(|e| anyhow!("device plan: {e}"))?;
-    let scan = flex_rs::scheduler::vf::scan_vfs()
-        .map_err(|e| anyhow!("VF scan: {e}"))?;
-    let dev = scan
-        .first()
-        .ok_or_else(|| anyhow!("no VF on this host — the scan enumerated none"))?;
-    let token = flex_rs::scheduler::vf::config_vf_token()
-        .map_err(|e| anyhow!("VF token: {e}"))?;
-    let bdf = dev.bdf();
-    let cpus = flex_rs::numa::CardCpus::read(&bdf.to_string_lossy())
-        .map_err(|e| anyhow!("VF cpus: {e}"))?;
-    let mut card = flex_rs::scheduler::vf::VfCard::open(dev.group(), bdf, token)
-        .map_err(|e| anyhow!("VF open: {e}"))?;
+    // The whole plan-independent bring-up — scan, token, CPUs, open — is the role's ONE
+    // statement (`open_first_vf`), shared with the worker's bring-up thread.
+    let opened = crate::vf::open_first_vf().map_err(|e| anyhow!("VF bring-up: {e}"))?;
+    let crate::vf::VfOpened { card, cpus } = opened;
+    let mut card = *card;
     // The allocations outlive the region table that borrows them (the caller-owned
     // container, `open_regions`'s own contract).
     let mut owned: Vec<Box<flex_rs::scheduler::vf::VfAllocation>> = Vec::new();
-    let (regions, pool) = crate::vf::open_regions(&mut card, &plan, &mut owned)
+    let (regions, pool) = crate::vf::open_regions(&mut card, &[plan], &mut owned)
         .map_err(|e| anyhow!("VF regions: {e}"))?;
     std::thread::scope(|scope| {
         let rt = crate::vf::VfRuntime::new(&mut card, &regions, pool, cpus, scope)

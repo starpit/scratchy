@@ -52,13 +52,26 @@ pub(crate) fn werr_chain(msg: &str, e: &anyhow::Error) -> ExecutorError {
     werr(format!("{msg}: {}", chain.join(" — ")))
 }
 
-/// Host-only KTIR serving worker.
-pub struct SpyreWorker {
+/// Host-only KTIR serving worker, over the card role `R` its sessions run on.
+///
+/// ⭐ `R` NAMES THE RUNTIME, NEVER PICKS ONE. It is `PfRuntime` by default — every existing
+/// construction site, and the whole engine above the factory, sees exactly the worker they
+/// always did — and becomes `VfRuntime<'static>` at exactly one door: the factory's `--vf`
+/// arm (law S2). No enum, no dyn: the role is a compile-time fact the whole load path is
+/// generic over, and the PF-only facts that remain (peer linking, landing slots, capacity)
+/// are doors on [`crate::spyre_types::SessionRole`]'s supertrait, each role's impl stating
+/// its own world's fact.
+///
+/// Crate-private by the crate's own contract (its lib.rs): a binary that serves on spyre
+/// links this crate, and the serving crates above it reach the worker only through
+/// `SpyreWorkerFactory` in the registry — nothing outside names the type, so the role
+/// parameter's sealed trait never leaks past the crate boundary.
+pub(crate) struct SpyreWorker<R: SessionRole = DefaultRole> {
     pub(crate) config: WorkerConfig,
     /// HF repo id or local dir (resolved to on-disk weights + `config.json`).
     pub(crate) model_path: String,
     pub(crate) is_shutdown: bool,
-    pub(crate) model: Option<Loaded>,
+    pub(crate) model: Option<Loaded<R>>,
     pub(crate) requests: HashMap<String, ReqState>,
     /// ⭐ #32 (c4) / §3.3 — THE IN-FLIGHT STEP QUEUE: submitted-but-uncollected steps,
     /// oldest first — every kind a schedule submits (a decode batch, a prompt's final
@@ -103,7 +116,7 @@ pub struct SpyreWorker {
     pub(crate) gpu_memory_utilization: f64,
 }
 
-impl SpyreWorker {
+impl<R: SessionRole> SpyreWorker<R> {
     pub fn new(config: WorkerConfig, model_path: String) -> Self {
         Self {
             config,
@@ -193,6 +206,31 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
         &self,
         cfg: scratchy_serving_engine::worker_factory::WorkerCreateConfig,
     ) -> anyhow::Result<scratchy_serving_engine::worker_factory::WorkerCreationResult> {
+        // ⭐ THE ONE DOOR THAT SELECTS A ROLE (law S2). `--vf` is a runtime fact the compile
+        // cannot know, so it is chosen here, once, and named — never re-read below: everything
+        // past this point is generic over `R`. The two arms differ ONLY in the role they name;
+        // the whole construct→init→load body is one generic function.
+        if cfg.serve_vf {
+            #[cfg(feature = "spyre-hw")]
+            {
+                return Self::build::<scratchy_target_spyre_card::vf::VfRuntime<'static>>(cfg);
+            }
+            // The emulator has no SR-IOV: a `--vf` run on it is a named refusal at the door,
+            // not a silent fallthrough to a PF it does not have.
+            #[cfg(not(feature = "spyre-hw"))]
+            anyhow::bail!("--vf serves on a Spyre virtual function; this build targets the emulator, which has no SR-IOV");
+        }
+        Self::build::<DefaultRole>(cfg)
+    }
+}
+
+impl SpyreWorkerFactory {
+    /// The whole construct→init→load→extract body, over the card role `R` the run serves on.
+    /// Both of `create`'s arms are this one function with a different role named — the body
+    /// itself never branches on which.
+    fn build<R: SessionRole>(
+        cfg: scratchy_serving_engine::worker_factory::WorkerCreateConfig,
+    ) -> anyhow::Result<scratchy_serving_engine::worker_factory::WorkerCreationResult> {
         use anyhow::Context as _;
         let worker_config = WorkerConfig {
             local_rank: cfg.tp_rank,
@@ -202,7 +240,7 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
             hub: cfg.hub.clone(),
             gguf_file: cfg.gguf_file.clone(),
         };
-        let mut worker = SpyreWorker::new(worker_config, cfg.model_path.clone());
+        let mut worker = SpyreWorker::<R>::new(worker_config, cfg.model_path.clone());
         // BEFORE `load_model`, which checks the declared context against the baked pool and the
         // sessions against the card fraction.
         worker.declare_workload(cfg.max_model_len, cfg.gpu_memory_utilization);

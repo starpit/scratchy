@@ -506,6 +506,11 @@ pub struct ServeArgs {
     /// Requires building with --features otel.
     #[arg(long, env = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")]
     pub otlp_traces_endpoint: Option<String>,
+
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR: serve on a virtual function instead of the physical
+    /// card. Ignored by backends with no VF.
+    #[arg(long)]
+    pub vf: bool,
 }
 
 impl ServeArgs {
@@ -617,6 +622,11 @@ pub struct ChatArgs {
     /// for GGUFs whose metadata lacks `tokenizer.chat_template`.
     #[arg(long)]
     pub chat_template: Option<String>,
+
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR: serve on a virtual function instead of the physical
+    /// card. Ignored by backends with no VF.
+    #[arg(long)]
+    pub vf: bool,
 }
 
 #[cfg(any(feature = "chat", feature = "fetch"))]

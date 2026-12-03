@@ -20,7 +20,9 @@ use scratchy_spyre_bundle::{ProgImage, SegmentHold};
 use scratchy_target_spyre::bundle_code::NUM_SEGMENTS;
 
 use crate::runtime::{ByteOffset, ByteSize, Chunk0, DevAddr, prog_offset_base};
-use crate::superdsc_exec::{LaunchLists, ListSel, SegIdx, SEG_KV, SEG_WEIGHT, staging_extent};
+use crate::superdsc_exec::{
+    LaunchLists, ListSel, SegIdx, SEG_INTERMEDIATE, SEG_KV, SEG_WEIGHT, staging_extent,
+};
 
 /// ⭐ THE PROGRAM'S VA SEGMENT — the device's EIGHTH, outside [`SegIdx`]: the executor's
 /// model packs 7 tensor segments (`Seg<7>`, indices 0..6) over the device's 8 VA segments,
@@ -73,6 +75,21 @@ impl AllocSlot {
             Self::Scratch => None,
         }
     }
+
+}
+
+/// The slot's own name — the region refusals' vocabulary (`Unassigned`/`Exhausted` name
+/// the slot the plan walked, so a refusal reads as the plan does).
+impl std::fmt::Display for AllocSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Segment(i) => write!(f, "segment {}", i.get()),
+            Self::WeightBank(b) => write!(f, "weight bank {}", b + 1),
+            Self::KvBank(b) => write!(f, "KV bank {}", b + 1),
+            Self::Program(sel, i) => write!(f, "the program of list {sel:?} op {i}"),
+            Self::Scratch => write!(f, "a slotless scratch"),
+        }
+    }
 }
 
 /// How the DevAddr a slot stores is cut from the allocation the role's door returned. The
@@ -106,6 +123,14 @@ pub struct DeviceAlloc {
 }
 
 impl DeviceAlloc {
+    /// The bytes the role's alloc door reserves for this slot — the plan's own statement,
+    /// for a consumer that must ask the door for EXACTLY what the plan sized (the VF's
+    /// pool places a plan entry by its slot and its cover, so a probe consuming a plan
+    /// reads the reserve from the plan, never re-derives the extent).
+    pub const fn reserve(&self) -> u64 {
+        self.reserve
+    }
+
     /// ⭐ THE ADDRESS THIS SLOT STORES — the allocation the role's door returned, cut as this
     /// slot's law says. The stagger arm is `alloc_weight_region`'s body, consumed: the
     /// reservation was sized by `weight_region_bytes` at construction, and the window is
@@ -233,5 +258,24 @@ impl DevicePlan {
     /// regions from (each entry's slot names the VA segment its region serves, B8).
     pub fn entries(&self) -> &[DeviceAlloc] {
         &self.allocs
+    }
+
+    /// ⭐ THE SCRATCH PLAN — one segment entry, for a consumer with no bundle (step 5's
+    /// `fill_zero_probe` VF leg). A probe's device buffer is a lone region on the role that
+    /// sizes its regions from plans (the VF), so the probe states it as the plan it is: the
+    /// SAME law [`Self::of`] states for every segment entry — the page-rounded staging
+    /// extent, cut whole — stated for the one entry a scratch is, never a second sizing law
+    /// at the probe. The segment is the first tensor segment (seg0, the intermediate
+    /// segment's own index): a lone buffer's natural home, the segment `SegIdx::all()`
+    /// opens first.
+    pub fn scratch_segment(bytes: u64) -> Self {
+        Self {
+            allocs: vec![DeviceAlloc {
+                slot: AllocSlot::Segment(SEG_INTERMEDIATE),
+                kind: MemoryType::Tensor,
+                reserve: staging_extent(bytes),
+                cut: AllocCut::Whole,
+            }],
+        }
     }
 }

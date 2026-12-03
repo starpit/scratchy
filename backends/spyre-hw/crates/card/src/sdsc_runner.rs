@@ -736,8 +736,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp, R: crate::runtime::CardSurface<'a
     }
 
     /// Apply `f` on EVERY card, rank order, stopping at the first refusal (named by its rank in a
-    /// sharded world).
-    fn each<X>(
+    /// sharded world). `pub(crate)` for the surface's landing-slot door
+    /// ([`crate::runtime::point_landing_slots_pf`]), which runs this over the owner session.
+    pub(crate) fn each<X>(
         &mut self,
         mut f: impl FnMut(&mut Executor<'a, 'c, T, R>) -> Result<X>,
     ) -> Result<Vec<X>> {
@@ -1118,32 +1119,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp, R: crate::runtime::CardSurface<'a
         for (r, e) in self.ranks.iter_mut() {
             e.alias_seg_from(owner.ranks.get(r), s)?;
         }
-        Ok(())
-    }
-}
-
-/// ⭐ B4 — THE SESSION'S PF-ONLY DOOR: the p2p link's landing-slot check, which exists only on a
-/// runtime that linked peers. It lives on the PF-shaped session, not the role-generic impl — a
-/// session over another role cannot name it, which is the world-size law refusing a sharded
-/// world by TYPE, never a runtime arm.
-impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T, crate::runtime::PfRuntime<'a, T>> {
-    /// ⭐ POINT EVERY CARD'S LANDING SLOTS AT ITS RECEIVE WINDOW, then check every rank's window
-    /// lands at one address. Called on the OWNER session once it is prepared — its weight segment
-    /// holds the window every borrower aliases. A world of one points nothing.
-    ///
-    /// # Errors
-    /// A rank whose slots will not point, or windows that land apart.
-    pub fn point_landing_slots(
-        &mut self,
-        cards: &PerRank<T, crate::runtime::CardRuntime<'_, T>>,
-    ) -> Result<()> {
-        use ktir_superdsc::collective::World;
-        if !<T as World>::SHARDED {
-            return Ok(());
-        }
-        self.each(|e| e.point_landing_slots())?;
-        let landing = crate::runtime::refuse_if_windows_apart(cards).map_err(|e| anyhow!("{e}"))?;
-        tracing::info!("[spyre-tp] every rank's receive window lands at 0x{landing:x}");
         Ok(())
     }
 }

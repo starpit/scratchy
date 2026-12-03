@@ -115,6 +115,9 @@ pub struct VllmConfig {
     /// Required for GGUFs (e.g. mmnga's Moonlight) whose converters
     /// dropped the template and whose source HF repo isn't co-located.
     pub chat_template: Option<String>,
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR (CLI `--vf`): serve on a virtual function instead of
+    /// the physical card. Programmatic parity with the flag — a backend with no VF ignores it.
+    pub serve_vf: bool,
 }
 
 impl Default for VllmConfig {
@@ -148,6 +151,7 @@ impl Default for VllmConfig {
             kv_cache_dtype: "auto".to_string(),
             calculate_kv_scales: false,
             chat_template: None,
+            serve_vf: false,
         }
     }
 }
@@ -445,6 +449,7 @@ fn create_worker(
         draft: speculation.worker_draft(),
         verify_seqs: speculation.verify_seqs(config),
         draft_model_dtype: config.draft_model_dtype.clone(),
+        serve_vf: config.serve_vf,
     };
 
     linked_factory()?.create(worker_config)

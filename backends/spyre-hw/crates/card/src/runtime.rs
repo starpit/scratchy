@@ -308,8 +308,9 @@ impl<'a, T: ktir_superdsc::collective::Tp> PfRuntime<'a, T> {
 /// world bring-up ([`WorldCards`], [`ServeSpan`]), the PF-only doors ([`link_peers`],
 /// [`point_landing_slots`]) and the probes/examples. A consumer the VF proof must reach names
 /// [`CardSurface`] instead; this alias exists so those PF-concrete spellings keep meaning exactly
-/// [`PfRuntime`], never a role hidden behind one name.
-pub type CardRuntime<'a, T: ktir_superdsc::collective::Tp> = PfRuntime<'a, T>;
+/// [`PfRuntime`], never a role hidden behind one name. No parameter bounds: an alias's bounds
+/// are never enforced at its use sites, so stating one is noise the lint rightly rejects.
+pub type CardRuntime<'a, T> = PfRuntime<'a, T>;
 
 /// ⭐ 4b — A ROLE'S REPLAY IMAGE, as the submit door reads it: how many CBs the image carries.
 /// Scratchy's own image-bound — flex-rs's `CanvasPayload` sits on the role's BATCH types
@@ -425,10 +426,12 @@ pub trait CardStream<'a>: Send + Sync {
 /// without this trait naming PF types.
 ///
 /// What is deliberately NOT here: the PF-only doors — [`PfRuntime::card`], [`PfRuntime::link`],
-/// [`PfRuntime::context`], [`PfRuntime::memory`], [`PfRuntime::shutdown`], and the world doors
-/// [`link_peers`]/[`point_landing_slots`] — stay on the PF type. A consumer that needs one names
-/// [`PfRuntime`] (or the [`CardRuntime`] alias); a role that cannot offer it refuses it BY TYPE,
-/// never by an enum arm refusing at runtime.
+/// [`PfRuntime::context`], [`PfRuntime::memory`] — stay on the PF type, and a consumer that
+/// needs one names [`PfRuntime`] (or the [`CardRuntime`] alias). The WORLD doors
+/// ([`Self::link_peers`]/[`Self::point_landing_slots`]) are the exception step 5 made: the
+/// worker's load body is role-generic and calls them, so they live on the surface with their
+/// laws in the PF impls and each role's impl stating its own world's fact — still never an
+/// enum arm refusing at runtime.
 ///
 /// ⛔ A SURFACE OVER `'a` IS LIVE FOR `'a` (`where Self: 'a`), stated HERE and nowhere else. The
 /// trait's doors hand out `Self::Stream` borrows (streams over `'a`, [`CardStream`]) and pins
@@ -475,6 +478,46 @@ where
 
     /// Tear this runtime down — the one-shot leak probe. BREAKS every live session on this card.
     fn reset(&self) -> Result<(), HwError>;
+
+    /// ⭐ STOP THIS CARD'S HOST THREADS — the serve span's join-law door ([`ServeSpan`]'s Drop):
+    /// bounded drain, then force, so the span's scope joins threads that are already stopping,
+    /// never parked ones. PF: the vendor's teardown door ([`PfRuntime::shutdown`]); a role whose
+    /// threads end another way states its own stop here. NOT [`Self::reset`] — that is the
+    /// mid-process leak probe; this is teardown.
+    fn halt(&self);
+
+    /// ⭐ THE ROLE'S TENSOR CAPACITY, in bytes — the census's funding fact, or `None` on a role
+    /// that states no capacity number (its quota door is a refusal at allocation, not a total to
+    /// budget against; the VF's firmware answers Allocate with Grant-or-Refused and reports no
+    /// total). A census that reads `None` funds no optional residency — the role's own law.
+    fn tensor_capacity(&self) -> Option<u64>;
+
+    /// ⭐ THE WORLD DOOR: LINK A SHARDED WORLD'S CARDS — each card's base-address table gets
+    /// every peer's region-2 address, and every peer's route to it exists, before the entry that
+    /// names the address is installed ([`link_peers_pf`]'s law, which IS the PF impl). A role
+    /// with no peer link REFUSES BY NAME — the `seat()`/`Unlinked` precedent for the same
+    /// no-link fact. Only a sharded bundle reaches this door (a world of one bakes no window),
+    /// and a role that cannot serve a sharded world is refused at its own bring-up first.
+    fn link_peers(
+        &self,
+        peers: &PerRank<T, Self>,
+        window: RecvWindow<T>,
+    ) -> Result<(), AttachRefusal<T>>
+    where
+        Self: Sized;
+
+    /// ⭐ THE WORLD DOOR: POINT EVERY CARD'S LANDING SLOTS AT ITS RECEIVE WINDOW — the owner
+    /// session's, once its weight segment exists (the loader calls this on the card the owner
+    /// seats). The PF impl is the session-level law's body (each executor's slots, then the
+    /// one-address check); a role that serves a world of ONE states that world's fact here —
+    /// there are no slots to point, the PF body's own `!SHARDED` early-return's law.
+    fn point_landing_slots<'c>(
+        &self,
+        peers: &PerRank<T, Self>,
+        sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, Self>,
+    ) -> anyhow::Result<()>
+    where
+        Self: Sized;
 
     /// THE ALLOC DOOR — `nbytes` of device memory of the given [`MemoryType`], FOR the VA
     /// segment slot `slot` (B8: the vendor's VF addressing law keys every allocation to the
@@ -548,6 +591,30 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardSurface<'a, T> for PfRuntime<'a, 
 
     fn reset(&self) -> Result<(), HwError> {
         PfRuntime::reset(self)
+    }
+
+    fn halt(&self) {
+        PfRuntime::shutdown(self)
+    }
+
+    fn tensor_capacity(&self) -> Option<u64> {
+        Some(self.memory.tensor_capacity())
+    }
+
+    fn link_peers(
+        &self,
+        peers: &PerRank<T, Self>,
+        window: RecvWindow<T>,
+    ) -> Result<(), AttachRefusal<T>> {
+        link_peers_pf(peers, window)
+    }
+
+    fn point_landing_slots<'c>(
+        &self,
+        peers: &PerRank<T, Self>,
+        sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, Self>,
+    ) -> anyhow::Result<()> {
+        point_landing_slots_pf(peers, sess)
     }
 
     /// The slot is IGNORED here by law: the PF's placement is the `FlexAllocator`'s, stated
@@ -1087,14 +1154,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
             "the serve-span host returns the build result before it parks, or dies with \
                      the worker — neither leaves the channel silently empty",
         );
-        (
-            ServeSpan {
-                release: Some(release_tx),
-                host: Some(host),
-                runtimes: None,
-            },
-            built,
-        )
+        (ServeSpan::parked(release_tx, host), built)
     }
 
     /// One line naming every rank's card — the world's card set, for the log.
@@ -1120,66 +1180,83 @@ fn open_card(index: u32, pci: &str) -> Result<flex_rs::card::Card, BringUpError>
     flex_rs::card::Card::open(pci).map_err(BringUpError::Open)
 }
 
-/// The pair [`WorldCards::build_on_serve_span`] returns: the span hosting every card's
-/// completion threads, and the world's runtimes (or the first rank's build failure, named).
-pub type SpanBuild<T> = (
-    ServeSpan<T>,
-    Result<PerRank<T, PfRuntime<'static, T>>, String>,
-);
+/// The pair a serve-span build returns: the span hosting every card's host threads, and the
+/// world's runtimes (or the first rank's build failure, named). Role-generic with the PF as the
+/// default — the PF's [`WorldCards::build_on_serve_span`] and the VF's
+/// [`crate::vf::build_on_serve_span`] both end in this shape, the one the worker's join consumes.
+pub type SpanBuild<T, R = PfRuntime<'static, T>> = (ServeSpan<T, R>, Result<PerRank<T, R>, String>);
 
-/// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's completion
-/// threads. A worker driven by the shared engine (`Box<dyn Worker>`, held for the process) has
-/// no frame of its own to run a scope in: the engine calls in from its own threads. So the serve
-/// span lives HERE, on a dedicated hosting thread whose body IS the scope:
-/// [`WorldCards::build_on_serve_span`] builds the runtimes nested inside it (per-rank
-/// construction threads, each pinned to its card's node), the built runtimes — whose data
-/// borrows only the leaked cards, never the scope — return over a channel, and the thread parks
-/// for the span. Only the completion THREADS live in the scope; that is why the runtimes may
-/// outlive the frame that built them.
+/// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's host threads
+/// (the PF's completion threads, a VF's feeder). A worker driven by the shared engine
+/// (`Box<dyn Worker>`, held for the process) has no frame of its own to run a scope in: the
+/// engine calls in from its own threads. So the serve span lives HERE, on a dedicated hosting
+/// thread whose body IS the scope: [`WorldCards::build_on_serve_span`] (PF) and
+/// [`crate::vf::build_on_serve_span`] (VF) build the runtimes nested inside it, the built
+/// runtimes — whose data borrows only the leaked cards and regions, never the scope — return
+/// over a channel, and the thread parks for the span. Only those THREADS live in the scope;
+/// that is why the runtimes may outlive the frame that built them.
 ///
 /// Dropping this handle ends the span, in order:
 ///
-/// 1. **The join law.** Every card's completion thread is STOPPED first
-///    ([`PfRuntime::shutdown`] — the vendor's bounded-drain door), so the scope's own join
-///    at exit drains threads that are already stopping, never parked ones. Ranks stop in rank
-///    order; each stop is bounded by the door's own 5 s drain + force law.
+/// 1. **The join law.** Every card's host thread is STOPPED first
+///    ([`CardSurface::halt`] — the PF's vendor bounded-drain door, the VF's feeder stop), so
+///    the scope's own join at exit drains threads that are already stopping, never parked
+///    ones. Ranks stop in rank order; each stop is bounded by its own door's drain + force law.
 /// 2. **The every-path release.** [`Drop`] IS the release — it runs on every path after the
 ///    runtimes were built (a failed later load step, a worker dropped without serving, a panic
 ///    unwind), not only happy teardown. A span whose build FAILED releases the same way: its
-///    runtimes were already dropped with the error, their completion threads saw their scheduler
+///    runtimes were already dropped with the error, their host threads saw their scheduler
 ///    references go, and the hosting thread's park returned when this handle's sender dropped.
 /// 3. **The channel-drop law.** If the worker dies before the build result is taken, the
-///    hosting thread's send fails — the send itself DROPS the runtimes, so their completion
-///    threads exit — and the park below it returns immediately (the release sender died with
-///    the handle). No deadlock, no stranded thread.
-pub struct ServeSpan<T: ktir_superdsc::collective::Tp> {
+///    hosting thread's send fails — the send itself DROPS the runtimes, so their host threads
+///    exit — and the park below it returns immediately (the release sender died with the
+///    handle). No deadlock, no stranded thread.
+pub struct ServeSpan<
+    T: ktir_superdsc::collective::Tp,
+    R: CardSurface<'static, T> = PfRuntime<'static, T>,
+> {
     /// The hosting thread's release signal — `send(())` ends the park, the scope closes, the
-    /// completion threads join. `None` only inside [`Drop`], which takes it.
+    /// hosted threads join. `None` only inside [`Drop`], which takes it.
     release: Option<std::sync::mpsc::Sender<()>>,
     /// The hosting thread — joined in [`Drop`] after the release, so its scope (and the join it
     /// performs) is finished before the drop returns.
     host: Option<std::thread::JoinHandle<()>>,
-    /// The LEAKED runtimes whose completion threads this span hosts — adopted once the caller
-    /// has leaked them, shut down in rank order at [`Drop`] before the hosting thread is
+    /// The LEAKED runtimes whose host threads this span hosts — adopted once the caller
+    /// has leaked them, halted in rank order at [`Drop`] before the hosting thread is
     /// released. `None` when the build failed (nothing was leaked; nothing to stop).
-    runtimes: Option<&'static PerRank<T, PfRuntime<'static, T>>>,
+    runtimes: Option<&'static PerRank<T, R>>,
 }
 
-impl<T: ktir_superdsc::collective::Tp> ServeSpan<T> {
+impl<T: ktir_superdsc::collective::Tp, R: CardSurface<'static, T>> ServeSpan<T, R> {
     /// Adopt the leaked runtimes this span hosts — the one mint, called once by the owner that
-    /// leaked them. Their completion threads are stopped at [`Drop`], before the span releases.
-    pub fn adopt(&mut self, runtimes: &'static PerRank<T, PfRuntime<'static, T>>) {
+    /// leaked them. Their host threads are stopped at [`Drop`], before the span releases.
+    pub fn adopt(&mut self, runtimes: &'static PerRank<T, R>) {
         self.runtimes = Some(runtimes);
+    }
+
+    /// The span over an ALREADY-PARKED host — the two builders' one mint (the PF's
+    /// [`WorldCards::build_on_serve_span`], the VF's [`crate::vf::build_on_serve_span`]):
+    /// the hosting thread is parked on `release`, `host` is its handle, and no runtimes
+    /// are adopted yet (the caller leaks and adopts them at its join).
+    pub(crate) fn parked(
+        release: std::sync::mpsc::Sender<()>,
+        host: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            release: Some(release),
+            host: Some(host),
+            runtimes: None,
+        }
     }
 }
 
-impl<T: ktir_superdsc::collective::Tp> Drop for ServeSpan<T> {
+impl<T: ktir_superdsc::collective::Tp, R: CardSurface<'static, T>> Drop for ServeSpan<T, R> {
     fn drop(&mut self) {
-        // The join law: stop every card's completion thread BEFORE the hosting thread is
+        // The join law: stop every card's host thread BEFORE the hosting thread is
         // released, so the scope's join drains already-stopping threads.
         if let Some(runtimes) = self.runtimes.take() {
             for (_, card) in runtimes.iter() {
-                card.shutdown();
+                card.halt();
             }
         }
         // The every-path release: this runs however the worker got here. The send errors when
@@ -1241,9 +1318,10 @@ pub enum AllocError {
     Allocator(FlexAllocatorError),
     /// A `Bind` placement came back as other than the one chunk it is.
     NotOneChunk { chunks: usize },
-    /// The VF's alloc door refused — the region table's own law (B8): its regions are
-    /// segment-keyed and sized at open from the plan prepare walks, so each refusal names
-    /// which of those two facts the allocation contradicted. See [`VfRegionRefusal`].
+    /// The VF's alloc door refused — the region table's own law (B8): its regions are keyed
+    /// by the plan's allocation keys and sized at open from the plan prepare walks, so each
+    /// refusal names which of those two facts the allocation contradicted. See
+    /// [`VfRegionRefusal`].
     VfRegion(VfRegionRefusal),
 }
 
@@ -1265,30 +1343,43 @@ impl fmt::Display for AllocError {
 }
 
 /// Why the VF's alloc door refused — the facts [`AllocError::VfRegion`] names. The
-/// backstop class: the open sizes each segment's region from the plan's own entries
-/// ([`crate::plan::DevicePlan::entries`]), and prepare walks the same constructor, so a
-/// refusal here is a plan/open disagreement, never a tuning fact.
+/// backstop class: the open sizes its regions from the plan's own entries
+/// ([`crate::plan::DevicePlan::entries`]) and hands the pool each entry's placement, and
+/// prepare walks the same constructor, so a refusal here is a plan/open disagreement,
+/// never a tuning fact.
 #[derive(Debug)]
 pub enum VfRegionRefusal {
-    /// A slotless allocation (a probe's scratch): the VF's regions are segment-keyed by
-    /// the vendor's addressing law — there is no region to place a slotless allocation in,
-    /// and the refusal says so rather than picking one.
+    /// A slotless allocation (a probe's scratch): the VF's regions are placed by the
+    /// plan's slots — there is no placement for a slotless allocation, and the refusal
+    /// says so rather than picking one.
     Slotless,
-    /// The slot's segment has no region — the open allocated regions for a different set
-    /// of segments than the plan names.
-    NoRegion { segment: usize },
-    /// The segment's region cannot hold the allocation: `cursor..cursor + asked` runs
-    /// past the `len` bytes the region was opened with.
+    /// The slot's allocation has no placement left — the open handed the pool one
+    /// placement per plan entry at this slot and cover, and the walk asked for one
+    /// more: the open and the plan disagree.
+    Unassigned {
+        slot: crate::plan::AllocSlot,
+        asked: u64,
+    },
+    /// The placement's region cannot hold the allocation: `cursor..cursor + asked` runs
+    /// past the `len` bytes the region was opened with — the open and the plan disagree.
     Exhausted {
-        segment: usize,
+        slot: crate::plan::AllocSlot,
         cursor: u64,
         asked: u64,
         len: u64,
     },
-    /// A segment's cover is past the translation length field's maximum (2^27 flits): one
-    /// VF region cannot hold it. The PF's own answer to a segment this large is the weight
-    /// banks — a plan whose segment still exceeds one region cannot run on a VF.
-    TooLarge { segment: usize, flits: u64 },
+    /// An entry's cover is past the translation length field's maximum (2^27 flits): one
+    /// VF region cannot hold it, and no packing can split a plan entry — the entry must
+    /// be smaller (the PF's own answer to an allocation this large is the banks).
+    TooLarge {
+        slot: crate::plan::AllocSlot,
+        flits: u64,
+    },
+    /// The plans' packing demands more regions than the activation protocol can name:
+    /// an allocation index must be [1..16] (`xlat_activate_message_sbf.hpp`), sixteen
+    /// live allocations per VF — the whole index space, confirmed by the firmware's own
+    /// door (a seventeenth Allocate is answered with Retry).
+    TooManyRegions { regions: usize },
 }
 
 impl fmt::Display for VfRegionRefusal {
@@ -1296,28 +1387,37 @@ impl fmt::Display for VfRegionRefusal {
         match self {
             Self::Slotless => write!(
                 f,
-                "a slotless allocation has no VF region — the VF's regions are \
-                 segment-keyed (the vendor's addressing law)"
+                "a slotless allocation has no VF region — the VF's regions are placed \
+                 by the plan's slots"
             ),
-            Self::NoRegion { segment } => write!(
+            Self::Unassigned { slot, asked } => write!(
                 f,
-                "segment {segment} has no VF region — the open and the plan disagree"
+                "{slot}'s allocation of {asked} B has no VF placement left — the open \
+                 and the plan disagree"
             ),
             Self::Exhausted {
-                segment,
+                slot,
                 cursor,
                 asked,
                 len,
             } => write!(
                 f,
-                "segment {segment}'s VF region is exhausted: {cursor}..{} B asked of \
+                "{slot}'s VF region is exhausted: {cursor}..{} B asked of \
                  {len} B (the open and the plan disagree)",
                 cursor + asked
             ),
-            Self::TooLarge { segment, flits } => write!(
+            Self::TooLarge { slot, flits } => write!(
                 f,
-                "segment {segment}'s allocations cover {flits} flits, past the translation \
-                 length field's 2^27-flit maximum — one VF region cannot hold the plan's segment"
+                "{slot}'s entry covers {flits} flits, past the translation length \
+                 field's 2^27-flit maximum — one VF region cannot hold it, and no \
+                 packing can split a plan entry"
+            ),
+            Self::TooManyRegions { regions } => write!(
+                f,
+                "the plans' packing demands {regions} regions, past the activation \
+                 protocol's sixteen-allocation index space ([1..16], \
+                 xlat_activate_message_sbf.hpp) — the firmware answers a seventeenth \
+                 live Allocate with Retry"
             ),
         }
     }
@@ -2613,9 +2713,11 @@ impl<T: ktir_superdsc::collective::Tp> PeerLink<T> {
 /// before the entry that names the address is installed. Same-root pairs take the direct route
 /// they have always taken; nothing about their path changes.
 ///
+/// The PF impl of [`CardSurface::link_peers`] — the door is the surface's, the law lives here.
+///
 /// # Errors
 /// [`AttachRefusal`], by name.
-pub fn link_peers<T: ktir_superdsc::collective::Tp>(
+fn link_peers_pf<T: ktir_superdsc::collective::Tp>(
     cards: &PerRank<T, PfRuntime<'_, T>>,
     window: RecvWindow<T>,
 ) -> Result<(), AttachRefusal<T>> {
@@ -2660,6 +2762,27 @@ pub fn link_peers<T: ktir_superdsc::collective::Tp>(
             landing: std::sync::OnceLock::new(),
         });
     }
+    Ok(())
+}
+
+/// ⭐ POINT EVERY CARD'S LANDING SLOTS AT ITS RECEIVE WINDOW, then check every rank's window
+/// lands at one address — the owner session's, once it is prepared (its weight segment holds
+/// the window every borrower aliases). A world of one points nothing. The PF impl of
+/// [`CardSurface::point_landing_slots`]; the door is the surface's, the law lives here.
+///
+/// # Errors
+/// A rank whose slots will not point, or windows that land apart.
+fn point_landing_slots_pf<'a, 'c, T: ktir_superdsc::collective::Tp>(
+    cards: &PerRank<T, PfRuntime<'a, T>>,
+    sess: &mut crate::sdsc_runner::SuperDscSession<'a, 'c, T, PfRuntime<'a, T>>,
+) -> anyhow::Result<()> {
+    use ktir_superdsc::collective::World;
+    if !<T as World>::SHARDED {
+        return Ok(());
+    }
+    sess.each(|e| e.point_landing_slots())?;
+    let landing = refuse_if_windows_apart(cards).map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!("[spyre-tp] every rank's receive window lands at 0x{landing:x}");
     Ok(())
 }
 

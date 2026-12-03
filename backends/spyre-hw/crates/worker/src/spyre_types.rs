@@ -199,7 +199,10 @@ pub(crate) struct Shared<'a> {
 /// Everything [`Worker::load_model`] resolves: model-level shared state + the
 /// per-phase bundles. Generation (one token/step) runs through the cheap m=1
 /// `decode` bundle; the prompt runs through the batched m=M `prefill` bundle.
-pub(crate) struct Loaded {
+/// Role-generic ([`SessionRole`]): the sessions a load builds run on the role its bring-up
+/// opened — the PF by default, a VF when the load was told to — and nothing else about the
+/// model differs by role.
+pub(crate) struct Loaded<R: SessionRole = DefaultRole> {
     /// On-disk model dir (weights + `config.json`); surfaced to `create_worker`.
     pub(crate) model_dir: PathBuf,
     /// Parsed HF `config.json` — the engine needs it for scheduling/cache sizing.
@@ -218,7 +221,7 @@ pub(crate) struct Loaded {
     /// sendnn path: the SuperDSC dxp-bundle session or the offline_decoder
     /// layer-group split — selected from the baked bundle shape.
     #[cfg(feature = "spyre-hw")]
-    pub(crate) session: SendnnSession,
+    pub(crate) session: SendnnSession<R>,
     /// m=1 decode program metas, one per rung ([`DecodeBuckets`]): the generation loop runs the
     /// smallest that reaches the current position — on the emulator the page walk's rungs, so a step
     /// walks the fewest pages its context fills. The sendnn path bakes a single bucket, so its ladder
@@ -247,7 +250,14 @@ pub(crate) struct Loaded {
     /// rather than die with the process. Held, never read — its [`Drop`] is the whole point
     /// (the same role as `_progress` above on [`SpyreWorker`](crate::spyre_worker::SpyreWorker)).
     #[cfg(feature = "spyre-hw")]
-    pub(crate) _serve_span: scratchy_target_spyre_card::runtime::ServeSpan<World>,
+    pub(crate) _serve_span: scratchy_target_spyre_card::runtime::ServeSpan<World, R>,
+    /// The role this load's sessions run on — on the emulator tier `R` names no card session
+    /// ([`SessionRole`]'s own law: a phantom every type qualifies for), so it is carried,
+    /// never read. The fn-pointer marker: it carries the parameter without its auto traits
+    /// (the tier's blanket `SessionRole` admits types that are not `Send`, and a load is
+    /// `Send` whatever role its phantom names).
+    #[cfg(not(feature = "spyre-hw"))]
+    pub(crate) _role: std::marker::PhantomData<fn() -> R>,
 }
 
 /// Per-request generation state the worker keeps beside `InputBatch`.
@@ -366,3 +376,176 @@ impl SampledDraw {
 
 #[cfg(feature = "spyre-hw")]
 pub(crate) use crate::card::types::*;
+
+// ── ⭐ STEP 5's ROLE PARAMETER, stated once for the whole worker crate. ──
+//
+// The card tier's sessions are role-generic (the card crate's `SuperDscSession<'_, '_, T, R>`),
+// so the worker's session-holding nouns carry `R` too. The bound and the default are TIER facts:
+// on hardware `R` is a [`scratchy_target_spyre_card::runtime::CardSurface`] over the build's
+// world (the PF by default, the VF named at its bring-up); on the emulator tier the session is
+// not a card session, so `R` is a phantom every type qualifies for. ONE bound name, both tiers —
+// the `Worker` impl and every generic below state `R: SessionRole` and never a cfg of their own.
+//
+// On hardware the trait ALSO carries the role's BRING-UP doors (S3): the whole bring-up is
+// plan-independent up to the opened card, runs on the thread the loader spawns at the top of
+// its load (overlapping the host weight load), and its plan-dependent half — everything the
+// ladder's device plans decide — finishes at the join, AFTER the census funds the anchor. The
+// two impls are the two roles that exist; the loader is generic over `R` and never branches on
+// which it got.
+/// A role is `'static` on both tiers — the worker is boxed behind the engine's `Worker`
+/// trait object for the process's life, and on hardware the card surface it borrows is
+/// `'static` by the same law (the leak at the load's join).
+#[cfg(feature = "spyre-hw")]
+pub(crate) trait SessionRole:
+    scratchy_target_spyre_card::runtime::CardSurface<'static, World> + Sized + 'static
+{
+    /// ⭐ THE BRING-UP THREAD'S PRODUCT — every card fact the role states before any plan
+    /// exists: the PF's whole BUILT world (its allocator places as it walks, so its plans are
+    /// nothing), the VF's opened card and its CPUs (its regions are sized from the ladder's
+    /// plans, so the plan-dependent half waits for the join).
+    type Opened: Send + 'static;
+
+    /// Spawn the bring-up thread — the loader's ONE call; the role's whole plan-independent
+    /// bring-up runs inside it, overlapped with the host-side weight load.
+    fn spawn_bring_up() -> std::thread::JoinHandle<Result<Self::Opened, String>>;
+
+    /// ⭐ THE CENSUS'S FUNDING FACT, read off the opened state before any runtime exists: the
+    /// census decides the anchor's reserve BEFORE the VF's regions can be sized, so the fact
+    /// lives here, one door, not on a runtime the role has not built yet. The PF answers the
+    /// smallest card's capacity; the VF answers `None` (its quota door is the firmware's own
+    /// Grant-or-Refused, never a total — [`scratchy_target_spyre_card::runtime::CardSurface::tensor_capacity`]'s
+    /// law), and a census that reads `None` funds no optional residency.
+    fn capacity_of(opened: &Self::Opened) -> Result<Option<u64>, String>;
+
+    /// ⭐ THE JOIN'S OTHER HALF — finish the bring-up from the ladder's device plans: the PF's
+    /// build is already whole (the plans are not its facts), the VF's regions are opened and
+    /// sized from their SUM and the runtime is built on the serve span over them. `plans` is a
+    /// closure so the PF never pays the walk it does not read.
+    fn finish_bring_up(
+        opened: Self::Opened,
+        plans: &mut dyn FnMut() -> Result<Vec<scratchy_target_spyre_card::plan::DevicePlan>, String>,
+    ) -> Result<scratchy_target_spyre_card::runtime::SpanBuild<World, Self>, String>;
+}
+
+/// The PF's bring-up — the whole world, opened and built on its serve span, on the thread the
+/// loader spawns. The body is the load's own (moved, not restated): claim the world's cards,
+/// open them per rank, leak them for the process, build every runtime on the serve span.
+#[cfg(feature = "spyre-hw")]
+impl SessionRole for scratchy_target_spyre_card::runtime::CardRuntime<'static, World> {
+    type Opened = scratchy_target_spyre_card::runtime::SpanBuild<World, Self>;
+
+    fn spawn_bring_up() -> std::thread::JoinHandle<Result<Self::Opened, String>> {
+        std::thread::Builder::new()
+            .name("card-bring-up".to_string())
+            .spawn(move || -> Result<Self::Opened, String> {
+                // ⭐ THE WORLD'S CARDS, CLAIMED ONCE: the first `World::RANKS` cards senlib
+                // enumerates, distinct by construction (`WorldCards::claim`). Rank r opens
+                // `cards.get(r)` by its PCIe address — no index arithmetic, and nothing in the
+                // environment chooses the set.
+                let table = scratchy_target_spyre_card::runtime::CardTable::enumerate()
+                    .map_err(|e| format!("Spyre card table: {e}"))?;
+                let world = scratchy_target_spyre_card::runtime::WorldCards::<World>::claim(&table)
+                    .map_err(|e| e.to_string())?;
+                tracing::info!("[spyre-worker] this world's cards: {}", world.describe());
+                // ⭐ THE WHOLE BRING-UP ON ONE THREAD — open each card on its own per-rank
+                // thread, join them, leak the opened cards for the process, and build every
+                // runtime on the serve span, all inside this thread. Spawned by the loader so
+                // the cards' opens AND the runtime builds overlap the host-side weight load
+                // (the bring-up is device work and allocator init; the weight load is host
+                // work — neither waits for the other). The join block in the load receives
+                // the span and the BUILT runtimes, or the first refusal, named.
+                let open = world.open_cards();
+                let opened =
+                    scratchy_target_spyre_card::runtime::WorldCards::join_opens(open)?;
+                // ⭐ OPENED ONCE, FOR THE PROCESS — the leak's law is stated in full at the
+                // load's join block, where the runtimes are leaked to match.
+                let opened_cards: &'static OpenedCards = Box::leak(Box::new(opened));
+                Ok(
+                    scratchy_target_spyre_card::runtime::WorldCards::build_on_serve_span(
+                        world,
+                        opened_cards,
+                    ),
+                )
+            })
+            .expect(
+                "spawn the card bring-up thread — a refusal here is boot-time resource \
+                 exhaustion, not a load error to route around",
+            )
+    }
+
+    fn capacity_of(opened: &Self::Opened) -> Result<Option<u64>, String> {
+        use scratchy_target_spyre_card::runtime::CardSurface as _;
+        let (_, built) = opened;
+        let cards = built.as_ref().map_err(|e| e.clone())?;
+        // Every rank's pool and segments are cut the same, so the smallest card bounds them —
+        // the census's own law, read through the surface's capacity door (a rank that states
+        // no number states it for the whole world).
+        let mut caps = cards.values().map(|c| c.tensor_capacity());
+        let mut smallest = caps.next().expect("a world has at least one card");
+        for cap in caps {
+            smallest = match (smallest, cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => None,
+            };
+        }
+        Ok(smallest)
+    }
+
+    fn finish_bring_up(
+        opened: Self::Opened,
+        _plans: &mut dyn FnMut() -> Result<Vec<scratchy_target_spyre_card::plan::DevicePlan>, String>,
+    ) -> Result<scratchy_target_spyre_card::runtime::SpanBuild<World, Self>, String> {
+        // The PF's plans are not its facts: its allocator places as it walks, so the whole
+        // build finished on the bring-up thread and the join's other half is the value itself.
+        Ok(opened)
+    }
+}
+
+/// The VF's bring-up — the plan-independent half is the role's ONE open statement
+/// (`open_first_vf`: the first VF the host enumerates, its token, its CPUs), and the
+/// plan-dependent half opens the regions the ladder's plans sum to and builds the runtime on
+/// the serve span over them (`finish_on_serve_span`).
+#[cfg(feature = "spyre-hw")]
+impl SessionRole for scratchy_target_spyre_card::vf::VfRuntime<'static> {
+    type Opened = scratchy_target_spyre_card::vf::VfOpened;
+
+    fn spawn_bring_up() -> std::thread::JoinHandle<Result<Self::Opened, String>> {
+        std::thread::Builder::new()
+            .name("card-bring-up".to_string())
+            .spawn(move || {
+                scratchy_target_spyre_card::vf::open_first_vf()
+                    .map_err(|e| format!("VF bring-up: {e:#}"))
+            })
+            .expect(
+                "spawn the card bring-up thread — a refusal here is boot-time resource \
+                 exhaustion, not a load error to route around",
+            )
+    }
+
+    fn capacity_of(_opened: &Self::Opened) -> Result<Option<u64>, String> {
+        // The role states no capacity number — the quota door is the firmware's own
+        // Grant-or-Refused, never a total to budget a fraction against. A census that reads
+        // `None` funds no optional residency: the anchor borrows, exactly like every rung.
+        Ok(None)
+    }
+
+    fn finish_bring_up(
+        opened: Self::Opened,
+        plans: &mut dyn FnMut() -> Result<Vec<scratchy_target_spyre_card::plan::DevicePlan>, String>,
+    ) -> Result<scratchy_target_spyre_card::runtime::SpanBuild<World, Self>, String> {
+        let plans = plans()?;
+        scratchy_target_spyre_card::vf::finish_on_serve_span::<World>(opened, &plans)
+    }
+}
+
+#[cfg(not(feature = "spyre-hw"))]
+pub(crate) trait SessionRole: 'static {}
+#[cfg(not(feature = "spyre-hw"))]
+impl<T: 'static> SessionRole for T {}
+
+/// The role the tier's sessions run on when a caller names none — the PF's runtime on hardware,
+/// a placeholder on the emulator (where `R` is never read).
+#[cfg(feature = "spyre-hw")]
+pub(crate) type DefaultRole = scratchy_target_spyre_card::runtime::CardRuntime<'static, World>;
+#[cfg(not(feature = "spyre-hw"))]
+pub(crate) type DefaultRole = std::convert::Infallible;

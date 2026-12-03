@@ -190,6 +190,12 @@ pub struct WorkerCreateConfig {
     /// Currently passed through, but the draft path coerces to
     /// bf16 to match the target — accepted for CLI parity with Python.
     pub draft_model_dtype: Option<String>,
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR (CLI `--vf`): serve on a virtual function instead of
+    /// the physical card. Backend-neutral in the same sense every field here is — a target
+    /// that has no VF just ignores it, exactly as it ignores `gguf_file` — and it is the ONE
+    /// place a role is chosen at runtime (the spyre factory's `--vf` arm is the only reader
+    /// that branches on it); everything below the worker is generic over the role.
+    pub serve_vf: bool,
 }
 
 /// The sequences a step may verify drafts for.

@@ -138,6 +138,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         kv_cache_dtype: args.kv_cache_dtype.clone(),
         calculate_kv_scales: args.calculate_kv_scales,
         chat_template: args.chat_template.clone(),
+        serve_vf: args.vf,
     };
 
     // Keep a clone for /server_info (before we move config into the blocking task).

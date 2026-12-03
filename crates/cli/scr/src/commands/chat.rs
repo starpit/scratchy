@@ -188,6 +188,9 @@ fn run_chat_inproc(args: &ChatArgs, model: &str) -> Result<()> {
     if let Some(ref tpl) = args.chat_template {
         builder = builder.chat_template(tpl.clone());
     }
+    // The spyre target's SR-IOV door: one flag, threaded as a typed field to the factory that
+    // selects the card role. No env — a run is either on the PF or on a VF, never both.
+    builder = builder.serve_vf(args.vf);
     let mut llm = builder.build()?;
     let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

@@ -1040,8 +1040,10 @@ impl<T: ktir_superdsc::collective::Tp> LaunchLists<T> {
     /// single body's — for a session that runs as `session` (`None` alone). The bodies of
     /// [`Executor::load_rolled`] and [`Executor::load_bodies`] moved here whole: the anchor rule
     /// (`bodies[0]` is this bundle, every other class a sibling the meta names), the
-    /// zero-programs refusal, and the counts line are this constructor's, stated once.
-    pub(crate) fn of(
+    /// zero-programs refusal, and the counts line are this constructor's, stated once. Public
+    /// because the worker's plans closure states a session's [`DevicePlan`](crate::plan) from
+    /// these same lists — the enumeration is this one door for every caller, in-crate or not.
+    pub fn of(
         code: &'static bundle::BundleCode<'static, T>,
         session: Option<bundle::collective::Rank<T>>,
     ) -> Result<Self> {

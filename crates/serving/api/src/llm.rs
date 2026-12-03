@@ -317,6 +317,13 @@ impl LLMBuilder {
         self
     }
 
+    /// ⭐ THE SPYRE TARGET'S SR-IOV DOOR (CLI `--vf`): serve on a virtual function instead of the
+    /// physical card. A backend with no VF ignores it, exactly as it ignores an unset GGUF file.
+    pub fn serve_vf(mut self, serve_vf: bool) -> Self {
+        self.config.serve_vf = serve_vf;
+        self
+    }
+
     /// Build the [`LLM`] instance, loading the model.
     pub fn build(self) -> Result<LLM> {
         LLM::from_config(self.config)

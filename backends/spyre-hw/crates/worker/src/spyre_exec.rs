@@ -38,7 +38,7 @@ pub(crate) fn solo_step_is_decode(
     num_scheduled == 1 && num_computed + 1 >= prompt_len
 }
 
-impl Worker for SpyreWorker {
+impl<R: SessionRole> Worker for SpyreWorker<R> {
     /// The Spyre worker applies no grammar.
     fn set_grammar_vocab(
         &mut self,
@@ -727,7 +727,7 @@ impl Worker for SpyreWorker {
                 // is sampled ON THE CARD by the rung's minted sampler; the idx stick's raw D2H is
                 // enqueued and comes back through the SAME collect door whether this schedule
                 // defers it to the drain or collects it right here.
-                let sub = run_card_launch::<Picks>(
+                let sub = run_card_launch::<Picks, R>(
                     rows_in,
                     &sh,
                     sess,

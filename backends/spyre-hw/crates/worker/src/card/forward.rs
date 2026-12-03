@@ -112,16 +112,16 @@ pub(crate) struct SeatTables {
 /// refuses drops the whole readback (it never gates the run); a uniform table
 /// the bake placed for nobody is carried as `None` and stated as the finding
 /// it is.
-fn defer_seat_tables(
-    pf: &mut SuperDscSession,
+fn defer_seat_tables<R: crate::spyre_types::SessionRole>(
+    pf: &mut SuperDscSession<R>,
     seat: &scratchy_target_spyre::wiring::SampleSeat,
     width: SeatWidth,
     b: &BundleMeta,
 ) -> Option<SeatTables> {
     // A placement's first `words` words, deferred — `None` names a read the
     // door refused.
-    fn defer_words(
-        pf: &mut SuperDscSession,
+    fn defer_words<R: crate::spyre_types::SessionRole>(
+        pf: &mut SuperDscSession<R>,
         tid: u32,
         words: usize,
     ) -> Option<scratchy_target_spyre_card::superdsc_exec::DeferredRead> {
@@ -201,7 +201,7 @@ fn defer_seat_tables(
 /// cannot come back without its pick, and a chunk that does not finish its prompt cannot come
 /// back with one: the caller names the end the request's own state gives it ([`Picks`] for a
 /// decode, a prompt-final chunk, a wave that finishes a prompt; [`Forwards`] otherwise).
-pub(crate) trait LaunchEnd {
+pub(crate) trait LaunchEnd<R: crate::spyre_types::SessionRole> {
     /// The suffix this end launches.
     const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch;
     /// What this end's read needs of the launch's sampler seat — taken before anything stages.
@@ -219,7 +219,7 @@ pub(crate) trait LaunchEnd {
     /// the defer's own (the step-segment table's `defer` row), `None` when nothing was
     /// deferred.
     fn defer(
-        pf: &mut SuperDscSession,
+        pf: &mut SuperDscSession<R>,
         seat: Self::Seat<'_>,
         b: &BundleMeta,
         vocab: usize,
@@ -233,7 +233,7 @@ pub(crate) trait LaunchEnd {
 /// submitted and the host moves on.
 pub(crate) struct Forwards;
 
-impl LaunchEnd for Forwards {
+impl<R: crate::spyre_types::SessionRole> LaunchEnd<R> for Forwards {
     const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch =
         scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Skipped;
     type Seat<'s> = ();
@@ -242,7 +242,7 @@ impl LaunchEnd for Forwards {
     fn seat(_seat: (&scratchy_target_spyre::wiring::SampleSeat, SeatWidth)) {}
 
     fn defer(
-        pf: &mut SuperDscSession,
+        pf: &mut SuperDscSession<R>,
         _seat: (),
         _b: &BundleMeta,
         _vocab: usize,
@@ -267,7 +267,7 @@ impl LaunchEnd for Forwards {
 /// [`collect_decode_tokens`] where it needs the token: the drain, or in-call.
 pub(crate) struct Picks;
 
-impl LaunchEnd for Picks {
+impl<R: crate::spyre_types::SessionRole> LaunchEnd<R> for Picks {
     const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch =
         scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Launched;
     type Seat<'s> = (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth);
@@ -280,7 +280,7 @@ impl LaunchEnd for Picks {
     }
 
     fn defer(
-        pf: &mut SuperDscSession,
+        pf: &mut SuperDscSession<R>,
         (seat, seat_width): Self::Seat<'_>,
         b: &BundleMeta,
         vocab: usize,
@@ -541,10 +541,10 @@ pub(crate) struct SamplerLaws<'a> {
 /// rides, and the host returns from a chunk that does not finish its prompt while the card is
 /// still running it. The one host wait a prompt ever meets is its first generated token's read,
 /// which the caller takes ([`collect_decode_tokens`]).
-pub(crate) fn run_card_launch<E: LaunchEnd>(
+pub(crate) fn run_card_launch<E: LaunchEnd<R>, R: SessionRole>(
     rows_in: LaunchRows<'_>,
     sh: &Shared<'_>,
-    pf: &mut SuperDscSession,
+    pf: &mut SuperDscSession<R>,
     b: &BundleMeta,
     width: ktir_superdsc::sdsc_abstract::RungWidth,
     sampler: SamplerLaws<'_>,
@@ -1301,8 +1301,8 @@ fn sample_binds(
 /// cannot defer) and for a prompt's final chunk (in-call: its first generated
 /// token, the one wait a prompt meets) — the only difference is when, never
 /// what.
-pub(crate) fn collect_decode_tokens(
-    session: &mut SuperDscSession,
+pub(crate) fn collect_decode_tokens<R: SessionRole>(
+    session: &mut SuperDscSession<R>,
     sub: &SubmittedDecode,
 ) -> ExecutorResult<crate::card::exec::LaunchPicks> {
     // The probe's collect-half clocks: the fence is the wait (at depth ≥ 2 it waits
@@ -1433,8 +1433,8 @@ fn log_decode_top2(
 /// ([`log_decode_top2`]) — one fact, one line, never restated. A failed
 /// finish names its tid and the line stops — the readback never gates the
 /// collect.
-fn log_seat_tables(
-    session: &mut SuperDscSession,
+fn log_seat_tables<R: SessionRole>(
+    session: &mut SuperDscSession<R>,
     sub: &SubmittedDecode,
     toks: &[u32],
     tables: &SeatTables,
@@ -1561,9 +1561,9 @@ fn log_seat_tables(
 /// its own positions and attends every key at or before each row's position; a chunk's pad rows
 /// repeat its last real token, so their writes are the last real token's own. The chunk that finishes
 /// the prompt runs its suffix: the rung's minted sampler picks the first generated token on the card.
-pub(crate) fn superdsc_forward_chunk(
+pub(crate) fn superdsc_forward_chunk<R: SessionRole>(
     sh: &Shared<'_>,
-    chunks: &mut ChunkLadder,
+    chunks: &mut ChunkLadder<R>,
     Chunk {
         state: req,
         id,
@@ -1647,7 +1647,7 @@ pub(crate) fn superdsc_forward_chunk(
             // in submission order and the drain owns the pick's bookkeeping. The chunk's
             // debug readbacks — the `dbg_seat` logits line and the `dbg_tables` seat
             // readback — ride the piece's `sub` and print at the drain.
-            let sub = run_card_launch::<Picks>(rows_in, sh, sess, meta, rung, laws)?;
+            let sub = run_card_launch::<Picks, R>(rows_in, sh, sess, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
                 cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
                 sub,
@@ -1655,7 +1655,7 @@ pub(crate) fn superdsc_forward_chunk(
                 owed: crate::card::exec::Owed::Prompt { id: id.to_string() },
             });
         } else {
-            run_card_launch::<Forwards>(rows_in, sh, sess, meta, rung, laws)?;
+            run_card_launch::<Forwards, R>(rows_in, sh, sess, meta, rung, laws)?;
         }
         tracing::debug!(
             "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} reach={:?}",
@@ -1706,9 +1706,9 @@ pub(crate) struct PackedTail {
 /// piece — the step's landing, the rung it ran on, and every tail's bookkeeping — and the
 /// executor's queue pops it in submission order; the drain owns each tail's pool count and
 /// each finishing tail's pick. `None` is a wave that only forwarded.
-pub(crate) fn superdsc_forward_packed(
+pub(crate) fn superdsc_forward_packed<R: SessionRole>(
     sh: &Shared<'_>,
-    prefix: &mut PrefixLadder,
+    prefix: &mut PrefixLadder<R>,
     rung: PrefixRung,
     tails: &[PackedTail],
 ) -> ExecutorResult<Option<crate::card::exec::InFlightStep>> {
@@ -1743,7 +1743,7 @@ pub(crate) fn superdsc_forward_packed(
     // a wave with a finishing tail picks ([`Picks`] — the readback carries `s` picks, one
     // per window, and they are owed through the piece).
     let piece = if tails.iter().any(|t| t.finishes) {
-        let sub = run_card_launch::<Picks>(
+        let sub = run_card_launch::<Picks, R>(
             LaunchRows::Packed {
                 steps: &steps,
                 width: w,
@@ -1777,7 +1777,7 @@ pub(crate) fn superdsc_forward_packed(
             owed: crate::card::exec::Owed::Wave { rows: wave_rows },
         })
     } else {
-        run_card_launch::<Forwards>(
+        run_card_launch::<Forwards, R>(
             LaunchRows::Packed {
                 steps: &steps,
                 width: w,
@@ -1803,9 +1803,9 @@ pub(crate) fn superdsc_forward_packed(
 
 /// Run the prompt tokens `toks` at absolute positions `start..start+toks.len()` on the card's
 /// prompt-chunk ladders ([`superdsc_forward_chunk`]).
-pub(crate) fn forward_chunk(
+pub(crate) fn forward_chunk<R: SessionRole>(
     sh: &Shared<'_>,
-    session: &mut SendnnSession,
+    session: &mut SendnnSession<R>,
     b: &BundleMeta,
     chunk: Chunk<'_>,
 ) -> ExecutorResult<ChunkOut> {
