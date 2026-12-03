@@ -2048,8 +2048,8 @@ mod tests {
                 gather.op,
                 SubOp::EmbedRowGather {
                     hidden: 2,
-                    replaces: tensor_at(0)
-                }
+                    replaces,
+                } if replaces == tensor_at(0)
             ));
             let tids = gather
                 .inputs
@@ -2562,9 +2562,11 @@ mod tests {
                 })
                 .collect()
         };
-        let ranks: Vec<Vec<f32>> = scratchy_tp_world::ranks::<scratchy_tp_world::TpWorld<2>>()
-            .map(|r| gather_rows(&block_of(r.get()), lc, &toks, ChainBlock::of_rank(lc, r)))
-            .collect();
+        let ranks: Vec<Vec<f32>> = scratchy_subtile::tensor_parallel::ranks::<
+            scratchy_subtile::tensor_parallel::TpWorld<2>,
+        >()
+        .map(|r| gather_rows(&block_of(r.get()), lc, &toks, ChainBlock::of_rank(lc, r)))
+        .collect();
         for (i, &t) in toks.iter().enumerate() {
             let owner = (t / lc) as usize;
             let row = |r: usize| &ranks[r][i * hidden as usize..(i + 1) * hidden as usize];
@@ -2586,10 +2588,13 @@ mod tests {
     /// 64-column slab names no slab.
     #[test]
     fn a_chain_block_holds_its_own_columns() {
-        let b = ChainBlock::of_rank(
-            256,
-            scratchy_tp_world::Rank::<scratchy_tp_world::TpWorld<2>>::of::<1>(),
-        );
+        let b =
+            ChainBlock::of_rank(
+                256,
+                scratchy_subtile::tensor_parallel::Rank::<
+                    scratchy_subtile::tensor_parallel::TpWorld<2>,
+                >::of::<1>(),
+            );
         assert_eq!(b.local(255), None);
         assert_eq!(b.local(256), Some(0));
         assert_eq!(b.local(511), Some(255));

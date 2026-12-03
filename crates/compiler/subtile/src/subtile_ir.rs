@@ -1828,7 +1828,7 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// `stick` is the output's width — the idx stick's lane count, the target kernel's own
     /// fact, stated by the target that mints the node.
     Sample { vocab: u32, rows: u32, stick: u32 },
-    // ── The chained head (constructed only by the chain mint, `mint_embed_chain`) ──
+    // ── The chained head (constructed only by the target's chain mint) ──
     /// ⭐ THE CHAINED INPUT ROWS — `[width, hidden]` embedding rows gathered out
     /// of the (tied) embedding matrix at the indices the DEVICE picked, one row
     /// per request: `inputs` = `[s_stick, l_stick, embed_matrix]`, out
@@ -1890,12 +1890,12 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// `l_tab[t]` the lane ramp at `t & 63` (the sentinel rows past `pad`
     /// carry the sentinel ramp) — written into the persistent sticks,
     /// GPU-only (`KvAppend`'s law). The output is a fresh s-value stick
-    /// `[width, CHAIN_IDX_BLOCK]` (every op's output its own): the pattern
+    /// `[width, stick]` (every op's output its own): the pattern
     /// `k·s + (i mod k)` the device's own s-gather writes, so the two ends
     /// agree on what the node produced.
     ///
     /// `pad_vocab` and `table_rows` state the DECOMPOSE'S OWN EXTENT —
-    /// `table_rows = pad_vocab + SAMPLE_SENTINEL_OFFSET + 1`, every
+    /// `table_rows` = `pad_vocab` + the sentinel's offset + 1, every
     /// answerable pick up to the sentinel INCLUSIVE, the sentinel the LAST
     /// row — the pick's own mint's derivation, never re-derived from
     /// `pad_vocab` a second time. `k` is the SLAB-GATHER ENTRY COUNT
