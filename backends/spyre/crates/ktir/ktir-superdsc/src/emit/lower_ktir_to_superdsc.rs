@@ -9213,10 +9213,12 @@ mod elementwise_tests {
                         !key.op_func().is_empty(),
                         "{k:?} mapped to an empty op-func key"
                     );
+                    // The pointwise builders take one name per input (`pointwise_tile_op`'s
+                    // `arity + 1` operands); `where3`'s three are the select's.
                     assert!(
-                        arity == 1 || arity == 2,
-                        "{k:?} has arity {arity}; this emitter builds unary and binary pointwise \
-                         ops only"
+                        (1..=3).contains(&arity),
+                        "{k:?} has arity {arity}; this emitter builds unary, binary and ternary \
+                         (where3) pointwise ops only"
                     );
                 }
                 Err(e) => {
