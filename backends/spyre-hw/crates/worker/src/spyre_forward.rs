@@ -98,26 +98,41 @@ pub(crate) struct RowLaw<'a> {
     pub(crate) step: u32,
 }
 
-/// ⭐ ONE ROW'S SEAT WORDS — the seed quadruple `(seed_lo, seed_hi, step, gate)`
-/// and the inv_t this row's law stages, the ONE statement of the law both tiers
-/// lay out (the card scatters these values to its stick heads, the emulator
-/// packs them `[rows, 1]` at its views' own dtypes). Greedy is `(0, 0, 0, 0)`
-/// and 1.0 — the gate word's 0 IS the greedy law, `score = x·inv_t + g·0`. A
-/// sampled row is its request's seed split low/high, the row's step salt, the
-/// gate's 1 and the draw's own 1/T. ⭐ NO ROW WORD (the P3 localization ruling):
-/// the key is request-owned alone, identical in every row.
-pub(crate) fn seat_words(law: &RowLaw<'_>) -> ([i32; 4], f32) {
+/// ⭐ ONE ROW'S SEAT WORDS — the seed quadruple `(seed_lo, seed_hi, step, gate)`,
+/// the inv_t and the top-k / top-p this row's law stages, the ONE statement of
+/// the law both tiers lay out (the card scatters these values to its stick
+/// heads, the emulator packs them `[rows, 1]` at its views' own dtypes). Greedy
+/// is `(0, 0, 0, 0)`, 1.0 and the off filter — the gate word's 0 IS the greedy
+/// law, `score = x·inv_t + g·0`. A sampled row is its request's seed split
+/// low/high, the row's step salt, the gate's 1, the draw's own 1/T and its own
+/// filter. ⭐ NO ROW WORD (the P3 localization ruling): the key is
+/// request-owned alone, identical in every row.
+pub(crate) struct SeatWords {
+    pub(crate) seed: [i32; 4],
+    pub(crate) inv_t: f32,
+    pub(crate) top_k: f32,
+    pub(crate) top_p: f32,
+}
+
+pub(crate) fn seat_words(law: &RowLaw<'_>) -> SeatWords {
     match law.draw {
-        Some(d) => (
-            [
+        Some(d) => SeatWords {
+            seed: [
                 d.seed as u32 as i32,
                 (d.seed >> 32) as u32 as i32,
                 law.step as i32,
                 1,
             ],
-            d.inv_t,
-        ),
-        None => ([0; 4], 1.0),
+            inv_t: d.inv_t,
+            top_k: d.top_k,
+            top_p: d.top_p,
+        },
+        None => SeatWords {
+            seed: [0; 4],
+            inv_t: 1.0,
+            top_k: scratchy_triton_splice::sample::TOP_K_OFF,
+            top_p: scratchy_triton_splice::sample::TOP_P_OFF,
+        },
     }
 }
 

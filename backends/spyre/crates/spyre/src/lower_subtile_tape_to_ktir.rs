@@ -2125,11 +2125,11 @@ pub fn load_consts_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
+                scratchy_triton_splice::sample::SAMPLE_OPERANDS,
                 "the Sample node's arity is the registry's own row (logits + the four seed word \
-                 tables + inv_t + twenty tables)"
+                 tables + inv_t + top-k + top-p + twenty tables)"
             );
-            node.inputs[6..]
+            node.inputs[1 + scratchy_triton_splice::sample::SAMPLE_SEAT_SOURCES..]
                 .iter()
                 .enumerate()
                 .map(|(i, tr)| {
@@ -2387,9 +2387,9 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
+                scratchy_triton_splice::sample::SAMPLE_OPERANDS,
                 "the Sample node's arity is the registry's own row (logits + four seed word \
-                 tables + inv_t + twenty tables)"
+                 tables + inv_t + top-k + top-p + twenty tables)"
             );
             // ⭐ FOUR SEED WORD TABLES, each `[rows, 1]` i32 — the auditor's
             // wall-4 ruling (a), the row word dropped from the key by the P3
@@ -2443,6 +2443,8 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             Ok(Some(crate::wiring::SampleSeat {
                 seed_words,
                 invt: node.inputs[5].tensor.index() as u32,
+                topk: node.inputs[6].tensor.index() as u32,
+                topp: node.inputs[7].tensor.index() as u32,
                 rows,
                 // inputs[0] is the LOGITS row — kept placed by the mint while
                 // the RESULT is re-pointed at the idx stick (the struct's own
