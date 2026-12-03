@@ -1832,9 +1832,8 @@ mod pad_clamp_tests {
     fn seat_of(rows: u32) -> scratchy_target_spyre::wiring::SampleSeat {
         use scratchy_subtile::extent::Dims;
         use scratchy_subtile::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
-        use scratchy_subtile::subtile_ir::{
-            SampleRows, SourceShape, SubOp, lower_region, mint_sample,
-        };
+        use scratchy_subtile::subtile_ir::{SourceShape, SubOp, lower_region};
+        use scratchy_triton_splice::sample::{SampleRows, mint_sample};
         // K=1, vocab 5 — the one-request lm-head shape the mint admits, the
         // same fixture the spyre crate's own mint tests pin.
         let input = LoweringInput {
@@ -2081,7 +2080,7 @@ mod pad_clamp_tests {
         );
         assert_eq!(
             split.words(Some(r1)),
-            scratchy_subtile::subtile_ir::chain_l_sentinel_ramp(chain.hidden),
+            scratchy_triton_splice::sample::chain_l_sentinel_ramp(chain.hidden),
             "a rank that does not hold the token seeds the zero row"
         );
     }

@@ -1357,7 +1357,7 @@ pub struct Wiring {
 /// rank a session plays as, it is the rank's [`ChainBlock`] ([`chain_block`]) — the one fact the
 /// tables and the seeds both decompose a pick through.
 ///
-/// [`ChainBlock`]: scratchy_subtile::subtile_ir::ChainBlock
+/// [`ChainBlock`]: scratchy_triton_splice::sample::ChainBlock
 #[derive(Clone, Copy, Debug)]
 pub struct ChainWiring {
     pub s_src: u32,
@@ -1376,8 +1376,8 @@ pub struct ChainWiring {
 pub fn chain_block<T: crate::bundle_code::collective::World>(
     width: u32,
     me: Option<crate::bundle_code::collective::Rank<T>>,
-) -> scratchy_subtile::subtile_ir::ChainBlock {
-    use scratchy_subtile::subtile_ir::ChainBlock;
+) -> scratchy_triton_splice::sample::ChainBlock {
+    use scratchy_triton_splice::sample::ChainBlock;
     me.map_or_else(
         || ChainBlock::whole(width),
         |r| ChainBlock::of_rank(width, r),
@@ -1439,7 +1439,7 @@ pub enum LoadConst {
     /// Bytes from [`chain_staged_tables`] — the one derivation every stager
     /// reads, so a table defect cannot hide on one leg only. `k` is the
     /// slab-gather entry count the mint stated into the node
-    /// (scratchy-subtile's `chain_slab_entries` — the lane pattern's
+    /// (the splice's `sample::chain_slab_entries` — the lane pattern's
     /// modulus; cited not linked, the leaf-crate law), and `hidden` is the
     /// graph's own hidden width (the EmbedRowGather node's own field, stated
     /// at the mint beside it — the l-tab's LANE RAMP
@@ -1717,7 +1717,7 @@ pub fn chain_staged_tables(
     pad_vocab: u32,
     k: u32,
     hidden: u32,
-    block: scratchy_subtile::subtile_ir::ChainBlock,
+    block: scratchy_triton_splice::sample::ChainBlock,
 ) -> Vec<(Vec<u8>, scratchy_tensors::DType, [usize; 2])> {
     // The mint stated k; the fill TRUSTS it — and a k outside the law's
     // window would not mis-fill, it would UNNAME (k = 0 dies a divide-by-
@@ -1726,15 +1726,15 @@ pub fn chain_staged_tables(
     // this guard re-states the window so a caller defect is a named
     // refusal, never an arithmetic casualty.
     assert!(
-        (1..=scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK).contains(&k),
+        (1..=scratchy_triton_splice::sample::CHAIN_IDX_BLOCK).contains(&k),
         "chain_staged_tables: k is {k} — the entry count must sit in \
          [1, CHAIN_IDX_BLOCK = {}], the window chain_slab_entries answers in \
          (the mint's stated k; a fill outside the window is a caller defect)",
-        scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK
+        scratchy_triton_splice::sample::CHAIN_IDX_BLOCK
     );
     let rows =
-        pad_vocab as usize + scratchy_subtile::subtile_ir::SAMPLE_SENTINEL_OFFSET as usize + 1;
-    let lanes = scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK as usize;
+        pad_vocab as usize + scratchy_triton_splice::sample::SAMPLE_SENTINEL_OFFSET as usize + 1;
+    let lanes = scratchy_triton_splice::sample::CHAIN_IDX_BLOCK as usize;
     // The stab row is the LANE PATTERN, not a splat: lane i names entry
     // k·s + (i mod k) of the weight's slab-major staging, `s` the pick's slab
     // within the rank's block (`chain_s_row`, the one spelling the seeds
@@ -1744,7 +1744,7 @@ pub fn chain_staged_tables(
     // under the entry-word encoding.
     let mut stab = Vec::with_capacity(rows * lanes * 4);
     for t in 0..rows as u32 {
-        for w in scratchy_subtile::subtile_ir::chain_s_row(k, t, block) {
+        for w in scratchy_triton_splice::sample::chain_s_row(k, t, block) {
             stab.extend_from_slice(&w.to_le_bytes());
         }
     }
@@ -1756,11 +1756,11 @@ pub fn chain_staged_tables(
     // walks). Past pad_vocab the row is the SENTINEL RAMP
     // (`chain_l_sentinel_ramp`) — words naming the transposed placement's
     // unwritten zero tail, word 0 = `hidden` the mark.
-    let l_sticks = scratchy_subtile::subtile_ir::chain_l_sticks(hidden) as usize;
+    let l_sticks = scratchy_triton_splice::sample::chain_l_sticks(hidden) as usize;
     let l_words = l_sticks * lanes;
     let mut ltab = Vec::with_capacity(rows * l_words * 4);
     for t in 0..rows as u32 {
-        let row = scratchy_subtile::subtile_ir::chain_l_row(t, hidden, block);
+        let row = scratchy_triton_splice::sample::chain_l_row(t, hidden, block);
         // The fill and the shape are ONE law: the ramp is self-sized at the
         // stick count, so a row's length IS the placement's word count —
         // asserted here, never trusted, so the two cannot drift by a silent
@@ -1783,34 +1783,14 @@ pub fn chain_staged_tables(
     ]
 }
 
-// ⭐ THE TWO CROSS-PINS — the move of `chain_slab_entries` down to
-// scratchy-subtile (the leaf-crate law: the mint and both reference arms are
-// unconditional subtile code) spells the budget and the cap in a second
-// crate. These close the two-spelling hole: a drift in EITHER crate is a
-// cargo-build failure of this one.
+// ⭐ THE ENTRY CAP'S PIN — `chain_slab_entries` caps its count at the u32 index stick's width,
+// and the door's IBR ceiling is a second fact that must agree with it: a drift in either is a
+// cargo-build failure of this crate.
 const _: () = assert!(
-    scratchy_subtile::subtile_ir::CHAIN_SLAB_LX_BUDGET
-        == ktir_superdsc::superdsc_opspec::VENDOR_LX_SCHED_BYTES,
-    "the slab-gather LX budget: scratchy-subtile's spelled const must equal \
-     ktir-superdsc's VENDOR_LX_SCHED_BYTES"
-);
-const _: () = assert!(
-    scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK as u64
+    scratchy_triton_splice::sample::CHAIN_IDX_BLOCK as u64
         == ktir_superdsc::sdsc_abstract::CopyDims::ENTRIES_PER_OP as u64,
     "the entry cap: CHAIN_IDX_BLOCK (the u32 index stick's width) must equal \
      CopyDims::ENTRIES_PER_OP (the IBR ceiling) — one stick, two spellings"
-);
-// ⭐ AND THE PIN AGAINST THE LADDER'S OWN DERIVATION: CHAIN_IDX_BLOCK is the leaf
-// crate's one honest copy of the SENUINT32 stick width (the leaf cannot depend on
-// ktir-superdsc, where the DataFormat table derives it). Both sides compile in this
-// one build, so a drift in either spelling fails it here — never at a device read.
-const _: () = assert!(
-    scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK as u64
-        == <ktir_superdsc::superdsc_opspec::SenUint32 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
-            as u64,
-    "the u32 index stick: the leaf crate's CHAIN_IDX_BLOCK must equal the ladder's \
-     SenUint32 ELEMS_PER_STICK — one stick, one copy each side of the crate edge, \
-     pinned here"
 );
 
 /// ⭐⭐⭐ THE GATE TABLE'S β IMAGE — the ONE `[rows, 1]` table whose chain crosses the
@@ -2020,7 +2000,7 @@ pub struct SampleSeat {
 /// The SENTINEL (all-NaN row, #666): the one-hot falls on the pad lanes,
 /// where the tables stage `ginc = G`, `binc = GROUP_BLOCKS`, `linc = BLOCK`,
 /// so idx = `G·4096 + GROUP_BLOCKS·64 + BLOCK` =
-/// [`scratchy_subtile::subtile_ir::sample_sentinel`], past the last real lane.
+/// [`scratchy_triton_splice::sample::sample_sentinel`], past the last real lane.
 ///
 /// Every selection value is a small exact integer (`G ≤ 2048` by the admission
 /// gate; `padoff` stages only 0.0 and −inf); every noise value is either an
@@ -2038,10 +2018,10 @@ pub fn sample_staged_tables(
     vocab: u32,
     rows: u32,
 ) -> Vec<(Vec<u8>, scratchy_tensors::DType, [usize; 2])> {
-    let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(vocab) as usize;
-    let block = scratchy_subtile::subtile_ir::SAMPLE_BLOCK as usize;
-    let group_blocks = scratchy_subtile::subtile_ir::SAMPLE_GROUP_BLOCKS as usize;
-    let groups = scratchy_subtile::subtile_ir::sample_groups(pad_v as u32) as usize;
+    let pad_v = scratchy_triton_splice::sample::sample_pad_vocab(vocab) as usize;
+    let block = scratchy_triton_splice::sample::SAMPLE_BLOCK as usize;
+    let group_blocks = scratchy_triton_splice::sample::SAMPLE_GROUP_BLOCKS as usize;
+    let groups = scratchy_triton_splice::sample::sample_groups(pad_v as u32) as usize;
     let v = vocab as usize;
     // A whole-row f32 table under a per-lane rule: lane `i < vocab` takes
     // `real(i)`, a pad lane takes `pad`.
@@ -3171,7 +3151,7 @@ mod constant_tape_tests {
     /// At a small vocab, granite's, and gemma-4's power of two, which pads to the next one.
     #[test]
     fn the_staged_pad_lanes_spell_the_all_nan_sentinel() {
-        use scratchy_subtile::subtile_ir::{
+        use scratchy_triton_splice::sample::{
             SAMPLE_BLOCK, SAMPLE_GROUP_BLOCKS, SAMPLE_SENTINEL_OFFSET, sample_pad_vocab,
             sample_sentinel,
         };

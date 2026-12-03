@@ -158,15 +158,20 @@ pub(crate) fn forward_chunk(
                 // sticks then row i+1's, the placement shape the mint states.
                 // At `rows == 1` both pushes are the solo spelling
                 // byte-for-byte.
-                let lanes = scratchy_subtile::subtile_ir::CHAIN_IDX_BLOCK as usize;
-                let l_sticks = scratchy_subtile::subtile_ir::chain_l_sticks(chain.hidden) as usize;
+                let lanes = scratchy_triton_splice::sample::CHAIN_IDX_BLOCK as usize;
+                let l_sticks =
+                    scratchy_triton_splice::sample::chain_l_sticks(chain.hidden) as usize;
                 let toks32: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
                 // The emulator plays a world of one: the whole table.
-                let block = scratchy_subtile::subtile_ir::ChainBlock::whole(chain.block);
+                let block = scratchy_triton_splice::sample::ChainBlock::whole(chain.block);
                 let s_words =
-                    scratchy_subtile::subtile_ir::chain_s_seed(chain.k, &toks32, rows, block);
-                let l_words =
-                    scratchy_subtile::subtile_ir::chain_l_seed(&toks32, chain.hidden, rows, block);
+                    scratchy_triton_splice::sample::chain_s_seed(chain.k, &toks32, rows, block);
+                let l_words = scratchy_triton_splice::sample::chain_l_seed(
+                    &toks32,
+                    chain.hidden,
+                    rows,
+                    block,
+                );
                 dynamic.push((
                     chain.s_src as u64,
                     s_words.iter().map(|&w| w as f32).collect(),

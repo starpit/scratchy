@@ -839,3 +839,55 @@ pub fn buf_byte_sizes(input: &LoweringInput) -> Vec<usize> {
 // substrate; the new tape-build path constructs kernel args directly
 // via `tk_tape::KernelArg` / `KernelArgRef` / `KernelArgTy` /
 // `U32Source`. The walker rewrite owns this surface now.
+
+/// Deterministic, non-degenerate source data (a fixed LCG; no RNG dependency).
+pub fn fill(len: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 9) as f32 / (1u32 << 23) as f32 - 0.5) * 0.25
+        })
+        .collect()
+}
+
+/// Every source of `input` filled by [`fill`], seeded by its index.
+pub fn sources_of(input: &LoweringInput) -> Vec<Vec<f32>> {
+    input
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(e, s)| fill((s.rows.len() * s.cols.len()) as usize, e as u32))
+        .collect()
+}
+
+/// The tied-embedding decode step: a decode layer under a final norm and a vocabulary
+/// projection whose table is also where the layer's input row came from — `x` (source 0) is
+/// stated as gathered from the table's columns.
+pub fn tied_head_input(vocab: u32) -> (LoweringInput, crate::tensor_parallel::RowGather) {
+    let mut input = one_layer_input_shaped(256, 128, 512, 64);
+    let h = input.sources[0].cols.len();
+    let gain = input.sources.len();
+    input.sources.push(SourceShape::lit(1, h));
+    let table = input.sources.len();
+    input.sources.push(SourceShape::lit(h, vocab));
+    let norm = input.ops.len();
+    input.ops.push(OpDesc::literal(
+        SubOp::RmsNorm {
+            eps: 1e-5,
+            gain: GainConvention::Scale,
+        },
+        1,
+        vec![InputRef::Op(input.result), InputRef::Ext(gain)],
+    ));
+    input.ops.push(OpDesc::literal(
+        SubOp::MatmulTile {
+            n: vocab,
+            weight: crate::lower::GemmWeight::Dense,
+        },
+        1,
+        vec![InputRef::Op(norm), InputRef::Ext(table)],
+    ));
+    input.result = norm + 1;
+    (input, crate::tensor_parallel::RowGather { row: 0, table })
+}

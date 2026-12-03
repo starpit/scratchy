@@ -70,9 +70,9 @@ impl ChainSeed {
     ) -> Vec<u32> {
         let block = crate::wiring::chain_block(self.chain.block, me);
         if self.is_s {
-            scratchy_subtile::subtile_ir::chain_s_seed(self.chain.k, &self.toks, self.rows, block)
+            scratchy_triton_splice::sample::chain_s_seed(self.chain.k, &self.toks, self.rows, block)
         } else {
-            scratchy_subtile::subtile_ir::chain_l_seed(
+            scratchy_triton_splice::sample::chain_l_seed(
                 &self.toks,
                 self.chain.hidden,
                 self.rows,

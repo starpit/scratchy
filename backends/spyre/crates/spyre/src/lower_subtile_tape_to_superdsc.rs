@@ -3248,7 +3248,13 @@ fn eval_attn_packed<F: RopeForm>(
 ) -> Vec<f32> {
     use scratchy_subtile::subtile_ir as sir;
     let (Some((w, requests)), sir::SubOp::AttnDecode { .. }) = (packed, &node.op) else {
-        return sir::eval_node(node, ir, scale_site, bufs);
+        return sir::eval_node(
+            node,
+            ir,
+            scale_site,
+            bufs,
+            scratchy_triton_splice::sample::eval_target,
+        );
     };
     // `[q, (k, v)…, sinks?]`: an even input count carries the trailing sinks weight.
     let segments_end = node.inputs.len() - usize::from(node.inputs.len().is_multiple_of(2));
@@ -3299,7 +3305,13 @@ fn eval_attn_packed<F: RopeForm>(
              to view it by"
         );
         viewed.output = reslice(&viewed.output, req);
-        out.extend(sir::eval_node(&viewed, ir, scale_site, bufs));
+        out.extend(sir::eval_node(
+            &viewed,
+            ir,
+            scale_site,
+            bufs,
+            scratchy_triton_splice::sample::eval_target,
+        ));
     }
     out
 }
@@ -3643,7 +3655,13 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
             if !saved_weights.iter().any(|(t, _)| *t == w_tid) {
                 let saved = std::mem::take(&mut bufs[w_tid]);
                 bufs[w_tid] = saved.iter().map(|v| e4m3_rt(*v)).collect();
-                out = scratchy_subtile::subtile_ir::eval_node(node_ref, ir, scale_site, &bufs);
+                out = scratchy_subtile::subtile_ir::eval_node(
+                    node_ref,
+                    ir,
+                    scale_site,
+                    &bufs,
+                    scratchy_triton_splice::sample::eval_target,
+                );
                 bufs[w_tid] = saved;
             }
             let ws_eff = half::f16::from_f32(
@@ -3976,7 +3994,13 @@ fn teacher_forced_walk<F: RopeForm>(
             if !saved_weights.iter().any(|(t, _)| *t == w_tid) {
                 let saved = std::mem::take(&mut tf[w_tid]);
                 tf[w_tid] = saved.iter().map(|v| e4m3_rt(*v)).collect();
-                tf_out = scratchy_subtile::subtile_ir::eval_node(node_ref, ir, scale_site, &tf);
+                tf_out = scratchy_subtile::subtile_ir::eval_node(
+                    node_ref,
+                    ir,
+                    scale_site,
+                    &tf,
+                    scratchy_triton_splice::sample::eval_target,
+                );
                 tf[w_tid] = saved;
             }
             let ws_eff = half::f16::from_f32(
@@ -5859,6 +5883,7 @@ fn judge_gate_run<F: RopeForm>(
             ir,
             scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
             eval_bufs,
+            scratchy_triton_splice::sample::eval_target,
         );
         eval_bufs[t][..save.len()].copy_from_slice(&save);
         let idx_t = sample.output.tensor.index();
@@ -10071,9 +10096,8 @@ mod tests {
     #[test]
     fn the_bundle_states_its_own_source_facts_across_the_mint() {
         use scratchy_subtile::lower::{GemmWeight, InputRef, OpDesc};
-        use scratchy_subtile::subtile_ir::{
-            SampleRows, SourceShape, SubOp, lower_region, mint_sample,
-        };
+        use scratchy_subtile::subtile_ir::{SourceShape, SubOp, lower_region};
+        use scratchy_triton_splice::sample::{SampleRows, mint_sample};
         // K=1, vocab 5 — the one-request lm-head shape the mint admits, the same fixture
         // `argmax_mint_lower` pins the splice seat with.
         let input = scratchy_subtile::lower::LoweringInput {
@@ -10175,9 +10199,8 @@ mod tests {
     #[test]
     fn the_minted_inv_t_reserves_its_true_bytes_unpadded() {
         use scratchy_subtile::lower::{GemmWeight, InputRef, OpDesc};
-        use scratchy_subtile::subtile_ir::{
-            SampleRows, SourceShape, SubOp, lower_region, mint_sample,
-        };
+        use scratchy_subtile::subtile_ir::{SourceShape, SubOp, lower_region};
+        use scratchy_triton_splice::sample::{SampleRows, mint_sample};
 
         // Four request rows over the K=1, vocab-5 lm-head shape the mint admits, so the
         // per-row stride is pinned by DIVISION at a batched row count, not by one row's total.

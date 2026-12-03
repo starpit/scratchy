@@ -131,7 +131,7 @@ pub(crate) fn token_of_idx_word(r: usize, w: i32, vocab: usize) -> ExecutorResul
         ))
     })?;
     if t as usize >= vocab {
-        let why = if t == scratchy_subtile::subtile_ir::sample_sentinel(vocab as u32) {
+        let why = if t == scratchy_triton_splice::sample::sample_sentinel(vocab as u32) {
             "the sampler's all-NaN sentinel: the logits row was NaN in every lane"
         } else {
             "not the all-NaN sentinel either, so no answer the sampler gives"
@@ -390,7 +390,7 @@ pub(crate) fn decode_idx_stick(
 #[cfg(test)]
 mod idx_stick_tests {
     use super::decode_idx_stick;
-    use scratchy_subtile::subtile_ir::sample_sentinel;
+    use scratchy_triton_splice::sample::sample_sentinel;
 
     /// The idx stick's placed row width in these fixtures.
     const ROW_WORDS: usize = 64;

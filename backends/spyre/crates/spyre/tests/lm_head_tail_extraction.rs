@@ -222,7 +222,11 @@ fn the_prefill_lm_head_tail_extracts_the_last_row() {
     let gamma = synth(1, hidden as usize);
     let golden_srcs: Vec<Vec<f32>> = vec![x.clone(), gamma.clone(), w_fuf];
     let refs: Vec<&[f32]> = golden_srcs.iter().map(|v| v.as_slice()).collect();
-    let bufs = scratchy_subtile::subtile_ir::eval_dag(&ir, &refs);
+    let bufs = scratchy_subtile::subtile_ir::eval_dag(
+        &ir,
+        &refs,
+        scratchy_triton_splice::sample::eval_target,
+    );
     let golden = bufs[ir.result.index()].clone();
 
     // The fold must have fired: lower and check for the lmlast program.
@@ -301,7 +305,11 @@ fn the_tail_extracts_the_last_real_row_not_the_pad_row() {
     let real_ir = tail_ir(n_real, hidden, vocab);
     let golden_srcs: Vec<Vec<f32>> = vec![real.clone(), gamma.clone(), w_fuf];
     let refs: Vec<&[f32]> = golden_srcs.iter().map(|v| v.as_slice()).collect();
-    let bufs = scratchy_subtile::subtile_ir::eval_dag(&real_ir, &refs);
+    let bufs = scratchy_subtile::subtile_ir::eval_dag(
+        &real_ir,
+        &refs,
+        scratchy_triton_splice::sample::eval_target,
+    );
     let golden = bufs[real_ir.result.index()].clone();
 
     let session_srcs: Vec<Vec<f32>> = vec![x, gamma, w_disk];
@@ -329,7 +337,11 @@ fn the_tail_at_m1_still_matches_the_reference() {
     let gamma = synth(1, hidden as usize);
     let golden_srcs: Vec<Vec<f32>> = vec![x.clone(), gamma.clone(), w_fuf];
     let refs: Vec<&[f32]> = golden_srcs.iter().map(|v| v.as_slice()).collect();
-    let bufs = scratchy_subtile::subtile_ir::eval_dag(&ir, &refs);
+    let bufs = scratchy_subtile::subtile_ir::eval_dag(
+        &ir,
+        &refs,
+        scratchy_triton_splice::sample::eval_target,
+    );
     let golden = bufs[ir.result.index()].clone();
 
     let weight_ids = std::collections::HashSet::new();

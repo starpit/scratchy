@@ -3408,7 +3408,11 @@ pub(crate) mod tests {
         let w0 = vec![2.0f32; 4];
         let w1 = vec![3.0f32; 4];
         let w2 = vec![4.0f32; 4];
-        let bufs = crate::subtile_ir::eval_dag(&g, &[&src, &w0, &w1, &w2]);
+        let bufs = crate::subtile_ir::eval_dag(
+            &g,
+            &[&src, &w0, &w1, &w2],
+            crate::subtile_ir::no_target_ops,
+        );
         let out = crate::subtile_ir::result_buffer(&g, &bufs);
         let expected = 1.0f32 / (1.0 + (-1.0f32).exp()) * 2.0 * 3.0 * 4.0;
         assert!(

@@ -3858,7 +3858,7 @@ pub(crate) fn dump_wavefront_mega(
                 // widened bytes (the weight-segment parity ledger's law).
                 let tied = model.tie_word_embeddings;
                 let widen = if tied {
-                    scratchy_subtile::subtile_ir::widen_tied_embed_weight(&mut krg)
+                    scratchy_triton_splice::sample::widen_tied_embed_weight(&mut krg)
                 } else {
                     None
                 };
@@ -3893,7 +3893,7 @@ pub(crate) fn dump_wavefront_mega(
                 // like decode's; a middle chunk's suffix never runs, so its draw
                 // is never taken.
                 {
-                    let mint = scratchy_subtile::subtile_ir::mint_sample(
+                    let mint = scratchy_triton_splice::sample::mint_sample(
                         &mut krg,
                         if is_prefill {
                             // The Folded draw serves the rung's OWN request
@@ -3902,11 +3902,11 @@ pub(crate) fn dump_wavefront_mega(
                             // never a division of the graph's rows): the fold
                             // writes S logits rows and the draw serves exactly
                             // them.
-                            scratchy_subtile::subtile_ir::SampleRows::Folded {
+                            scratchy_triton_splice::sample::SampleRows::Folded {
                                 requests: query_rows.requests().nonzero(),
                             }
                         } else {
-                            scratchy_subtile::subtile_ir::SampleRows::All
+                            scratchy_triton_splice::sample::SampleRows::All
                         },
                     );
                     eprintln!(
@@ -3969,7 +3969,7 @@ pub(crate) fn dump_wavefront_mega(
                         }
                         let embed_row = lwd.embed_row().index();
                         let pick = krg.result;
-                        let chain = scratchy_subtile::subtile_ir::mint_embed_chain(
+                        let chain = scratchy_triton_splice::sample::mint_embed_chain(
                             &mut krg,
                             scratchy_subtile::subtile_ir::TensorId::from_index(embed_row),
                             pick,

@@ -91,6 +91,8 @@
 //! view is fp8 and whose bindings are arity-3; fp8-ness is recognized from the weight
 //! view's `is_fp8`, cross-checked against arity, exactly as the builder's program is.
 
+pub mod sample;
+
 use std::collections::HashMap;
 
 use ktir_core::arena::Arena;
@@ -543,7 +545,7 @@ pub fn is_prefill_lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
     // (the `lower_all` rewrite, the routing echo, the numeric gate) reads this one predicate.
     let feeds_the_tail_product = lm_head_tail(ir).is_some_and(|tail| tail.contains(&node.id));
     // A projection's rows are its ACTIVATION's: a folded tail that gathers is declared one row from
-    // the projection's output down (`subtile_ir::mint_sample`, so the gather's operand is a whole
+    // the projection's output down (`sample::mint_sample`, so the gather's operand is a whole
     // one-row tensor), while the prompt rows it folds over are still `mq`. Every other tail op, and
     // every projection of a tail that does not gather, has the same rows in and out.
     let rows = match &node.op {
@@ -570,7 +572,7 @@ pub fn is_prefill_lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// vocabulary's all-gather) to the first matmul, which is the lm-head. Every node writing that
 /// chain is the tail. `None` when the chain meets any other op.
 ///
-/// [`SAMPLE_LOGITS_INPUT`]: scratchy_subtile::subtile_ir::SAMPLE_LOGITS_INPUT
+/// [`SAMPLE_LOGITS_INPUT`]: crate::sample::SAMPLE_LOGITS_INPUT
 pub fn lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Option<Vec<scratchy_subtile::subtile_ir::SubtileId>> {
@@ -579,11 +581,7 @@ pub fn lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
         .iter()
         .find(|n| matches!(n.op, SubOp::Sample { .. }))
     {
-        Some(draw) => {
-            draw.inputs
-                .get(scratchy_subtile::subtile_ir::SAMPLE_LOGITS_INPUT)?
-                .tensor
-        }
+        Some(draw) => draw.inputs.get(crate::sample::SAMPLE_LOGITS_INPUT)?.tensor,
         None => ir.result,
     };
     let mut tail = Vec::new();
@@ -4476,7 +4474,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("C_OUT", Bound::Int(c_e))?;
             ce("N_STICKS", Bound::Int(r_in.times(c_in).per(lit(stk))))?;
         }
-        (SubOp::Sample { vocab, rows: _ }, "sample_fwd") => {
+        (SubOp::Sample { vocab, .. }, "sample_fwd") => {
             // The token draw's own facts, all derived from the node's vocab and
             // row count — never a model name: PAD_V is the power-of-two padded
             // row, STRICTLY above the vocab (the descriptor block's law and the
@@ -4500,8 +4498,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // hash multipliers and the wrap-fold's 2^8 in i32, the lane and the
             // fold's five f32 constants, the FEST-domain clamp in fp16 — and
             // the i32 output stick (the index-ingestion law).
-            let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(*vocab);
-            let nb = pad_v / scratchy_subtile::subtile_ir::SAMPLE_BLOCK;
+            let pad_v = crate::sample::sample_pad_vocab(*vocab);
+            let nb = pad_v / crate::sample::SAMPLE_BLOCK;
             signature.insert(
                 "logits_ptr".to_string(),
                 ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
@@ -4566,10 +4564,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("V", Bound::Int(lit(*vocab)))?;
             ce("PAD_V", Bound::Int(declared_extent(logits.cols.extent())))?;
             ce("NB", Bound::Int(lit(nb)))?;
-            ce(
-                "BLOCK",
-                Bound::Int(lit(scratchy_subtile::subtile_ir::SAMPLE_BLOCK)),
-            )?;
+            ce("BLOCK", Bound::Int(lit(crate::sample::SAMPLE_BLOCK)))?;
             ce("B", Bound::Int(declared_extent(logits.rows.extent())))?;
         }
         (op, entry) => {

@@ -21,8 +21,8 @@ use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::ktir_node::ActiveCap;
 use ktir_superdsc::superdsc_opspec::{DataFormat, DeviceTileLayout};
 use scratchy_subtile::extent::Extent;
-use scratchy_subtile::subtile_ir::chain_slab_entries;
 use scratchy_subtile::subtile_ir::{RopeForm, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId};
+use scratchy_triton_splice::sample::chain_slab_entries;
 
 /// The stable name of a HOST-ROUTED (data-movement) SubOp, for the host-routed
 /// reconnaissance set. These ops never become SuperDSC tiles — the host threads
@@ -1053,6 +1053,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             pad_vocab,
             table_rows,
             k,
+            ..
         } => match chain_stage_emitted(node, ir, *pad_vocab, *table_rows, *k) {
             Ok(e) => Ops(vec![e]),
             Err(reason) => Unhandled(reason),
@@ -2119,7 +2120,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
             ));
         }
         (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
+            let SubOp::Sample { vocab, rows, .. } = node.op else {
                 unreachable!("the filter matched a Sample")
             };
             assert_eq!(
@@ -2381,7 +2382,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
                 .to_string(),
         )),
         (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
+            let SubOp::Sample { vocab, rows, .. } = node.op else {
                 unreachable!("the filter matched a Sample")
             };
             assert_eq!(
@@ -2448,7 +2449,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
                 // doc): the tid the worker reads the launch's logits through.
                 row: node.inputs[0].tensor.index() as u32,
                 vocab,
-                pad_vocab: scratchy_subtile::subtile_ir::sample_pad_vocab(vocab),
+                pad_vocab: scratchy_triton_splice::sample::sample_pad_vocab(vocab),
                 seed_row_words,
                 gate_row_words,
                 idx_row_words,

@@ -3319,7 +3319,6 @@ dependencies = [
 name = "scratchy-subtile"
 version = "0.1.0"
 dependencies = [
- "half",
  "proc-macro2",
  "quote",
  "scratchy-forward-compiler",

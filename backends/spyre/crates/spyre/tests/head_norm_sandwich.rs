@@ -241,7 +241,11 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
                 })
                 .collect();
             let refs: Vec<&[f32]> = srcs.iter().map(|v| v.as_slice()).collect();
-            let bufs = scratchy_subtile::subtile_ir::eval_dag(&ir, &refs);
+            let bufs = scratchy_subtile::subtile_ir::eval_dag(
+                &ir,
+                &refs,
+                scratchy_triton_splice::sample::eval_target,
+            );
             let sink = ir.result.index();
             // The sandwich's RAW output (the flatten-back's tensor) and the sink that
             // reads it — comparing BOTH pins the windowed write itself, not just a

@@ -27,9 +27,8 @@
 //!   - `[in0]` — shape-preserving: output width = `inputs[0]` width;
 //!   - `[in1]` — output width = `inputs[1]` width (GDN's z operand);
 //!   - `[one]` — one column per row (a row reduction);
-//!   - `[ustick]` — the SENUINT32 index stick's width (`CHAIN_IDX_BLOCK`,
-//!     the chained head's out-stick class — one derivation with the mint and
-//!     the host reference, so the stick width cannot drift between them);
+//!   - `[lit f]` — output width is the op's own field `f`, a width the target that mints the
+//!     op fixes (a literal, never a dim its producer states): the target kernels' index sticks;
 //!   - `[field f]` — output width is the op's own field `f`;
 //!   - `[nz f]` — the op's own non-zero count field `f` (`.get()`);
 //!   - `[pairs in0 k]` / `[pairs f k]` — `(token, expert)` pair rows laid out `[m, k·w]`, `w` the
@@ -206,19 +205,11 @@ macro_rules! for_each_subop {
                 gemm_w = [none], tp = [collective];
             AllGather [SubOp::AllGather { .. }] arity = (|n| n == 1), cols = [field cols],
                 rows = [in0], gemm_w = [none], tp = [collective];
-            // The token draw: one `[rows, PAD_V]` logits block, its four
-            // per-row `[rows, 1]` seed word tables and per-row temperature
-            // reciprocals, plus the twenty staged tables (functions of the
-            // vocab alone — the periodic block pair, the lane pair, the two
-            // widen tables, the pad law's offset row, the two-level ramp's
-            // group pair, and the noise section's own eleven: the four i32
-            // hash/fold constants, the lane table, the fold's five f32
-            // constants, the fp16 clamp), out ONE `[rows, 64]` idx stick —
-            // the output width is the device's own stick, never a shape read
-            // (the whole row is one tile in, one stick out, every lane
-            // equal). ⭐ NO ROW WORD in the key (the P3 localization
-            // ruling, 2026-10-27): the seed quadruple is request-owned.
-            Sample [SubOp::Sample { .. }] arity = (|n| n == 26), cols = [stick],
+            // The token draw: operand 0 is the `[rows, PAD_V]` logits block; the rest are the
+            // target kernel's own operands (its seat and staged tables), whose count the target
+            // states. Out ONE idx stick per row, the op's own `stick` lanes wide — the device's
+            // stick, never a shape read (the whole row is one tile in, one stick out).
+            Sample [SubOp::Sample { .. }] arity = (|n| n >= 1), cols = [lit stick],
                 rows = [in0], gemm_w = [none], tp = [whole];
             // The chained head's row gather: `[s_stick, l_stick, embed_matrix]` —
             // the s stick's rows out (one per request), `hidden` wide (the op's
@@ -229,9 +220,9 @@ macro_rules! for_each_subop {
                 cols = [field hidden], rows = [in0], gemm_w = [none], tp = [whole];
             // The pick staged into the persistent chain placements through the
             // decompose tables: the fresh s-value stick out, one u32 stick wide
-            // (`[ustick]` — CHAIN_IDX_BLOCK, the SENUINT32 stick), one row per
+            // (`[lit stick]` — the op's own lane count, the target's u32 stick), one row per
             // pick row (the write-through is GPU-only, RopeAppend's law).
-            ChainStage [SubOp::ChainStage { .. }] arity = (|n| n == 5), cols = [ustick],
+            ChainStage [SubOp::ChainStage { .. }] arity = (|n| n == 5), cols = [lit stick],
                 rows = [in0], gemm_w = [none], tp = [whole];
             // A float8 KV writer's whole-tensor quantize: `[x]`, the writer's value operand, out at
             // its shape — an arena activation, so not an expansion row (an expansion op's output is
@@ -308,6 +299,9 @@ macro_rules! __out_cols_pat {
     ($kind:ident, $pat:pat, [field $f:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $f, .. }
     };
+    ($kind:ident, $pat:pat, [lit $f:ident]) => {
+        $crate::subtile_ir::SubOp::$kind { $f, .. }
+    };
     ($kind:ident, $pat:pat, [q_width_masked $a:ident $m:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $a, $m, .. }
     };
@@ -337,11 +331,8 @@ macro_rules! __out_cols_body {
     ($w:ident, $s:expr, [one]) => {
         1u32
     };
-    ($w:ident, $s:expr, [stick]) => {
-        crate::subtile_ir::SAMPLE_BLOCK
-    };
-    ($w:ident, $s:expr, [ustick]) => {
-        $crate::subtile_ir::CHAIN_IDX_BLOCK
+    ($w:ident, $s:expr, [lit $f:ident]) => {
+        *$f
     };
     ($w:ident, $s:expr, [field $f:ident]) => {
         *$f
@@ -377,10 +368,7 @@ macro_rules! __out_cols_extent_body {
     ($w:ident, $n:ident, $stated:ident, $name:expr, [one]) => {
         $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
     };
-    ($w:ident, $n:ident, $stated:ident, $name:expr, [stick]) => {
-        $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
-    };
-    ($w:ident, $n:ident, $stated:ident, $name:expr, [ustick]) => {
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [lit $f:ident]) => {
         $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
     };
     ($w:ident, $n:ident, $stated:ident, $name:expr, $cols:tt) => {
@@ -434,10 +422,7 @@ macro_rules! __carries_cols_body {
     ([one]) => {
         false
     };
-    ([stick]) => {
-        false
-    };
-    ([ustick]) => {
+    ([lit $f:ident]) => {
         false
     };
     ($cols:tt) => {

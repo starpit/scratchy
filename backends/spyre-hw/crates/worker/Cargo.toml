@@ -42,6 +42,9 @@ alloc-census = ["spyre-hw", "scratchy-target-spyre-card/alloc-census"]
 
 [dependencies]
 scratchy-target-spyre = { path = "../../../spyre/crates/spyre" }
+# The token draw's and chained head's laws (`sample::sample_sentinel`, the chain's seeds): the
+# splice states them beside the kernel they describe.
+scratchy-triton-splice = { path = "../../../spyre/crates/triton/splice" }
 # The card runtime (the resident executor, its session, the cards): the `spyre-hw` run path's.
 scratchy-target-spyre-card = { path = "../card", optional = true }
 scratchy-serving-worker = { workspace = true }
