@@ -5179,10 +5179,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // program computes is stacked over the launch's positions, and so is its carried
             // state: the seed, splatted from a constant, states ONE program's rows, and the
             // buffer holds them for every position. The fill sprays the seed over all of them.
-            let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
-            let frame = match band_positions {
-                Some(p) => [frame[0].times(crate::extent::Extent::lit(p)), frame[1]],
-                None => frame,
+            let seed = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
+            // The band rides the region, as every banded mint's does (`band_of`): the ops that
+            // read the state sweep the launch's rows, and the values they mint stack with it.
+            let band = band_positions.map(|p| RowBand::flush(seed[0].get(), p));
+            let frame = match band {
+                Some(b) => [crate::extent::Extent::lit(b.height()), seed[1]],
+                None => seed,
             };
             let tid = mint_inter(k, layout, floor, c.arg);
             layout.synth_df(
@@ -5190,7 +5193,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 &frame.map(crate::extent::Extent::get),
                 c.seed.df,
             );
-            let r = Region::whole(tid, frame, false);
+            let r = Region {
+                band,
+                ..Region::whole(tid, frame, false)
+            };
             inter.insert(c.arg, r);
             inter.insert(c.result, r);
             yield_target.insert(c.yielded, (c.arg, r));
