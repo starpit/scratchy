@@ -259,19 +259,19 @@ pub(crate) fn forward_chunk(
             .map(|id| (*id as u64, wanted.get(&(*id as u64)).copied().unwrap_or(0)))
             .collect();
         // ⭐ THE MINTED DRAW'S SEAT, STAGED FRESH EVERY STEP. The bake mints the token draw into
-        // this rung (`Wiring::sample_seat`), and its six operands go stale the moment a step
+        // this rung (`Wiring::sample_seat`), and its five operands go stale the moment a step
         // completes — the step word IS the step's freshness, a held one is a held token. One law
         // per seat row, by the card's own prompt law: row `r` runs this request's draw at the
         // step's own law position (`law.pos(r)` — a pad row clamped to the last real position;
         // at decode `n = 1` and the one row sits at `start`). The words are `seat_words`' — the one statement of the
         // law both tiers lay out — packed `[rows, 1]` at the views' own dtypes (i32 words, f32
-        // inv_t and min_p), the memref-faithful layout the bake's numeric gate stages them in; the f16
+        // inv_t), the memref-faithful layout the bake's numeric gate stages them in; the f16
         // channel `run_step` takes would encode them into half the bytes their views span.
         let seat = b.sample_seat;
         {
             let rows = seat.rows as usize;
             let draw = req.draw;
-            let words: Vec<crate::spyre_forward::SeatWords> = (0..rows)
+            let words: Vec<([i32; 4], f32)> = (0..rows)
                 .map(|r| {
                     seat_words(&RowLaw {
                         draw: draw.as_ref(),
@@ -286,7 +286,7 @@ pub(crate) fn forward_chunk(
                 .map(|(k, &tid)| {
                     (
                         tid as usize,
-                        words.iter().flat_map(|w| w.seed[k].to_le_bytes()).collect(),
+                        words.iter().flat_map(|(w, _)| w[k].to_le_bytes()).collect(),
                         scratchy_tensors::DType::I32,
                         vec![rows, 1],
                     )
@@ -294,13 +294,10 @@ pub(crate) fn forward_chunk(
                 .collect();
             typed.push((
                 seat.invt as usize,
-                words.iter().flat_map(|w| w.inv_t.to_le_bytes()).collect(),
-                scratchy_tensors::DType::F32,
-                vec![rows, 1],
-            ));
-            typed.push((
-                seat.minp as usize,
-                words.iter().flat_map(|w| w.min_p.to_le_bytes()).collect(),
+                words
+                    .iter()
+                    .flat_map(|(_, inv_t)| inv_t.to_le_bytes())
+                    .collect(),
                 scratchy_tensors::DType::F32,
                 vec![rows, 1],
             ));

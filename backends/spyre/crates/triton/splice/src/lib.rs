@@ -4494,13 +4494,12 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // (a); the row word is gone from the key — the P3 localization
             // ruling, request-owned noise alone); the noise is computed on
             // the card, no f32 noise staging
-            // rides — then the per-row temperature reciprocals and min_p in f32,
+            // rides — then the per-row temperature reciprocals in f32,
             // the nine selection tables in f32 (the selection is f32 — a sum
             // the f16 grid would round), the noise section's own tables — the
             // hash multipliers and the wrap-fold's 2^8 in i32, the lane and the
-            // fold's five f32 constants, the FEST-domain clamp in fp16, the
-            // lowest f32 min_p's dropped lanes score — and the i32 output stick
-            // (the index-ingestion law).
+            // fold's five f32 constants, the FEST-domain clamp in fp16 — and
+            // the i32 output stick (the index-ingestion law).
             let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(*vocab);
             let nb = pad_v / scratchy_subtile::subtile_ir::SAMPLE_BLOCK;
             signature.insert(
@@ -4515,7 +4514,6 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             }
             for p in [
                 "invt_ptr",
-                "minp_ptr",
                 "bramp_ptr",
                 "lramp_ptr",
                 "binc_ptr",
@@ -4544,7 +4542,6 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 "fzero_ptr",
                 "fhalf_ptr",
                 "fm22_ptr",
-                "fmin_ptr",
             ] {
                 signature.insert(
                     p.to_string(),
@@ -6149,10 +6146,9 @@ mod production_ktir_dump {
         // ── sample_fwd.py: the token draw at solo and batched grids — the sampler this
         // proof guards, and the ONE kernel the grid-[B] fix is allowed to move. The
         // spec mirrors the `SubOp::Sample` arm of `kernel_spec`'s registry row: the
-        // logits row, its per-row seed quadruple's four word tables, temperature
-        // reciprocal and min_p, the twenty-one staged tables (the nine of the selection
-        // cascade, the noise section's own eleven and min_p's lowest f32), and the
-        // `[B, 64]` idx stick out. ──
+        // logits row, its per-row seed quadruple's four word tables and temperature
+        // reciprocal, the twenty staged tables (the nine of the selection cascade and
+        // the noise section's own eleven), and the `[B, 64]` idx stick out. ──
         {
             let sample_ptrs: &[(&str, &str)] = &[
                 ("logits_ptr", "*fp16"),
@@ -6161,7 +6157,6 @@ mod production_ktir_dump {
                 ("stp_ptr", "*i32"),
                 ("sgate_ptr", "*i32"),
                 ("invt_ptr", "*fp32"),
-                ("minp_ptr", "*fp32"),
                 ("bramp_ptr", "*fp32"),
                 ("lramp_ptr", "*fp32"),
                 ("binc_ptr", "*fp32"),
@@ -6182,7 +6177,6 @@ mod production_ktir_dump {
                 ("fhalf_ptr", "*fp32"),
                 ("fm22_ptr", "*fp32"),
                 ("cmin_ptr", "*fp16"),
-                ("fmin_ptr", "*fp32"),
                 ("idx_ptr", "*i32"),
             ];
             for (name, b, grid) in [

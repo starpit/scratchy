@@ -2087,9 +2087,6 @@ pub struct SampleMint {
     /// The minted INVT source's tid — the `[rows, 1]` f32 temperature
     /// reciprocals, staged every step with the seed words.
     pub invt: TensorId,
-    /// The minted MINP source's tid — the `[rows, 1]` f32 per-row min_p,
-    /// staged every step with `invt`. 0 keeps every lane.
-    pub minp: TensorId,
 }
 
 /// The rows the suffix's lm-head computes — the FOLD LAW the splice already
@@ -2197,10 +2194,10 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         !rows.is_empty(),
         "the sampler serves at least one row; this graph's result tensor has {result_rows} rows"
     );
-    // The twenty-seven staged sources, in the kernel's operand order after the
+    // The twenty-five staged sources, in the kernel's operand order after the
     // row: the per-row per-step word tables first (the seed quadruple's FOUR
-    // `[rows, 1]` i32 tables, the temperature reciprocals and min_p), then the
-    // twenty-one load-time tables — the two decreasing ramps and the two
+    // `[rows, 1]` i32 tables and the temperature reciprocals), then the
+    // twenty load-time tables — the two decreasing ramps and the two
     // increasing index tables (whole-row `[1, PAD_V]`, shared by every row),
     // the two per-lane widen tables (`[1, BLOCK]`), the pad law's offset row,
     // the two-level ramp's group pair, then the noise section's own eleven:
@@ -2239,11 +2236,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Extent::lit(1),
         },
         // invt — [rows, 1] f32, staged every step with the seed words.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // minp — [rows, 1] f32, each row's min_p, staged every step with invt.
         TensorShape {
             rows,
             cols: Extent::lit(1),
@@ -2344,12 +2336,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             rows,
             cols: Extent::lit(1),
         },
-        // fmin — the lowest f32 (f32::MIN), the score of a lane min_p drops,
-        // `[rows, 1]`: cmin's class.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
     ];
     let shift = tables.len() as u32;
     let n_src = graph.num_sources;
@@ -2374,7 +2360,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     if graph.result.0 >= n_src {
         graph.result.0 += shift;
     }
-    // 2) Insert the twenty-seven sources and widen the RESULT TAIL CHAIN to
+    // 2) Insert the twenty-five sources and widen the RESULT TAIL CHAIN to
     //    the padded width — the whole chain, per the mint's own law above. The
     //    ROWS are untouched: the rung keeps its own row count.
     graph.tensors.splice(n_src as usize..n_src as usize, tables);
@@ -2382,7 +2368,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
         core::array::from_fn(|k| TensorId(n_src + k as u32));
     let invt = TensorId(n_src + SAMPLE_SEED_WORDS);
-    let minp = TensorId(n_src + SAMPLE_SEED_WORDS + 1);
     let mut t = graph.result;
     // Widen the RESULT TAIL CHAIN to the padded width — the whole chain, per
     // the mint's own law above. The ROWS are untouched: the rung keeps its own
@@ -2419,7 +2404,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         }
     }
     // 3) The idx stick's op-output tensor, then the node reading the whole
-    //    widened block, the per-row word tables, and the twenty-one tables.
+    //    widened block, the per-row word tables, and the twenty tables.
     let idx = TensorId(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows,
@@ -2432,7 +2417,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Range::new(0, graph.tensors[t.index()].cols),
         },
     };
-    let mut inputs = Vec::with_capacity(1 + shift as usize);
+    let mut inputs = Vec::with_capacity(26);
     // The logits the draw reads: the whole result block on an All graph, and
     // the [S, vocab] window the folded tail writes on a Folded graph — rows
     // 0..S, the rows `lower_prefill_lm_head_fold`'s m=S matmul writes (the
@@ -2471,7 +2456,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         rows: rows.len(),
         seed_words,
         invt,
-        minp,
     }
 }
 
@@ -3754,10 +3738,6 @@ pub fn eval_node<F: RopeForm>(
             // The greedy row (gate 0, inv_t 1) is the plain first-max —
             // `g·0 = 0` exact, never a separate law.
             //
-            // MIN_P, the kernel's own rule: over the scaled row `xs = x·inv_t`,
-            // `rel_i = exp(xs_i − max xs)`, and a lane with `rel_i < min_p ·
-            // max rel` scores f32::MIN, so it never wins. min_p 0 drops no lane.
-            //
             // ⚠ COVERAGE, STATED: the host evaluator's buffers are f32, so
             // the seed words ride as f32 IMAGES and this reference reads
             // them back with `as i32` — exact while every word is below 2^24
@@ -3772,7 +3752,6 @@ pub fn eval_node<F: RopeForm>(
             let (stp_t, _, _) = gather(&node.inputs[3], graph, bufs);
             let (sgate_t, _, _) = gather(&node.inputs[4], graph, bufs);
             let (invt, _, _) = gather(&node.inputs[5], graph, bufs);
-            let (minp_t, _, _) = gather(&node.inputs[6], graph, bufs);
             assert!(
                 wcols == 1,
                 "the seed word tables are {wcols} wide, not the one word of their own \
@@ -3847,13 +3826,6 @@ pub fn eval_node<F: RopeForm>(
                     let lt = half::f16::from_f32(c2.ln());
                     let noise = (-lt).to_f32();
                     (block[base + i] * inv_t + noise * gate) + 0.0
-                };
-                let xs = |i: usize| block[base + i] * inv_t + 0.0;
-                let xmax = (0..vocab).map(xs).fold(f32::MIN, f32::max);
-                let rel = |i: usize| (xs(i) - xmax).exp();
-                let thr = minp_t[r] * (0..vocab).map(rel).fold(0.0, f32::max);
-                let score = |i: usize| {
-                    if rel(i) < thr { f32::MIN } else { score(i) }
                 };
                 let mut m = f32::NEG_INFINITY;
                 for i in 0..vocab {
@@ -7291,57 +7263,6 @@ mod tests {
             "an all-NaN row draws the sentinel: G·4096 + 4160, at vocab 5 (G = 0) 4160"
         );
         assert!(sample_sentinel(5) >= 5, "the sentinel is past the vocab");
-    }
-
-    /// min_p drops every lane below min_p times the top lane's probability:
-    /// at 1.0 a noisy draw is the greedy pick whatever the seed, and at 0.5
-    /// it only ever picks the two lanes within a factor of two of the top.
-    #[test]
-    fn min_p_keeps_only_the_lanes_near_the_top() {
-        let w0 = [0.5f32, 3.0, -1.0, 2.9, 0.0];
-        let draw = |min_p: f32, seed: f32| -> f32 {
-            let input = crate::lower::LoweringInput {
-                dims: Dims::default(),
-                exported: None,
-                sources: vec![SourceShape::lit(1, 1), SourceShape::lit(1, 5)],
-                ops: vec![OpDesc::literal(
-                    SubOp::MatmulTile {
-                        n: 5,
-                        weight: crate::lower::GemmWeight::Dense,
-                    },
-                    1,
-                    vec![InputRef::Ext(0), InputRef::Ext(1)],
-                )],
-                result: 0,
-            };
-            let mut g = lower_region(&input, nz(64));
-            let mint = mint_sample(&mut g, SampleRows::All);
-            let mut srcs: Vec<Vec<f32>> = (0..g.num_sources as usize)
-                .map(|s| vec![0.0; (g.tensors[s].rows.len() * g.tensors[s].cols.len()) as usize])
-                .collect();
-            srcs[0] = vec![1.0];
-            srcs[1] = w0.to_vec();
-            // seed_lo, then the gate open: a noisy draw.
-            srcs[mint.seed_words[0].index()] = vec![seed];
-            srcs[mint.seed_words[3].index()] = vec![1.0];
-            srcs[mint.invt.index()] = vec![1.0];
-            srcs[mint.minp.index()] = vec![min_p];
-            let refs: Vec<&[f32]> = srcs.iter().map(|s| &s[..]).collect();
-            eval_dag(&g, &refs)[g.result.index()][0]
-        };
-        let seeds = (1..=64).map(|s| s as f32);
-        assert!(
-            seeds.clone().all(|s| draw(1.0, s) == 1.0),
-            "min_p 1.0 keeps only the top lane"
-        );
-        assert!(
-            seeds.clone().all(|s| [1.0, 3.0].contains(&draw(0.5, s))),
-            "min_p 0.5 keeps 3.0 and 2.9 alone"
-        );
-        assert!(
-            seeds.clone().any(|s| ![1.0, 3.0].contains(&draw(0.0, s))),
-            "min_p 0 drops nothing: some seed draws another lane"
-        );
     }
 }
 

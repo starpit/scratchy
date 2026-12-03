@@ -781,7 +781,6 @@ fn emit_superdsc_wiring(
                 .map(|(k, &tid)| (format!("seed word {k}"), tid))
                 .collect();
             seat_tids.push(("invt".to_string(), seat.invt));
-            seat_tids.push(("minp".to_string(), seat.minp));
             for (name, tid) in seat_tids {
                 if tid >= gk.num_sources {
                     fail.push(format!(
@@ -797,13 +796,9 @@ fn emit_superdsc_wiring(
                     ));
                 }
             }
-            let seat_all: std::collections::HashSet<u32> = seat
-                .seed_words
-                .iter()
-                .copied()
-                .chain([seat.invt, seat.minp])
-                .collect();
-            if seat_all.len() != 2 + seat.seed_words.len() {
+            let seat_all: std::collections::HashSet<u32> =
+                seat.seed_words.iter().copied().chain([seat.invt]).collect();
+            if seat_all.len() != 1 + seat.seed_words.len() {
                 fail.push(
                     "the sample seat names one tid twice — the mint mints one source per seat \
                      operand, so a shared tid means two mints disagree"
@@ -878,7 +873,7 @@ fn emit_superdsc_wiring(
                 // RUNTIME gate, per launch, where "this step" is a fact — an expansion
                 // cannot know it.
                 if let Some(seat) = &gk.sample_seat
-                    && (seat.seed_words.contains(&id) || seat.invt == id || seat.minp == id)
+                    && (seat.seed_words.contains(&id) || seat.invt == id)
                 {
                     continue;
                 }
@@ -1289,19 +1284,17 @@ fn emit_superdsc_wiring(
         .iter()
         .map(load_const_entry_tokens)
         .collect::<Vec<_>>();
-    // ⭐ THE SAMPLER'S PER-STEP SEAT — the named class of the six sources the
+    // ⭐ THE SAMPLER'S PER-STEP SEAT — the named class of the five sources the
     // token draw binds FRESH EVERY DECODE STEP (the seed quadruple's four
-    // `[rows, 1]` word tables, inv_t and min_p), straight off the bake's one
+    // `[rows, 1]` word tables and inv_t), straight off the bake's one
     // derivation (`sample_seat_of_ir`, the mint's own facts), never
-    // recomputed here. It names the seed word, inv_t and min_p tids the worker binds before every
-    // launch.
+    // recomputed here. It names the seed word and inv_t tids the worker binds before every launch.
     // Every rung mints the draw (`mint_sample`), so a rung without a seat is a bake bug: the wiring
     // carries the seat, never an `Option`.
     let sample_seat_tok = match &gk.sample_seat {
         Some(seat) => {
             let seed_words = seat.seed_words.iter().map(|&t| u32l(t)).collect::<Vec<_>>();
             let invt = u32l(seat.invt);
-            let minp = u32l(seat.minp);
             let rows = u32l(seat.rows);
             let row = u32l(seat.row);
             let vocab = u32l(seat.vocab);
@@ -1313,7 +1306,6 @@ fn emit_superdsc_wiring(
                 ::scratchy_target_spyre::wiring::SampleSeat {
                     seed_words: [#(#seed_words),*],
                     invt: #invt,
-                    minp: #minp,
                     rows: #rows,
                     row: #row,
                     vocab: #vocab,
@@ -3919,8 +3911,8 @@ pub(crate) fn dump_wavefront_mega(
                     );
                     eprintln!(
                         "[spyre-superdsc] {base}: the token draw minted — vocab {} (padded row \
-                         {}), rows {}, the per-row seat (seed words t{}..t{}, inv_t t{}, \
-                         min_p t{}) + twenty-one staged tables appended, and the rung's RESULT re-pointed to the \
+                         {}), rows {}, the per-row seat (seed words t{}..t{}, inv_t t{}) + \
+                         twenty staged tables appended, and the rung's RESULT re-pointed to the \
                          idx stick (the row stays placed and readable by tid){}",
                         mint.vocab,
                         mint.pad_vocab,
@@ -3928,7 +3920,6 @@ pub(crate) fn dump_wavefront_mega(
                         mint.seed_words[0].index(),
                         mint.seed_words[3].index(),
                         mint.invt.index(),
-                        mint.minp.index(),
                         if is_prefill { " (prefill rung)" } else { "" },
                     );
                     // ⭐⭐⭐ THE CHAINED HEAD'S MINT (#603) — the second splice onto the

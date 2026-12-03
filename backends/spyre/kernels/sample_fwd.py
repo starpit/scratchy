@@ -201,12 +201,12 @@ import triton.language as tl
 
 @triton.jit
 def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
-               invt_ptr, minp_ptr,  #
+               invt_ptr,  #
                bramp_ptr, lramp_ptr, binc_ptr, linc_ptr,  #
                ones_ptr, sixtyfour_ptr, padoff_ptr, gramp_ptr, ginc_ptr,  #
                hc1_ptr, hc2_ptr, hc3_ptr, c256_ptr,  #
                lane_ptr, fm8_ptr, ftop_ptr, fzero_ptr, fhalf_ptr, fm22_ptr,  #
-               cmin_ptr, fmin_ptr,  #
+               cmin_ptr,  #
                idx_ptr,  #
                V: tl.constexpr, PAD_V: tl.constexpr,  #
                NB: tl.constexpr, BLOCK: tl.constexpr, B: tl.constexpr):
@@ -235,10 +235,6 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     i_desc = tl.make_tensor_descriptor(invt_ptr, shape=[B, 1], strides=[1, 1],
                                        block_shape=[1, 1])
     invt = i_desc.load([pid, 0])
-    # MIN_P, ONE PER ROW, `invt`'s own class. 0 keeps every lane.
-    mp_desc = tl.make_tensor_descriptor(minp_ptr, shape=[B, 1], strides=[1, 1],
-                                        block_shape=[1, 1])
-    minp = mp_desc.load([pid, 0])
     # THE SEED WORDS, ONE TABLE PER MEMBER OF THE QUADRUPLE: four `[B, 1]`
     # i32 tables, each `invt`'s own idiom — a `[1, 1]` block loaded at this
     # program's own row, corner-free. (The fold's first spelling read all
@@ -332,10 +328,6 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     cmin_d = tl.make_tensor_descriptor(cmin_ptr, shape=[B, 1], strides=[1, 1],
                                        block_shape=[1, 1])
     cmin = cmin_d.load([pid, 0])
-    # The lowest f32 (f32::MIN), the score of a lane min_p drops, `cmin`'s class.
-    fmin_d = tl.make_tensor_descriptor(fmin_ptr, shape=[B, 1], strides=[1, 1],
-                                       block_shape=[1, 1])
-    fmin = fmin_d.load([pid, 0])
 
     # THE COUNTER HASH -- i32 mul/add ONLY, wrapping (the card's bit-exact
     # integer class, card leg B1). Key: the row's seed table (seed_lo,
@@ -451,16 +443,6 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
                                        block_shape=[1, PAD_V])
     padoff = p_desc.load([0, 0])
     score = score + padoff
-    # MIN_P (vLLM's rule): a lane whose probability is below min_p times the top
-    # lane's is dropped, its score the lowest f32 so it never wins. Over the
-    # scaled row `xs = x·inv_t` (the pads at the lowest f32, so their exp is 0),
-    # a lane's probability relative to the top is `exp(xs - max xs)`, and the
-    # threshold is min_p times the row's own largest, so the top lane always
-    # stays. At min_p 0 no lane is below it and the draw is the unfiltered one.
-    xs = x32 * invt + padoff
-    rel = tl.exp(xs - tl.expand_dims(tl.max(xs, axis=1), 1))
-    thr = minp * tl.expand_dims(tl.max(rel, axis=1), 1)
-    score = tl.where(rel < thr, fmin, score)
     # The global max — in f32, NOT narrowed back: the draw's comparisons are
     # the f32 comparisons the host reference makes, so widening the max would
     # re-introduce exactly the rounding the f32 selection exists to avoid.
