@@ -1408,9 +1408,9 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
         // refuses them before the splice — the MoE lowers only from
         // `kernels/moe.py` through KTIR.
         SubOp::ScalarWeightMul => 2,
-        // ⭐ THE SAMPLER'S ARITY IS 26: the logits row, its per-row seed
-        // quadruple's FOUR `[rows, 1]` word tables and its per-row temperature
-        // reciprocals, then the twenty staged tables (two decreasing ramps,
+        // ⭐ THE SAMPLER'S ARITY IS `sample::SAMPLE_OPERANDS`: the logits row, its per-row seed
+        // quadruple's FOUR `[rows, 1]` word tables, its per-row temperature
+        // reciprocals, top-k and top-p, then the twenty staged tables (two decreasing ramps,
         // two increasing index tables, two widen tables, the pad law's offset
         // row, the two-level ramp's group pair, then the noise section's own
         // eleven — the four i32 hash/fold constants, the lane table, the
@@ -1421,7 +1421,7 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
         // law — so each word rides its own corner-free table, the auditor's
         // wall-4 ruling (a); the row word is GONE from the key — the P3
         // localization ruling, 2026-10-27, request-owned noise alone.)
-        SubOp::Sample { .. } => 26,
+        SubOp::Sample { .. } => crate::sample::SAMPLE_OPERANDS,
         SubOp::TanhSoftCap { .. }
         | SubOp::RmsNormUnit { .. }
         | SubOp::Reshape { .. }
@@ -4512,6 +4512,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             }
             for p in [
                 "invt_ptr",
+                "topk_ptr",
+                "topp_ptr",
                 "bramp_ptr",
                 "lramp_ptr",
                 "binc_ptr",
@@ -6152,6 +6154,8 @@ mod production_ktir_dump {
                 ("stp_ptr", "*i32"),
                 ("sgate_ptr", "*i32"),
                 ("invt_ptr", "*fp32"),
+                ("topk_ptr", "*fp32"),
+                ("topp_ptr", "*fp32"),
                 ("bramp_ptr", "*fp32"),
                 ("lramp_ptr", "*fp32"),
                 ("binc_ptr", "*fp32"),
