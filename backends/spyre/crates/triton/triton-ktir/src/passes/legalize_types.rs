@@ -548,6 +548,9 @@ fn red_stop_on_genuine_f32<G: ddl_binds::DeviceGen>(
                     Some(DeviceForm::MovesData) if in_elems.contains(&DType::F32) => {
                         continue;
                     }
+                    // A loop's f32 results are its carries, each computed (and
+                    // asked) inside its body.
+                    Some(DeviceForm::Carries) => continue,
                     _ => {}
                 }
                 return Err(Refusal::new(
@@ -589,6 +592,11 @@ enum DeviceForm {
     /// Dtype-free data movement (`tt.broadcast`): the result's dtype is the
     /// input's verbatim — never a device ask, never a bind question.
     MovesData,
+    /// A loop (`scf.for`): its results are the values its body yields, carried
+    /// from trip to trip — never a device ask. Every op of the body is its own
+    /// question (the walk is deep), so the yielded f32 was asked where it was
+    /// computed.
+    Carries,
 }
 
 /// The op's device form, or `None` when it is not a device ask. `index`
@@ -606,6 +614,7 @@ fn device_form(op: &Op, index: &DefIndex) -> Option<DeviceForm> {
         OpKind::MathExp => DeviceForm::Op(ddl_binds::DeviceOp::Exp),
         OpKind::MathLog => DeviceForm::Op(ddl_binds::DeviceOp::Log),
         OpKind::TtBroadcast => DeviceForm::MovesData,
+        OpKind::ScfFor => DeviceForm::Carries,
         // The DDL's int32tofp32 is keyed on an IEEE_INT32 input: a sitofp
         // from an i1 (the compare/select pattern) is a different op and
         // has NO form.
@@ -849,6 +858,41 @@ module {
         assert!(
             format!("{err}").contains("The op is 'arith.sitofp'."),
             "the refusal names the op: {err}"
+        );
+    }
+
+    /// ⭐ A LOOP CARRIES, IT DOES NOT COMPUTE: an f32 recurrence whose body is an fp32-bound op
+    /// stands — the `scf.for`'s f32 results are its carries — while the same loop over an
+    /// fp32-unbound op (`math.log`) still refuses, at the body op.
+    #[test]
+    fn a_loop_of_f32_carries_stands_and_its_body_is_asked() {
+        let src = |body: &str| {
+            format!(
+                "\
+module {{
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {{noinline = false}} {{
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %c1 = arith.constant 1 : i32
+    %x = arith.constant dense<1.0> : tensor<1x64xf32>
+    %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%a = %x) -> (tensor<1x64xf32>)  : i32 {{
+      %b = {body} : tensor<1x64xf32>
+      scf.yield %b : tensor<1x64xf32>
+    }}
+    tt.return
+  }}
+}}
+"
+            )
+        };
+        let mut m = parse::parse(&src("arith.addf %a, %a")).unwrap();
+        run::<ddl_binds::Baked>(&mut m)
+            .expect("an fp32-bound recurrence's loop is not a device ask");
+        let mut m = parse::parse(&src("math.log %a")).unwrap();
+        let err = run::<ddl_binds::Baked>(&mut m).expect_err("the body's unbound op still refuses");
+        assert!(
+            format!("{err}").contains("The op is 'math.log'."),
+            "the refusal names the body op, not the loop: {err}"
         );
     }
 
