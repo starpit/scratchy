@@ -9236,19 +9236,27 @@ pub fn splat_fill_values(
             op.op_type,
             OpKind::ArithMulf | OpKind::ArithMinnumf | OpKind::ArithMaxnumf
         );
-        let binary = scalar_side
-            || matches!(
-                op.op_type,
-                OpKind::ArithAddf | OpKind::ArithSubf | OpKind::ArithDivf
-            );
-        let [a, b] = op.operands[..] else { continue };
-        if !binary {
-            continue;
-        }
-        for (x, other) in [(a, b), (b, a)] {
+        // The operands the walk reads DENSE, each with the operand a scalar side would sit beside:
+        // a float binary's two, a comparison's two (`lesserthan`/`equal` read both as tensors), and
+        // a select's two arms (`where3`'s value operands; its condition is the comparison).
+        let dense: Vec<(Ssa, Option<Ssa>)> = match (op.op_type, &op.operands[..]) {
+            (
+                OpKind::ArithMulf
+                | OpKind::ArithMinnumf
+                | OpKind::ArithMaxnumf
+                | OpKind::ArithAddf
+                | OpKind::ArithSubf
+                | OpKind::ArithDivf,
+                &[a, b],
+            ) => vec![(a, Some(b)), (b, Some(a))],
+            (OpKind::ArithCmpf, &[a, b]) => vec![(a, None), (b, None)],
+            (OpKind::ArithSelect, &[_, a, b]) => vec![(a, None), (b, None)],
+            _ => continue,
+        };
+        for (x, other) in dense {
             let Some(v) = splat_value(x) else { continue };
-            let absorbed =
-                scalar_side && splat_value(other).is_none() && !bcasts.contains_key(&other);
+            let absorbed = scalar_side
+                && other.is_some_and(|o| splat_value(o).is_none() && !bcasts.contains_key(&o));
             if absorbed {
                 continue;
             }
