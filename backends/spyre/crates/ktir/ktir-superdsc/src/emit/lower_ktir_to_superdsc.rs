@@ -4630,6 +4630,8 @@ fn pointwise_width_the_output_holds(
     rows: u32,
     view_cols: u32,
     cols: u32,
+    // The format the op addresses its tensors at — a footprint's bytes are words of it.
+    df: Df,
 ) -> Result<(u32, u32), Error> {
     let Some(l) = layout else {
         // No layout (every unit test; the gate probes): the op keeps its floored width and the
@@ -4662,9 +4664,10 @@ fn pointwise_width_the_output_holds(
         }?;
         // A footprint is `synth_footprint_bytes`: the INNER (column) axis stick-rounded, the outer
         // multiplied. So one row costs a stick-rounded column count, and the width the buffer holds is
-        // its size divided by the rows, in whole fp16 sticks.
+        // its size divided by the rows, in words of the op's format, whole pointwise widths.
         let row_bytes = (bytes / rows as u64).max(1);
-        Some(((row_bytes / 2) as u32 / FP16_ELEMS_PER_STICK) * FP16_ELEMS_PER_STICK)
+        let words = (row_bytes / df.word_length() as u64) as u32;
+        Some((words / FP16_ELEMS_PER_STICK) * FP16_ELEMS_PER_STICK)
     };
     let Some(held) = names.iter().filter_map(|n| held_of(n)).min() else {
         return Ok((cols, cols));
@@ -4764,7 +4767,7 @@ mod pointwise_width_caps {
     /// view of `view` columns and a floored ask of `cols`.
     fn width_for(size: u64, view: u32, cols: u32) -> Result<u32, Error> {
         let l = placed(size);
-        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols)
+        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols, Df::Fp16)
             .map(|(op, _)| op)
     }
 
@@ -4827,7 +4830,7 @@ mod pointwise_width_caps {
         let narrow = narrow.as_str();
         let out = act_name(1);
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512, Df::Fp16)
                 .expect("the narrow input's floor pad drops")
                 .0,
             64,
@@ -4835,7 +4838,7 @@ mod pointwise_width_caps {
              allocator rather than in `placements` — both halves of the bug this once had"
         );
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512, Df::Fp16)
                 .expect("the output alone holds the pad")
                 .0,
             512,
@@ -4861,6 +4864,7 @@ mod pointwise_width_caps {
             512,
             512,
             DeviceWidth::for_pointwise(512).get(),
+            Df::Fp16,
         ) else {
             panic!(
                 "the vacuous reproduction was ACCEPTED — the add bakes at [512, 256] and half \
@@ -6441,6 +6445,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let c_name = registry_const(name, value, df, layout)?;
     let (x_h, out_h, c_h) = (
@@ -6484,6 +6489,7 @@ pub fn fill<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let c_name = registry_const(name, value, df, layout)?;
     let (out_h, c_h) = (rb(&out.name(), rows, store_cols), rbo(&c_name));
@@ -11476,6 +11482,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let scale_name = crate::place::act_name(scale_tid);
     let op_name = format!("scalarmul_o{}", out.tid);
