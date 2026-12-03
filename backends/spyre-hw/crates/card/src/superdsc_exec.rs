@@ -22,15 +22,14 @@ use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use flex_rs::iommu::PfIommuMapper;
 use flex_rs::memory_region::MemoryType;
 use flex_rs::stream::RuntimeStreamError;
 use tracing::{debug, info};
 
 use crate::cb_plan;
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
-    HwError, PeerLink, ReadPeek, ReadSignal, Stream,
+    BatchedCb, ByteOffset, ByteSize, CardStream, CardSurface, ControlBlockWire, DevAddr,
+    HwError, PeerLink, PfRuntime, ReadPeek, ReadSignal, RenderedCanvas,
 };
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
@@ -146,31 +145,8 @@ fn pages_of(len: usize) -> usize {
 /// bytes the rounding adds are zeros on both sides: the shadow's mapping reads as born
 /// zeros past its logical length, and the region's pad past the program-visible bytes is
 /// nobody's to read.
-fn staging_extent(bytes: u64) -> u64 {
+pub(crate) fn staging_extent(bytes: u64) -> u64 {
     pages_of(bytes.max(128) as usize) as u64
-}
-
-/// ⭐ A WEIGHT REGION ON THE CARD — the weight segment or an extra weight bank, `bytes` logical bytes
-/// held as `hold`: allocated `SegmentHold::weight_region_bytes` (the bytes the bake's residency
-/// charges) and addressed as `SegmentHold::weight_window` of that allocation, so an owned region's
-/// weights begin on an odd stagger page whatever the sessions allocated ahead of it left the
-/// allocator's cursor at.
-fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
-    card: &CardRuntime<'_, T>,
-    hold: scratchy_spyre_bundle::SegmentHold,
-    bytes: u64,
-) -> Result<DevAddr, HwError> {
-    let bound = DevAddr::alloc_bound(
-        card,
-        ByteSize(hold.weight_region_bytes(bytes)),
-        MemoryType::Tensor,
-    )?;
-    let window = hold.weight_window(bytes, bound.offset.0);
-    Ok(DevAddr::from_chunk(Chunk0 {
-        offset: ByteOffset(bound.offset.0 + window.skip),
-        size: ByteSize(window.size),
-        ..bound
-    }))
 }
 
 /// Why a host shadow buffer could not be made: the kernel's errno, by stage.
@@ -531,29 +507,47 @@ struct PendingLaunch {
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
 /// The immutable half of a cached image — `Arc`'d because TWO handles must
-/// share it: the cache keeps one, and every step's `ComputeWireBatch` carries
-/// the canvas (one more `Arc`, to the same allocation) plus a stamp closure
-/// holding this whole struct for the row table. All plain data, so the
-/// closure is `Send` for free.
-struct StepImageData {
-    canvas: cb_plan::WalkCanvas,
-    /// How many launch rows the canvas concatenates — reported by the derivation line.
-    rows: usize,
+/// share it: the cache keeps one, and every step's submission reads the rows
+/// out of it. All plain data, so the image is `Send` for free. The image
+/// type is the role's (`C: RenderedCanvas` — the PF's is
+/// `Arc<Vec<ControlBlockWire>>`, one canvas per launch row).
+struct StepImageData<C: RenderedCanvas = std::sync::Arc<Vec<ControlBlockWire>>> {
+    /// The step's image ROWS — one canvas per launch row, in walk order,
+    /// each the walk's own staged batch by [`cb_plan::WalkCanvas`]'s
+    /// construction. Kept as rows (not concatenated) because concatenation is
+    /// the ROLE's submit law ([`CardStream::submit_step_image`]): the PF
+    /// merges them into one canvas at submit; a role that cannot concatenate
+    /// submits them consecutively.
+    rows: Vec<cb_plan::WalkCanvas<C>>,
+    /// The step's host fence — the OR over every row's (the walk's per-row
+    /// fences collapse into it; see the flush at the end of
+    /// `launch_ops_inner`). Stated once here, at derivation, so the player
+    /// reads a fact instead of re-deriving the fold.
+    barrier: bool,
 }
 
 /// One cached step image — the whole forward (prefix + every body row +
-/// suffix) as ONE canvas — the walk's own staged batch, by [`cb_plan::WalkCanvas`]'s construction — and the host fence the step's single
-/// submission carries (the walk's per-row ORs collapse
-/// into it; see the flush at the end of `launch_ops_inner`).
-#[derive(Clone)]
-struct StepImage {
-    data: std::sync::Arc<StepImageData>,
+/// suffix) as its row canvases, and the host fence the step's single
+/// submission carries.
+struct StepImage<C: RenderedCanvas = std::sync::Arc<Vec<ControlBlockWire>>> {
+    data: std::sync::Arc<StepImageData<C>>,
 }
 
-impl StepImage {
-    /// The canvas's host fence — stated once, by the walk the canvas renders.
+// The `Arc` is the whole clone — the image data is shared, never copied — so
+// the impl carries no `C: Clone` bound a derive would have added (the image
+// type needs none).
+impl<C: RenderedCanvas> Clone for StepImage<C> {
+    fn clone(&self) -> Self {
+        Self {
+            data: std::sync::Arc::clone(&self.data),
+        }
+    }
+}
+
+impl<C: RenderedCanvas> StepImage<C> {
+    /// The step's host fence — the OR over the rows' own.
     fn barrier(&self) -> bool {
-        self.data.canvas.barrier()
+        self.data.barrier
     }
 }
 
@@ -576,17 +570,24 @@ struct StepImageKey {
 /// counter was the defect. Two methods rather than one lookup-or-derive
 /// closure because the derive path needs `&mut self`, which a closure over
 /// the cache's own borrow cannot capture.
-#[derive(Default)]
-struct StepImageCache {
-    map: std::collections::HashMap<StepImageKey, StepImage>,
+struct StepImageCache<C: RenderedCanvas = std::sync::Arc<Vec<ControlBlockWire>>> {
+    map: std::collections::HashMap<StepImageKey, StepImage<C>>,
 }
 
-impl StepImageCache {
+impl<C: RenderedCanvas> Default for StepImageCache<C> {
+    fn default() -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<C: RenderedCanvas> StepImageCache<C> {
     /// ⭐ THE HIT ARM — lookup, timing, AND THE COUNT: `replay_hits` is the
     /// numerator of the cadence line's `% from cached`, and the hit arm never
     /// counted it — no line of code ever incremented it. Timed as the player
     /// always timed a hit — around the get+clone, guard acquisition included.
-    fn lookup_cached(&mut self, key: &StepImageKey) -> Option<StepImage> {
+    fn lookup_cached(&mut self, key: &StepImageKey) -> Option<StepImage<C>> {
         let t0 = Instant::now();
         let hit = self.map.get(key).cloned();
         if hit.is_some() {
@@ -601,7 +602,7 @@ impl StepImageCache {
     /// image for every later step on this key. The cost window is the derive
     /// alone (`started` predates it, and the insert sits outside both the
     /// window and the guard), matching the player's original accounting.
-    fn note_derived(&mut self, key: StepImageKey, image: StepImage, started: Instant) {
+    fn note_derived(&mut self, key: StepImageKey, image: StepImage<C>, started: Instant) {
         {
             let mut t = timers();
             t.replay_derives += 1;
@@ -846,7 +847,7 @@ struct Timers {
     /// CBs the telemetry ring completes. A launch is `Some(((rung length, op index), label))`; a
     /// collective's send or wait in front of its consume is `None`: it completes as a compute CB
     /// of its own (no exec), and it is no op's. ONE SEQUENCE PER CARD, keyed by the card's
-    /// telemetry source (`CardRuntime::telemetry_key`, the key its ring drains by): every rank of
+    /// telemetry source (`PfRuntime::telemetry_key`, the key its ring drains by): every rank of
     /// a sharded world launches in this one process, and a single list interleaved all four
     /// ranks' launches and handed them to whichever rank drained first. Lives here, not on the
     /// executor, because the launch loop holds `self` immutably across the stream reference.
@@ -920,9 +921,9 @@ pub(crate) struct OpProg<T: ktir_superdsc::collective::Tp> {
 /// The forget is kept by choice, and it costs nothing: the device region a session-lifetime
 /// handle describes lives until process exit regardless (see the `DevAddr` doc), so a freeing
 /// drop could reclaim only a descriptor value, once, at shutdown. Nothing crashes without it
-/// today — every session borrows its card's `CardRuntime` (`&'c`), so the context outlives it, and
+/// today — every session borrows its card's runtime (`&'c`), so the context outlives it, and
 /// `DevAddr`'s drop cannot reach the allocator — but the law stays load-bearing anyway:
-/// `CardRuntime::reset` (the leak probe) tears the context down MID-PROCESS, and a future
+/// `PfRuntime::reset` (the leak probe) tears the context down MID-PROCESS, and a future
 /// `DevAddr` drop that learns to free must not find session handles betting on drop order
 /// versus that.
 ///
@@ -940,7 +941,9 @@ impl<T: ktir_superdsc::collective::Tp> Drop for OpProg<T> {
     }
 }
 
-impl<T: ktir_superdsc::collective::Tp> Drop for Executor<'_, '_, T> {
+impl<'a, 'c, T: ktir_superdsc::collective::Tp, R: CardSurface<'a, T>> Drop
+    for Executor<'a, 'c, T, R>
+{
     fn drop(&mut self) {
         // ⭐ THE SESSION'S HOST BYTES OUTLIVE ITS IN-FLIGHT WORK. Its steps ride the card's launch
         // stream, which is not this session's to destroy, and a step still on it reads this
@@ -1003,13 +1006,216 @@ pub(crate) type Ops<T> = Vec<OpProg<T>>;
 /// ⭐ ONE RUNG OF A ROLLED BODY'S LADDER, AS THE EXECUTOR BINDS IT — the columns its body sweeps,
 /// one launch sequence per attention class, and the rung's per-class body records (each class's
 /// baked walk, `RungBody::walk`), so a rung's facts travel as one value.
-struct BoundRung<T: ktir_superdsc::collective::Tp> {
+pub(crate) struct BoundRung<T: ktir_superdsc::collective::Tp> {
     /// The columns one fold pass of this rung's body sweeps.
     swept: SweptCols,
     /// One launch sequence per attention class, in the meta's `bodies` order.
     classes: Vec<Ops<T>>,
     /// The rung's per-class body records, in the same order.
     records: &'static [bundle::RungBody<'static>],
+}
+
+/// ⭐ B9 — THE BUNDLE'S LAUNCH LISTS, CONSTRUCTED ONCE, CARD-FREE. The re-roll/ladder binding
+/// ([`Self::of`]) reads nothing but the baked `code` and the rank the lists are bound for — no
+/// card, no runtime — so the same ONE construction serves two readers that exist at different
+/// times: the driver that must know a session's device allocations BEFORE its runtime exists
+/// (a VF opens and sizes its regions before its backend can, through [`crate::plan::DevicePlan`]),
+/// and [`Executor::load`], which moves the lists in as its own. There is no second construction
+/// to drift: an `Executor`'s lists ARE the value this built, by move.
+pub struct LaunchLists<T: ktir_superdsc::collective::Tp> {
+    pub(crate) rolled: Option<Rolled>,
+    pub(crate) prefix_ops: Ops<T>,
+    /// ONE LIST PER ATTENTION CLASS — `body_ops[c]` is class `c`'s body. A single-class model
+    /// (every model but the hybrid-attention ones) has exactly one.
+    pub(crate) body_ops: Vec<Ops<T>>,
+    pub(crate) suffix_ops: Ops<T>,
+    /// sk_bucket LADDER (decode): one [`BoundRung`] per rung, ascending; the top rung is the full
+    /// cap. Each rung's records carry each class's baked walk (`RungBody::walk`), which
+    /// [`StepBody::walks`] hands the host to stage at.
+    pub(crate) body_rungs: Vec<BoundRung<T>>,
+}
+
+impl<T: ktir_superdsc::collective::Tp> LaunchLists<T> {
+    /// Bind the whole bundle's launch groups — the re-roll's prefix/suffix and the ladder's or
+    /// single body's — for a session that runs as `session` (`None` alone). The bodies of
+    /// [`Executor::load_rolled`] and [`Executor::load_bodies`] moved here whole: the anchor rule
+    /// (`bodies[0]` is this bundle, every other class a sibling the meta names), the
+    /// zero-programs refusal, and the counts line are this constructor's, stated once.
+    pub(crate) fn of(
+        code: &'static bundle::BundleCode<'static, T>,
+        session: Option<bundle::collective::Rank<T>>,
+    ) -> Result<Self> {
+        let mut lists = Self {
+            rolled: None,
+            prefix_ops: Vec::new(),
+            body_ops: Vec::new(),
+            suffix_ops: Vec::new(),
+            body_rungs: Vec::new(),
+        };
+        if let Some(m) = &code.reroll {
+            // ⛔ THE LAUNCH TABLE IS PLAYED AS BAKED. Every layer's body is one the meta carries and
+            // every bank (each layer's, the prefix's, the suffix's) one this bundle's layout holds —
+            // the bake's proof (`RerollMeta::launch_table_within`), run where the meta is minted beside
+            // this very layout, so nothing here re-checks it.
+            lists.rolled = Some(Rolled {
+                n_bodies: m.bodies.len(),
+                launches: m.launches.to_vec(),
+                prefix_weight_bank: m.prefix_weight_bank as usize,
+                suffix_weight_bank: m.suffix_weight_bank as usize,
+            });
+            lists.prefix_ops =
+                sibling_ops("rolled prefix", &m.prefix, session)?;
+            lists.suffix_ops = sibling_ops("rolled suffix", &m.suffix, session)?;
+            debug!(
+                "[sdsc-superdsc] load: RE-ROLLED — {} body class(es) + prefix({}) + suffix({}); {} \
+                 launch(es)",
+                m.bodies.len(),
+                m.prefix.as_str(),
+                m.suffix.as_str(),
+                m.launches.len(),
+            );
+            // The launch table verbatim — body/iter/w_bank/w_off/kv_bank per layer, in true order. This
+            // is the arithmetic the card run's launch loop applies, so a card fault at a known device
+            // address is traced to its producing launch by reading this against the region bases the
+            // prepare-time seg-alloc debug prints.
+            debug!("[sdsc-superdsc] launch table: {:?}", m.launches);
+        }
+        // Bind the body's launch groups: either the sk_bucket LADDER (one body per attention sweep
+        // extent, ONE LIST PER CLASS per rung) or the single bodies (one per class), each with its
+        // fold-fused twin where one was baked.
+        //
+        // ⭐ A ROLLED BODY'S RUNGS COME OFF ITS LADDER (`RerollMeta::ladder`) — never empty, by type
+        // (`BakedLadder`). Only an unrolled bundle, which carries no ladder, is ladderless.
+        let rungs: &[bundle::LadderRung<'static>] = match &code.reroll {
+            Some(m) => m.ladder().rungs(),
+            None => &[],
+        };
+        // An UNROLLED bundle is its one body; a rolled one is its ladder, and runs only its rungs.
+        if rungs.is_empty() {
+            lists.body_ops = vec![bind_ops(code, session)?];
+        }
+        // The ladder ascends by `active_cap` by type (`BakedLadder`), so it stays so. Each rung's
+        // class 0 body IS this bundle's rung sibling — the registry resolves like any other.
+        for r in rungs {
+            let bodies = r
+                .bodies
+                .iter()
+                .map(|b| sibling_ops("decode rung", &b.body, session))
+                .collect::<Result<Vec<_>>>()?;
+            lists.body_rungs.push(BoundRung {
+                swept: r.active_cap,
+                classes: bodies,
+                records: &r.bodies[..],
+            });
+        }
+        // ⛔⛔⛔ THE PROGRAM COUNT IS NOT A DEBUG DETAIL — IT IS WHETHER THIS MODEL COMPUTES.
+        //
+        // A bundle carries a memory PLAN and a set of device PROGRAMS. The plan is what every session
+        // line reports ("session ready", placements, `decode caps`), so a bundle whose programs are
+        // MISSING loads clean and serves nothing: no launch, no error, a logits buffer that stays
+        // zero, a constant argmax, and `"text": ""` with `finish_reason: "length"`. It took a whole
+        // session to find because the only symptoms were an absurd 0.6 ms/token and a `cap` that
+        // came out as `num_blocks * 64`.
+        //
+        // So the counts go at INFO, always, next to the fingerprint: one line that says whether the
+        // thing that was loaded can run — the one body or every rung's — and zero says so in its own
+        // words rather than by arithmetic.
+        let n_body: usize = lists.body_ops.iter().map(|o| o.len()).sum::<usize>()
+            + lists
+                .body_rungs
+                .iter()
+                .flat_map(|r| r.classes.iter())
+                .map(|o| o.len())
+                .sum::<usize>();
+        if n_body == 0 && lists.prefix_ops.is_empty() && lists.suffix_ops.is_empty() {
+            bail!(
+                "bundle {} has ZERO device programs (0 body / 0 prefix / 0 suffix launch groups). \
+                 Its memory plan is present, which is why every session line would otherwise report \
+                 itself ready — but NOTHING CAN BE LAUNCHED: forwards return in microseconds, the \
+                 logits buffer stays zero, argmax lands on a constant token id, and every completion \
+                 comes back EMPTY (`finish_reason: \"length\"`, ~0.6 ms/token) with no error anywhere. \
+                 REFUSING TO LOAD: serving this is strictly worse than not starting. The cause is a \
+                 BAKE that emitted placements without programs — a plan-only build (`spyre-lower` \
+                 without `spyre-hw`) compiles no device image.",
+                code.fp,
+            );
+        }
+        let caps: Vec<u32> = lists.body_rungs.iter().map(|r| r.swept.get()).collect();
+        info!(
+            "[sdsc-superdsc] bundle {}: {n_body} body launch group(s) over {} rung(s) (active_cap \
+             {caps:?}) + {} prefix + {} suffix",
+            code.fp,
+            lists.body_rungs.len().max(1),
+            lists.prefix_ops.len(),
+            lists.suffix_ops.len()
+        );
+        Ok(lists)
+    }
+
+    /// ⭐ THE ONE LIST ENUMERATION — prepare's own allocation order (the prefix, every body
+    /// class, every rung's every class, the suffix), the same sequence the plan
+    /// ([`crate::plan::DevicePlan`]) numbers a session's program allocations by. Stated here
+    /// once; a second spelling of the order anywhere would be the drift this type exists to
+    /// make impossible.
+    pub(crate) fn lists(&self) -> impl Iterator<Item = (ListSel, &Ops<T>)> + '_ {
+        std::iter::once((ListSel::Prefix, &self.prefix_ops))
+            .chain(
+                self.body_ops
+                    .iter()
+                    .enumerate()
+                    .map(|(c, ops)| (ListSel::Body(c), ops)),
+            )
+            .chain(self.body_rungs.iter().enumerate().flat_map(|(i, r)| {
+                r.classes
+                    .iter()
+                    .enumerate()
+                    .map(move |(c, ops)| (ListSel::Rung(i, c), ops))
+            }))
+            .chain(std::iter::once((ListSel::Suffix, &self.suffix_ops)))
+    }
+
+    /// The same list, read-only — for the per-body facts [`StepBody`] carries, which are read off the
+    /// body's own OPS.
+    pub(crate) fn list(&self, sel: ListSel) -> &Ops<T> {
+        match sel {
+            ListSel::Prefix => &self.prefix_ops,
+            ListSel::Body(c) => &self.body_ops[c],
+            ListSel::Suffix => &self.suffix_ops,
+            ListSel::Rung(i, c) => &self.body_rungs[i].classes[c],
+        }
+    }
+
+    /// The same list, mutable — the bind paths' staging arm.
+    pub(crate) fn list_mut(&mut self, sel: ListSel) -> &mut Ops<T> {
+        match sel {
+            ListSel::Prefix => &mut self.prefix_ops,
+            ListSel::Body(c) => &mut self.body_ops[c],
+            ListSel::Suffix => &mut self.suffix_ops,
+            ListSel::Rung(i, c) => &mut self.body_rungs[i].classes[c],
+        }
+    }
+}
+
+/// A sibling bundle's launch groups — [`LaunchLists::of`]'s helper, a free function because it
+/// names no state the lists hold.
+///
+/// ⛔ A SIBLING IS A FINGERPRINT THE REGISTRY RESOLVES. A rung this binary does not carry is a hard
+/// load error naming it and listing what IS carried — the alternative, treating it as absent, runs
+/// the batch on a bundle the ladder said was there.
+fn sibling_ops<T: ktir_superdsc::collective::Tp>(
+    what: &str,
+    fp: &bundle::SiblingFp<'static>,
+    session: Option<bundle::collective::Rank<T>>,
+) -> Result<Ops<T>> {
+    let sibling = bundle::sibling(fp).ok_or_else(|| {
+        anyhow!(
+            "{what} {} is not compiled into this binary — the emit either produced no such \
+             bundle or ran for a different model. Registered: {:?}",
+            fp.as_str(),
+            bundle::registered_fps::<T>(),
+        )
+    })?;
+    bind_ops(sibling, session)
 }
 
 /// ⭐ THE H2D WINDOW AN ACTIVATION AT `[offset, offset + len)` GOES OUT IN — `offset` down to its
@@ -1049,7 +1255,7 @@ const H2D_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
 /// not — and each window is the single-chunk shape the fill control block resolves. Every
 /// device-side fill goes through here (`zero_seg`, `prepare`'s segment and bank fills); a
 /// second copy would drift from this one's window shape.
-fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()> {
+fn fill_zero_walk<'st, S: CardStream<'st>>(stream: &S, addr: &DevAddr, what: &str) -> Result<()> {
     for w in addr.windows(FILL_WINDOW) {
         stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}"))?;
     }
@@ -1062,7 +1268,12 @@ fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()>
 /// start, so the fill cannot zero bytes the prefix send already landed. A fill window never
 /// straddles a chunk (`windows` cuts them chunk-bounded), so the shifted tail is a legal
 /// single-chunk window of the same chunk.
-fn fill_zero_walk_from(stream: &Stream<'_>, addr: &DevAddr, skip: usize, what: &str) -> Result<()> {
+fn fill_zero_walk_from<'st, S: CardStream<'st>>(
+    stream: &S,
+    addr: &DevAddr,
+    skip: usize,
+    what: &str,
+) -> Result<()> {
     let mut off = 0usize;
     for w in addr.windows(FILL_WINDOW) {
         let win = w.total_size().as_u64() as usize;
@@ -1101,18 +1312,18 @@ fn fill_zero_walk_from(stream: &Stream<'_>, addr: &DevAddr, skip: usize, what: &
 /// off the shadow's own mapping ([`HostBuf::page_prefix`]), whose bytes past the staged prefix are
 /// the walk's born zeros and the mapping's own. The region is allocated at the same law
 /// ([`PageExtent`]), so the cover fits it by construction.
-fn send_prefix_and_fill<'a, 'ctx>(
-    stream: &'a Stream<'ctx>,
-    shadow: &'a HostBuf,
+fn send_prefix_and_fill<'p, 'ctx: 'p, T: ktir_superdsc::collective::Tp, R: CardSurface<'ctx, T>>(
+    rt: &R,
+    stream: &'p R::Stream,
+    shadow: &'p HostBuf,
     staged: usize,
     addr: &DevAddr,
-    mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
-    alive: &mut Vec<H2dPin<'a, 'ctx>>,
+    alive: &mut Vec<R::H2dPin<'p>>,
     what: &str,
 ) -> Result<()> {
     let src = shadow.page_prefix(staged);
     if !src.is_empty() {
-        send_premapped(stream, src, addr, mapper, alive, what)?;
+        send_premapped(rt, stream, src, addr, alive, what)?;
     }
     if addr.total_size().as_u64() as usize > src.len() {
         fill_zero_walk_from(stream, addr, src.len(), what)?;
@@ -1122,14 +1333,16 @@ fn send_prefix_and_fill<'a, 'ctx>(
 
 /// ⭐ THE PRE-MAPPED SEND OF ONE WHOLE SHADOW — the boot-weight door's consumer side. The
 /// shadow's pages are faulted by the writes that staged them; here the buffer
-/// is pinned ONCE for its whole extent ([`Stream::pin_h2d`], which refuses a mapping that
-/// does not cover the shadow BY NAME — `PremappedH2dRefusal::ShortPin`) and the transfer
-/// goes out window by window through [`H2dPin::send_window`], each window's host slice AND
-/// iova derived from the pin itself — the same linear arithmetic the #606 pool's slot
-/// resolution rides and the law the scheduler states by advancing a caller iova with its
-/// host address. One pin, one submit per window, and none of the plain door's per-call
-/// DmaBuf setup and pin: ~59 GB/s against its 6-7 (card-measured, `h2d_streams_probe`,
-/// 2026-11-10), which is the whole point — a 2b model's ~2.5 GiB of weights.
+/// is pinned ONCE for its whole extent through the runtime's own pin door
+/// ([`CardSurface::pin_h2d`], which refuses a mapping that does not cover the shadow BY
+/// NAME — `PremappedH2dRefusal::ShortPin`) and the transfer goes out window by window
+/// through the runtime's send door ([`CardSurface::send_pinned_window`]), each window's
+/// host slice AND iova derived from the pin itself — the same linear arithmetic the #606
+/// pool's slot resolution rides and the law the scheduler states by advancing a caller
+/// iova with its host address. One pin, one submit per window, and none of the plain
+/// door's per-call DmaBuf setup and pin: ~59 GB/s against its 6-7 (card-measured,
+/// `h2d_streams_probe`, 2026-11-10), which is the whole point — a 2b model's ~2.5 GiB of
+/// weights.
 ///
 /// The pin is parked in `alive` until the caller's `synchronize` has retired the transfers
 /// — but that is the happy path only, and not where the safety lives: the guard's own
@@ -1143,16 +1356,16 @@ fn send_prefix_and_fill<'a, 'ctx>(
 /// full window is refused, so the window itself is sized to the part. The walk covers the
 /// region front-to-back, so a prefix send lands the first `src.len()` bytes wherever they
 /// fall.
-fn send_premapped<'a, 'ctx>(
-    stream: &'a Stream<'ctx>,
-    src: &'a [u8],
+fn send_premapped<'p, 'ctx: 'p, T: ktir_superdsc::collective::Tp, R: CardSurface<'ctx, T>>(
+    rt: &R,
+    stream: &'p R::Stream,
+    src: &'p [u8],
     addr: &DevAddr,
-    mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
-    alive: &mut Vec<H2dPin<'a, 'ctx>>,
+    alive: &mut Vec<R::H2dPin<'p>>,
     what: &str,
 ) -> Result<()> {
-    let pin = stream
-        .pin_h2d(mapper, src)
+    let pin = rt
+        .pin_h2d(stream, src)
         .map_err(|e| anyhow!("{what}: pinning the {} B shadow: {e}", src.len()))?;
     let mut off = 0usize;
     for w in addr.windows(H2D_WINDOW) {
@@ -1161,7 +1374,7 @@ fn send_premapped<'a, 'ctx>(
         }
         let win = w.total_size().as_u64() as usize;
         let take = win.min(src.len() - off);
-        // ⭐ THE PAIRING LAW HOLDS ON THE PREFIX PATH TOO: `send_window` refuses a slice that
+        // ⭐ THE PAIRING LAW HOLDS ON THE PREFIX PATH TOO: the send door refuses a slice that
         // is not its window's extent (the pool's `copyRaw` law, `PremappedH2dRefusal::
         // LengthMismatch`) — a WHOLE-shadow send satisfies it structurally because every
         // window's extent is the shadow slice over the same range, but a prefix's last window
@@ -1177,7 +1390,7 @@ fn send_premapped<'a, 'ctx>(
                 anyhow!("{what}: the prefix's last window of {take} B does not exist in its own chunk")
             })?
         };
-        pin.send_window(&target, off..off + take)
+        rt.send_pinned_window(&pin, &target, off..off + take)
             .map_err(|e| anyhow!("{what}: pre-mapped window at byte {off}: {e}"))?;
         off += take;
     }
@@ -1293,7 +1506,7 @@ enum SourceFiller {
 /// no `v·weight_stride`, no `v / layers_per_bank`. A class-split model's classes have DIFFERENT
 /// per-layer strides and different layer counts, which is exactly why the shifts are a table the
 /// bake proved against the placements rather than formulae the runtime re-derives.
-struct Rolled {
+pub(crate) struct Rolled {
     /// How many attention classes there are (one body each). 1 for every single-class model.
     n_bodies: usize,
     /// ⭐ ONE ROW PER LAYER, IN TRUE LAYER ORDER — the baked launch table itself: the launch binds
@@ -1315,8 +1528,16 @@ struct Rolled {
 //  The session
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
-/// One resident SuperDSC session: program + weights + KV resident on-card.
-pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
+/// One resident SuperDSC session: program + weights + KV resident on-card. Generic over the
+/// runtime role it serves on ([`CardSurface`], B4) — defaulting to the PF ([`PfRuntime`]) every
+/// existing consumer names — so the session's sequencing (what to allocate, what to launch, in
+/// what order, with which base) is one code path over either role's card surface.
+pub struct Executor<
+    'a,
+    'c,
+    T: ktir_superdsc::collective::Tp,
+    R: CardSurface<'a, T> = PfRuntime<'a, T>,
+> {
     /// THE BAKED BUNDLE — this session's program, memory plan and launch index, straight out of the
     /// binary.
     code: &'static bundle::BundleCode<'static, T>,
@@ -1325,7 +1546,7 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// `'a` (the card's owner opened it once, for the process), and this session borrows the
     /// RUNTIME for `'c` — so a session cannot outlive its runtime, and a runtime cannot outlive
     /// its card.
-    card: &'c CardRuntime<'a, T>,
+    card: &'c R,
 
     pub vocab: Vocab,
     pub kv_dim: KvDim,
@@ -1361,20 +1582,14 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     card_owned: std::collections::BTreeSet<bundle::PlaceId>,
 
     // ── Programs ──
-    rolled: Option<Rolled>,
-    prefix_ops: Ops<T>,
-    /// ONE LIST PER ATTENTION CLASS — `body_ops[c]` is class `c`'s body. A single-class model
-    /// (every model but the hybrid-attention ones) has exactly one.
-    body_ops: Vec<Ops<T>>,
-    suffix_ops: Ops<T>,
-    /// sk_bucket LADDER (decode): one [`BoundRung`] per rung, ascending; the top rung is the full
-    /// cap. Each rung's records carry each class's baked walk (`RungBody::walk`), which
-    /// [`StepBody::walks`] hands the host to stage at.
-    body_rungs: Vec<BoundRung<T>>,
+    /// The bundle's launch lists — constructed once, card-free ([`LaunchLists::of`]), moved in
+    /// by [`Executor::load`] or [`Executor::load_with_lists`]. Every list reader below goes
+    /// through them ([`Self::list`], [`Self::list_mut`], [`Self::lists`]).
+    lists: LaunchLists<T>,
 
     // ── Device state ──
     // ⭐ NO STREAM OF ITS OWN. Every step this session runs rides its card's ONE launch stream
-    // ([`CardRuntime::launches`], through [`Self::launches`]), so its steps and every other
+    // ([`PfRuntime::launches`], through [`Self::launches`]), so its steps and every other
     // session's on the card run in the order the host submitted them; its load-time uploads ride
     // a load stream of [`Self::prepare`]'s own, drained before prepare returns.
     //
@@ -1510,11 +1725,20 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// [`StepImageKey`]. EMPTY until the first eligible decode step derives
     /// one; every batched or instrumented step takes the walk instead, so
     /// nothing here is consulted (or populated) off the player's own path.
-    step_images: StepImageCache,
+    /// The image type is the role's stream's ([`CardStream::Rendered`] of
+    /// `R::Stream`), so the cache holds exactly what this role's render door
+    /// produces.
+    step_images: StepImageCache<<R::Stream as CardStream<'a>>::Rendered>,
     /// ⭐ THE RANK THIS SESSION RUNS AS — [`RankSeat::Alone`] for a world of one. Bound once, at
     /// load ([`Executor::load`] reads its card's link); every collective's send and wait names its
     /// route, and every consume group this session binds was chosen by its identity.
     seat: RankSeat<T>,
+    /// ⭐ THE CARD-OPEN LIFETIME THE RUNTIME UNDERNEATH WAS OPENED FOR — carried, not borrowed.
+    /// The session holds its runtime `R` for `'c`, but every door `R` serves (`launches`,
+    /// `pin_h2d`, the `H2dPin` GAT) is stated over `'a` by [`CardSurface`], so the session is
+    /// bound by `'a` too — and the mark states `R: 'a`, the fact a surface over `'a` can only
+    /// be. The same law senlib-host's `mmio.rs` carries as `_borrow`/`_mapping`.
+    _card_open: std::marker::PhantomData<&'a R>,
 }
 
 /// Per-session state for the card-side tensordump — see [`Diag::tensordump`].
@@ -1745,7 +1969,72 @@ impl<T: ktir_superdsc::collective::Tp> RankSeat<T> {
     }
 }
 
-impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
+/// ⭐ B4 — THE SESSION'S PF-ONLY DOORS. The p2p link's landing-slot programming exists only on a
+/// runtime that linked peers, so the door lives on the PF-shaped session ([`PfRuntime`]) and not
+/// on the role-generic impl: a session over another role cannot even name it — the world-size law
+/// refusing a sharded world by TYPE, never a runtime arm. (A world of one takes the early return
+/// inside, exactly as it always did.)
+impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T, PfRuntime<'a, T>> {
+    /// ⭐ POINT THIS CARD'S LANDING SLOTS AT THIS SESSION'S RECEIVE WINDOW — the owner session's,
+    /// once [`Executor::prepare`] has allocated its weight segment (the window is a placement in
+    /// it). A world of one has no window and nothing to point.
+    ///
+    /// # Errors
+    /// An unprepared session, or the link's refusal ([`crate::runtime::point_landing_slots`]).
+    pub fn point_landing_slots(&self) -> Result<()> {
+        if self.seat_window()?.is_none() {
+            return Ok(());
+        }
+        let region = self.seg_addr[SEG_WEIGHT.get()]
+            .as_ref()
+            .ok_or_else(|| anyhow!("point_landing_slots: the weight segment is not allocated"))?;
+        crate::runtime::point_landing_slots(self.card, region).map_err(|e| anyhow!("{e}"))
+    }
+}
+
+/// ⭐ THE PROGRAM PHASE'S CROSSINGS, TIMED SEPARATELY (`SCRATCHY_SDSC_PREP_TIME`, the same
+///    flag as the prepare laps): the device alloc, the staging copy, and the H2D send —
+///    each summed over a list's ops, printed per list. The undivided `program-h2d` lap can
+///    say that a boot wave queues somewhere inside it (tp/8: a 3.7 s wave against 0.0 ms
+///    tensor-segment allocs beside it) but not WHICH crossing holds the queue, and the fix
+///    is a different batch for each answer.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UploadTook {
+    alloc: Duration,
+    stage: Duration,
+    send: Duration,
+    /// Did this op's bytes go out through a heap copy (`pinnable`) rather than the
+    /// executable's own pages — the `.rodata` provenance the staged-count debug line reads.
+    staged: bool,
+}
+
+/// ⭐ A LIST'S TIMINGS, PRINTED AT ITS CLOSE — the per-list half of the old
+/// `alloc_ops_at`'s crossing reports, plus its staged-count debug line. The walk closes a
+/// list when the next program entry names another list, and once more at the phase's end.
+pub(crate) fn report_upload_list(acc: &(ListSel, [Duration; 4], usize, usize)) {
+    let (sel, crossings, staged, ops) = acc;
+    let d = Diag::get();
+    if d.prep_time {
+        for (name, secs) in [
+            ("prog-alloc", crossings[0]),
+            ("prog-stage", crossings[1]),
+            ("prog-send", crossings[2]),
+            ("prog-sync", crossings[3]),
+        ] {
+            eprintln!("[sdsc-prep-time] {name:<16} {sel:?} {:.3}s", secs.as_secs_f64());
+        }
+    }
+    // How much of a list is `.rodata`-backed says how much of the program set the staging
+    // copy is load-bearing for — 1-of-many and all-of-many are different stories about the
+    // bake, and the difference is invisible without counting.
+    debug!(
+        "[sdsc-superdsc] program H2D {sel:?}: {staged} of {ops} op(s) staged through a heap \
+         copy (Cow::Borrowed ⇒ possibly .rodata ⇒ unpinnable for DMA)",
+    );
+}
+
+
+impl<'a, 'c, T: ktir_superdsc::collective::Tp, R: CardSurface<'a, T>> Executor<'a, 'c, T, R> {
     // ──────────────────────────────────────────────────────────────────────────────────────────
     //  Create
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1756,18 +2045,39 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     ///
     /// Nothing is read from disk: `code` is `&'static` data in this binary.
     pub fn load(
-        card: &'c CardRuntime<'a, T>,
+        card: &'c R,
         code: &'static bundle::BundleCode<'static, T>,
         vocab: Vocab,
         kv_dim: KvDim,
         num_blocks: PoolPages,
-    ) -> Result<Executor<'a, 'c, T>> {
+    ) -> Result<Executor<'a, 'c, T, R>> {
         // ⭐ ONE LOAD FOR EVERY WORLD. The bundle says whether it was baked sharded (it places a
-        // receive window); the card says which rank it runs as (its [`CardRuntime::link`]). The
-        // two must agree — see [`RankSeat::of`] — and a sharded session then binds only the launch
-        // groups its rank plays.
-        let seat =
-            RankSeat::of(code, card.link()).map_err(|e| anyhow!("bundle {}: {e}", code.fp))?;
+        // receive window); the card says which rank it runs as (its runtime's seat door — the
+        // link fact of its role). The two must agree — see [`RankSeat::of`] — and a sharded
+        // session then binds only the launch groups its rank plays.
+        let seat = card
+            .seat(code)
+            .map_err(|e| anyhow!("bundle {}: {e}", code.fp))?;
+        let lists = LaunchLists::of(code, seat.identity())?;
+        Self::load_with_lists(card, code, seat, lists, vocab, kv_dim, num_blocks)
+    }
+
+    /// ⭐ B9 — [`Self::load`] OVER PRE-BUILT LISTS — the door a driver that had to know the
+    /// session's device allocations BEFORE its runtime existed takes (a VF opens and sizes its
+    /// regions first, through [`crate::plan::DevicePlan`], and only then serves the runtime its
+    /// session runs on). The lists and the seat are the caller's BECAUSE they were built before
+    /// the runtime: the seat law is [`RankSeat::of`]'s either way, and the lists are
+    /// [`LaunchLists::of`]'s — this door only moves them in, so an `Executor` from here and one
+    /// from [`Self::load`] hold the same construction's value.
+    pub(crate) fn load_with_lists(
+        card: &'c R,
+        code: &'static bundle::BundleCode<'static, T>,
+        seat: RankSeat<T>,
+        lists: LaunchLists<T>,
+        vocab: Vocab,
+        kv_dim: KvDim,
+        num_blocks: PoolPages,
+    ) -> Result<Executor<'a, 'c, T, R>> {
         // ⛔ A SHARDED RANK'S STEP CANNOT DRAIN MID-SUBMIT: its collectives wait on peers that
         // submit only after it returns, so an instrument that synchronizes between ops waits on a
         // send never issued (measured: a 280 s stream timeout). Those instruments are a one-card
@@ -1825,7 +2135,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             .map(|k| (k.id, k))
             .collect();
 
-        let mut ex = Executor {
+        let ex = Executor {
             code,
             card,
             vocab,
@@ -1838,11 +2148,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             num_sources: None,
             resident_sources: std::collections::BTreeSet::new(),
             card_owned: std::collections::BTreeSet::new(),
-            rolled: None,
-            prefix_ops: Vec::new(),
-            body_ops: Vec::new(),
-            suffix_ops: Vec::new(),
-            body_rungs: Vec::new(),
+            lists,
             seg_addr: [const { None }; NUM_SEGMENTS],
             // ⭐ THE WEIGHT BANKS, STRAIGHT FROM THE BAKED LAYOUT — the bundle decided how many
             // regions its weights need at cargo-build; nothing here chooses. Empty (one bank) for
@@ -1877,16 +2183,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             dump: None,
             step_images: StepImageCache::default(),
             seat,
+            _card_open: std::marker::PhantomData,
         };
-
-        // ── RE-ROLLED mode: a re-roll meta ⇒ this bundle is the BODY (one layer); the prefix (embed)
-        //    and suffix (lm_head) are SIBLING bundles it names by fingerprint. The layout above is the
-        //    FULL plan (every layer's weights/KV resident), shared by all three. ──
-        if let Some(m) = &code.reroll {
-            ex.load_rolled(m)?;
-        }
-        // The BODY's own launch groups (or the whole model's, unrolled).
-        ex.load_bodies()?;
 
         debug!(
             "[sdsc-superdsc] load OK — bundle={}, {} placements, seg_bytes={:?}, logits={}, \
@@ -1902,23 +2200,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(ex)
     }
 
-    /// Bind one sibling bundle's launch groups.
-    ///
-    /// ⛔ A SIBLING IS A FINGERPRINT THE REGISTRY RESOLVES. A rung this binary does not carry is a hard
-    /// load error naming it and listing what IS carried — the alternative, treating it as absent, runs
-    /// the batch on a bundle the ladder said was there.
-    fn sibling_ops(&self, what: &str, fp: &bundle::SiblingFp<'static>) -> Result<Ops<T>> {
-        let code = bundle::sibling(fp).ok_or_else(|| {
-            anyhow!(
-                "{what} {} is not compiled into this binary — the emit either produced no such \
-                 bundle or ran for a different model. Registered: {:?}",
-                fp.as_str(),
-                bundle::registered_fps::<T>(),
-            )
-        })?;
-        bind_ops(code, self.session())
-    }
-
     /// The rank this session runs as, when it runs one rank of a sharded world.
     fn session(&self) -> Option<bundle::collective::Rank<T>> {
         self.seat.identity()
@@ -1928,111 +2209,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// the chained head's tables and seeds are its rank's vocabulary block.
     pub fn tp_identity(&self) -> Option<bundle::collective::Rank<T>> {
         self.session()
-    }
-
-    fn load_rolled(&mut self, m: &'static bundle::RerollMeta<'static>) -> Result<()> {
-        // ⛔ THE LAUNCH TABLE IS PLAYED AS BAKED. Every layer's body is one the meta carries and
-        // every bank (each layer's, the prefix's, the suffix's) one this bundle's layout holds — the
-        // bake's proof (`RerollMeta::launch_table_within`), run where the meta is minted beside this
-        // very layout, so nothing here re-checks it.
-        self.rolled = Some(Rolled {
-            n_bodies: m.bodies.len(),
-            launches: m.launches.to_vec(),
-            prefix_weight_bank: m.prefix_weight_bank as usize,
-            suffix_weight_bank: m.suffix_weight_bank as usize,
-        });
-        self.prefix_ops = self.sibling_ops("rolled prefix", &m.prefix)?;
-        self.suffix_ops = self.sibling_ops("rolled suffix", &m.suffix)?;
-        debug!(
-            "[sdsc-superdsc] load: RE-ROLLED — {} body class(es) + prefix({}) + suffix({}); {} \
-             launch(es)",
-            m.bodies.len(),
-            m.prefix.as_str(),
-            m.suffix.as_str(),
-            m.launches.len(),
-        );
-        // The launch table verbatim — body/iter/w_bank/w_off/kv_bank per layer, in true order. This
-        // is the arithmetic the card run's launch loop applies, so a card fault at a known device
-        // address is traced to its producing launch by reading this against the region bases the
-        // prepare-time seg-alloc debug prints.
-        debug!("[sdsc-superdsc] launch table: {:?}", m.launches);
-        Ok(())
-    }
-
-    /// Bind the body's launch groups: either the sk_bucket LADDER (one body per attention sweep
-    /// extent, ONE LIST PER CLASS per rung) or the single bodies (one per class), each with its
-    /// fold-fused twin where one was baked.
-    ///
-    /// ⭐ THE ANCHOR RULE: `bodies[0]` is THIS bundle, and every other class is a sibling the meta
-    /// names — the same rule the prefix/suffix follow. A single-class model's `bodies` is exactly
-    /// `[self.code]`.
-    fn load_bodies(&mut self) -> Result<()> {
-        // ⭐ A ROLLED BODY'S RUNGS COME OFF ITS LADDER (`RerollMeta::ladder`) — never empty, by type
-        // (`BakedLadder`). Only an unrolled bundle, which carries no ladder, is ladderless.
-        let rungs: &[bundle::LadderRung<'static>] = match &self.code.reroll {
-            Some(m) => m.ladder().rungs(),
-            None => &[],
-        };
-        // An UNROLLED bundle is its one body; a rolled one is its ladder, and runs only its rungs.
-        if rungs.is_empty() {
-            self.body_ops = vec![bind_ops(self.code, self.session())?];
-        }
-        // The ladder ascends by `active_cap` by type (`BakedLadder`), so it stays so. Each rung's
-        // class 0 body IS this bundle's rung sibling — the registry resolves like any other.
-        for r in rungs {
-            let bodies = r
-                .bodies
-                .iter()
-                .map(|b| self.sibling_ops("decode rung", &b.body))
-                .collect::<Result<Vec<_>>>()?;
-            self.body_rungs.push(BoundRung {
-                swept: r.active_cap,
-                classes: bodies,
-                records: &r.bodies[..],
-            });
-        }
-        // ⛔⛔⛔ THE PROGRAM COUNT IS NOT A DEBUG DETAIL — IT IS WHETHER THIS MODEL COMPUTES.
-        //
-        // A bundle carries a memory PLAN and a set of device PROGRAMS. The plan is what every session
-        // line reports ("session ready", placements, `decode caps`), so a bundle whose programs are
-        // MISSING loads clean and serves nothing: no launch, no error, a logits buffer that stays
-        // zero, a constant argmax, and `"text": ""` with `finish_reason: "length"`. It took a whole
-        // session to find because the only symptoms were an absurd 0.6 ms/token and a `cap` that came
-        // out as `num_blocks * 64`.
-        //
-        // So the counts go at INFO, always, next to the fingerprint: one line that says whether the
-        // thing that was loaded can run — the one body or every rung's — and zero says so in its own
-        // words rather than by arithmetic.
-        let n_body: usize = self.body_ops.iter().map(|o| o.len()).sum::<usize>()
-            + self
-                .body_rungs
-                .iter()
-                .flat_map(|r| r.classes.iter())
-                .map(|o| o.len())
-                .sum::<usize>();
-        if n_body == 0 && self.prefix_ops.is_empty() && self.suffix_ops.is_empty() {
-            bail!(
-                "bundle {} has ZERO device programs (0 body / 0 prefix / 0 suffix launch groups). \
-                 Its memory plan is present, which is why every session line would otherwise report \
-                 itself ready — but NOTHING CAN BE LAUNCHED: forwards return in microseconds, the \
-                 logits buffer stays zero, argmax lands on a constant token id, and every completion \
-                 comes back EMPTY (`finish_reason: \"length\"`, ~0.6 ms/token) with no error anywhere. \
-                 REFUSING TO LOAD: serving this is strictly worse than not starting. The cause is a \
-                 BAKE that emitted placements without programs — a plan-only build (`spyre-lower` \
-                 without `spyre-hw`) compiles no device image.",
-                self.code.fp,
-            );
-        }
-        let caps: Vec<u32> = self.body_rungs.iter().map(|r| r.swept.get()).collect();
-        info!(
-            "[sdsc-superdsc] bundle {}: {n_body} body launch group(s) over {} rung(s) (active_cap \
-             {caps:?}) + {} prefix + {} suffix",
-            self.code.fp,
-            self.body_rungs.len().max(1),
-            self.prefix_ops.len(),
-            self.suffix_ops.len()
-        );
-        Ok(())
     }
 
     /// The CPUs this session's card's host threads run on (its NUMA node's): a thread that
@@ -3119,33 +3295,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // the one stream every step rides would serialize the wave behind each other's DMAs. The
         // drain below is what orders them before this session's first step on the launch stream.
         // (The card's launch stream itself is minted once at bring-up — see
-        // [`CardRuntime::launches`] — and the scheduler retires each op's fence from its
-        // per-stream deque at completion (`SchedulerState::retire_fence`), so a whole-life shared
-        // stream accumulates nothing.)
-        let load = Stream::create(self.card)
+        // [`crate::runtime::PfRuntime::launches`] — and the scheduler retires each op's fence
+        // from its per-stream deque at completion (`SchedulerState::retire_fence`), so a
+        // whole-life shared stream accumulates nothing.)
+        let load = self
+            .card
+            .create_stream()
             .map_err(|e| anyhow!("prepare: could not create the load stream: {e}"))?;
         lap("stream-create", &mut t0);
 
-        // ── Programs. Each op's device binary gets its OWN Program-segment alloc + H2D ONCE; they
-        //    all SHARE the resident tensor segments below. ──
-        {
-            self.alloc_ops_at(ListSel::Prefix, &load)?;
-            for c in 0..self.body_ops.len() {
-                self.alloc_ops_at(ListSel::Body(c), &load)?;
-            }
-            for i in 0..self.body_rungs.len() {
-                for c in 0..self.body_rungs[i].classes.len() {
-                    self.alloc_ops_at(ListSel::Rung(i, c), &load)?;
-                }
-            }
-            self.alloc_ops_at(ListSel::Suffix, &load)?;
-        }
-        lap("program-h2d", &mut t0);
-
-        // ── ONE device region per tensor segment, sized from the manifest. Even an empty segment
-        //    gets a 128 B placeholder so `tensor_allocs` stays POSITIONAL (entry i backs the
-        //    program's logical segment i). Packing many tensors into ≤7 regions is what defeats the
-        //    7-tensor-segment hardware cap. ──
+        // ── ⭐ B9 — THE PLAN WALK. This session's device allocations, enumerated ONCE
+        //    ([`crate::plan::DevicePlan`] — the same value a VF's open sizes its regions from,
+        //    built by the same constructor) and walked here in prepare's own order: every
+        //    program (list by list, op by op), then the segments natural, then the weight
+        //    banks, then the KV banks. What this walk allocates IS the plan by construction —
+        //    the sizing laws ([`staging_extent`], `SegmentHold`, `prog_image`) live in their
+        //    one homes and the plan states their results, so there is no parity left to prove
+        //    at load. ──
+        //
         // ⛔⛔⛔⭐⭐⭐ THE ALLOCATION ORDER IS NATURAL (seg 0..N), AND WEIGHT-FIRST IS **MEASURABLY
         // WORSE** — tried and rejected 2026-08-16, so nobody spends another bake on the inference.
         //
@@ -3161,74 +3328,88 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // not hand them the fast region, it lands them somewhere slower. Whatever selects the fast
         // region is not "earliest large allocation", so an ordering heuristic here cannot reach it —
         // consistent with the recorded finding that flex exposes no placement input and only the region
-        // table is readable.
-        for i in 0..NUM_SEGMENTS {
-            let hold = if self.seg_borrowed[i] {
-                scratchy_spyre_bundle::SegmentHold::Borrowed
-            } else {
-                scratchy_spyre_bundle::SegmentHold::Allocated
-            };
-            // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
-            // at the same page-rounded extent its host shadow is, so the boot send's
-            // rounded prefix walks inside it (a raw-sized region stops the walk one page
-            // short; `DevAddr::alloc`'s own granularity is not this law). A segment that holds
-            // weights (`WeightTail::holds_weights`: the weight segment and a spilled tail's slot)
-            // begins on an odd page ([`alloc_weight_region`]).
-            let bytes = self.segment_bytes[i];
-            let region = if self.code.layout.weight_tail.holds_weights(i) {
-                alloc_weight_region(self.card, hold, bytes)
-            } else {
-                DevAddr::alloc(
-                    self.card,
-                    ByteSize(staging_extent(hold.alloc_bytes(bytes))),
-                    MemoryType::Tensor,
-                )
-            };
-            self.seg_addr[i] = Some(
-                region.map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
-            );
+        // table is readable. The plan states this order; the walk never re-sorts it.
+        let plan = crate::plan::DevicePlan::of(self.code, &self.lists, &self.seg_borrowed)?;
+        // Heap copies of any `.rodata`-backed program bytes, kept alive until the program phase's
+        // closing sync (see the `Cow` match in [`Self::upload_op_at`]). ONE sync closes the whole
+        // program phase now — the per-list syncs it replaces ordered nothing the load stream's FIFO
+        // does not (same DMAs, same order), they only blocked the host per list.
+        let mut pinnable: Vec<Vec<u8>> = Vec::new();
+        // ⭐ THE PROGRAM PATH'S CROSSINGS, TIMED PER LIST (`SCRATCHY_SDSC_PREP_TIME`, the same flag
+        //    as the prepare laps): the device alloc, the staging copy, the H2D send, and the phase's
+        //    closing sync — each summed over the list's ops, printed per list. The undivided
+        //    `program-h2d` lap can say that a boot wave queues somewhere inside it (tp/8: a 3.7 s
+        //    wave against 0.0 ms tensor-segment allocs beside it) but not WHICH crossing holds the
+        //    queue, and the fix is a different batch for each answer.
+        let mut list: Option<(ListSel, [Duration; 4], usize, usize)> = None;
+        let mut in_programs = false;
+        for a in plan.entries() {
+            match a.slot {
+                crate::plan::AllocSlot::Program(sel, i) => {
+                    in_programs = true;
+                    let acc = list.get_or_insert((sel, [Duration::ZERO; 4], 0, 0));
+                    if acc.0 != sel {
+                        report_upload_list(acc);
+                        *acc = (sel, [Duration::ZERO; 4], 0, 0);
+                    }
+                    let took = self.upload_op_at(sel, i, a, &load, &mut pinnable)?;
+                    let acc = list.as_mut().expect("just inserted");
+                    acc.1[0] += took.alloc;
+                    acc.1[1] += took.stage;
+                    acc.1[2] += took.send;
+                    acc.2 += usize::from(took.staged);
+                    acc.3 += 1;
+                }
+                slot => {
+                    if in_programs {
+                        // ⛔ BEFORE `pinnable` DROPS — the program H2Ds are asynchronous, so the
+                        // staging buffers must still exist when the DMA reads them. Programs are
+                        // uploaded once at load, so this sync costs nothing per step.
+                        if !pinnable.is_empty() {
+                            let t = Instant::now();
+                            load.synchronize()
+                                .map_err(|e| anyhow!("program H2D sync: {e}"))?;
+                            if let Some(acc) = list.as_mut() {
+                                acc.1[3] += t.elapsed();
+                            }
+                        }
+                        if let Some(acc) = list.take() {
+                            report_upload_list(&acc);
+                        }
+                        in_programs = false;
+                        lap("program-h2d", &mut t0);
+                    }
+                    let what = match slot {
+                        crate::plan::AllocSlot::Segment(i) => format!("seg{}", i.get()),
+                        crate::plan::AllocSlot::WeightBank(b) => format!("weight bank {}", b + 1),
+                        crate::plan::AllocSlot::KvBank(b) => format!("KV bank {}", b + 1),
+                        crate::plan::AllocSlot::Program(..) | crate::plan::AllocSlot::Scratch => {
+                            unreachable!("matched as a non-program slot above")
+                        }
+                    };
+                    let card = self.card;
+                    let whole =
+                        DevAddr::alloc(card, slot, ByteSize(a.reserve), a.kind).map_err(|e| {
+                            anyhow!("prepare: {what} alloc of {} B failed: {e}", a.reserve)
+                        })?;
+                    let dev = a.place(whole)?;
+                    match slot {
+                        crate::plan::AllocSlot::Segment(i) => self.seg_addr[i.get()] = Some(dev),
+                        crate::plan::AllocSlot::WeightBank(b) => {
+                            self.weight_bank_addr[b] = Some(dev)
+                        }
+                        // The plan enumerates the banks in order, so the push order IS the bank
+                        // order — the index itself is not needed to place it.
+                        crate::plan::AllocSlot::KvBank(_) => self.kv_bank_addr.push(dev),
+                        crate::plan::AllocSlot::Program(..) | crate::plan::AllocSlot::Scratch => {
+                            unreachable!("matched as a non-program slot above")
+                        }
+                    }
+                }
+            }
         }
-        // ⭐ AND ONE REGION PER EXTRA WEIGHT BANK, immediately after the weight segment's own —
-        // banks ARE the weight segment, split because a region is capped at 16 GiB while the
-        // addresses are not. Same borrowed-placeholder rule: a borrowing session aliases the owner's
-        // banks (a bank is aliasable BECAUSE it holds only weights, placed identically in every
-        // bundle), so allocating the full extent here would reserve tens of GB only to drop it.
-        for b in 0..self.weight_bank_bytes.len() {
-            // A HOST placeholder allowance, NOT the flit (see the host-buffer twin
-            // of this loop above): a borrowed bank gets a minimal alloc so the
-            // address exists — an owner's region replaces it. Either way the region is at the host
-            // page law ([`PageExtent`]), the extent the bank's shadow is mapped at.
-            let hold = if self.seg_borrowed[SEG_WEIGHT.get()] {
-                scratchy_spyre_bundle::SegmentHold::Borrowed
-            } else {
-                scratchy_spyre_bundle::SegmentHold::Allocated
-            };
-            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above — and a
-            // bank begins on an odd page, as bank 0 does ([`alloc_weight_region`]).
-            let bytes = self.weight_bank_bytes[b];
-            self.weight_bank_addr[b] =
-                Some(alloc_weight_region(self.card, hold, bytes).map_err(|e| {
-                    anyhow!(
-                        "prepare: weight bank {} alloc of {bytes} B failed: {e}",
-                        b + 1
-                    )
-                })?);
-        }
-        // ⭐ AND ONE REGION PER LAYER PAST BANK 0 — each layer's KV pools are their own allocation
-        // (`place_kv_pools`). A borrowing session takes the owner's regions at
-        // [`Self::alias_seg_from`] and allocates none.
-        if !self.seg_borrowed[SEG_KV.get()] {
-            self.kv_bank_addr = self
-                .kv_bank_bytes
-                .iter()
-                .enumerate()
-                .map(|(b, &bytes)| {
-                    DevAddr::alloc(self.card, ByteSize(bytes), MemoryType::Tensor).map_err(|e| {
-                        anyhow!("prepare: KV bank {} alloc of {bytes} B failed: {e}", b + 1)
-                    })
-                })
-                .collect::<Result<_>>()?;
-        }
+        // The closing phase's lap (a plan always carries segments, so the program phase's own
+        // closing above has fired by here whenever there was one).
         lap("seg-alloc", &mut t0);
         // ⭐ THE REGION BASES, ONCE PER SESSION. A card HMI fault names a device address; these
         // lines are what turns that address into "which segment/bank, which offset" — chunk0's
@@ -3290,12 +3471,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //    a DEVICE-SIDE FILL ([`Stream::fill_zero`], ~62 GB/s measured), which for the KV
         //    pool alone is ~10 GB of wire time on a 2b model. Activations refill per
         //    step. ──
-        // The mapper is one per prepare (a page size and a table); `pinned` holds every
-        // guard the sends below take. Each guard owns its mapping and borrows the shadow
-        // it pinned, and its own Drop synchronizes before unpinning — so the guards are
-        // safe to drop on ANY exit from here on, not just the sync below.
-        let mapper = PfIommuMapper::new(self.card.card());
-        let mut pinned: Vec<H2dPin<'_, '_>> = Vec::new();
+        // `pinned` holds every guard the sends below take. Each guard owns its mapping (minted
+        // through the runtime's own pin door, the role's mapping law) and borrows the shadow it
+        // pinned, and its own Drop synchronizes before unpinning — so the guards are safe to drop
+        // on ANY exit from here on, not just the sync below.
+        let mut pinned: Vec<R::H2dPin<'_>> = Vec::new();
         for i in 0..NUM_SEGMENTS {
             // BORROWED: the owner already sent this region and `alias_seg` is about to point us at
             // it. DMA'ing our placeholder would be waste — and once aliased, writing our stale
@@ -3331,11 +3511,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 );
             }
             send_prefix_and_fill(
+                self.card,
                 stream,
                 shadow,
                 staged,
                 addr,
-                &mapper,
                 &mut pinned,
                 &format!("prepare: seg{i}"),
             )?;
@@ -3359,11 +3539,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     )
                 })?;
                 send_prefix_and_fill(
+                    self.card,
                     stream,
                     shadow,
                     self.staged_extent_of(NUM_SEGMENTS + b),
                     addr,
-                    &mapper,
                     &mut pinned,
                     &format!("prepare: weight bank {}", b + 1),
                 )?;
@@ -3453,189 +3633,141 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(())
     }
 
-    /// The card's one launch stream ([`CardRuntime::launches`]) — every step this session runs,
+    /// The card's one launch stream ([`CardSurface::launches`]) — every step this session runs,
     /// and every door it opens after prepare, rides it.
-    fn launches(&self) -> &Stream<'a> {
+    fn launches(&self) -> &R::Stream {
         self.card.launches()
     }
 
-    /// The card's step queue ([`CardRuntime::steps`]) — the launch stream's landings, in
+    /// The card's step queue ([`CardSurface::steps`]) — the launch stream's landings, in
     /// submission order. The submitting thread arms it with each step's landing right after
     /// the submit that carries it; the drain pops the oldest.
-    pub(crate) fn steps(&self) -> &flex_rs::step::StepQueue<'a> {
+    pub(crate) fn steps(&self) -> &flex_rs::step::StepQueue<'a, R::Role> {
         self.card.steps()
     }
 
-    /// Give every op in one list its own Program-segment allocation and upload its device binary
-    /// on `load`, [`Self::prepare`]'s load stream.
-    fn alloc_ops_at(&mut self, sel: ListSel, load: &Stream<'a>) -> Result<()> {
-        // The list is taken out so the stream (also `&self`) can be borrowed alongside it.
-        let mut ops = std::mem::take(self.list_mut(sel));
-        // Heap copies of any `.rodata`-backed program bytes, kept alive until the async H2Ds have
-        // been synchronized at the end of the loop. See the `Cow` match below for why.
-        let mut pinnable: Vec<Vec<u8>> = Vec::new();
-        // ⭐ THE PROGRAM PATH'S CROSSINGS, TIMED SEPARATELY (`SCRATCHY_SDSC_PREP_TIME`, the same
-        //    flag as the prepare laps): the device alloc, the staging copy, the H2D send, and the
-        //    list's closing sync — each summed over the list's ops, printed per list. The
-        //    undivided `program-h2d` lap can say that a boot wave queues somewhere inside it
-        //    (tp/8: a 3.7 s wave against 0.0 ms tensor-segment allocs beside it) but not WHICH
-        //    crossing holds the queue, and the fix is a different batch for each answer.
-        let d = Diag::get();
-        let mut crossings = [Duration::ZERO; 4];
-        let r = (|| -> Result<()> {
-            for op in &mut ops {
-                // ⛔⛔⛔ THE IMAGE IS NOT ALWAYS AT THE HEAD OF ITS ALLOCATION. dxp's
-                // `InitTransfer.dev_ptr` — which `parse_spyrecode` has REFUSED unless it equals
-                // `job_bin_ptr` — can name an address above `PROG_OFFSET_BASE`, reserving a prologue
-                // it does not fill. So `head` is that prologue, and it is the SAME number the launch
-                // passes as the bootstrap offset below: the device starts where the image starts
-                // because both come from `job_bin_ptr`, not because both happen to be zero.
-                //
-                // ⛔ IT WAS ZERO FOR EVERY PROGRAM THAT HAS EVER SHIPPED, which is why uploading at
-                // offset 0 worked until the batched-decode collapse produced the first group with a
-                // non-zero one — and then failed as `syndrome=0xc00 [PrepZeroFlitCnt, PrepSwVer]`,
-                // `job_count=0`, at exactly `PROG_OFFSET_BASE + head`: the device read the image's own
-                // flit `head/128` as its first job header. The image content was byte-identical to the
-                // bake (D2H'd and diffed, all 8 and all 20 programs of both faulting bundles); only
-                // its placement was wrong.
-                //
-                // ⭐ AND IT IS ONE VALUE, NOT A SUBTRACTION REPEATED AT THE LAUNCH. `prog_image` is the
-                // only place `job_bin_ptr` becomes an offset; the bootstrap the launch passes is
-                // `bootstrap()` of this same value, so the upload destination and the start address
-                // cannot be computed from different arithmetic (this site used `checked_sub` + a refusal
-                // while the launch used a bare `-`).
-                let img = op
-                    .code
-                    .prog_image(crate::runtime::prog_offset_base())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "program job_bin_ptr {:#x} is below PROG_OFFSET_BASE {:#x}",
-                            op.code.job_bin_ptr,
-                            crate::runtime::prog_offset_base()
-                        )
-                    })?;
-                let head = img.bootstrap();
-                let t = Instant::now();
-                let addr = DevAddr::alloc(
-                    self.card,
-                    ByteSize(img.alloc_bytes()),
-                    MemoryType::Program,
+    /// Give ONE op its Program-segment allocation and upload its device binary on `load`,
+    /// [`Self::prepare`]'s load stream — the staging/H2D half of the old per-list
+    /// `alloc_ops_at`, the allocation itself now the plan walk's (the entry carries the
+    /// resolved [`scratchy_spyre_bundle::ProgImage`], the one value both sized the reservation
+    /// and placed the upload). `pinnable` is the walk's, so the copies outlive every list's
+    /// async H2Ds until the phase's closing sync.
+    fn upload_op_at(
+        &mut self,
+        sel: ListSel,
+        i: usize,
+        entry: &crate::plan::DeviceAlloc,
+        load: &R::Stream,
+        pinnable: &mut Vec<Vec<u8>>,
+    ) -> Result<UploadTook> {
+        // The field, not Executor's delegating method: the method takes `&mut self` (the whole
+        // executor), which would pin `self.card` behind the op borrow below.
+        let ops = self.lists.list_mut(sel);
+        let op = &mut ops[i];
+        // ⛔⛔⛔ THE IMAGE IS NOT ALWAYS AT THE HEAD OF ITS ALLOCATION. dxp's
+        // `InitTransfer.dev_ptr` — which `parse_spyrecode` has REFUSED unless it equals
+        // `job_bin_ptr` — can name an address above `PROG_OFFSET_BASE`, reserving a prologue
+        // it does not fill. So `head` is that prologue, and it is the SAME number the launch
+        // passes as the bootstrap offset below: the device starts where the image starts
+        // because both come from `job_bin_ptr`, not because both happen to be zero.
+        //
+        // ⛔ IT WAS ZERO FOR EVERY PROGRAM THAT HAS EVER SHIPPED, which is why uploading at
+        // offset 0 worked until the batched-decode collapse produced the first group with a
+        // non-zero one — and then failed as `syndrome=0xc00 [PrepZeroFlitCnt, PrepSwVer]`,
+        // `job_count=0`, at exactly `PROG_OFFSET_BASE + head`: the device read the image's own
+        // flit `head/128` as its first job header. The image content was byte-identical to the
+        // bake (D2H'd and diffed, all 8 and all 20 programs of both faulting bundles); only
+        // its placement was wrong.
+        //
+        // ⭐ AND IT IS ONE VALUE, NOT A SUBTRACTION REPEATED AT THE LAUNCH. `prog_image` is the
+        // only place `job_bin_ptr` becomes an offset — read ONCE, at plan construction, and
+        // carried by the entry — so the upload destination and the start address cannot be
+        // computed from different arithmetic (this site used `checked_sub` + a refusal while
+        // the launch used a bare `-`).
+        let img = match entry.cut {
+            crate::plan::AllocCut::Program { img } => img,
+            _ => bail!("a program slot's plan entry carries no ProgImage — the plan is torn"),
+        };
+        let head = img.bootstrap();
+        let t = Instant::now();
+        let addr = DevAddr::alloc(self.card, entry.slot, ByteSize(entry.reserve), MemoryType::Program)
+            .map_err(|e| {
+                anyhow!(
+                    "program alloc of {} B ({head} B prologue + {} B image) failed: {e}",
+                    img.alloc_bytes(),
+                    img.image_bytes()
                 )
-                .map_err(|e| {
-                    anyhow!(
-                        "program alloc of {} B ({head} B prologue + {} B image) failed: {e}",
-                        img.alloc_bytes(),
-                        img.image_bytes()
-                    )
-                })?;
-                crossings[0] += t.elapsed();
-                // ⛔⛔⛔ DMA A PROGRAM OUT OF ANONYMOUS MEMORY, NEVER OUT OF THE EXECUTABLE.
-                //
-                // A BAKED program is `Cow::Borrowed(&'static [u8])`, which lives in the executable's
-                // read-only FILE-BACKED mapping — the failing pin's `hmva` sat inside
-                // `r--p 00000000 … /target/release/scr`. Pinning THAT for DMA returned `EFAULT`,
-                // which senlib reports as RAS `0xad15` "Unable to map DMA to the device address" — a
-                // message about the DEVICE address for a fault on the HOST side. The stream was
-                // poisoned, the rest of that rung's programs were rejected, `destroy_stream`
-                // swallowed the residue while draining, and granite-3.1-8b lost prefill rung m=11
-                // out of its ladder.
-                //
-                // ⚠️ WHAT IS *NOT* ESTABLISHED: that pinning `.rodata` always fails. It plainly does
-                // not — the `debug!` below counts EVERY program as `Cow::Borrowed` (3 of 3, 66 of
-                // 66, every list), so this path DMA'd hundreds of programs out of the executable and
-                // exactly one pin failed, deterministically, on the 8b and never on the 2b. Why that
-                // one is open. What is certain is that the whole class is avoidable for the price of
-                // a load-time copy, so the fix does not depend on the answer.
-                //
-                // The `BakedImage` variant IS the provenance: `Raw(Owned)` is a heap `Vec`
-                // (anonymous, private, always pinnable); `Raw(Borrowed)` is the executable's pages;
-                // `Baked` is the executable's pages of the FRAME, which is not the program at all
-                // until decoded. So copy exactly the borrowed case, and decode the baked case into
-                // the same staging — a decompressed image is a fresh heap `Vec`, the identical
-                // class the copy above exists to produce. The staging buffers must outlive the
-                // ASYNC transfer, hence the sync below.
-                let t = Instant::now();
-                let staged: &[u8] = match &op.code.init_binary {
-                    bundle::BakedImage::Raw(std::borrow::Cow::Owned(v)) => v,
-                    bundle::BakedImage::Raw(std::borrow::Cow::Borrowed(b)) => {
-                        pinnable.push(b.to_vec());
-                        pinnable.last().expect("just pushed")
-                    }
-                    bundle::BakedImage::Baked { images, row } => {
-                        let bytes = crate::baked_image::decompress(images, *row)
-                            .map_err(|e| anyhow!("op {}: {e}", op.label()))?;
-                        pinnable.push(bytes);
-                        pinnable.last().expect("just pushed")
-                    }
-                };
-                // ⛔ THE PROGRAM'S OWN BYTES, NOT THE REGION'S PADDED EXTENT. `DevAddr::alloc`
-                // rounds up, so `addr.total_size()` can exceed the binary — sending that many bytes
-                // reads past its end. The pad needs no content: nothing executes past the program.
-                let dst = addr
-                    .window(ByteOffset(head), ByteSize(op.code.init_binary.len() as u64))
-                    .ok_or_else(|| anyhow!("program window at {head} B unaddressable"))?;
-                crossings[1] += t.elapsed();
-                let t = Instant::now();
-                load.h2d(staged, &dst)
-                    .map_err(|e| anyhow!("program H2D: {e}"))?;
-                crossings[2] += t.elapsed();
-                op.addr = Some(addr);
+            })?;
+        let alloc_dur = t.elapsed();
+        // ⛔⛔⛔ DMA A PROGRAM OUT OF ANONYMOUS MEMORY, NEVER OUT OF THE EXECUTABLE.
+        //
+        // A BAKED program is `Cow::Borrowed(&'static [u8])`, which lives in the executable's
+        // read-only FILE-BACKED mapping — the failing pin's `hmva` sat inside
+        // `r--p 00000000 … /target/release/scr`. Pinning THAT for DMA returned `EFAULT`,
+        // which senlib reports as RAS `0xad15` "Unable to map DMA to the device address" — a
+        // message about the DEVICE address for a fault on the HOST side. The stream was
+        // poisoned, the rest of that rung's programs were rejected, `destroy_stream`
+        // swallowed the residue while draining, and granite-3.1-8b lost prefill rung m=11
+        // out of its ladder.
+        //
+        // ⚠️ WHAT IS *NOT* ESTABLISHED: that pinning `.rodata` always fails. It plainly does
+        // not — the `debug!` at the list's close counts EVERY program as `Cow::Borrowed` (3 of
+        // 3, 66 of 66, every list), so this path DMA'd hundreds of programs out of the
+        // executable and exactly one pin failed, deterministically, on the 8b and never on the
+        // 2b. Why that one is open. What is certain is that the whole class is avoidable for
+        // the price of a load-time copy, so the fix does not depend on the answer.
+        //
+        // The `BakedImage` variant IS the provenance: `Raw(Owned)` is a heap `Vec`
+        // (anonymous, private, always pinnable); `Raw(Borrowed)` is the executable's pages;
+        // `Baked` is the executable's pages of the FRAME, which is not the program at all
+        // until decoded. So copy exactly the borrowed case, and decode the baked case into
+        // the same staging — a decompressed image is a fresh heap `Vec`, the identical
+        // class the copy above exists to produce. The staging buffers must outlive the
+        // ASYNC transfer, hence the walk's closing sync.
+        let t = Instant::now();
+        let mut staged_copy = false;
+        let staged: &[u8] = match &op.code.init_binary {
+            bundle::BakedImage::Raw(std::borrow::Cow::Owned(v)) => v,
+            bundle::BakedImage::Raw(std::borrow::Cow::Borrowed(b)) => {
+                pinnable.push(b.to_vec());
+                staged_copy = true;
+                pinnable.last().expect("just pushed")
             }
-            // ⛔ BEFORE `pinnable` DROPS. The H2Ds above are asynchronous, so the staging buffers
-            // must still exist when the DMA reads them. Programs are uploaded once per list at
-            // load, so this sync costs nothing per step.
-            if !pinnable.is_empty() {
-                let t = Instant::now();
-                load.synchronize()
-                    .map_err(|e| anyhow!("program H2D sync: {e}"))?;
-                crossings[3] += t.elapsed();
+            bundle::BakedImage::Baked { images, row } => {
+                let bytes = crate::baked_image::decompress(images, *row)
+                    .map_err(|e| anyhow!("op {}: {e}", op.label()))?;
+                pinnable.push(bytes);
+                staged_copy = true;
+                pinnable.last().expect("just pushed")
             }
-            if d.prep_time {
-                for (name, secs) in [
-                    ("prog-alloc", crossings[0]),
-                    ("prog-stage", crossings[1]),
-                    ("prog-send", crossings[2]),
-                    ("prog-sync", crossings[3]),
-                ] {
-                    eprintln!(
-                        "[sdsc-prep-time] {name:<16} {sel:?} {:.3}s",
-                        secs.as_secs_f64()
-                    );
-                }
-            }
-            // How much of a list is `.rodata`-backed says how much of the program set the copy above
-            // is load-bearing for — 1-of-many and all-of-many are different stories about the bake,
-            // and the difference is invisible without counting.
-            debug!(
-                "[sdsc-superdsc] program H2D {sel:?}: {} of {} op(s) staged through a heap copy \
-                 (Cow::Borrowed ⇒ possibly .rodata ⇒ unpinnable for DMA)",
-                pinnable.len(),
-                ops.len(),
-            );
-            Ok(())
-        })();
-        *self.list_mut(sel) = ops;
-        r
+        };
+        // ⛔ THE PROGRAM'S OWN BYTES, NOT THE REGION'S PADDED EXTENT. `DevAddr::alloc`
+        // rounds up, so `addr.total_size()` can exceed the binary — sending that many bytes
+        // reads past its end. The pad needs no content: nothing executes past the program.
+        let dst = addr
+            .window(ByteOffset(head), ByteSize(op.code.init_binary.len() as u64))
+            .ok_or_else(|| anyhow!("program window at {head} B unaddressable"))?;
+        let stage_dur = t.elapsed();
+        let t = Instant::now();
+        load.h2d(staged, &dst).map_err(|e| anyhow!("program H2D: {e}"))?;
+        let send_dur = t.elapsed();
+        op.addr = Some(addr);
+        Ok(UploadTook {
+            alloc: alloc_dur,
+            stage: stage_dur,
+            send: send_dur,
+            staged: staged_copy,
+        })
     }
 
     fn list_mut(&mut self, sel: ListSel) -> &mut Ops<T> {
-        match sel {
-            ListSel::Prefix => &mut self.prefix_ops,
-            ListSel::Body(c) => &mut self.body_ops[c],
-            ListSel::Suffix => &mut self.suffix_ops,
-            ListSel::Rung(i, c) => &mut self.body_rungs[i].classes[c],
-        }
+        self.lists.list_mut(sel)
     }
 
     /// The same list, read-only — for the per-body facts [`StepBody`] carries, which are read off the
     /// body's own OPS.
     fn list(&self, sel: ListSel) -> &Ops<T> {
-        match sel {
-            ListSel::Prefix => &self.prefix_ops,
-            ListSel::Body(c) => &self.body_ops[c],
-            ListSel::Suffix => &self.suffix_ops,
-            ListSel::Rung(i, c) => &self.body_rungs[i].classes[c],
-        }
+        self.lists.list(sel)
     }
 
     /// ⭐⭐⭐⭐⭐ **THE BODY THIS STEP WILL RUN**, and the only way anyone gets one.
@@ -3701,7 +3833,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// How many attention classes this session carries (one body each). 1 for every single-class
     /// model — the case every existing rolled bundle was.
     fn n_classes(&self) -> usize {
-        self.rolled.as_ref().map_or(1, |r| r.n_bodies).max(1)
+        self.lists.rolled.as_ref().map_or(1, |r| r.n_bodies).max(1)
     }
 
     /// THIS selection's swept extent — its own ladder rung's `active_cap`, which every class of a
@@ -3710,7 +3842,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// no sweep — there is no walk to stage for it, and none is made up).
     fn body_swept(&self, sel: BodySel) -> Option<SweptCols> {
         match sel {
-            BodySel::Rung(i) => Some(self.body_rungs[i].swept),
+            BodySel::Rung(i) => Some(self.lists.body_rungs[i].swept),
             BodySel::Body => None,
         }
     }
@@ -3720,7 +3852,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// arm, which bakes no rung.
     fn body_walks(&self, sel: BodySel) -> Option<&'static [bundle::RungBody<'static>]> {
         match sel {
-            BodySel::Rung(i) => Some(self.body_rungs[i].records),
+            BodySel::Rung(i) => Some(self.lists.body_rungs[i].records),
             BodySel::Body => None,
         }
     }
@@ -5396,7 +5528,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             requests: fold_plan::Requests::default(),
         };
         let mut rows: Vec<(ListSel, LaunchWhere)> = Vec::new();
-        match self.rolled.as_ref() {
+        match self.lists.rolled.as_ref() {
             Some(r) => {
                 rows.push((
                     ListSel::Prefix,
@@ -5459,21 +5591,21 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
     /// ⭐ THE PLAYER — the decode step's whole forward from a cached image:
-    /// select the image by its body, let the submit path copy the canvas and
-    /// stamp the pool-leased tags, and ring ONE doorbell for the step. The
-    /// per-step host work is a memcpy, N tag stamps and one submission — no
-    /// per-op `launch_site`, no `BatchedCompute` build, no per-rung flush. The
-    /// image is the walk's own staged batch by type (`cb_plan::WalkCanvas` —
-    /// one constructor, from the walk's enumeration). Nothing a launch
-    /// addresses moves with the step's position, so the canvas IS every
-    /// step's CBs for that body.
+    /// select the image by its body, hand its rows to the role's step-image
+    /// door (which stamps the pool-leased tags on its own copy), and ring the
+    /// step's doorbell(s). The per-step host work is a copy, N tag stamps and
+    /// one submission — no per-op `launch_site`, no `BatchedCompute` build, no
+    /// per-rung flush. The image is the walk's own staged batch by type
+    /// (`cb_plan::WalkCanvas` — one constructor, from the walk's enumeration).
+    /// Nothing a launch addresses moves with the step's position, so the
+    /// image IS every step's CBs for that body.
     ///
     /// Returns `Ok(None)` — the caller takes the walk — when any Diag
     /// instrument is on ([`Diag::is_quiet`] — each one reads walk state). There
     /// is no other path and no toggle: the production configuration is the
     /// player.
     ///
-    /// A replayed step lands the way a walked one does: the canvas is the step's one submission,
+    /// A replayed step lands the way a walked one does: the image is the step's one submission,
     /// so it carries the forward's landing ([`Self::launch_forward`]).
     fn try_replay_forward(&mut self, seq_pos: SeqPos) -> Result<Option<ForwardLatch>> {
         if !Diag::get().is_quiet() {
@@ -5490,21 +5622,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 image
             }
         };
-        // The stamp closure stamps the leased tags over the render-time ones.
-        let data = std::sync::Arc::clone(&image.data);
-        let batch = ComputeWireBatch {
-            canvas: std::sync::Arc::clone(data.canvas.cbs()),
-            patch: Box::new(move |tags, cbs| {
-                for (cb, tag) in cbs.iter_mut().zip(tags.iter()) {
-                    cb.set_tag(*tag);
-                }
-            }),
-        };
         let stream = self.launches();
         let t1 = Instant::now();
-        let cbs = image.data.canvas.len();
+        let cbs = image.data.rows.iter().map(|r| r.len()).sum::<usize>();
         let landing = ReadSignal::new();
-        let r = stream.compute_wires(batch, image.barrier(), Some(&landing));
+        let r = stream.submit_step_image(
+            image.data.rows.iter().map(|r| r.image()),
+            image.barrier(),
+            Some(&landing),
+        );
         let t2 = Instant::now();
         if let Err(e) = r {
             // The image itself was proven at derivation (per-row gates); a refused submit here is
@@ -5512,7 +5638,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             return Err(anyhow::Error::new(e).context(format!(
                 "replay submit refused: {cbs} CB(s) over {} launch row(s), barrier={}, \
                  sel={sel:?}, step at {}",
-                image.data.rows,
+                image.data.rows.len(),
                 image.barrier(),
                 seq_pos.0
             )));
@@ -5533,18 +5659,22 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     }
 
     /// Derive one step image at its first use — the row sequence is
-    /// EXACTLY `launch_forward`'s (that is the merge's one law: the step's
+    /// EXACTLY `launch_forward`'s (that is the image's one law: the step's
     /// CBs, in the order the walk would submit them): the rows are
     /// [`Self::forward_rows`]' own, with the suffix every image carries, each
-    /// rendered from the walk's own enumeration at its own `where_`,
-    /// concatenated into one canvas.
-    fn derive_step_image(&self, sel: BodySel) -> Result<StepImage> {
+    /// rendered from the walk's own enumeration at its own `where_`. The rows
+    /// stay rows — the ROLE's submit door states what concatenation means
+    /// ([`CardStream::submit_step_image`]) — and the step's host fence is the
+    /// OR over them, stated once here.
+    fn derive_step_image(
+        &self,
+        sel: BodySel,
+    ) -> Result<StepImage<<R::Stream as CardStream<'a>>::Rendered>> {
         let stream = self.launches();
-        let mut row_canvases: Vec<cb_plan::WalkCanvas> = Vec::new();
-        let mut rows = 0usize;
+        let mut rows = Vec::new();
         for (ls, where_) in self.forward_rows(sel, SuffixLaunch::Launched) {
             let ops = self.list(ls);
-            row_canvases.push(cb_plan::WalkCanvas::of_walk(
+            rows.push(cb_plan::WalkCanvas::of_walk(
                 ops,
                 &cb_plan::SegTables {
                     seg: &self.seg_addr,
@@ -5554,23 +5684,25 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 &where_,
                 stream,
             )?);
-            rows += 1;
         }
-        let canvas = cb_plan::WalkCanvas::merged(row_canvases);
-        if canvas.is_empty() {
+        let barrier = rows.iter().fold(false, |acc, row| acc | row.barrier());
+        // The old merge's zero-CB refusal, restated over the rows: a body
+        // selection whose every row renders nothing (or that yields no row at
+        // all) mirrors a walk that launches nothing.
+        if rows.iter().all(|r| r.is_empty()) {
             bail!(
                 "replay image derivation REFUSED: sel={sel:?} produced zero CBs — the walk it \
                  mirrors launches nothing, which no body selection can do"
             );
         }
+        let cbs = rows.iter().map(|r| r.len()).sum::<usize>();
         debug!(
-            "[sdsc-replay] derived image sel={sel:?}: {} CB(s) over {rows} launch row(s), \
-             barrier={}",
-            canvas.len(),
-            canvas.barrier()
+            "[sdsc-replay] derived image sel={sel:?}: {cbs} CB(s) over {} launch row(s), \
+             barrier={barrier}",
+            rows.len()
         );
         Ok(StepImage {
-            data: std::sync::Arc::new(StepImageData { canvas, rows }),
+            data: std::sync::Arc::new(StepImageData { rows, barrier }),
         })
     }
 
@@ -5586,7 +5718,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         self.refill_activations(Diag::get())?;
         let zero = [0u64; NUM_SEGMENTS];
-        let (sel, bank) = match self.rolled.as_ref() {
+        let (sel, bank) = match self.lists.rolled.as_ref() {
             Some(r) => (ListSel::Prefix, r.prefix_weight_bank),
             None => (ListSel::Body(0), 0),
         };
@@ -5613,7 +5745,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         if !self.prepared {
             bail!("run_full before prepare");
         }
-        if self.rolled.is_none() {
+        if self.lists.rolled.is_none() {
             return Ok(false);
         }
         self.refill_activations(Diag::get())?;
@@ -5983,11 +6115,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// slot's recycle would not compile. [`Self::finish_deferred_read_raw`] is
     /// this door composed with `.to_vec()` — the one-shot owned contract — so
     /// the doors cannot drift apart.
-    pub fn finish_deferred_read_with<R>(
+    pub fn finish_deferred_read_with<X>(
         &mut self,
         read: &DeferredRead,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Result<R> {
+        f: impl FnOnce(&[u8]) -> X,
+    ) -> Result<X> {
         // The read's own landing. A dead stream's transfer never landed and the
         // bytes below would be a lie — refused rather than sliced. The ring slot
         // is deliberately NOT returned on that path: only its own signal (or
@@ -6186,6 +6318,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             .map_err(|e| anyhow!("write_seg_prefix sync seg{i}: {e}"))
     }
 
+    /// The receive window this session's bundle bakes, `None` in a world of one.
+    fn seat_window(&self) -> Result<Option<bundle::collective::RecvWindow<T>>> {
+        RankSeat::baked_window(self.code).map_err(|e| anyhow!("bundle {}: {e}", self.code.fp))
+    }
+
     /// Point THIS session's segment `seg` at `owner`'s DEVICE region so the two SHARE it outright
     /// and no copy is ever needed.
     ///
@@ -6199,28 +6336,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// Only THIS session's descriptor is replaced; `owner` is untouched, so aliasing prefill onto
     /// decode leaves the decode session bit-for-bit unchanged. MUST be called AFTER both sessions'
     /// prepare (which zero-inits and H2Ds every segment).
-    /// ⭐ POINT THIS CARD'S LANDING SLOTS AT THIS SESSION'S RECEIVE WINDOW — the owner session's,
-    /// once [`Self::prepare`] has allocated its weight segment (the window is a placement in it). A
-    /// world of one has no window and nothing to point.
-    ///
-    /// # Errors
-    /// An unprepared session, or the link's refusal ([`crate::runtime::point_landing_slots`]).
-    pub fn point_landing_slots(&self) -> Result<()> {
-        if self.seat_window()?.is_none() {
-            return Ok(());
-        }
-        let region = self.seg_addr[SEG_WEIGHT.get()]
-            .as_ref()
-            .ok_or_else(|| anyhow!("point_landing_slots: the weight segment is not allocated"))?;
-        crate::runtime::point_landing_slots(self.card, region).map_err(|e| anyhow!("{e}"))
-    }
-
-    /// The receive window this session's bundle bakes, `None` in a world of one.
-    fn seat_window(&self) -> Result<Option<bundle::collective::RecvWindow<T>>> {
-        RankSeat::baked_window(self.code).map_err(|e| anyhow!("bundle {}: {e}", self.code.fp))
-    }
-
-    pub fn alias_seg_from(&mut self, owner: &Executor<'a, '_, T>, seg: SegIdx) -> Result<()> {
+    pub fn alias_seg_from(&mut self, owner: &Executor<'a, '_, T, R>, seg: SegIdx) -> Result<()> {
         let i = seg.get();
         let (Some(dst), Some(src)) = (self.seg_addr[i].as_ref(), owner.seg_addr[i].as_ref()) else {
             bail!("alias_seg(seg{i}): a session has no region for it");
@@ -6384,7 +6500,7 @@ enum BodySel {
 /// case every existing rolled bundle was. The RUNG index names the ladder entry (shared by every
 /// class — a rung is one swept extent); the class index names which class's list inside it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ListSel {
+pub enum ListSel {
     Prefix,
     Body(usize),
     Suffix,
@@ -7037,8 +7153,8 @@ mod tests {
         };
         let dummy = StepImage {
             data: std::sync::Arc::new(StepImageData {
-                canvas: cb_plan::WalkCanvas::empty(),
-                rows: 0,
+                rows: vec![cb_plan::WalkCanvas::empty()],
+                barrier: false,
             }),
         };
         assert!(

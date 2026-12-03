@@ -18,7 +18,8 @@ use flex_rs::control_block_wire::ControlBlockWire;
 use flex_rs::scheduler::RunPlace;
 
 use crate::runtime::{
-    BatchedCb, BatchedCompute, ByteSize, DevAddr, RdmaEnd, RdmaSend, Stream, prog_offset_base,
+    BatchedCb, BatchedCompute, ByteSize, CardStream, DevAddr, RdmaEnd, RdmaSend, RenderedCanvas,
+    prog_offset_base,
 };
 use crate::superdsc_exec::{LaunchWhere, Ops, SEG_INTERMEDIATE, SEG_KV, SEG_MASK, SEG_WEIGHT};
 use scratchy_target_spyre::bundle_code::collective::{
@@ -367,69 +368,71 @@ pub(crate) fn walk_items<T: ktir_superdsc::collective::Tp>(
 }
 
 /// ⭐ THE REPLAY CANVAS, AS A TYPE — the walk's own staged batch, rendered
-/// through the one render door. The field is private to this module and the
-/// constructors below are its only producers: a canvas that is not a rendered
-/// walk cannot be written, so there is no second construction to compare
-/// against and no parity left to prove at load — the plan twin this type
-/// replaced was a second statement of the walk, and the boot-time parity gate
-/// that checked it was the compensation for that second statement.
+/// through the one render door ([`CardStream::render_batch`]). The field is
+/// private to this module and the constructor below is its only producer: a
+/// canvas that is not a rendered walk cannot be written, so there is no second
+/// construction to compare against and no parity left to prove at load — the
+/// plan twin this type replaced was a second statement of the walk, and the
+/// boot-time parity gate that checked it was the compensation for that second
+/// statement.
 ///
 /// Nothing a launch addresses moves with the step's position (a walk's body
 /// shifts by its own trip; every other group launches where the bake placed
-/// it), so one canvas per launch row IS every step's CBs for that row.
-pub(crate) struct WalkCanvas {
-    cbs: std::sync::Arc<Vec<ControlBlockWire>>,
-    /// The walk's host fence — the OR over every row merged into this canvas.
+/// it), so one canvas per launch row IS every step's CBs for that row. The
+/// image type is the role's (`C: RenderedCanvas` — the PF's is
+/// `Arc<Vec<ControlBlockWire>>`), so a session over any role's stream caches
+/// the same walk as that role's images.
+pub(crate) struct WalkCanvas<C: RenderedCanvas = std::sync::Arc<Vec<ControlBlockWire>>> {
+    cbs: C,
+    /// The walk's host fence for this row.
     barrier: bool,
 }
 
-impl WalkCanvas {
+impl<C: RenderedCanvas> WalkCanvas<C> {
     /// THE constructor: the walk's own enumeration (`fold_plan::launches`),
     /// staged by [`walk_items`] and rendered by the same door the submit path
     /// renders through. A non-empty ops list stages at least one launch, so a
     /// canvas from this door is never empty.
-    pub(crate) fn of_walk<T: ktir_superdsc::collective::Tp>(
+    pub(crate) fn of_walk<'a, T: ktir_superdsc::collective::Tp, S: CardStream<'a, Rendered = C>>(
         ops: &Ops<T>,
         tables: &SegTables<'_>,
         where_: &LaunchWhere,
-        stream: &Stream<'_>,
+        stream: &S,
     ) -> Result<Self> {
         let (items, barrier) = walk_items(ops, tables, where_)?;
         Ok(Self {
-            cbs: std::sync::Arc::new(stream.render_batch(&items, 1)?),
+            cbs: stream.render_batch(&items, 1)?,
             barrier,
         })
     }
 
-    /// One derivation's rows, concatenated. The merge preserves the invariant
-    /// — a concatenation of rendered walks is a rendered walk — and stamps the
-    /// canvas's first CB with the same EDEP1 the submit path stamps
-    /// (`ResponseWorker::prepare_cbs`, the vendor `Finalize` port at
-    /// control_block_stream.cpp:423): the replay patch rewrites tags in place
-    /// and never touches the CTRL mode bits, so what derivation stores is what
-    /// every replay of this image submits — a cached image must not hold the
-    /// EDEP0 its rows were rendered with. The submit-side stamp makes the two
-    /// agree rather than this one being load-bearing (a double-set of the same
-    /// value is fine; a miss is the defect).
-    pub(crate) fn merged(mut rows: Vec<Self>) -> Self {
-        let mut cbs = Vec::new();
-        let mut barrier = false;
-        for row in rows.drain(..) {
-            cbs.extend(row.cbs.iter().copied());
-            barrier |= row.barrier;
-        }
-        if let Some(first) = cbs.first_mut() {
-            first.set_edep(1);
-        }
-        Self {
-            cbs: std::sync::Arc::new(cbs),
-            barrier,
-        }
+    /// The rendered image — shared by every replay's submission, which stamps
+    /// pool-leased tags on the copy the submit door takes. Read-only: a caller
+    /// can submit this image but can never construct one.
+    pub(crate) fn image(&self) -> &C {
+        &self.cbs
     }
 
+    /// The walk's host fence over this row.
+    pub(crate) fn barrier(&self) -> bool {
+        self.barrier
+    }
+
+    /// How many CBs the canvas renders — the player's accounting line.
+    pub(crate) fn len(&self) -> usize {
+        self.cbs.num_cbs()
+    }
+
+    /// The zero-CB degenerate — true only of a canvas no walk staged.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cbs.num_cbs() == 0
+    }
+}
+
+impl WalkCanvas<std::sync::Arc<Vec<ControlBlockWire>>> {
     /// The degenerate zero-row canvas. A derivation never produces one (a
     /// prepared session's prefix and suffix lists are allocated
-    /// unconditionally, so a derivation merges at least one row); only the
+    /// unconditionally, so a derivation carries at least one row); only the
     /// cardless cache-accounting test holds one, for a payload it never
     /// replays.
     #[cfg(test)]
@@ -438,28 +441,6 @@ impl WalkCanvas {
             cbs: std::sync::Arc::new(Vec::new()),
             barrier: false,
         }
-    }
-
-    /// The rendered CBs — shared by every replay's submission batch, which
-    /// clones them out to stamp pool-leased tags. Read-only: a caller can
-    /// submit this canvas but can never construct one.
-    pub(crate) fn cbs(&self) -> &std::sync::Arc<Vec<ControlBlockWire>> {
-        &self.cbs
-    }
-
-    /// The walk's host fence over the whole canvas.
-    pub(crate) fn barrier(&self) -> bool {
-        self.barrier
-    }
-
-    /// How many CBs the canvas renders — the player's accounting line.
-    pub(crate) fn len(&self) -> usize {
-        self.cbs.len()
-    }
-
-    /// The zero-row degenerate — true only of [`WalkCanvas::empty`].
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cbs.is_empty()
     }
 }
 

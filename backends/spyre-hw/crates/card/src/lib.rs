@@ -20,6 +20,9 @@ pub(crate) mod cb_plan;
 pub mod census;
 /// One card opened alone and exercised once — the probe behind `spyre card info --probe`.
 pub mod inspect;
+/// B9 — one session's device allocations as data: the enumeration prepare walks and the VF's
+/// open sizes its regions from, one statement serving both roles.
+pub mod plan;
 /// The typed card surface over flex-rs: streams, device addresses, launches, and the card's
 /// memory capacity — `Arc<RuntimeContext>`-backed handles, no C ABI. It links the SDK via
 /// flex-rs's cxx-shim.
@@ -29,3 +32,7 @@ pub mod sdsc_runner;
 /// The resident SuperDSC executor: allocate the bundle's program + weights + KV pool once, then
 /// launch each per-op kernel against the shared resident segments. The `--target sendnn` run path.
 pub mod superdsc_exec;
+/// 4b — the VF role: one open VF as a scratchy card — the segment pool (B8), the open that
+/// sizes its regions from the plan (B9), the stream and runtime that serve [`runtime`]'s
+/// role traits over flex-rs's `Vf` scheduler.
+pub mod vf;
