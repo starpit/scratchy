@@ -4754,20 +4754,9 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         // program spells one (the chain's source is what the consumer binds); otherwise off the
         // ONE frame assignment, whose load arm is the same degenerate-column read this
         // classifier used to re-derive here.
-        // A SPLATTED CONSTANT is order-free too: it holds one value in every lane, so no
-        // permutation of its lanes reads anything else.
-        let splat_constant = |v: Ssa| -> bool {
-            let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-            def_of(v)
-                .filter(|o| o.op_type == OpKind::TensorSplat)
-                .and_then(|o| o.operands.first().copied())
-                .and_then(def_of)
-                .is_some_and(|c| c.op_type == OpKind::ArithConstant)
-        };
         let resolved = |v: Ssa| -> Result<(Ssa, bool), Error> {
             match bcasts.get(&v) {
                 Some(b) => Ok((b.src, b.axis == BcastAxis::Col)),
-                None if splat_constant(v) => Ok((v, true)),
                 None => Ok((v, frames.world_of(f, v)? == World::Column)),
             }
         };
@@ -9236,27 +9225,19 @@ pub fn splat_fill_values(
             op.op_type,
             OpKind::ArithMulf | OpKind::ArithMinnumf | OpKind::ArithMaxnumf
         );
-        // The operands the walk reads DENSE, each with the operand a scalar side would sit beside:
-        // a float binary's two, a comparison's two (`lesserthan`/`equal` read both as tensors), and
-        // a select's two arms (`where3`'s value operands; its condition is the comparison).
-        let dense: Vec<(Ssa, Option<Ssa>)> = match (op.op_type, &op.operands[..]) {
-            (
-                OpKind::ArithMulf
-                | OpKind::ArithMinnumf
-                | OpKind::ArithMaxnumf
-                | OpKind::ArithAddf
-                | OpKind::ArithSubf
-                | OpKind::ArithDivf,
-                &[a, b],
-            ) => vec![(a, Some(b)), (b, Some(a))],
-            (OpKind::ArithCmpf, &[a, b]) => vec![(a, None), (b, None)],
-            (OpKind::ArithSelect, &[_, a, b]) => vec![(a, None), (b, None)],
-            _ => continue,
-        };
-        for (x, other) in dense {
+        let binary = scalar_side
+            || matches!(
+                op.op_type,
+                OpKind::ArithAddf | OpKind::ArithSubf | OpKind::ArithDivf
+            );
+        let [a, b] = op.operands[..] else { continue };
+        if !binary {
+            continue;
+        }
+        for (x, other) in [(a, b), (b, a)] {
             let Some(v) = splat_value(x) else { continue };
-            let absorbed = scalar_side
-                && other.is_some_and(|o| splat_value(o).is_none() && !bcasts.contains_key(&o));
+            let absorbed =
+                scalar_side && splat_value(other).is_none() && !bcasts.contains_key(&other);
             if absorbed {
                 continue;
             }

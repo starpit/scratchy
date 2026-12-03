@@ -892,11 +892,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .iter()
             .filter(|n| matches!(n.op, SubOp::Sample { .. }));
         match (samples.next(), samples.next()) {
-            (Some(n), None)
-                if n.inputs.len() == scratchy_triton_splice::sample::SAMPLE_OPERANDS =>
-            {
-                Some(n.inputs[4].tensor.index() as u32)
-            }
+            (Some(n), None) if n.inputs.len() == 26 => Some(n.inputs[4].tensor.index() as u32),
             _ => None,
         }
     };
@@ -3430,15 +3426,6 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
                 seat_vals.insert(tid, word);
             }
             seat_vals.insert(seat.invt, vec![1.0; seat.rows as usize]);
-            // The greedy row filters nothing.
-            seat_vals.insert(
-                seat.topk,
-                vec![scratchy_triton_splice::sample::TOP_K_OFF; seat.rows as usize],
-            );
-            seat_vals.insert(
-                seat.topp,
-                vec![scratchy_triton_splice::sample::TOP_P_OFF; seat.rows as usize],
-            );
             seat_vals
         }
     };
@@ -4515,18 +4502,6 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             scratchy_tensors::DType::F32,
             vec![seat.rows as usize, 1],
         ));
-        // The greedy row filters nothing: the off top-k and top-p.
-        for (tid, off) in [
-            (seat.topk, scratchy_triton_splice::sample::TOP_K_OFF),
-            (seat.topp, scratchy_triton_splice::sample::TOP_P_OFF),
-        ] {
-            emu_weights.push((
-                tid as usize,
-                (0..seat.rows).flat_map(|_| off.to_le_bytes()).collect(),
-                scratchy_tensors::DType::F32,
-                vec![seat.rows as usize, 1],
-            ));
-        }
     }
     // ── The probe sources: synth at the IR shape, scales as ones, the mask
     //    keeping the prefix region's rows valid (the reference's own key set) ──
@@ -4732,9 +4707,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // bind them exactly as the full bundle does.
         if weight_ids.contains(&tid)
             || load_const_tids.contains(&tid)
-            || sample_seat.is_some_and(|s| {
-                s.seed_words.contains(&tid) || s.invt == tid || s.topk == tid || s.topp == tid
-            })
+            || sample_seat.is_some_and(|s| s.seed_words.contains(&tid) || s.invt == tid)
             || covering.is_some_and(|c| !c.contains(&(tid as u64)))
         {
             continue;
@@ -10179,10 +10152,10 @@ mod tests {
         assert_eq!(l_minted.num_sources, minted.num_sources);
         assert_eq!(
             l_minted.num_sources,
-            l_plain.num_sources + scratchy_triton_splice::sample::SAMPLE_OPERANDS as u32 - 1,
-            "the mint's sources (the per-row seed quadruple's four word tables, the \
-             temperature, top-k, top-p and the twenty tables) are the whole difference between \
-             the two graphs' source counts — the ids an unminted rung was handed and did not have"
+            l_plain.num_sources + 25,
+            "the mint's twenty-five seats (the per-row seed quadruple's four word tables, the \
+             temperature, and the twenty tables) are the whole difference between the two \
+             graphs' source counts — the ids an unminted rung was handed and did not have"
         );
         // The unminted graph has no resident source (no prefix-KV, no load-const tables), and
         // the minted graph's resident list is EXACTLY the twenty tables, at
@@ -10192,10 +10165,7 @@ mod tests {
             l_plain.resident_source_tids.is_empty(),
             "an unminted graph's layout stamps no resident source"
         );
-        let tables: Vec<u32> = (l_plain.num_sources
-            + scratchy_triton_splice::sample::SAMPLE_SEAT_SOURCES as u32
-            ..l_minted.num_sources)
-            .collect();
+        let tables: Vec<u32> = (l_plain.num_sources + 5..l_minted.num_sources).collect();
         assert_eq!(
             l_minted.resident_source_tids, tables,
             "the minted graph's resident stamp is its twenty tables and nothing else"
