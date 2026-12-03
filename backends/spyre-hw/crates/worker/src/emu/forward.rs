@@ -276,7 +276,7 @@ pub(crate) fn forward_chunk(
         {
             let rows = seat.rows as usize;
             let draw = req.draw;
-            let words: Vec<crate::spyre_forward::SeatWords> = (0..rows)
+            let words: Vec<([i32; 4], f32)> = (0..rows)
                 .map(|r| {
                     seat_words(&RowLaw {
                         draw: draw.as_ref(),
@@ -291,27 +291,21 @@ pub(crate) fn forward_chunk(
                 .map(|(k, &tid)| {
                     (
                         tid as usize,
-                        words.iter().flat_map(|w| w.seed[k].to_le_bytes()).collect(),
+                        words.iter().flat_map(|(w, _)| w[k].to_le_bytes()).collect(),
                         scratchy_tensors::DType::I32,
                         vec![rows, 1],
                     )
                 })
                 .collect();
-            for (tid, vals) in [
-                (
-                    seat.invt,
-                    words.iter().map(|w| w.inv_t).collect::<Vec<f32>>(),
-                ),
-                (seat.topk, words.iter().map(|w| w.top_k).collect()),
-                (seat.topp, words.iter().map(|w| w.top_p).collect()),
-            ] {
-                typed.push((
-                    tid as usize,
-                    vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    scratchy_tensors::DType::F32,
-                    vec![rows, 1],
-                ));
-            }
+            typed.push((
+                seat.invt as usize,
+                words
+                    .iter()
+                    .flat_map(|(_, inv_t)| inv_t.to_le_bytes())
+                    .collect(),
+                scratchy_tensors::DType::F32,
+                vec![rows, 1],
+            ));
             session
                 .set_typed_sources(typed)
                 .map_err(|e| werr(format!("sampler seat: {e}")))?;

@@ -1859,12 +1859,6 @@ pub struct SampleSeat {
     /// The temperature reciprocal's tid — the rung's `[rows, 1]` f32 inv_t
     /// column, staged every step with the seed words.
     pub invt: u32,
-    /// The top-k tid — the rung's `[rows, 1]` f32 per-row top-k count, staged
-    /// every step with `invt` (`sample::TOP_K_OFF` on a row that sets none).
-    pub topk: u32,
-    /// The top-p tid — the rung's `[rows, 1]` f32 per-row top-p, staged every
-    /// step with `invt` (`sample::TOP_P_OFF` on a row that sets none).
-    pub topp: u32,
     /// The rung's OWN row count — the mint's own `rows` fact (the solo rung at
     /// 1, every batched rung at its baked width), the row count of both
     /// per-row operands and of the draw's grid.

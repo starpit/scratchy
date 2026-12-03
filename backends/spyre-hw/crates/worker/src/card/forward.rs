@@ -1230,19 +1230,14 @@ fn sample_binds(
     // requests' seeds sharing one batched launch, is invisible without it):
     // one line per launch, every row's seed, step salt, gate and inv_t.
     tracing::debug!(
-        "SEAT_BIND rows={} seed_words={:?} invt=t{} topk=t{} topp=t{} laws={}",
+        "SEAT_BIND rows={} seed_words={:?} invt=t{} laws={}",
         rows,
         seat.seed_words,
         seat.invt,
-        seat.topk,
-        seat.topp,
         laws.iter()
             .enumerate()
             .map(|(r, law)| match law.draw {
-                Some(d) => format!(
-                    "r{r}:seed={}@step{}:inv_t{}:top_k{}:top_p{}",
-                    d.seed, law.step, d.inv_t, d.top_k, d.top_p
-                ),
+                Some(d) => format!("r{r}:seed={}@step{}:inv_t{}", d.seed, law.step, d.inv_t),
                 None => format!("r{r}:greedy@step{}", law.step),
             })
             .collect::<Vec<_>>()
@@ -1253,7 +1248,7 @@ fn sample_binds(
     // request's seed split low/high, its step salt, and the gate's 1. One word
     // per table, at each row's stick head. ⭐ NO ROW WORD (the P3 localization
     // ruling): the key is request-owned alone, identical in every row.
-    let word_of = |k: usize, r: usize| -> i32 { seat_words(&laws[r]).seed[k] };
+    let word_of = |k: usize, r: usize| -> i32 { seat_words(&laws[r]).0[k] };
     // ⭐ THE SEAT STAGES THROUGH THE ONE COL LAW — `stage_col_stick_heads`,
     // the same fn the bake's ten UNIFORM tables spread through
     // (`LoadConst::card_bytes`), so the seat's words and the uniform tables
@@ -1290,27 +1285,11 @@ fn sample_binds(
     // words differ. The same col law and the same stride (an f32 word shares
     // the u32 stick geometry).
     let invt = scratchy_target_spyre::wiring::stage_col_stick_heads::<4>(rows, stride_bytes, |r| {
-        seat_words(&laws[r]).inv_t.to_le_bytes()
+        seat_words(&laws[r]).1.to_le_bytes()
     });
     binds.push((
         scratchy_target_spyre::bundle_code::PlaceId::Act(seat.invt),
         invt,
-    ));
-    // top-k and top-p per row: the off filter on a greedy row, or the draw's
-    // own — inv_t's col law and stride.
-    let topk = scratchy_target_spyre::wiring::stage_col_stick_heads::<4>(rows, stride_bytes, |r| {
-        seat_words(&laws[r]).top_k.to_le_bytes()
-    });
-    binds.push((
-        scratchy_target_spyre::bundle_code::PlaceId::Act(seat.topk),
-        topk,
-    ));
-    let topp = scratchy_target_spyre::wiring::stage_col_stick_heads::<4>(rows, stride_bytes, |r| {
-        seat_words(&laws[r]).top_p.to_le_bytes()
-    });
-    binds.push((
-        scratchy_target_spyre::bundle_code::PlaceId::Act(seat.topp),
-        topp,
     ));
     Ok(binds)
 }
@@ -1882,8 +1861,8 @@ mod pad_clamp_tests {
     /// Two live rows in a 4-row rung — slots 2 and 3 are padding — at positions 10 and 11.
     const TWO_OF_FOUR: [u32; 2] = [10, 11];
 
-    /// Every staged bind's pad-row words equal row 0's — the four seed tables,
-    /// inv_t, top-k and top-p alike. EVERY word sits at its row's STICK HEAD
+    /// Every staged bind's pad-row words equal row 0's — the four seed tables
+    /// and inv_t alike. EVERY word sits at its row's STICK HEAD
     /// (the seat's own `seed_row_words` stride): the gate table's reservation is wider (the
     /// i32→f32 convert's device sweep, two sticks per row) but the sweep's
     /// second sticks are the reservation's own zero tail — the word the
@@ -1911,11 +1890,7 @@ mod pad_clamp_tests {
         )
         .expect("the seat stages");
         let head_stride = seat.seed_row_words as usize * 4;
-        assert_eq!(
-            binds.len(),
-            7,
-            "{ctx}: four seed tables, inv_t, top-k and top-p"
-        );
+        assert_eq!(binds.len(), 5, "{ctx}: four seed tables and inv_t");
         for (tid, bytes) in &binds {
             for r in [2usize, 3] {
                 assert_eq!(
@@ -1939,8 +1914,6 @@ mod pad_clamp_tests {
             .map(|i| SampledDraw {
                 seed: 1000 + i as u64,
                 inv_t: 0.5,
-                top_k: 64.0,
-                top_p: 0.95,
             })
             .collect();
         let draws: Vec<Option<&SampledDraw>> = owned.iter().map(Some).collect();
@@ -1974,8 +1947,6 @@ mod pad_clamp_tests {
         let draw = SampledDraw {
             seed: 0x0123_4567_89AB_CDEF,
             inv_t: 0.5,
-            top_k: 64.0,
-            top_p: 0.95,
         };
         // Live 0 sampled, live 1 greedy: the pads clamp LIVE 0'S law, not the
         // last live row's and not the greedy one.
@@ -1990,11 +1961,6 @@ mod pad_clamp_tests {
                 pad.inv_t.to_bits(),
                 draw.inv_t.to_bits(),
                 "pad {r}: live 0's inv_t"
-            );
-            assert_eq!(
-                (pad.top_k.to_bits(), pad.top_p.to_bits()),
-                (draw.top_k.to_bits(), draw.top_p.to_bits()),
-                "pad {r}: live 0's filter"
             );
             assert_eq!(laws[r].step, laws[0].step, "pad {r}: live 0's step salt");
         }

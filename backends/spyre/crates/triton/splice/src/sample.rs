@@ -88,25 +88,6 @@ pub const SAMPLE_SEED_WORDS: u32 = 4;
 /// input is the draw's seat and staged tables.
 pub const SAMPLE_LOGITS_INPUT: usize = 0;
 
-/// The draw's per-row per-step sources after the logits: the seed quadruple's four word tables,
-/// inv_t, top-k and top-p.
-pub const SAMPLE_SEAT_SOURCES: usize = SAMPLE_SEED_WORDS as usize + 3;
-
-/// The draw's load-time staged tables, after the seat.
-pub const SAMPLE_STAGED_TABLES: usize = 20;
-
-/// `sample_fwd.py`'s operand count — the logits, the seat, the staged tables. The mint's source
-/// array is typed by it, so a kernel operand the mint does not insert fails the build there.
-pub const SAMPLE_OPERANDS: usize = 1 + SAMPLE_SEAT_SOURCES + SAMPLE_STAGED_TABLES;
-
-/// The top-k a row with no top-k stages: no count of lanes reaches it, so the kernel's top-k
-/// search never moves and every lane stays.
-pub const TOP_K_OFF: f32 = f32::MAX;
-
-/// The top-p a row with no top-p stages: the whole row's mass, so every lane with any
-/// probability stays.
-pub const TOP_P_OFF: f32 = 1.0;
-
 // ── The token draw's mint (see `kernels/sample_fwd.py`) ───────────
 
 /// What [`mint_sample`] inserted, for the caller's bake log and the wiring.
@@ -134,12 +115,6 @@ pub struct SampleMint {
     /// The minted INVT source's tid — the `[rows, 1]` f32 temperature
     /// reciprocals, staged every step with the seed words.
     pub invt: TensorId,
-    /// The minted TOP-K source's tid — the `[rows, 1]` f32 per-row top-k
-    /// count, staged every step with `invt`.
-    pub topk: TensorId,
-    /// The minted TOP-P source's tid — the `[rows, 1]` f32 per-row top-p,
-    /// staged every step with `invt`.
-    pub topp: TensorId,
 }
 
 /// The rows the suffix's lm-head computes — the FOLD LAW the splice already
@@ -174,9 +149,9 @@ pub enum SampleRows {
 }
 
 /// Append the token draw to a graph — every rung's own row count, the solo m=1
-/// decode rung, every batched rung, and every prefill rung alike: seven per-row
+/// decode rung, every batched rung, and every prefill rung alike: five per-row
 /// per-step staged sources (the seed quadruple's four `[rows, 1]` i32 word
-/// tables, invt, topk, topp), twenty staged-table sources, the result tail chain's
+/// tables, invt), twenty staged-table sources, the result tail chain's
 /// tensors widened to `[rows, PAD_V]`, the `Sample` node
 /// reading the widened block (every row on a decode rung; the folded answer
 /// rows alone on a prefill rung — [`SampleRows`]), and the graph's RESULT
@@ -197,16 +172,16 @@ pub enum SampleRows {
 /// of the row it was drawn from (the test oracle's logits readback is that
 /// row's own reader, and it is why the row must survive the mint).
 ///
-/// ⭐ THE TWENTY-SEVEN SOURCES ARE INSERTED AT `[num_sources,
+/// ⭐ THE TWENTY-FIVE SOURCES ARE INSERTED AT `[num_sources,
 /// num_sources+25)`, NOT APPENDED: sources must hold
 /// `tensors[0..num_sources]`, so the insert renumbers every op-output
-/// `TensorId` up by twenty-seven — nodes' input/output regions, `op_output`,
+/// `TensorId` up by twenty-five — nodes' input/output regions, `op_output`,
 /// and `result` (validate demands the result is an op output, so it always
 /// moves). Source ids below the old `num_sources` are UNTOUCHED, which is
 /// what keeps the caller's `weight_ids` and the wiring's binding scan valid
 /// against the minted graph. The twenty tables carry NO `SourceBinding` and
 /// stage at LOAD through the wiring's `load_consts` (the rope tables' law);
-/// the four seed word tables, invt, topk and topp carry none either but stage EVERY STEP
+/// the four seed word tables and invt carry none either but stage EVERY STEP
 /// through the worker's sampler seat (the mint's facts name their tids) —
 /// they are minted below the `LoweredDecode` layer like the tables (the
 /// `embed_src` law: the answer, not the data to compute it from).
@@ -247,7 +222,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         !rows.is_empty(),
         "the sampler serves at least one row; this graph's result tensor has {result_rows} rows"
     );
-    // The twenty-seven staged sources, in the kernel's operand order after the
+    // The twenty-five staged sources, in the kernel's operand order after the
     // row: the per-row per-step word tables first (the seed quadruple's FOUR
     // `[rows, 1]` i32 tables and the temperature reciprocals), then the
     // twenty load-time tables — the two decreasing ramps and the two
@@ -265,7 +240,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     // LX) — and the lane table, the one GENUINELY per-lane fact of the
     // eleven, whole-row. The array's LENGTH is the single derivation of
     // the renumber shift below.
-    let tables: [TensorShape; SAMPLE_OPERANDS - 1] = [
+    let tables = [
         // The seed quadruple's four word tables — each `[rows, 1]` i32,
         // invt's own class, staged EVERY STEP by the worker (one stick per
         // row, the word at the stick head; the auditor's wall-4 ruling (a)).
@@ -289,15 +264,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Extent::lit(1),
         },
         // invt — [rows, 1] f32, staged every step with the seed words.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
-        // topk, topp — [rows, 1] f32, staged every step with invt.
-        TensorShape {
-            rows,
-            cols: Extent::lit(1),
-        },
         TensorShape {
             rows,
             cols: Extent::lit(1),
@@ -422,7 +388,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     if tensor_no(graph.result) >= n_src {
         graph.result = tensor_at(tensor_no(graph.result) + shift);
     }
-    // 2) Insert the twenty-seven sources and widen the RESULT TAIL CHAIN to
+    // 2) Insert the twenty-five sources and widen the RESULT TAIL CHAIN to
     //    the padded width — the whole chain, per the mint's own law above. The
     //    ROWS are untouched: the rung keeps its own row count.
     graph.tensors.splice(n_src as usize..n_src as usize, tables);
@@ -430,8 +396,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
         core::array::from_fn(|k| tensor_at(n_src + k as u32));
     let invt = tensor_at(n_src + SAMPLE_SEED_WORDS);
-    let topk = tensor_at(n_src + SAMPLE_SEED_WORDS + 1);
-    let topp = tensor_at(n_src + SAMPLE_SEED_WORDS + 2);
     let mut t = graph.result;
     // Widen the RESULT TAIL CHAIN to the padded width — the whole chain, per
     // the mint's own law above. The ROWS are untouched: the rung keeps its own
@@ -481,7 +445,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Range::new(0, graph.tensors[t.index()].cols),
         },
     };
-    let mut inputs = Vec::with_capacity(1 + shift as usize);
+    let mut inputs = Vec::with_capacity(26);
     // The logits the draw reads: the whole result block on an All graph, and
     // the [S, vocab] window the folded tail writes on a Folded graph — rows
     // 0..S, the rows `lower_prefill_lm_head_fold`'s m=S matmul writes (the
@@ -521,8 +485,6 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         rows: rows.len(),
         seed_words,
         invt,
-        topk,
-        topp,
     }
 }
 
@@ -1560,57 +1522,6 @@ pub fn mint_embed_chain<F: RopeForm>(
 
 // ── Host reference ─────────────────────────────────────────────────
 
-/// The top-k / top-p filter's host statement — `sample_fwd.py`'s filter, op for op in f32 over
-/// the row's real lanes (`x` is `[vocab]`): which lanes the draw keeps. Top-k keeps the lanes
-/// above the largest cutoff with at least `topk` lanes above it; top-p, over that set, the lanes
-/// above the largest cutoff whose mass at `inv_t` is at least `topp` of the set's. Both cutoffs
-/// are found by the kernel's 48 halvings of `t = mx - v·w`. The sums here run in lane order and
-/// `exp` is the host's, so a mass comparison that sits inside summation rounding may decide the
-/// other way on the card — the reference agrees wherever no cutoff test is that close.
-fn filter_keep(x: &[f32], inv_t: f32, topk: f32, topp: f32, fhalf: f32, fm22: f32) -> Vec<bool> {
-    let nx: Vec<f32> = x.iter().map(|&v| -(v + 0.0)).collect();
-    let mx = x.iter().fold(f32::MIN, |m, &v| m.max(v + 0.0));
-    let nmn = x.iter().fold(f32::MIN, |m, &v| m.max(0.0 - v));
-    let w = (mx + nmn).max(fm22);
-    let e: Vec<f32> = x
-        .iter()
-        .map(|&v| ((v - mx) * inv_t).min(0.0).exp())
-        .collect();
-    let above = |t: f32| -> Vec<f32> {
-        nx.iter()
-            .map(|&n| if n < t { 1.0f32 } else { 0.0 })
-            .collect()
-    };
-    let mass = |g: &[f32]| -> f32 { e.iter().zip(g).map(|(a, b)| a * b).sum() };
-    let z = mass(&above(w + w - mx));
-    let kh = topk - fhalf;
-    let (mut kin, mut kout, mut din, mut pout) = (2.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let (mut qin, mut qout) = (2.0f32, 0.0f32);
-    for _ in 0..48 {
-        let km = (kin + kout) * fhalf;
-        let gk = above(km * w - mx);
-        let ck: f32 = gk.iter().sum();
-        let mk = mass(&gk);
-        let qm = (qin + qout) * fhalf;
-        let mq = mass(&above(qm * w - mx));
-        if !(mq < topp * (z - din)) {
-            qin = qm;
-        }
-        if mq < topp * pout {
-            qout = qm;
-        }
-        if kh < ck {
-            kin = km;
-            din = z - mk;
-        } else {
-            kout = km;
-            pout = mk;
-        }
-    }
-    let cut = (mx - kin * w).max(mx - qin * w);
-    nx.iter().map(|&n| n < -cut).collect()
-}
-
 /// The host reference of this target's kernel ops — the [`TargetEval`] the ladder's `eval_node`
 /// hands the draw and the chained head's two ops to.
 ///
@@ -1660,8 +1571,6 @@ pub fn eval_target<F: RopeForm>(
             let (stp_t, _, _) = gather(&node.inputs[3], graph, bufs);
             let (sgate_t, _, _) = gather(&node.inputs[4], graph, bufs);
             let (invt, _, _) = gather(&node.inputs[5], graph, bufs);
-            let (topk_t, _, _) = gather(&node.inputs[6], graph, bufs);
-            let (topp_t, _, _) = gather(&node.inputs[7], graph, bufs);
             assert!(
                 wcols == 1,
                 "the seed word tables are {wcols} wide, not the one word of their own \
@@ -1697,14 +1606,6 @@ pub fn eval_target<F: RopeForm>(
                 let stp = stp_t[r] as i32;
                 let gate = sgate_t[r] as i32 as f32;
                 let base = r * cols;
-                let keep = filter_keep(
-                    &block[base..base + vocab],
-                    inv_t,
-                    topk_t[r],
-                    topp_t[r],
-                    FHALF,
-                    FM22,
-                );
                 // `+ 0.0` is the pad law's own offset, applied LAST — the
                 // kernel adds the staged `padoff` after the score's two
                 // roundings, and the eval states the kernel's sequence
@@ -1743,11 +1644,7 @@ pub fn eval_target<F: RopeForm>(
                     let c2 = (-lu.to_f32()).max(CMIN);
                     let lt = half::f16::from_f32(c2.ln());
                     let noise = (-lt).to_f32();
-                    let s = (block[base + i] * inv_t + noise * gate) + 0.0;
-                    // The filter: a dropped lane scores the pad law's -FLT_MAX;
-                    // `s - s` is 0 on a number and NaN on a NaN, so a NaN lane
-                    // stays NaN (the sentinel law) — the kernel's own sequence.
-                    (if keep[i] { s } else { f32::MIN }) + (s - s)
+                    (block[base + i] * inv_t + noise * gate) + 0.0
                 };
                 let mut m = f32::NEG_INFINITY;
                 for i in 0..vocab {
@@ -2705,48 +2602,6 @@ mod tests {
         assert!(std::panic::catch_unwind(|| ChainBlock::whole(100)).is_err());
     }
 
-    /// ⭐ THE FILTER KEEPS WHAT vLLM KEEPS, on `x = [0.5, 3, -1, 2, 0]` at temperature 1, whose
-    /// probabilities are `[.054, .659, .012, .242, .033]`: top-k keeps the k largest; top-p the
-    /// fewest largest reaching p; top-p after top-k measures p of the top-k set's own mass; a tie
-    /// at the cutoff is kept; and the off values keep every lane.
-    #[test]
-    fn the_filter_keeps_the_top_k_then_the_top_p_lanes() {
-        let x = [0.5f32, 3.0, -1.0, 2.0, 0.0];
-        let kept = |k: f32, p: f32| -> Vec<usize> {
-            filter_keep(&x, 1.0, k, p, 0.5, 1.0 / 4194304.0)
-                .iter()
-                .enumerate()
-                .filter(|(_, &on)| on)
-                .map(|(i, _)| i)
-                .collect()
-        };
-        assert_eq!(
-            kept(TOP_K_OFF, TOP_P_OFF),
-            vec![0, 1, 2, 3, 4],
-            "off keeps all"
-        );
-        assert_eq!(kept(1.0, TOP_P_OFF), vec![1]);
-        assert_eq!(kept(2.0, TOP_P_OFF), vec![1, 3]);
-        assert_eq!(kept(3.0, TOP_P_OFF), vec![0, 1, 3]);
-        assert_eq!(kept(TOP_K_OFF, 0.5), vec![1], ".659 alone reaches .5");
-        assert_eq!(kept(TOP_K_OFF, 0.8), vec![1, 3], ".659 + .242 reaches .8");
-        assert_eq!(kept(TOP_K_OFF, 0.95), vec![0, 1, 3], "+ .054 reaches .95");
-        // Over the top-2 set {1, 3} the masses are .731 and .269 of the set's own.
-        assert_eq!(kept(2.0, 0.7), vec![1], ".731 of the top-2 mass reaches .7");
-        assert_eq!(
-            kept(2.0, 0.9),
-            vec![1, 3],
-            "the top-2 set needs both for .9"
-        );
-        let tie = [3.0f32, 3.0, 1.0];
-        let kept_tie: Vec<bool> = filter_keep(&tie, 1.0, 1.0, TOP_P_OFF, 0.5, 1.0 / 4194304.0);
-        assert_eq!(
-            kept_tie,
-            vec![true, true, false],
-            "a tie at the cutoff is kept"
-        );
-    }
-
     /// ⭐ AN ALL-NaN ROW DRAWS THE SENTINEL (#666) — the sampler's host reference,
     /// greedy (gate 0, inv_t 1), over the K=1 vocab-5 lm-head the mint admits: a
     /// finite row answers its first max, and the same row all-NaN answers
@@ -2781,8 +2636,6 @@ mod tests {
             srcs[0] = vec![1.0];
             srcs[1] = w0.to_vec();
             srcs[mint.invt.index()] = vec![1.0];
-            srcs[mint.topk.index()] = vec![TOP_K_OFF];
-            srcs[mint.topp.index()] = vec![TOP_P_OFF];
             let refs: Vec<&[f32]> = srcs.iter().map(|s| &s[..]).collect();
             let bufs = eval_dag(&g, &refs, eval_target);
             bufs[g.result.index()].clone()

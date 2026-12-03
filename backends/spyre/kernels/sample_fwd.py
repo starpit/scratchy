@@ -77,17 +77,15 @@ kernel):
 
 * PARAMETERS, IN ORDER: `logits`, the FOUR SEED WORD TABLES `slo`, `shi`,
   `stp`, `sgate` (each `[B, 1]` i32 — one word per row, one per
-  member of the seed quadruple), `invt`, `topk`, `topp` (each `[B, 1]` f32),
-  `bramp`, `lramp`, `binc`, `linc`,
+  member of the seed quadruple), `invt`, `bramp`, `lramp`, `binc`, `linc`,
   `ones`, `sixtyfour`, `padoff`, `gramp`, `ginc`, then the noise section's
   own tables — `hc1`, `hc2`, `hc3`, `c256` (i32: the hash multipliers, the
   signed spellings of 0x9E3779B1 / 0x85EBCA77 / 0xC2B2AE3D, and the
   wrap-fold's 2⁸), `lane` (f32: the per-lane index), `fm8`, `ftop`, `fzero`,
   `fhalf`, `fm22` (f32: the fold's 2⁻⁸ / 2²³−1 / 0 / 0.5 / 2⁻²²), `cmin`
   (fp16: 2⁻¹⁴, the FEST-domain clamp) — then `idx`, the node's operand
-  order then the output. The registry does not permute. The first eight are
-  PER-ROW (the row, its seed quadruple, its temperature, its top-k and
-  top-p); the twenty
+  order then the output. The registry does not permute. The first five are
+  PER-ROW (the row, its seed quadruple, its temperature); the twenty
   tables after them are STAGED buffers the host owns, constant across
   decode steps, functions of the vocab alone. ⭐ TEN OF THE TWENTY ARE
   `[1, 1]` ONE-WORD TABLES (the wall-5 measured law): the hash multipliers
@@ -203,7 +201,7 @@ import triton.language as tl
 
 @triton.jit
 def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
-               invt_ptr, topk_ptr, topp_ptr,  #
+               invt_ptr,  #
                bramp_ptr, lramp_ptr, binc_ptr, linc_ptr,  #
                ones_ptr, sixtyfour_ptr, padoff_ptr, gramp_ptr, ginc_ptr,  #
                hc1_ptr, hc2_ptr, hc3_ptr, c256_ptr,  #
@@ -219,9 +217,7 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # load's own idiom inside a multi-program grid). Every reduce is the
     # golden rank-2 -> rank-1 form over the tile's second axis; no scalar, no
     # reduce-to-scalar, and no splat of an interior value exists anywhere in
-    # the kernel. ONE loop: the top-k / top-p cutoff search below, a recurrence
-    # over values the program already holds (the card's walk, one body
-    # relaunched per trip).
+    # the kernel. No loops at all.
     pid = tl.program_id(0)
     l_desc = tl.make_tensor_descriptor(logits_ptr, shape=[B, PAD_V], strides=[PAD_V, 1],
                                        block_shape=[1, PAD_V])
@@ -239,15 +235,6 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     i_desc = tl.make_tensor_descriptor(invt_ptr, shape=[B, 1], strides=[1, 1],
                                        block_shape=[1, 1])
     invt = i_desc.load([pid, 0])
-    # THE ROW'S FILTER, invt's own class: top_k as an f32 count (exact below
-    # 2^24; a row with no top-k stages f32::MAX, which no count reaches) and
-    # top_p in (0, 1] (1 keeps every lane with any probability).
-    tk_desc = tl.make_tensor_descriptor(topk_ptr, shape=[B, 1], strides=[1, 1],
-                                        block_shape=[1, 1])
-    topk = tk_desc.load([pid, 0])
-    tp_desc = tl.make_tensor_descriptor(topp_ptr, shape=[B, 1], strides=[1, 1],
-                                        block_shape=[1, 1])
-    topp = tp_desc.load([pid, 0])
     # THE SEED WORDS, ONE TABLE PER MEMBER OF THE QUADRUPLE: four `[B, 1]`
     # i32 tables, each `invt`'s own idiom — a `[1, 1]` block loaded at this
     # program's own row, corner-free. (The fold's first spelling read all
@@ -456,79 +443,6 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
                                        block_shape=[1, PAD_V])
     padoff = p_desc.load([0, 0])
     score = score + padoff
-
-    # ── THE FILTER: TOP-K, THEN TOP-P OVER THE TOP-K SET (vLLM's order) ──────
-    # Both keep the lanes ABOVE a cutoff on the logits (`x > t`): top-k the
-    # largest t with at least k lanes above it, top-p the largest t whose
-    # lanes above it hold at least p of the top-k set's probability mass
-    # (softmax at this row's temperature). Ties at the cutoff are kept, and
-    # the top lane always is. No sort: each cutoff is found by halving a
-    # bracket on t, counting (and weighing) the lanes above its middle.
-    #
-    # The bracket is `t = mx - v * w`, v in [0, 2], w the row's real range
-    # (max - min; any positive floor keeps an all-equal row's bracket open,
-    # and the staged 2^-22 is one): v = 0 is the max itself (no lane above
-    # it), v = 2 lies below every real lane (all of them above it). The pads
-    # are -FLT_MAX in `xs`, so `nx = -xs` is +FLT_MAX there and `nx < -t`
-    # never counts one.
-    xs = x32 + padoff
-    nx = -xs
-    mx = tl.expand_dims(tl.max(xs, axis=1), 1)
-    nmn = tl.expand_dims(tl.max(padoff - x32, axis=1), 1)
-    w = tl.maximum(mx + nmn, fm22)
-    # Each lane's unnormalized probability at this row's temperature, and the
-    # whole row's mass Z (the real lanes: every one is above `mx - 2w`). A real
-    # lane's exponent is never above 0; the clamp keeps a pad's (whose bytes
-    # are not the row's) finite, and no pad is ever counted.
-    e = tl.exp(tl.minimum((x32 - mx) * invt, fzero))
-    zall = (nx < w + w - mx).to(tl.float32)
-    z = tl.expand_dims(tl.sum(e * zall, axis=1), 1)
-    kh = topk - fhalf
-    # THE SEARCH STATE, one bracket per cutoff. `*in` is the v where the
-    # condition holds (seeded 2: all lanes), `*out` where it fails (seeded 0:
-    # none). The top-p test needs the top-k set's mass, which is only
-    # bracketed until the top-k search settles: `zin = z - din` is the mass
-    # above the top-k bracket's `in` side (an upper bound on it) and `pout`
-    # the mass above its `out` side (a lower bound). A top-p step moves only
-    # when both bounds agree, so it never moves wrongly and stalls at most
-    # until the top-k bracket is settled.
-    kin = tl.full([1, 1], 2.0, tl.float32)
-    kout = tl.full([1, 1], 0.0, tl.float32)
-    din = tl.full([1, 1], 0.0, tl.float32)
-    pout = tl.full([1, 1], 0.0, tl.float32)
-    qin = tl.full([1, 1], 2.0, tl.float32)
-    qout = tl.full([1, 1], 0.0, tl.float32)
-    # 48 TRIPS: halving the bracket 24 times takes it to f32's own 24-bit
-    # resolution of `mx - v * w`, past which the cutoff cannot move; the
-    # top-p search may stall until the top-k search is settled, so twice
-    # that. Lanes within one f32 step of a cutoff count as tied with it.
-    for trip in range(48):
-        km = (kin + kout) * fhalf
-        gk = (nx < km * w - mx).to(tl.float32)
-        ck = tl.expand_dims(tl.sum(gk, axis=1), 1)
-        mk = tl.expand_dims(tl.sum(e * gk, axis=1), 1)
-        qm = (qin + qout) * fhalf
-        gq = (nx < qm * w - mx).to(tl.float32)
-        mq = tl.expand_dims(tl.sum(e * gq, axis=1), 1)
-        # top-p: holds for sure when mq reaches p of the top-k mass's upper
-        # bound, fails for sure below p of its lower bound.
-        qin = tl.where(mq < topp * (z - din), qin, qm)
-        qout = tl.where(mq < topp * pout, qm, qout)
-        # top-k: at least k lanes above the middle (counts are whole numbers,
-        # so `k - 0.5 < count` is `count >= k`).
-        ok = kh < ck
-        kin = tl.where(ok, km, kin)
-        kout = tl.where(ok, kout, km)
-        din = tl.where(ok, z - mk, din)
-        pout = tl.where(ok, pout, mk)
-    # A filtered lane takes the pad law's own score, -FLT_MAX (the pads' value
-    # in `padoff`), so it loses every max a kept lane contests. `score - score`
-    # is 0 on a number and NaN on a NaN, so a NaN lane stays NaN and the
-    # all-NaN row still answers the sentinel (a NaN compares false, so the
-    # select alone would have dropped it to -FLT_MAX).
-    cut = tl.maximum(mx - kin * w, mx - qin * w)
-    lowest = -tl.expand_dims(tl.max(-padoff, axis=1), 1)
-    score = tl.where(nx < -cut, score, lowest) + (score - score)
     # The global max — in f32, NOT narrowed back: the draw's comparisons are
     # the f32 comparisons the host reference makes, so widening the max would
     # re-introduce exactly the rounding the f32 selection exists to avoid.
