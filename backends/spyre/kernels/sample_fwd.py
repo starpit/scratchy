@@ -472,37 +472,44 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # +FLT_MAX there and `nx < -t` never counts one. A row asking for no filter
     # stages top-k f32::MAX (no count reaches it) and top-p 1.0, which keep
     # every lane with any probability.
+    #
+    # THE ROW'S OWN NUMBERS ARE RANK-1 (`[1]`, a reduction's own shape) and meet
+    # the row only through `tl.expand_dims` — the one spelling that states a
+    # value is one per row, the broadcast the lowering proves. The row's top-k
+    # and top-p words are read the same way, out of their `[1, 1]` loads.
     xs = x32 + padoff
     nx = -xs
-    mx = tl.expand_dims(tl.max(xs, axis=1), 1)
-    nmn = tl.expand_dims(tl.max(padoff - x32, axis=1), 1)
+    mx = tl.max(xs, axis=1)
+    nmn = tl.max(padoff - x32, axis=1)
     w = tl.maximum(mx + nmn, 2.384185791015625e-07)
+    k1 = tl.max(topk, axis=1)
+    p1 = tl.max(topp, axis=1)
     # Each lane's unnormalized probability at this row's temperature. A real
     # lane's exponent is never above 0; the clamp keeps a pad's (whose bytes
     # are not the row's) finite, and no pad is ever counted.
-    e = tl.exp(tl.minimum((x32 - mx) * invt, 0.0))
+    e = tl.exp(tl.minimum((x32 - tl.expand_dims(mx, 1)) * invt, 0.0))
     # TOP-K: `kin` holds (at least k lanes above), `kout` fails. Counts are
     # whole numbers, so `k - 0.5 < count` is `count >= k`.
-    kin = tl.full([1, 1], 2.0, tl.float32)
-    kout = tl.full([1, 1], 0.0, tl.float32)
-    kh = topk - 0.5
+    kin = tl.full([1], 2.0, tl.float32)
+    kout = tl.full([1], 0.0, tl.float32)
+    kh = k1 - 0.5
     for _ in tl.static_range(24):
         km = (kin + kout) * 0.5
-        ck = tl.expand_dims(tl.sum((nx < km * w - mx).to(tl.float32), axis=1), 1)
+        ck = tl.sum((nx < tl.expand_dims(km * w - mx, 1)).to(tl.float32), axis=1)
         ok = kh < ck
         kin = tl.where(ok, km, kin)
         kout = tl.where(ok, kout, km)
     # The top-k set's mass, the top-p search's whole.
-    zk = tl.expand_dims(tl.sum(e * (nx < kin * w - mx).to(tl.float32), axis=1), 1)
-    pz = topp * zk
+    zk = tl.sum(e * (nx < tl.expand_dims(kin * w - mx, 1)).to(tl.float32), axis=1)
+    pz = p1 * zk
     # TOP-P over the top-k set: `qin` holds (the lanes above hold at least p
     # of the set's mass) — seeded at the top-k cutoff, where they hold all of
     # it — and `qout` fails.
     qin = kin
-    qout = tl.full([1, 1], 0.0, tl.float32)
+    qout = tl.full([1], 0.0, tl.float32)
     for _ in tl.static_range(24):
         qm = (qin + qout) * 0.5
-        mq = tl.expand_dims(tl.sum(e * (nx < qm * w - mx).to(tl.float32), axis=1), 1)
+        mq = tl.sum(e * (nx < tl.expand_dims(qm * w - mx, 1)).to(tl.float32), axis=1)
         short = mq < pz
         qin = tl.where(short, qin, qm)
         qout = tl.where(short, qm, qout)
@@ -510,8 +517,8 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # every max a kept lane contests. `score - score` is 0 on a number and NaN
     # on a NaN, so a NaN lane stays NaN and the all-NaN row still answers the
     # sentinel (a NaN compares false, so the select alone would drop it).
-    cut = mx - qin * w
-    score = tl.where(nx < -cut, score, -3.4028234663852886e38) + (score - score)
+    keep = nx < tl.expand_dims(qin * w - mx, 1)
+    score = tl.where(keep, score, -3.4028234663852886e38) + (score - score)
     # The global max — in f32, NOT narrowed back: the draw's comparisons are
     # the f32 comparisons the host reference makes, so widening the max would
     # re-introduce exactly the rounding the f32 selection exists to avoid.
