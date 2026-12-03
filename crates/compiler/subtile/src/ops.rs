@@ -218,7 +218,7 @@ macro_rules! for_each_subop {
             // (the whole row is one tile in, one stick out, every lane
             // equal). ⭐ NO ROW WORD in the key (the P3 localization
             // ruling, 2026-10-27): the seed quadruple is request-owned.
-            Sample [SubOp::Sample { .. }] arity = (|n| n == 26), cols = [stick],
+            Sample [SubOp::Sample { .. }] arity = (|n| n == 28), cols = [stick],
                 rows = [in0], gemm_w = [none], tp = [whole];
             // The chained head's row gather: `[s_stick, l_stick, embed_matrix]` —
             // the s stick's rows out (one per request), `hidden` wide (the op's

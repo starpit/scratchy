@@ -256,17 +256,17 @@ pub(crate) struct ReqState {
     // the engine's backend-neutral per-request store, beside the block table. A request's keys sit at
     // its own positions, in the pages its block table names, so nothing about its KV is this
     // struct's either.
-    /// ⭐ THE REQUEST'S DRAW — the seed and inverse temperature every launch this request's rows
-    /// run under, decided ONCE here at admission (nothing re-derives it mid-generation: the seat's
+    /// ⭐ THE REQUEST'S DRAW — the seed, inverse temperature and min_p every launch this request's
+    /// rows run under, decided ONCE here at admission (nothing re-derives it mid-generation: the seat's
     /// per-step staging is a pure function of this value plus the row's absolute position, the
     /// step salt). `None` is the greedy law — temperature ≤ 0, or a request that arrived with no
     /// sampling params at all — and stages the exact bytes the pre-sampler path did
-    /// (quadruple `(0, 0, 0, 0)`, `inv_t = 1.0`).
+    /// (quadruple `(0, 0, 0, 0)`, `inv_t = 1.0`, `min_p = 0`).
     ///
     /// ⛔ WHAT IT DOES NOT CARRY IS REFUSED AT THE DERIVATION ([`SampledDraw::of`]), not silently
-    /// dropped here: this path's draw is temperature alone, so a request asking for `top_p`,
-    /// `top_k`, `min_p`, penalties or `n > 1` is turned away at admission rather than served a
-    /// draw that ignores half of what it asked for.
+    /// dropped here: this path's draw is temperature and min_p, so a request asking for `top_p`,
+    /// `top_k`, penalties or `n > 1` is turned away at admission rather than served a draw that
+    /// ignores half of what it asked for.
     ///
     /// BOTH TIERS: every reader stages the minted sampler's seat laws, and the bake mints the
     /// draw into the emulator's bundles exactly as into the card's — the emulator's forward
@@ -275,10 +275,10 @@ pub(crate) struct ReqState {
     pub(crate) draw: Option<SampledDraw>,
 }
 
-/// ⭐ ONE REQUEST'S DRAW, in the two numbers the card's noise kernel wants: a
-/// 64-bit seed (hashed on-card with the row's step salt and lane) and the
+/// ⭐ ONE REQUEST'S DRAW, in the three numbers the card's noise kernel wants: a
+/// 64-bit seed (hashed on-card with the row's step salt and lane), the
 /// inverse temperature the folded lm-head row is scaled by before the noise is
-/// added. Carried on [`ReqState::draw`] — one value per request, staged per
+/// added, and the min_p below which the kernel drops a lane. Carried on [`ReqState::draw`] — one value per request, staged per
 /// step by the seat's binders.
 ///
 /// Both tiers stage it: the bake mints the draw into every rung it bakes, the
@@ -296,18 +296,21 @@ pub(crate) struct SampledDraw {
     /// so temperature 1.0 stages the same `1.0` the greedy law does and only
     /// the gate and seed words differ.
     pub(crate) inv_t: f32,
+    /// min_p (vLLM's rule): the kernel drops every lane whose probability is
+    /// below `min_p` times the top lane's. 0 drops none.
+    pub(crate) min_p: f32,
 }
 
 impl SampledDraw {
     /// ⭐ THE DRAW A REQUEST'S SAMPLING PARAMS ASK FOR — the ONE derivation, run
     /// at admission. `Ok(None)` is the greedy law (no params, or temperature
     /// ≤ 0 — the exact bytes the pre-sampler path staged). `Ok(Some)` is a draw:
-    /// the seeded-or-derived 64-bit seed and `1/T`. `Err` is a request this
-    /// path cannot serve honestly.
+    /// the seeded-or-derived 64-bit seed, `1/T` and min_p. `Err` is a request
+    /// this path cannot serve honestly.
     ///
-    /// ⛔ THE ERRORS ARE THE POINT. This path's on-card draw is TEMPERATURE
-    /// ALONE: `top_p`, `top_k`, `min_p`, the three penalties and `n > 1` have
-    /// no card leg here. Serving such a request anyway would answer a nucleus
+    /// ⛔ THE ERRORS ARE THE POINT. This path's on-card draw is TEMPERATURE AND
+    /// MIN_P: `top_p`, `top_k`, the three penalties and `n > 1` have no card
+    /// leg here. Serving such a request anyway would answer a nucleus
     /// ask with an unfiltered softmax sample — silently wrong in the one
     /// direction nobody can see from the output — so the request is refused at
     /// admission, naming every knob it asked for. The day a knob gains a card
@@ -329,7 +332,6 @@ impl SampledDraw {
         let refused: Vec<String> = [
             (sp.top_p != 1.0, format!("top_p={}", sp.top_p)),
             (sp.top_k > 0, format!("top_k={}", sp.top_k)),
-            (sp.min_p > 0.0, format!("min_p={}", sp.min_p)),
             (
                 sp.presence_penalty != 0.0,
                 format!("presence_penalty={}", sp.presence_penalty),
@@ -350,7 +352,7 @@ impl SampledDraw {
         .collect();
         if !refused.is_empty() {
             return Err(format!(
-                "this Spyre path samples with temperature alone — request {req_id} also asked for \
+                "this Spyre path samples with temperature and min_p — request {req_id} also asked for \
                  {}, which has no card leg here; refuse rather than serve a draw that ignores it",
                 refused.join(", ")
             ));
@@ -360,6 +362,7 @@ impl SampledDraw {
                 .seed
                 .unwrap_or_else(|| scratchy_core_common::fnv_seed64(req_id)),
             inv_t: (1.0 / sp.temperature) as f32,
+            min_p: sp.min_p as f32,
         }))
     }
 }

@@ -1407,7 +1407,7 @@ pub enum ChainFact {
 /// choosing fp32-verbatim vs fp16-convert off the ENTRY'S OWN dtype.
 #[derive(Clone, Copy, Debug)]
 pub enum LoadConst {
-    /// One of the sampler's twenty operand tables, by the kernel's operand
+    /// One of the sampler's twenty-one operand tables, by the kernel's operand
     /// order (the table's own position among the node's table inputs — the
     /// row, the seed and the temperature precede them and are never load
     /// constants). Bytes from [`sample_staged_tables`] — the one derivation
@@ -1481,7 +1481,7 @@ impl LoadConst {
                 let (bytes, dt, shape) = sample_staged_tables(vocab, rows)
                     .into_iter()
                     .nth((operand - 1) as usize)
-                    .expect("the mint emits operand 1..=20 — the registry's own row");
+                    .expect("the mint emits operand 1..=21 — the registry's own row");
                 let bytes = match (dt, arrangement) {
                     // The stagger is an f32-word-stream fact; an f16 table never carries it.
                     (scratchy_tensors::DType::F32, ElementArrangement::Dl16ToFp32) => {
@@ -1519,15 +1519,16 @@ impl LoadConst {
         }
     }
 
-    /// The ten UNIFORM `[rows, 1]` tables — the seeds' own class, by the
+    /// The eleven UNIFORM `[rows, 1]` tables — the seeds' own class, by the
     /// kernel's operand order: `hc1`/`hc2`/`hc3`/`c256` (10..=13) and
     /// `fm8`/`ftop`/`fzero`/`fhalf`/`fm22` (15..=19) are 4-byte words, `cmin`
-    /// (20) is the fp16 clamp. Every other operand is whole-row (`lane` is
-    /// 14) or `[1, BLOCK]` — their staging is verbatim, never spread.
+    /// (20) is the fp16 clamp and `fmin` (21) the lowest f32. Every other
+    /// operand is whole-row (`lane` is 14) or `[1, BLOCK]` — their staging is
+    /// verbatim, never spread.
     pub fn is_uniform_col(&self) -> bool {
         match *self {
             LoadConst::SampleTable { operand, .. } => {
-                (10..=13).contains(&operand) || (15..=20).contains(&operand)
+                (10..=13).contains(&operand) || (15..=21).contains(&operand)
             }
             // The chain's decompose tables are whole-row multi-stick ramps —
             // never the seeds' one-word-per-row class.
@@ -1879,6 +1880,9 @@ pub struct SampleSeat {
     /// The temperature reciprocal's tid — the rung's `[rows, 1]` f32 inv_t
     /// column, staged every step with the seed words.
     pub invt: u32,
+    /// The min_p tid — the rung's `[rows, 1]` f32 min_p column, staged every
+    /// step with `invt` (0 on a row that sets none).
+    pub minp: u32,
     /// The rung's OWN row count — the mint's own `rows` fact (the solo rung at
     /// 1, every batched rung at its baked width), the row count of both
     /// per-row operands and of the draw's grid.
@@ -1930,7 +1934,7 @@ pub struct SampleSeat {
     pub gate_row_words: u32,
 }
 
-/// ⭐ THE SAMPLER'S TWENTY STAGED TABLES — the kernel's own host contract
+/// ⭐ THE SAMPLER'S TWENTY-ONE STAGED TABLES — the kernel's own host contract
 /// (`kernels/sample_fwd.py`'s docstring), stated ONCE for every stager: the
 /// bake-time numeric gate and the worker's load-time staging read this same
 /// fn, so a table defect cannot hide on one leg only (the synth weights' own
@@ -1953,7 +1957,7 @@ pub struct SampleSeat {
 ///
 /// In the kernel's OPERAND ORDER — `bramp, lramp, binc, linc, ones, sixtyfour,
 /// padoff, gramp, ginc, hc1, hc2, hc3, c256, lane, fm8, ftop, fzero, fhalf,
-/// fm22, cmin` — each entry is `(bytes, dtype, [rows, cols])`:
+/// fm22, cmin, fmin` — each entry is `(bytes, dtype, [rows, cols])`:
 ///
 /// * `bramp` — strictly DECREASING in the block index WITHIN EACH GROUP and
 ///   PERIODIC across groups (`GROUP_BLOCKS - (b % GROUP_BLOCKS)`), so the
@@ -2016,6 +2020,9 @@ pub struct SampleSeat {
 /// * `cmin` — the fp16 island's clamp `2^-14`, the FEST log's domain guard on
 ///   both entries (subnormal/FTZ behavior never reached). `[rows, 1]` — the
 ///   `maximum`'s broadcast operand, the seeds' own class.
+/// * `fmin` — the lowest f32 (f32::MIN, −FLT_MAX), the score min_p gives a
+///   dropped lane: the pad law's own value, finite on the card. `[rows, 1]` —
+///   the select's broadcast operand, the seeds' own class.
 ///
 /// The SENTINEL (all-NaN row, #666): the one-hot falls on the pad lanes,
 /// where the tables stage `ginc = G`, `binc = GROUP_BLOCKS`, `linc = BLOCK`,
@@ -2212,6 +2219,14 @@ pub fn sample_staged_tables(
                 .flat_map(|_| half::f16::from_f32(2f32.powi(-14)).to_le_bytes())
                 .collect(),
             scratchy_tensors::DType::F16,
+            [rows as usize, 1],
+        ),
+        // fmin: the lowest f32 (f32::MIN, −FLT_MAX — the pad law's value, never
+        // IEEE −inf), the score of a lane min_p drops. `[rows, 1]`, the seeds'
+        // own class.
+        (
+            f32_col(f32::MIN),
+            scratchy_tensors::DType::F32,
             [rows as usize, 1],
         ),
     ]

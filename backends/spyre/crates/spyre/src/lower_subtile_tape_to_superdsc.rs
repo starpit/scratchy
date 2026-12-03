@@ -3405,6 +3405,8 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
                 seat_vals.insert(tid, word);
             }
             seat_vals.insert(seat.invt, vec![1.0; seat.rows as usize]);
+            // min_p 0: the greedy row drops no lane.
+            seat_vals.insert(seat.minp, vec![0.0; seat.rows as usize]);
             seat_vals
         }
     };
@@ -4469,6 +4471,14 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             scratchy_tensors::DType::F32,
             vec![seat.rows as usize, 1],
         ));
+        // min_p 0: the greedy row drops no lane.
+        let minp_bytes: Vec<u8> = (0..seat.rows).flat_map(|_| 0.0f32.to_le_bytes()).collect();
+        emu_weights.push((
+            seat.minp as usize,
+            minp_bytes,
+            scratchy_tensors::DType::F32,
+            vec![seat.rows as usize, 1],
+        ));
     }
     // ── The probe sources: synth at the IR shape, scales as ones, the mask
     //    keeping the prefix region's rows valid (the reference's own key set) ──
@@ -4674,7 +4684,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // bind them exactly as the full bundle does.
         if weight_ids.contains(&tid)
             || load_const_tids.contains(&tid)
-            || sample_seat.is_some_and(|s| s.seed_words.contains(&tid) || s.invt == tid)
+            || sample_seat
+                .is_some_and(|s| s.seed_words.contains(&tid) || s.invt == tid || s.minp == tid)
             || covering.is_some_and(|c| !c.contains(&(tid as u64)))
         {
             continue;
@@ -10224,6 +10235,12 @@ mod tests {
             p.size / 4,
             128,
             "the reservation IS the descriptor's own row stride (the SampleSeat staging law)"
+        );
+        // min_p is the next staged source, inv_t's own class.
+        assert_eq!(
+            layout.placements[&(invt + 1)].size,
+            p.size,
+            "min_p reserves exactly what inv_t does"
         );
         // ⭐ AND EVERY SEED WORD TABLE RESERVES THE SAME — each is a `[rows, 1]`
         // i32 table, invt's own class, and the stick head the Col operand mode

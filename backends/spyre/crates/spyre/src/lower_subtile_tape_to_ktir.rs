@@ -2124,11 +2124,11 @@ pub fn load_consts_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
+                28,
                 "the Sample node's arity is the registry's own row (logits + the four seed word \
-                 tables + inv_t + twenty tables)"
+                 tables + inv_t + min_p + twenty-one tables)"
             );
-            node.inputs[6..]
+            node.inputs[7..]
                 .iter()
                 .enumerate()
                 .map(|(i, tr)| {
@@ -2137,7 +2137,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                         crate::wiring::LoadConst::SampleTable {
                             vocab,
                             // The rung's own row count — the mint's own fact, so
-                            // the ten uniform tables bake as [rows, 1] (the seed
+                            // the eleven uniform tables bake as [rows, 1] (the seed
                             // words' own class) and the worker writes nothing for
                             // them. The per-lane tables ignore it.
                             rows,
@@ -2386,9 +2386,9 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
+                28,
                 "the Sample node's arity is the registry's own row (logits + four seed word \
-                 tables + inv_t + twenty tables)"
+                 tables + inv_t + min_p + twenty-one tables)"
             );
             // ⭐ FOUR SEED WORD TABLES, each `[rows, 1]` i32 — the auditor's
             // wall-4 ruling (a), the row word dropped from the key by the P3
@@ -2442,6 +2442,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             Ok(Some(crate::wiring::SampleSeat {
                 seed_words,
                 invt: node.inputs[5].tensor.index() as u32,
+                minp: node.inputs[6].tensor.index() as u32,
                 rows,
                 // inputs[0] is the LOGITS row — kept placed by the mint while
                 // the RESULT is re-pointed at the idx stick (the struct's own
