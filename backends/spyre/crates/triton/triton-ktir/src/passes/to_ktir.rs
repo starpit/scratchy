@@ -1647,6 +1647,15 @@ fn fold_grid_work_loop(module: &mut Module) -> Result<()> {
 /// ([`hoist_invariant_views`]) -- the same one-declaration-per-parameter rule the unrolled copies
 /// keep below.
 ///
+/// # A LOOP THAT TOUCHES NO MEMORY STAYS A LOOP
+///
+/// A body with no view, tile, load or store ([`loop_touches_memory`]) is a recurrence over values
+/// the program already holds: trip `t` differs from trip 0 in its carries alone, so every trip is
+/// the same descriptors over the same buffers -- the card's walk with no moving tile, one body
+/// relaunched per trip (`ktir_superdsc::emit::loop_fold`). Unrolled it would be the same
+/// descriptors stated once per trip. Such a loop of two or more constant trips is LEFT STANDING;
+/// one trip is its own straight line and unrolls as before.
+///
 /// # THE SUBSTITUTION IS THE WHOLE OF IT
 ///
 /// Copy `t` is the body with three sets of names rewritten: the induction variable becomes the
@@ -1714,6 +1723,9 @@ fn unroll_constant_trip_loops(module: &mut Module) -> Result<()> {
             continue;
         }
         let trips = (ub - lb + step - 1) / step;
+        if trips > 1 && !loop_touches_memory(&loopp) {
+            continue;
+        }
 
         let (iv, iv_ty) = loopp.regions[0].args[0].clone();
         let carried: Vec<(Ssa, IrType)> = loopp.regions[0].args[1..].to_vec();
@@ -3105,6 +3117,26 @@ fn sub_feeds_only_exp2(module: &Module, index: &DefIndex, sub: Ssa) -> bool {
 /// `Op::results` is a LIST (see `ir::Op`'s note), so a five-result `scf.for` contributes all
 /// five; and a region's block arguments are definitions too, which is why they are collected
 /// here rather than only at the top level.
+/// Does this `scf.for`'s body touch memory at all -- declare a view, an access tile (direct or
+/// indirect), or load or store through one? See [`unroll_constant_trip_loops`]: a body that does
+/// not is a recurrence over values the program already holds, and stays a loop.
+fn loop_touches_memory(loopp: &Op) -> bool {
+    fn touches(ops: &[Op]) -> bool {
+        ops.iter().any(|o| {
+            matches!(
+                o.kind,
+                OpKind::KtdpConstructMemoryView
+                    | OpKind::KtdpConstructDistributedMemoryView
+                    | OpKind::KtdpConstructAccessTile
+                    | OpKind::KtdpConstructIndirectAccessTile
+                    | OpKind::KtdpLoad
+                    | OpKind::KtdpStore
+            ) || o.regions.iter().any(|r| touches(&r.ops))
+        })
+    }
+    loopp.regions.iter().any(|r| touches(&r.ops))
+}
+
 /// Does this `scf.for`'s body read or write memory through an INDIRECT access tile whose operands
 /// depend on the loop's induction variable -- an address taken from memory at a row the trip
 /// chooses? See [`unroll_constant_trip_loops`]'s last section for why such a loop stays a loop.
@@ -3442,6 +3474,58 @@ module {
         let mut m = parse::parse(src).unwrap();
         run(&mut m, grid)?;
         Ok(m)
+    }
+
+    /// A recurrence over a value the program already holds: `trips` doublings of `%x`, its body
+    /// touching no memory.
+    fn recurrence(trips: i32) -> String {
+        format!(
+            "\
+module {{
+  tt.func public @k(%q: !tt.ptr<f16>) attributes {{noinline = false}} {{
+    %c0 = arith.constant 0 : i32
+    %cn = arith.constant {trips} : i32
+    %c1 = arith.constant 1 : i32
+    %x = arith.constant 1.0 : f32
+    %r = scf.for %i = %c0 to %cn step %c1 iter_args(%a = %x) -> (f32)  : i32 {{
+      %b = arith.addf %a, %a : f32
+      scf.yield %b : f32
+    }}
+    tt.return
+  }}
+}}
+"
+        )
+    }
+
+    fn loops(m: &Module) -> usize {
+        m.ops_deep()
+            .iter()
+            .filter(|o| o.kind == OpKind::ScfFor)
+            .count()
+    }
+
+    /// ⭐ A LOOP THAT TOUCHES NO MEMORY STAYS A LOOP — the card's walk with no moving tile, one
+    /// body relaunched per trip — while the same recurrence at one trip is its own straight line.
+    #[test]
+    fn a_memory_free_recurrence_stays_a_loop_and_one_trip_unrolls() {
+        let mut m = parse::parse(&recurrence(4)).unwrap();
+        unroll_constant_trip_loops(&mut m).unwrap();
+        assert_eq!(
+            loops(&m),
+            1,
+            "four trips of a memory-free body stay one standing loop"
+        );
+
+        let mut m = parse::parse(&recurrence(1)).unwrap();
+        unroll_constant_trip_loops(&mut m).unwrap();
+        assert_eq!(loops(&m), 0, "one trip unrolls to its straight line");
+        let adds = m
+            .ops_deep()
+            .iter()
+            .filter(|o| o.kind == OpKind::ArithAddf)
+            .count();
+        assert_eq!(adds, 1, "the one trip's body, once");
     }
 
     const REDUCE: &str = "\
