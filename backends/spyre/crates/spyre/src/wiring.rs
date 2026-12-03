@@ -3031,6 +3031,10 @@ mod constant_tape_tests {
     }
 
     fn env(rows: usize) -> ConstantEnv {
+        static SCALES: [bundle::ScalarConst; 2] = [
+            bundle::ScalarConst::fp16(1.5),
+            bundle::ScalarConst::fp16(2.5),
+        ];
         ConstantEnv {
             hidden: 2048,
             head_dim: 64,
@@ -3039,10 +3043,7 @@ mod constant_tape_tests {
             ones_reduce_len: None,
             uses_identity: true,
             rows,
-            scalarmul_scales: &[
-                bundle::ScalarConst::fp16(1.5),
-                bundle::ScalarConst::fp16(2.5),
-            ],
+            scalarmul_scales: &SCALES,
             // A uniform-model class set: one rope class, one attention class, both the base 64 —
             // which resolves to the class-0 sentinels `ROPE_P_TID`/`IDENTITY_TID`, exactly what a
             // single-class model's bind must still name.
