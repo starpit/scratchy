@@ -4754,9 +4754,20 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         // program spells one (the chain's source is what the consumer binds); otherwise off the
         // ONE frame assignment, whose load arm is the same degenerate-column read this
         // classifier used to re-derive here.
+        // A SPLATTED CONSTANT is order-free too: it holds one value in every lane, so no
+        // permutation of its lanes reads anything else.
+        let splat_constant = |v: Ssa| -> bool {
+            let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
+            def_of(v)
+                .filter(|o| o.op_type == OpKind::TensorSplat)
+                .and_then(|o| o.operands.first().copied())
+                .and_then(def_of)
+                .is_some_and(|c| c.op_type == OpKind::ArithConstant)
+        };
         let resolved = |v: Ssa| -> Result<(Ssa, bool), Error> {
             match bcasts.get(&v) {
                 Some(b) => Ok((b.src, b.axis == BcastAxis::Col)),
+                None if splat_constant(v) => Ok((v, true)),
                 None => Ok((v, frames.world_of(f, v)? == World::Column)),
             }
         };
