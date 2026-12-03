@@ -473,43 +473,48 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # stages top-k f32::MAX (no count reaches it) and top-p 1.0, which keep
     # every lane with any probability.
     #
-    # THE ROW'S OWN NUMBERS ARE RANK-1 (`[1]`, a reduction's own shape) and meet
-    # the row only through `tl.expand_dims` — the one spelling that states a
-    # value is one per row, the broadcast the lowering proves. The row's top-k
-    # and top-p words are read the same way, out of their `[1, 1]` loads.
+    # THE ROW'S OWN NUMBERS RIDE 64-LANE f32 ROWS, every lane equal — the card's
+    # smallest fp32 pointwise tile (a whole 64-element device width; a per-row
+    # `[1, 1]` fp32 op is not a form the lowering has), the `g64` widen's own
+    # idiom. A number meets the logits row as `tl.expand_dims` of its 64-lane
+    # max (one value, a reduction's shape), the broadcast the lowering proves.
+    z64 = tl.full([1, 64], 0.0, tl.float32)
     xs = x32 + padoff
     nx = -xs
-    mx = tl.max(xs, axis=1)
-    nmn = tl.max(padoff - x32, axis=1)
+    mx1 = tl.max(xs, axis=1)
+    mx = tl.expand_dims(mx1, 1) + z64
+    nmn = tl.expand_dims(tl.max(padoff - x32, axis=1), 1) + z64
     w = tl.maximum(mx + nmn, 2.384185791015625e-07)
-    k1 = tl.max(topk, axis=1)
-    p1 = tl.max(topp, axis=1)
+    kh = (topk + z64) - 0.5
+    pp = topp + z64
     # Each lane's unnormalized probability at this row's temperature. A real
     # lane's exponent is never above 0; the clamp keeps a pad's (whose bytes
     # are not the row's) finite, and no pad is ever counted.
-    e = tl.exp(tl.minimum((x32 - tl.expand_dims(mx, 1)) * invt, 0.0))
+    e = tl.exp(tl.minimum((x32 - tl.expand_dims(mx1, 1)) * invt, 0.0))
     # TOP-K: `kin` holds (at least k lanes above), `kout` fails. Counts are
     # whole numbers, so `k - 0.5 < count` is `count >= k`.
-    kin = tl.full([1], 2.0, tl.float32)
-    kout = tl.full([1], 0.0, tl.float32)
-    kh = k1 - 0.5
+    kin = tl.full([1, 64], 2.0, tl.float32)
+    kout = tl.full([1, 64], 0.0, tl.float32)
     for _ in tl.static_range(24):
         km = (kin + kout) * 0.5
-        ck = tl.sum((nx < tl.expand_dims(km * w - mx, 1)).to(tl.float32), axis=1)
+        t = tl.expand_dims(tl.max(km * w - mx, axis=1), 1)
+        ck = tl.expand_dims(tl.sum((nx < t).to(tl.float32), axis=1), 1) + z64
         ok = kh < ck
         kin = tl.where(ok, km, kin)
         kout = tl.where(ok, kout, km)
     # The top-k set's mass, the top-p search's whole.
-    zk = tl.sum(e * (nx < tl.expand_dims(kin * w - mx, 1)).to(tl.float32), axis=1)
-    pz = p1 * zk
+    tk = tl.expand_dims(tl.max(kin * w - mx, axis=1), 1)
+    zk = tl.expand_dims(tl.sum(e * (nx < tk).to(tl.float32), axis=1), 1) + z64
+    pz = pp * zk
     # TOP-P over the top-k set: `qin` holds (the lanes above hold at least p
     # of the set's mass) — seeded at the top-k cutoff, where they hold all of
     # it — and `qout` fails.
     qin = kin
-    qout = tl.full([1], 0.0, tl.float32)
+    qout = tl.full([1, 64], 0.0, tl.float32)
     for _ in tl.static_range(24):
         qm = (qin + qout) * 0.5
-        mq = tl.sum(e * (nx < tl.expand_dims(qm * w - mx, 1)).to(tl.float32), axis=1)
+        t = tl.expand_dims(tl.max(qm * w - mx, axis=1), 1)
+        mq = tl.expand_dims(tl.sum(e * (nx < t).to(tl.float32), axis=1), 1) + z64
         short = mq < pz
         qin = tl.where(short, qin, qm)
         qout = tl.where(short, qm, qout)
@@ -517,7 +522,7 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # every max a kept lane contests. `score - score` is 0 on a number and NaN
     # on a NaN, so a NaN lane stays NaN and the all-NaN row still answers the
     # sentinel (a NaN compares false, so the select alone would drop it).
-    keep = nx < tl.expand_dims(qin * w - mx, 1)
+    keep = nx < tl.expand_dims(tl.max(qin * w - mx, axis=1), 1)
     score = tl.where(keep, score, -3.4028234663852886e38) + (score - score)
     # The global max — in f32, NOT narrowed back: the draw's comparisons are
     # the f32 comparisons the host reference makes, so widening the max would
