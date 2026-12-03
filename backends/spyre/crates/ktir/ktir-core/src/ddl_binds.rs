@@ -150,6 +150,8 @@ device_ops!(
     Maximum,
     Minimum,
     Equal,
+    LesserThan,
+    Where3,
     Gelu,
     Reciprocal,
     Tanh,
@@ -193,6 +195,8 @@ impl DeviceOp {
             DeviceOp::Maximum => "maximum",
             DeviceOp::Minimum => "minimum",
             DeviceOp::Equal => "equal",
+            DeviceOp::LesserThan => "lesserthan",
+            DeviceOp::Where3 => "where3",
             DeviceOp::Gelu => "gelu",
             DeviceOp::Reciprocal => "reciprocal",
             DeviceOp::Tanh => "tanh",
@@ -231,6 +235,8 @@ impl DeviceOp {
             | DeviceOp::Maximum
             | DeviceOp::Minimum
             | DeviceOp::Equal
+            | DeviceOp::LesserThan
+            | DeviceOp::Where3
             | DeviceOp::Gelu
             | DeviceOp::Reciprocal
             | DeviceOp::Tanh
@@ -636,6 +642,21 @@ impl DeviceGen for Gen1 {
             admitted: &[DdlDf::Fp16, DdlDf::Fp32],
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:41 equal [%type_fp16, %type_fp32]",
+        },
+        DeviceOpRow {
+            op: DeviceOp::LesserThan,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "broadcast_ops.ddl:40 lesserthan [%type_fp16, %type_fp32]",
+        },
+        DeviceOpRow {
+            op: DeviceOp::Where3,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "broadcast_ops.ddl:36 where3 [%type_fp16, %type_fp32]; :16 one type for \
+                   cond, both arms and the result; :296-297 NOTEQUAL(cond, zero) then SELECT",
         },
         // ── unary_parallel.ddl — the one-input family, most rows bound at both
         //    formats (the fp32 rows ride an internal tensor).

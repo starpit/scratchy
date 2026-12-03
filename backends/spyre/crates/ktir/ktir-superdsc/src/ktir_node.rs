@@ -125,6 +125,14 @@ ktir_core::with_variant_names! {
         /// other elementwise op expresses it: `maximum` answers the larger operand, not the
         /// compare, and a subtract-then-sign trick rounds near-ties into false zeros in f16.
         Equal,
+        /// `a < b` as 0/1. `OpFunc::LesserThan`, dxp `"lesserthan"` — `LESSERTHAN` into the BOOL
+        /// state reg then `SELECT(plus1, zero)` (`broadcast_ops.ddl:40`), `Equal`'s own family.
+        /// NaN compares FALSE, matching the emulator's ordered `cmpf olt`.
+        LesserThan,
+        /// `cond ? a : b`, three operands. `OpFunc::Where3`, dxp `"where3"` — `NOTEQUAL(cond,
+        /// zero)` into the state reg then `SELECT(a, b)` (`broadcast_ops.ddl:36`): `arith.select`
+        /// over a condition the card holds as its 0/1 tensor.
+        Where3,
     }
 }
 
@@ -156,6 +164,8 @@ impl Elementwise {
         Elementwise::Maximum,
         Elementwise::Minimum,
         Elementwise::Equal,
+        Elementwise::LesserThan,
+        Elementwise::Where3,
     ];
 }
 

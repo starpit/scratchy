@@ -2290,6 +2290,11 @@ pub fn elementwise_op_func(name: &str, kind: Elementwise) -> Result<(DeviceOp, u
         // emulator's ordered `cmpf oeq` verbatim, so the numeric rung and the card compute the
         // same predicate. Used by the first-max sampler's one-hot selectors.
         Elementwise::Equal => (DeviceOp::Equal, 2),
+        // `Equal`'s family: `a < b` as the 0/1 tensor (`broadcast_ops.ddl:40`).
+        Elementwise::LesserThan => (DeviceOp::LesserThan, 2),
+        // The select: `NOTEQUAL(cond, zero)` then `SELECT(a, b)` (`broadcast_ops.ddl:36`), so its
+        // operands are `arith.select`'s own three, in order.
+        Elementwise::Where3 => (DeviceOp::Where3, 3),
         // ⛔ THE DDL HAS NO PRIMITIVE FOR THESE TWO, AND SUBSTITUTING THE NEAREST ONE IS THE BUG.
         // `QuickGelu` is x·σ(1.702x) and `GeluErf` is the exact-erf gelu — neither is
         // `OpFunc::Gelu`'s tanh polynomial, so emitting "gelu" for them would run a DIFFERENT
@@ -9171,10 +9176,12 @@ mod elementwise_tests {
             Elementwise::Maximum => 18,
             Elementwise::Minimum => 19,
             Elementwise::Equal => 20,
+            Elementwise::LesserThan => 21,
+            Elementwise::Where3 => 22,
         }
     }
 
-    const DECLARED: usize = 21;
+    const DECLARED: usize = 23;
 
     #[test]
     fn all_declares_every_variant_exactly_once() {
@@ -9724,6 +9731,8 @@ mod elementwise_tests {
             (Elementwise::Minimum, 2),
             (Elementwise::Sub, 2),
             (Elementwise::Equal, 2),
+            (Elementwise::LesserThan, 2),
+            (Elementwise::Where3, 3),
         ] {
             assert_eq!(elementwise_op_func("p", k).unwrap().1, want, "{k:?} arity");
         }

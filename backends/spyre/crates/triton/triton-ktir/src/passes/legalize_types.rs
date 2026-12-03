@@ -602,6 +602,7 @@ fn device_form(op: &Op, index: &DefIndex) -> Option<DeviceForm> {
         OpKind::ArithDivf => DeviceForm::Op(ddl_binds::DeviceOp::RealDiv),
         OpKind::ArithMaxnumf => DeviceForm::Op(ddl_binds::DeviceOp::Maximum),
         OpKind::ArithMinnumf => DeviceForm::Op(ddl_binds::DeviceOp::Minimum),
+        OpKind::ArithSelect => DeviceForm::Op(ddl_binds::DeviceOp::Where3),
         OpKind::MathExp => DeviceForm::Op(ddl_binds::DeviceOp::Exp),
         OpKind::MathLog => DeviceForm::Op(ddl_binds::DeviceOp::Log),
         OpKind::TtBroadcast => DeviceForm::MovesData,

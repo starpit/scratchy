@@ -1968,6 +1968,9 @@ pub fn program_of(op: OpKind) -> Option<Program> {
         OpKind::ArithDivf => Program::Elementwise(Elementwise::RealDiv),
         OpKind::ArithMaxnumf => Program::Elementwise(Elementwise::Maximum),
         OpKind::ArithMinnumf => Program::Elementwise(Elementwise::Minimum),
+        // `cond ? a : b` over the 0/1 tensor a selected comparison writes ([`program_compares`]),
+        // the select's three operands in order.
+        OpKind::ArithSelect => Program::Elementwise(Elementwise::Where3),
         OpKind::LinalgTranspose => Program::Transpose,
         _ => return None,
     })
@@ -2329,95 +2332,146 @@ fn result_df_of(name: &str, op: &ktir_core::ir::Operation<'static>) -> Result<Df
     }
 }
 
-/// The equality-mask folds: each retype's result → the comparison's own two operands, plus the
-/// i1 results the fold consumed (skipped at the walk's loop top, beside the chain interiors).
-struct EqualMasks {
-    by_retype: std::collections::HashMap<Ssa, (Ssa, Ssa)>,
-    consumed: std::collections::HashSet<Ssa>,
+/// A comparison the card computes as ONE op: the device's compare and its two operands, in the
+/// device op's own order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Compare {
+    kind: Elementwise,
+    lhs: Ssa,
+    rhs: Ssa,
 }
 
-/// ⭐⭐⭐ THE EQUALITY MASK — `arith.cmpf(oeq)` retyped by `arith.uitofp`, folded to ONE
-/// `Elementwise(Equal)`.
+impl Compare {
+    /// The device op an ordered `cmpf` predicate IS: `oeq` is `equal(a, b)`, `olt` is
+    /// `lesserthan(a, b)` and `ogt` is `lesserthan(b, a)`. The card orders each exactly as the IR
+    /// does (NaN compares FALSE on the SFP unit). A predicate with no one device op is `None`, and
+    /// its `cmpf` reaches the walk's by-name refusal.
+    fn of(op: &Operation<'static>) -> Option<Compare> {
+        let [a, b] = op.operands[..] else {
+            return None;
+        };
+        let pred = op.attributes.iter().find_map(|(k, v)| match (k, v) {
+            (AttrKey::Predicate, Attr::Str(s)) => Some(*s),
+            _ => None,
+        })?;
+        let (kind, lhs, rhs) = match pred {
+            "oeq" => (Elementwise::Equal, a, b),
+            "olt" => (Elementwise::LesserThan, a, b),
+            "ogt" => (Elementwise::LesserThan, b, a),
+            _ => return None,
+        };
+        Some(Compare { kind, lhs, rhs })
+    }
+}
+
+/// The comparisons the card computes: each retype's result → its comparison (the i1 folded away),
+/// the i1s those folds consumed (skipped at the walk's loop top, beside the chain interiors), and
+/// each comparison read by `arith.select`s alone → its compare at the selects' format.
+struct CompareMasks {
+    by_retype: std::collections::HashMap<Ssa, Compare>,
+    consumed: std::collections::HashSet<Ssa>,
+    selected: std::collections::HashMap<Ssa, (Compare, Df)>,
+}
+
+/// ⭐⭐⭐ THE COMPARISONS — `arith.cmpf`, lowered to the device's own compare (`equal`,
+/// `lesserthan`), whose result IS a 0/1 tensor.
 ///
 /// # WHY THIS RECOGNISER EXISTS AT ALL, AND WHY IT IS NOT AN EXCEPTION TO THE MODULE HEADER
 ///
-/// The device HAS the primitive: `OpFunc::Equal` (`broadcast_ops.ddl:41`) realizes `a == b` as
-/// an fp16 0.0/1.0 TENSOR — `EQUAL` into a BOOL state reg, then `SELECT(plus1, zero)` — the
-/// same arity-2 broadcast-op family as `maximum`/`minimum`. KTIR has no op for that: the
-/// comparison is `arith.cmpf` (an i1) and the 0/1 tensor is a SEPARATE `arith.uitofp` retype,
-/// because an i1 cannot ride the fp16 stick. So the two-op spelling is the only one a producer
-/// HAS — the same argument that admits the silu longhand ([`program_silu_mul_chains`]): the
-/// device's op exists and the IR cannot name it in one op, and lowering the pair op-by-op would
-/// emit a form the pointwise family does not have (a bool-typed compare with no stick) rather
-/// than a slower lowering of the same function. The fold is the 1:1 map: `cmpf(oeq)` +
-/// `uitofp`→f16 IS `Elementwise(Equal)` over the cmpf's own two operands.
+/// The device HAS the primitives: `OpFunc::Equal` (`broadcast_ops.ddl:41`) and
+/// `OpFunc::LesserThan` (`:40`) realize `a == b` and `a < b` as a 0.0/1.0 TENSOR — the compare into
+/// a BOOL state reg, then `SELECT(plus1, zero)` — the same arity-2 broadcast-op family as
+/// `maximum`/`minimum`. KTIR has no op for that: the comparison is `arith.cmpf` (an i1), because an
+/// i1 cannot ride the stick. A producer reads that i1 one of two ways, and each is one device op:
+///
+/// * **retyped** — `arith.uitofp` to a float, the 0/1 mask itself (`(score == mm).to(tl.float32)`).
+///   The pair IS the compare over the cmpf's own two operands, the retype's result its output, and
+///   the i1 is folded away — the same argument that admits the silu longhand
+///   ([`program_silu_mul_chains`]): lowering the pair op-by-op would emit a bool-typed compare with
+///   no stick, a form the pointwise family does not have.
+/// * **selected** — read by `arith.select`s alone (`tl.where(a < b, x, y)`). The select is
+///   `where3` (`broadcast_ops.ddl:36`: `NOTEQUAL(cond, zero)` then `SELECT(x, y)`), whose condition
+///   is a 0/1 tensor — exactly what the compare writes. So the i1 IS the compare's 0/1 tensor, at the
+///   selects' own format: each op lowers 1:1, nothing is folded.
 ///
 /// # ⛔ WHAT IS REFUSED RATHER THAN GUESSED
 ///
-/// * the predicate must be `oeq` — `OpFunc::Equal` is EQUALITY (NaN compares FALSE on the SFP
-///   unit, matching the ordered compare), and any other predicate is a DIFFERENT function this
-///   fold must not silently re-mean. An unfolded `cmpf` — any other predicate, or one whose sole
-///   reader is not the retype — is left alone and reaches the walk's by-name refusal, which
-///   names `ArithCmpf`.
-/// * the retype's target must be F16 or F32 — the two formats the elementwise door lowers. The
-///   device op's wire-level result IS the 0/1 tensor (`SELECT(plus1, zero)`), stated at the
-///   RETYPE'S OWN df — the walk's `op_df` reads the retype's result type — so the sampler's fp32
-///   Gumbel-max mask (`(score == mm).to(tl.float32)`) folds to `Elementwise(Equal)` at Fp32
-///   through the df-carrying builder, the same broadcast-op family `maximum`/`minimum` take. A
-///   `uitofp` to any other width is left alone rather than re-emitted at a format the door
-///   refuses by name.
-/// * the `cmpf`'s i1 result must have exactly ONE consumer, the retype — the fold DESTROYS the
-///   i1 value (the device op never materialises it), so a second reader would read a value
-///   nothing writes. The same seal the silu recogniser states for its longhand interior.
-///
-/// Returns the folds ([`EqualMasks`]): each `uitofp` result → the `cmpf`'s two operands, and the
-/// i1 results the fold consumed.
-fn program_equal_masks(f: &IRFunction<'static>) -> Result<EqualMasks, Error> {
-    let mut masks = EqualMasks {
+/// * the predicate must have one device op ([`Compare::of`]) — any other is a DIFFERENT function this
+///   recogniser must not silently re-mean. An unrecognised `cmpf` is left alone and reaches the walk's
+///   by-name refusal, which names `ArithCmpf`.
+/// * the retype's target, and the selects' format, must be F16 or F32 — the two formats the
+///   elementwise door lowers. The compare states that format, so the sampler's fp32 masks lower as
+///   the fp32 form of the family. Any other width is left alone rather than re-emitted at a format
+///   the door refuses by name.
+/// * a retyped `cmpf`'s i1 must have exactly ONE consumer, the retype — the fold DESTROYS the i1,
+///   so a second reader would read a value nothing writes. The same seal the silu recogniser
+///   states for its longhand interior.
+/// * a selected `cmpf`'s every reader must be a select reading it as its CONDITION, and every one
+///   must state the same format — the one 0/1 tensor the compare writes is the condition each
+///   reads.
+fn program_compares(f: &IRFunction<'static>) -> Result<CompareMasks, Error> {
+    let mut masks = CompareMasks {
         by_retype: std::collections::HashMap::new(),
         consumed: std::collections::HashSet::new(),
+        selected: std::collections::HashMap::new(),
     };
     let deep = f.ops_deep();
+    let float_df = |o: &Operation<'static>| match o.result_type {
+        Some(ktir_core::irtype::IrType::Tensor {
+            elem: DType::F16, ..
+        }) => Some(Df::Fp16),
+        Some(ktir_core::irtype::IrType::Tensor {
+            elem: DType::F32, ..
+        }) => Some(Df::Fp32),
+        _ => None,
+    };
     for op in deep
         .iter()
         .copied()
         .filter(|o| o.op_type == OpKind::ArithCmpf)
     {
         let Some(res) = op.result else { continue };
-        // THE PREDICATE IS THE FUNCTION: ordered equality is `OpFunc::Equal`'s own semantics.
-        let oeq = op
-            .attributes
+        let Some(cmp) = Compare::of(op) else { continue };
+        let readers: Vec<&Operation<'static>> = deep
             .iter()
-            .any(|(k, v)| matches!((k, v), (AttrKey::Predicate, Attr::Str(s)) if *s == "oeq"));
-        if !oeq {
-            continue;
+            .copied()
+            .filter(|o| o.operands.contains(&res))
+            .collect();
+        match readers[..] {
+            // ⛔ EXACTLY ONE READER, AND IT IS THE RETYPE, TO F16 OR F32 — see the seals above.
+            [u] if u.op_type == OpKind::ArithUitofp && u.operands == [res] => {
+                let (Some(_), Some(u_res)) = (float_df(u), u.result) else {
+                    continue;
+                };
+                masks.by_retype.insert(u_res, cmp);
+                masks.consumed.insert(res);
+            }
+            [first, ..]
+                if readers.iter().all(|s| {
+                    s.op_type == OpKind::ArithSelect
+                        && s.operands.first() == Some(&res)
+                        && !s.operands[1..].contains(&res)
+                }) =>
+            {
+                let Some(df) = float_df(first) else { continue };
+                if readers.iter().all(|s| float_df(s) == Some(df)) {
+                    masks.selected.insert(res, (cmp, df));
+                }
+            }
+            _ => {}
         }
-        let [a, b] = op.operands[..] else { continue };
-        // ⛔ EXACTLY ONE READER, AND IT IS THE RETYPE — see the seal above.
-        let mut consumers = deep.iter().copied().filter(|o| o.operands.contains(&res));
-        let Some(u) = consumers.next() else { continue };
-        if consumers.next().is_some() || u.op_type != OpKind::ArithUitofp || u.operands != [res] {
-            continue;
-        }
-        // ⛔ THE RETYPE'S TARGET IS F16 OR F32 — the two formats the elementwise door lowers, and
-        // the emitted `Elementwise(Equal)` states the RETYPE'S OWN df (`op_df` reads the result
-        // type below), so the fp32 Gumbel-max mask lowers as the fp32 form of the same
-        // broadcast-op family. Any other width is left alone for the by-name refusal, rather than
-        // re-emitted at a format the door refuses.
-        if !matches!(
-            u.result_type,
-            Some(ktir_core::irtype::IrType::Tensor {
-                elem: DType::F16 | DType::F32,
-                ..
-            })
-        ) {
-            continue;
-        }
-        let Some(u_res) = u.result else { continue };
-        masks.by_retype.insert(u_res, (a, b));
-        masks.consumed.insert(res);
     }
     Ok(masks)
+}
+
+/// The comparison `op` lowers as, if any: a retype a fold stands for, or a selected `cmpf`.
+fn compare_of(masks: &CompareMasks, op: &Operation<'static>) -> Option<Compare> {
+    let r = op.result?;
+    match op.op_type {
+        OpKind::ArithUitofp => masks.by_retype.get(&r).copied(),
+        OpKind::ArithCmpf => masks.selected.get(&r).map(|&(c, _)| c),
+        _ => None,
+    }
 }
 
 /// Is this op addressing or bookkeeping rather than computation?
@@ -4540,7 +4594,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
     let rmsnorms = program_rmsnorm_chains(f)?;
     let gelus = program_gelu_chains(f)?;
     let (bcasts, bcast_consumed) = program_broadcast_chains(f)?;
-    let equal_masks = program_equal_masks(f)?;
+    let compares = program_compares(f)?;
     // The ONE frame assignment, read here and nowhere re-derived: the classification's
     // order-freeness question — does this operand supply one scalar per output row? — is the
     // value's WORLD, and the pass is its one answer. ⭐ `None`: both of this helper's callers
@@ -4579,7 +4633,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 || rmsnorms.iter().any(|c| c.consumed.contains(&r))
                 || gelus.iter().any(|c| c.consumed.contains(&r))
                 || bcast_consumed.contains(&r)
-                || equal_masks.consumed.contains(&r)
+                || compares.consumed.contains(&r)
         }) {
             continue;
         }
@@ -4597,12 +4651,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             None
         };
         let rms = rmsnorms.iter().find(|c| op.result == Some(c.out));
-        let equal = (op.op_type == OpKind::ArithUitofp)
-            .then(|| {
-                op.result
-                    .and_then(|r| equal_masks.by_retype.get(&r).copied())
-            })
-            .flatten();
+        let compare = compare_of(&compares, op);
         let convert = convert_kind_of(f, op)?;
         let Some(program) = terminal
             .map(|c| {
@@ -4625,7 +4674,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             .or(reduce.map(Lowering::Reduce))
             .or(scalar.map(|(v, _)| Lowering::ScalarMul(v)))
             .or(bound_scale.map(Lowering::BoundScalarMul))
-            .or(equal.map(|_| Lowering::Node(Program::Elementwise(Elementwise::Equal))))
+            .or(compare.map(|c| Lowering::Node(Program::Elementwise(c.kind))))
             .or(convert.map(Lowering::Convert))
             .or_else(|| program_of(op.op_type).map(Lowering::Node))
         else {
@@ -4657,7 +4706,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         };
         // The recognised chains ride the scrutinee so their arms BIND them — a guard plus an
         // `expect` below would re-state the match's own fact as a runtime check.
-        let raw_in: Vec<Ssa> = match (rms, equal, gelu, terminal, scalar, bound_scale) {
+        let raw_in: Vec<Ssa> = match (rms, compare, gelu, terminal, scalar, bound_scale) {
             (Some(c), ..) => match c.gain {
                 // The two tensors the recogniser proved, walked back through the rank
                 // plumbing to values a `Region` exists for.
@@ -4665,7 +4714,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 // The identity gain is the constant 1 — not a parameter.
                 GainLeg::Identity => vec![c.x],
             },
-            (None, Some((a, b)), ..) => vec![a, b],
+            (None, Some(c), ..) => vec![c.lhs, c.rhs],
             // The gelu's one input is the chain's own `x` — the value the cubic's base and the
             // divide's numerator both are — never the divide's own operands.
             (None, None, Some(g), ..) => vec![g.x],
@@ -4992,11 +5041,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
     // THE BROADCAST PLUMBING, read before the walk for the same reason: these ops lower to NOTHING and
     // the consumer carries the broadcast as an operand mode. See [`program_broadcast_chains`].
     let (bcasts, bcast_consumed) = program_broadcast_chains(f)?;
-    // THE EQUALITY MASKS, read before the walk for the same reason the silus are: the device's
-    // `OpFunc::Equal` is ONE op and KTIR spells it as two (`cmpf` + `uitofp`), so the comparison
-    // is chain-interior and the RETYPE is the terminal this walk lowers. See
-    // [`program_equal_masks`].
-    let equal_masks = program_equal_masks(f)?; // ⭐⭐⭐ THE GATHERS THE PROGRAM STATES, read ONCE and from [`gathers_of`] — the same joins the
+    // THE COMPARISONS, read before the walk for the same reason the silus are: the device's
+    // compare is ONE op writing a 0/1 tensor and KTIR spells it as an i1 `cmpf` plus its reader —
+    // a retype, whose pair the RETYPE stands for, or selects, which read the compare's own tensor.
+    // See [`program_compares`].
+    let compares = program_compares(f)?; // ⭐⭐⭐ THE GATHERS THE PROGRAM STATES, read ONCE and from [`gathers_of`] — the same joins the
     // per-`Program` door's `gather_of` makes, so the two doors cannot disagree about which parameter
     // is the table or which is the index. A program with ONE indirect tile reads identically to
     // `gather_of`; a program with SEVERAL is either the unrolled-sweep shape (every tile over the
@@ -5242,9 +5291,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 || gelus.iter().any(|c| c.consumed.contains(&r))
                 // The expand/collapse/broadcast chain itself: no descriptor, the consumer states it.
                 || bcast_consumed.contains(&r)
-                // An equality mask's `arith.cmpf`: the fold destroyed the i1, and the `uitofp`
-                // terminal below stands for the pair.
-                || equal_masks.consumed.contains(&r)
+                // A retyped comparison's `arith.cmpf`: the fold destroyed the i1, and the
+                // `uitofp` terminal below stands for the pair.
+                || compares.consumed.contains(&r)
                 // An fp8 dot's absorbed scale mulf: it rode into the dot's emission above.
                 || fp8_epilogue.contains(&r)
                 // A row-folded family's non-leader block: the leader's one whole-view descriptor
@@ -6711,16 +6760,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // An rmsnorm chain's TERMINAL gain multiply becomes the one fused program. Checked before the
         // splat arm and before the 1:1 map, both of which would otherwise claim it.
         let rms = rmsnorms.iter().find(|c| op.result == Some(c.out));
-        // AN EQUALITY MASK'S RETYPE is the fold's terminal: the `Elementwise(Equal)` stands for the
-        // `cmpf(oeq)`+`uitofp` pair, and its inputs are the comparison's own operands (resolved
-        // below). Checked before the 1:1 map, which has no `ArithUitofp` arm — an unfolded retype
-        // falls to the by-name refusal, correctly.
-        let equal = (op.op_type == OpKind::ArithUitofp)
-            .then(|| {
-                op.result
-                    .and_then(|r| equal_masks.by_retype.get(&r).copied())
-            })
-            .flatten();
+        // A COMPARISON: a retyped one's RETYPE stands for the `cmpf`+`uitofp` pair, a selected
+        // one's `cmpf` writes the 0/1 tensor its selects read; either way the inputs are the
+        // comparison's own operands (resolved below). Checked before the 1:1 map, which has no
+        // `ArithUitofp` or `ArithCmpf` arm — an unfolded one falls to the by-name refusal.
+        let compare = compare_of(&compares, op);
         // A dtype-convert cast, 1:1 in (op kind, element pair) — see [`convert_kind_of`]. `Err` for
         // an `extf`/`fptosi` whose pair is outside the two recipes (the named refusal lives there);
         // `None` for every other op kind, which falls through to the 1:1 map.
@@ -6832,7 +6876,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .or(reduce.map(Lowering::Reduce))
             .or(scalar.map(|(v, _)| Lowering::ScalarMul(v)))
             .or(bound_scale.map(Lowering::BoundScalarMul))
-            .or(equal.map(|_| Lowering::Node(Program::Elementwise(Elementwise::Equal))))
+            .or(compare.map(|c| Lowering::Node(Program::Elementwise(c.kind))))
             .or(convert.map(Lowering::Convert))
             .or(int_binary)
             .or(scalar_binary.map(|(e, v, _)| Lowering::ScalarBinary(e, v)))
@@ -6853,7 +6897,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // an f32 buffer at an fp16 reservation is half the bytes, aliased onto the next tensor)
         // and to the ELEMENTWISE EMISSION (the stick basis and `dataFormat_` are the dtype's own
         // facts). Read once here so no consumer re-derives it and drifts.
-        let op_df = result_df_of(f.name, op)?;
+        // A selected comparison's i1 IS its 0/1 tensor at the selects' format
+        // ([`program_compares`]); every other op states its own.
+        let op_df = match op.result.and_then(|r| compares.selected.get(&r)) {
+            Some(&(_, df)) => df,
+            None => result_df_of(f.name, op)?,
+        };
 
         // THE WEIGHT'S ORIENTATION, PROVEN FROM THE MAPS before any extent is trusted. See
         // [`BOrient`]: the extent guards downstream cannot distinguish the two framings when
@@ -6909,7 +6958,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // below would re-state the match's own fact as a runtime check.
         let in_values: Vec<Ssa> = match (
             rms,
-            equal,
+            compare,
             gelu,
             terminal,
             scalar,
@@ -6925,10 +6974,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 // The identity gain is the constant 1 — not a parameter.
                 GainLeg::Identity => vec![c.x],
             },
-            // THE EQUALITY MASK's inputs are the comparison's own two operands, not the retype's
-            // (the retype reads the i1 the fold destroys). The broadcast resolution below then
-            // applies to them exactly as it would to a spelled two-tensor op's.
-            (None, Some((a, b)), ..) => vec![a, b],
+            // A COMPARISON's inputs are its own two operands, in the device op's order — never a
+            // retype's (the retype reads the i1 the fold destroys). The broadcast resolution below
+            // then applies to them exactly as it would to a spelled two-tensor op's.
+            (None, Some(c), ..) => vec![c.lhs, c.rhs],
             // The gelu's one input is the chain's own `x` — the value the cubic's base and the
             // divide's numerator both are — never the divide's own operands.
             (None, None, Some(g), ..) => vec![g.x],
@@ -12159,66 +12208,88 @@ mod silu_chain_tests {
     }
 }
 
-/// ⭐ THE EQUALITY-MASK FOLD'S REWIDTH — the sampler's Gumbel-max body spells its mask as
-/// `(score == mm).to(tl.float32)` (the whole noise chain is fp32), and the fold used to accept
-/// only a `uitofp` to F16, so the fp32 mask missed the fold and the bare `cmpf` reached the
-/// walk's by-name refusal (`ArithCmpf has no 1:1 Program`) — the run-5 wall after the fp32
-/// broadcast arm. The gate now accepts F16 OR F32 (the two formats the elementwise door lowers),
-/// and the emitted `Elementwise(Equal)` states the RETYPE'S OWN df (`op_df` reads the result
-/// type), so the fp32 mask lowers as the fp32 form of the same broadcast-op family
-/// `maximum`/`minimum` take. This suite pins the widened gate against the fold's own laws: the
-/// fp32 retype folds (new), the fp16 one still folds (control), and each refusal — a non-`oeq`
-/// predicate, a retype to a format the door refuses, a second reader of the i1 — still fires.
+/// ⭐ THE COMPARISONS — [`program_compares`] against its own laws. A RETYPED compare folds at
+/// F16 or F32 (the sampler's fp32 Gumbel-max mask, `(score == mm).to(tl.float32)`, and the MoE
+/// ports' fp16 masks), each predicate to its device op in the device op's operand order; a
+/// SELECTED compare is the 0/1 tensor its selects read, at their format. Each refusal — a
+/// predicate with no device op, a retype to a format the door refuses, a second reader of a
+/// retyped i1, a select reading the i1 as a value, selects disagreeing on format — still fires.
 #[cfg(test)]
-mod equal_mask_tests {
+mod compare_tests {
     use super::*;
     use ktir_core::arena::Arena;
     use ktir_core::irtype::IrType;
 
-    /// The two-op spelling a producer MUST emit (KTIR has no one-op equality tensor):
-    /// `%i1 = arith.cmpf(pred, %x, %y)` then `%m = arith.uitofp(%i1)` retyped to `elem`.
-    /// `second_reader` adds a second consumer of the i1, breaking the fold's one-reader seal.
-    fn mask_fn(pred: &'static str, elem: DType, second_reader: bool) -> IRFunction<'static> {
+    const X: Ssa = Ssa(0);
+    const Y: Ssa = Ssa(1);
+    const I1: Ssa = Ssa(2);
+
+    fn cmpf(pred: &'static str) -> Operation<'static> {
         let a: &'static Arena = Arena::global();
-        let (x, y, i1, m) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-        let mut ops = vec![
-            Operation::new(a, Some(i1), OpKind::ArithCmpf, &[x, y]).with_attr(
-                a,
-                AttrKey::Predicate,
-                Attr::Str(pred),
-            ),
-            Operation {
-                result_type: Some(IrType::Tensor {
-                    dims: &[4, 256],
-                    elem,
-                }),
-                ..Operation::new(a, Some(m), OpKind::ArithUitofp, &[i1])
-            },
-        ];
-        if second_reader {
-            ops.push(Operation::new(a, Some(Ssa(4)), OpKind::ArithUitofp, &[i1]));
+        Operation::new(a, Some(I1), OpKind::ArithCmpf, &[X, Y]).with_attr(
+            a,
+            AttrKey::Predicate,
+            Attr::Str(pred),
+        )
+    }
+
+    fn typed(op: OpKind, res: Ssa, operands: &[Ssa], elem: DType) -> Operation<'static> {
+        let a: &'static Arena = Arena::global();
+        Operation {
+            result_type: Some(IrType::Tensor {
+                dims: &[4, 256],
+                elem,
+            }),
+            ..Operation::new(a, Some(res), op, operands)
         }
+    }
+
+    fn func(ops: Vec<Operation<'static>>) -> IRFunction<'static> {
+        let a: &'static Arena = Arena::global();
         IRFunction {
-            name: "equal_mask_probe",
-            arguments: a.args(vec![(x, IrType::Index), (y, IrType::Index)]),
+            name: "compare_probe",
+            arguments: a.args(vec![(X, IrType::Index), (Y, IrType::Index)]),
             operations: a.ops(ops),
             grid: (1, 1, 1),
             return_type: None,
         }
     }
 
+    /// The two-op spelling a producer MUST emit for a mask (KTIR has no one-op compare tensor):
+    /// `%i1 = arith.cmpf(pred, %x, %y)` then `%m = arith.uitofp(%i1)` retyped to `elem`.
+    /// `second_reader` adds a second consumer of the i1, breaking the fold's one-reader seal.
+    fn mask_fn(pred: &'static str, elem: DType, second_reader: bool) -> IRFunction<'static> {
+        let mut ops = vec![cmpf(pred), typed(OpKind::ArithUitofp, Ssa(3), &[I1], elem)];
+        if second_reader {
+            ops.push(typed(OpKind::ArithUitofp, Ssa(4), &[I1], elem));
+        }
+        func(ops)
+    }
+
+    /// `tl.where(x <pred> y, a, b)`: the compare, then one select per `(result, elem)`.
+    fn select_fn(pred: &'static str, selects: &[(Ssa, DType)]) -> IRFunction<'static> {
+        let mut ops = vec![cmpf(pred)];
+        for &(r, elem) in selects {
+            ops.push(typed(OpKind::ArithSelect, r, &[I1, X, Y], elem));
+        }
+        func(ops)
+    }
+
+    fn compare(kind: Elementwise, lhs: Ssa, rhs: Ssa) -> Compare {
+        Compare { kind, lhs, rhs }
+    }
+
     #[test]
     fn the_fp32_retype_folds() {
         // The sampler's own spelling: `(score == mm).to(tl.float32)`.
-        let masks =
-            program_equal_masks(&mask_fn("oeq", DType::F32, false)).expect("the fold never errs");
+        let masks = program_compares(&mask_fn("oeq", DType::F32, false)).expect("never errs");
         assert_eq!(
             masks.by_retype.get(&Ssa(3)).copied(),
-            Some((Ssa(0), Ssa(1))),
+            Some(compare(Elementwise::Equal, X, Y)),
             "the fp32 mask folds to the comparison's own operands"
         );
         assert!(
-            masks.consumed.contains(&Ssa(2)),
+            masks.consumed.contains(&I1),
             "the fold consumed the i1 the device op never materialises"
         );
     }
@@ -12226,49 +12297,99 @@ mod equal_mask_tests {
     #[test]
     fn the_fp16_retype_still_folds() {
         // The control: the fp16 mask the MoE ports rest on keeps its fold, unchanged.
-        let masks =
-            program_equal_masks(&mask_fn("oeq", DType::F16, false)).expect("the fold never errs");
+        let masks = program_compares(&mask_fn("oeq", DType::F16, false)).expect("never errs");
         assert_eq!(
             masks.by_retype.get(&Ssa(3)).copied(),
-            Some((Ssa(0), Ssa(1))),
-            "the fp16 mask folds exactly as before the gate widened"
+            Some(compare(Elementwise::Equal, X, Y)),
         );
     }
 
     #[test]
-    fn a_non_oeq_predicate_is_not_folded() {
-        // `OpFunc::Equal` is EQUALITY; any other predicate is a different function and must be
-        // left for the by-name refusal rather than silently re-meant.
-        let masks =
-            program_equal_masks(&mask_fn("olt", DType::F32, false)).expect("the fold never errs");
-        assert!(
-            masks.by_retype.is_empty(),
-            "a `cmpf(olt)` does not fold to `Elementwise(Equal)`"
+    fn less_and_greater_are_the_cards_lesserthan_in_its_operand_order() {
+        // `x < y` is `lesserthan(x, y)`; `x > y` is `lesserthan(y, x)`.
+        let lt = program_compares(&mask_fn("olt", DType::F32, false)).expect("never errs");
+        assert_eq!(
+            lt.by_retype.get(&Ssa(3)).copied(),
+            Some(compare(Elementwise::LesserThan, X, Y))
         );
+        let gt = program_compares(&mask_fn("ogt", DType::F32, false)).expect("never errs");
+        assert_eq!(
+            gt.by_retype.get(&Ssa(3)).copied(),
+            Some(compare(Elementwise::LesserThan, Y, X))
+        );
+    }
+
+    #[test]
+    fn a_predicate_with_no_device_op_is_not_folded() {
+        // `ole` and `une` have no one device op: each is a different function, left for the
+        // by-name refusal rather than silently re-meant.
+        for pred in ["ole", "oge", "une"] {
+            let masks = program_compares(&mask_fn(pred, DType::F32, false)).expect("never errs");
+            assert!(masks.by_retype.is_empty(), "`cmpf({pred})` does not fold");
+            let sel =
+                program_compares(&select_fn(pred, &[(Ssa(3), DType::F32)])).expect("never errs");
+            assert!(sel.selected.is_empty(), "`cmpf({pred})` is not selected");
+        }
     }
 
     #[test]
     fn a_retype_to_a_format_the_door_refuses_is_not_folded() {
         // F16 and F32 are the two formats the elementwise door lowers; anything else would be
         // re-emitted at a format the door refuses by name, so the fold leaves it alone.
-        let masks = program_equal_masks(&mask_fn("oeq", DType::Fp8E4m3, false))
-            .expect("the fold never errs");
+        let masks = program_compares(&mask_fn("oeq", DType::Fp8E4m3, false)).expect("never errs");
+        assert!(masks.by_retype.is_empty());
+    }
+
+    #[test]
+    fn a_second_reader_of_a_retyped_i1_blocks_the_fold() {
+        // The fold DESTROYS the i1 (the device op never materialises it), so a second reader
+        // would read a value nothing writes.
+        let masks = program_compares(&mask_fn("oeq", DType::F32, true)).expect("never errs");
+        assert!(masks.by_retype.is_empty());
+        assert!(masks.consumed.is_empty());
+    }
+
+    #[test]
+    fn a_selected_compare_is_its_0_1_tensor_at_the_selects_format() {
+        // `tl.where(x < y, ..)` twice at f32: the compare is the where3s' one condition tensor.
+        let masks = program_compares(&select_fn(
+            "olt",
+            &[(Ssa(3), DType::F32), (Ssa(4), DType::F32)],
+        ))
+        .expect("never errs");
+        assert_eq!(
+            masks.selected.get(&I1).copied(),
+            Some((compare(Elementwise::LesserThan, X, Y), Df::Fp32))
+        );
         assert!(
-            masks.by_retype.is_empty(),
-            "a `uitofp` to a non-F16/F32 width does not fold"
+            masks.consumed.is_empty(),
+            "a selected compare is lowered, never folded away"
+        );
+        assert_eq!(
+            program_of(OpKind::ArithSelect),
+            Some(Program::Elementwise(Elementwise::Where3))
         );
     }
 
     #[test]
-    fn a_second_reader_of_the_i1_blocks_the_fold() {
-        // The fold DESTROYS the i1 (the device op never materialises it), so a second reader
-        // would read a value nothing writes.
-        let masks =
-            program_equal_masks(&mask_fn("oeq", DType::F32, true)).expect("the fold never errs");
-        assert!(
-            masks.by_retype.is_empty(),
-            "a cmpf whose i1 has two consumers does not fold"
-        );
+    fn selects_disagreeing_on_format_are_not_selected() {
+        let masks = program_compares(&select_fn(
+            "olt",
+            &[(Ssa(3), DType::F32), (Ssa(4), DType::F16)],
+        ))
+        .expect("never errs");
+        assert!(masks.selected.is_empty());
+    }
+
+    #[test]
+    fn a_select_reading_the_i1_as_a_value_is_not_selected() {
+        // The 0/1 tensor is a where3 CONDITION; a select choosing the i1 itself reads a bool value.
+        let f = func(vec![
+            cmpf("olt"),
+            typed(OpKind::ArithSelect, Ssa(3), &[I1, I1, Y], DType::F32),
+        ]);
+        let masks = program_compares(&f).expect("never errs");
+        assert!(masks.selected.is_empty());
     }
 }
 
