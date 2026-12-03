@@ -296,11 +296,6 @@ pub(crate) struct SampledDraw {
     /// so temperature 1.0 stages the same `1.0` the greedy law does and only
     /// the gate and seed words differ.
     pub(crate) inv_t: f32,
-    /// The kernel's top-k: the request's count as f32 (exact below 2^24), or
-    /// `sample::TOP_K_OFF` when it asks for none (vLLM's `top_k` 0 or -1).
-    pub(crate) top_k: f32,
-    /// The kernel's top-p in (0, 1]: 1 (`sample::TOP_P_OFF`) keeps every lane.
-    pub(crate) top_p: f32,
 }
 
 impl SampledDraw {
@@ -310,9 +305,9 @@ impl SampledDraw {
     /// the seeded-or-derived 64-bit seed and `1/T`. `Err` is a request this
     /// path cannot serve honestly.
     ///
-    /// ⛔ THE ERRORS ARE THE POINT. This path's on-card draw is temperature,
-    /// top-k and top-p: `min_p`, the three penalties and `n > 1` have no card
-    /// leg here, and a top-p outside (0, 1] is no filter at all. Serving such a request anyway would answer a nucleus
+    /// ⛔ THE ERRORS ARE THE POINT. This path's on-card draw is TEMPERATURE
+    /// ALONE: `top_p`, `top_k`, `min_p`, the three penalties and `n > 1` have
+    /// no card leg here. Serving such a request anyway would answer a nucleus
     /// ask with an unfiltered softmax sample — silently wrong in the one
     /// direction nobody can see from the output — so the request is refused at
     /// admission, naming every knob it asked for. The day a knob gains a card
@@ -332,10 +327,8 @@ impl SampledDraw {
             return Ok(None);
         }
         let refused: Vec<String> = [
-            (
-                !(sp.top_p > 0.0 && sp.top_p <= 1.0),
-                format!("top_p={} (outside (0, 1])", sp.top_p),
-            ),
+            (sp.top_p != 1.0, format!("top_p={}", sp.top_p)),
+            (sp.top_k > 0, format!("top_k={}", sp.top_k)),
             (sp.min_p > 0.0, format!("min_p={}", sp.min_p)),
             (
                 sp.presence_penalty != 0.0,
@@ -357,9 +350,8 @@ impl SampledDraw {
         .collect();
         if !refused.is_empty() {
             return Err(format!(
-                "this Spyre path samples with temperature, top-k and top-p — request {req_id} \
-                 also asked for {}, which has no card leg here; refuse rather than serve a draw \
-                 that ignores it",
+                "this Spyre path samples with temperature alone — request {req_id} also asked for \
+                 {}, which has no card leg here; refuse rather than serve a draw that ignores it",
                 refused.join(", ")
             ));
         }
@@ -368,12 +360,6 @@ impl SampledDraw {
                 .seed
                 .unwrap_or_else(|| scratchy_core_common::fnv_seed64(req_id)),
             inv_t: (1.0 / sp.temperature) as f32,
-            top_k: if sp.top_k > 0 {
-                sp.top_k as f32
-            } else {
-                scratchy_triton_splice::sample::TOP_K_OFF
-            },
-            top_p: sp.top_p as f32,
         }))
     }
 }
