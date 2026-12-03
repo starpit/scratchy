@@ -139,7 +139,7 @@ pub(crate) struct BundleMeta {
     /// zero — which turns `x/(1+e)` into `x/e` and every scaled residual into nothing. The card
     /// binds the same list through `wiring::constant_steps`; this is the emulator's copy of it.
     #[cfg(not(feature = "spyre-hw"))]
-    pub(crate) scalarmul_scales: &'static [f32],
+    pub(crate) scalarmul_scales: &'static [scratchy_target_spyre::bundle_code::ScalarConst],
     /// ⭐ THE WIRING'S OWN PHASE — decode's chained head vs prefill — projected
     /// from `Wiring::phase` at load (`phase: wiring.phase`, never a second
     /// derivation), so the emulator forward's chain-seed staging decides off

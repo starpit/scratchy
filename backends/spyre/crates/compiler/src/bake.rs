@@ -1214,8 +1214,11 @@ fn emit_superdsc_wiring(
     // here from the config. The programs bake the INDEX into themselves, so the list
     // the worker binds has to be the same list, in the same order, that the lowering indexed.
     // ⭐ AS BITS: the registry holds the page walk's `-inf` seed, which no float literal spells.
-    let scalarmul_scale_lits: Vec<proc_macro2::TokenStream> =
-        gk.scalarmul_scales.iter().map(|v| f32_bits(*v)).collect();
+    let scalarmul_scale_lits: Vec<proc_macro2::TokenStream> = gk
+        .scalarmul_scales
+        .iter()
+        .map(|v| scalar_const(*v))
+        .collect();
     // The ScalarMul weight folds, straight off the bake's recognition — the worker scales these
     // staged weights at load, so the list it reads has to be the one the lowering recognized.
     let weight_scale_fold_lits: Vec<proc_macro2::TokenStream> = gk
@@ -2048,7 +2051,7 @@ fn layout_tokens<'b>(
     let kws = layouts.weights.ident(kernel_weights);
     // The exact value, as its BITS — these are the granite ScalarMul multipliers (a rounded one is a
     // quietly wrong model) and the page walk's `-inf` seed (which no float literal spells).
-    let scales = scalarmul_scales.iter().map(|s| f32_bits(*s));
+    let scales = scalarmul_scales.iter().map(|s| scalar_const(*s));
     // The fold list, same exact-value rule: a rounded multiplier is a quietly wrong weight scale.
     let folds = weight_scale_folds.iter().map(|(tid, scale)| {
         let tid = proc_macro2::Literal::u32_unsuffixed(*tid);
@@ -2484,6 +2487,22 @@ fn fill_holes(text: &str, filled: &[String]) -> String {
 fn f32_bits(v: f32) -> proc_macro2::TokenStream {
     let bits = proc_macro2::Literal::u32_unsuffixed(v.to_bits());
     quote! { f32::from_bits(#bits) }
+}
+
+/// A registry slot as a literal: its value as BITS ([`f32_bits`]) and its format.
+fn scalar_const(s: ktir_superdsc::placement::ScalarConst) -> proc_macro2::TokenStream {
+    let value = f32_bits(s.value);
+    let df = match s.df {
+        ktir_superdsc::superdsc_opspec::Df::Fp16 => quote! { Fp16 },
+        ktir_superdsc::superdsc_opspec::Df::Fp32 => quote! { Fp32 },
+        other => panic!("a registry slot at {other:?} — the registry binds fp16 and fp32 words"),
+    };
+    quote! {
+        ::scratchy_target_spyre::bundle_code::ScalarConst {
+            value: #value,
+            df: ::scratchy_target_spyre::bundle_code::Df::#df,
+        }
+    }
 }
 
 /// What [`pack_images`] wrote, for the bake's own report.
@@ -3612,10 +3631,14 @@ pub(crate) fn dump_wavefront_mega(
         // ONE wiring per phase for every bundle of it (a prompt chunk's rung, a decode batch rung),
         // so a bundle placing a different registry reads its constants by the wrong index. Judged
         // once, after the last bake.
-        let registry_ledger: std::cell::RefCell<Vec<(bool, String, Vec<f32>)>> =
-            std::cell::RefCell::new(Vec::new());
+        let registry_ledger: std::cell::RefCell<
+            Vec<(bool, String, Vec<ktir_superdsc::placement::ScalarConst>)>,
+        > = std::cell::RefCell::new(Vec::new());
         /// `(decode, prefill)`: the registry each phase's bound wiring places.
-        type PhaseRegistries = (Option<Vec<f32>>, Option<Vec<f32>>);
+        type PhaseRegistries = (
+            Option<Vec<ktir_superdsc::placement::ScalarConst>>,
+            Option<Vec<ktir_superdsc::placement::ScalarConst>>,
+        );
         let registry_bound: std::cell::RefCell<PhaseRegistries> =
             std::cell::RefCell::new((None, None));
         let weight_seg_ledger: std::cell::RefCell<Vec<(String, u64, Vec<u64>)>> =
@@ -3750,7 +3773,7 @@ pub(crate) fn dump_wavefront_mega(
             Registry {
                 prefill: bool,
                 base: String,
-                scales: Vec<f32>,
+                scales: Vec<ktir_superdsc::placement::ScalarConst>,
             },
         }
         /// What one bake returns: its sengraph json and launch groups.

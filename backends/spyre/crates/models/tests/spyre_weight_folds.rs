@@ -58,18 +58,18 @@ fn granite_folds_nothing_and_every_multiplier_reaches_the_device() {
         // programs survive on the tape and read their const. (The embedding multiplier was
         // never foldable and keeps its slot for its own reason.)
         assert!(
-            wiring.scalarmul_scales.contains(&residual),
+            wiring.scalarmul_scales.iter().any(|s| s.value == residual),
             "{phase}: the un-folded residual multiplier must occupy a registry slot: {:?}",
             wiring.scalarmul_scales
         );
         assert!(
-            wiring.scalarmul_scales.contains(&embed),
+            wiring.scalarmul_scales.iter().any(|s| s.value == embed),
             "{phase}: the embedding multiplier is a gather's scale and must stay in the \
              registry: {:?}",
             wiring.scalarmul_scales
         );
         assert!(
-            wiring.scalarmul_scales.contains(&eps),
+            wiring.scalarmul_scales.iter().any(|s| s.value == eps),
             "{phase}: the rms eps is additive and must stay in the registry: {:?}",
             wiring.scalarmul_scales
         );
@@ -97,7 +97,7 @@ fn granites_attention_scale_stays_on_the_tape_at_the_f16_floor() {
         // √scale bits are 0.125, which lm_head's own `1/logits_scaling` holds a slot for
         // either way, so the un-split multiplier is the slot that discriminates.)
         assert!(
-            wiring.scalarmul_scales.contains(&unsplit),
+            wiring.scalarmul_scales.iter().any(|s| s.value == unsplit),
             "{phase}: the un-folded attention multiplier must occupy a registry slot: {:?}",
             wiring.scalarmul_scales
         );

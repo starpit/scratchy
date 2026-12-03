@@ -1454,7 +1454,7 @@ pub struct BundleWiring {
     /// appear in `func.arguments` like any other buffer — which means BOTH consumers of this KTIR
     /// must fill them, the card path through `wiring::constant_steps` and the emulator through its
     /// own source binding. This is the one list they read, so they cannot disagree about it.
-    pub scalarmul_scales: Vec<f32>,
+    pub scalarmul_scales: Vec<ktir_superdsc::placement::ScalarConst>,
     /// The weight folds this graph admits: `(tensor id, multiplier)` for each matmul weight the
     /// worker must scale at load instead of the tape applying the multiplier at runtime —
     /// EITHER a `ScalarMul` fold ([`scalar_mul_weight_folds`], whose refusal set — sliced reads,
@@ -1526,7 +1526,7 @@ pub struct NodeArgs {
 /// re-rolled bake had accepted (the 26b MoE panic that motivated the rewrite) — so the
 /// registries stand alone here, exhaustively built.
 pub(crate) struct WiringRegistries {
-    pub scalarmul_scales: Vec<f32>,
+    pub scalarmul_scales: Vec<ktir_superdsc::placement::ScalarConst>,
     pub weight_scale_folds: Vec<(u32, f32)>,
     pub rope_class_hds: Vec<u32>,
     pub attn_class_hds: Vec<u32>,

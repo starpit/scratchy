@@ -410,7 +410,7 @@ fn a_baked_scale_does_not_read_the_scale_parameter() {
         // builder declares it (`lower_subtile_tape_to_superdsc`: a 2-B Activation at the top of
         // its own segment) — without either, `scalarmul_at` refuses, which is itself the
         // fail-closed behavior, but the emission is what this control compares.
-        layout.scalarmul_scales = vec![0.125];
+        layout.scalarmul_scales = vec![ktir_superdsc::placement::ScalarConst::fp16(0.125)];
         let slot_tid = ktir_superdsc::reserved_tids::scalarmul_scale_tid(0);
         layout.ids.borrow_mut().insert(
             act_name(slot_tid),

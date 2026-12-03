@@ -4914,7 +4914,7 @@ pub fn scalarmul<T: crate::collective::Tp>(
     // rides on this same node rather than a different node kind.
     //
     // `None` for every program that states no `ktdp.construct_indirect_access_tile`.
-    scalarmul_at(name, scale, gather_of(k)?, r, sym_id_base, layout)
+    scalarmul_at(name, scale, Df::Fp16, gather_of(k)?, r, sym_id_base, layout)
 }
 
 /// The `[rows, cols]` of the FIRST window the program takes of one parameter's buffer — its access
@@ -5107,6 +5107,14 @@ pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
 /// for its multiplier. The program states the constant and the descriptor reads a bound `[1,1]` const,
 /// so the slot is the one thing that has to be looked up rather than read.
 fn scale_slot(layout: Option<&BundleLayout>, value: f32) -> Option<usize> {
+    scale_slot_df(layout, value, Df::Fp16)
+}
+
+/// [`scale_slot`] at the reading op's own format: the slot holding `value` AS `df`.
+fn scale_slot_df(layout: Option<&BundleLayout>, value: f32, df: Df) -> Option<usize> {
+    if df != Df::Fp16 {
+        return layout.and_then(|l| l.scalarmul_scales.iter().position(|s| s.holds(value, df)));
+    }
     layout.and_then(|l| {
         // ⭐ EXACT BITS FIRST, THEN THE f16 IMAGE — and the fallback is not a tolerance.
         //
@@ -5122,12 +5130,11 @@ fn scale_slot(layout: Option<&BundleLayout>, value: f32) -> Option<usize> {
         // query and this changes nothing for it.
         l.scalarmul_scales
             .iter()
-            .position(|s| s.to_bits() == value.to_bits())
+            .position(|s| s.df == Df::Fp16 && s.value.to_bits() == value.to_bits())
             .or_else(|| {
-                let v16 = half::f16::from_f32(value);
                 l.scalarmul_scales
                     .iter()
-                    .position(|s| half::f16::from_f32(*s) == v16)
+                    .position(|s| s.holds(value, Df::Fp16))
             })
     })
 }
@@ -6377,10 +6384,15 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
 /// bakes. The stick law below is therefore the ONLY shape this door refuses, deliberately.
 /// The registry slot holding `value` — the bound `[1,1]` const every splatted constant reaches the
 /// card through (`BundleLayout::scalarmul_scales`).
-fn registry_const(name: &str, value: f32, layout: Option<&BundleLayout>) -> Result<String, Error> {
-    let idx = scale_slot(layout, value).ok_or_else(|| Error {
+fn registry_const(
+    name: &str,
+    value: f32,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> Result<String, Error> {
+    let idx = scale_slot_df(layout, value, df).ok_or_else(|| Error {
         message: format!(
-            "{name}: the constant {value}, read off the program, is absent from \
+            "{name}: the constant {value} at {df:?}, read off the program, is absent from \
              `BundleLayout::scalarmul_scales` — the descriptor reads a bound `[1,1]` const, so the \
              value the program states must have a registry slot (registry desync)"
         ),
@@ -6395,6 +6407,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
     name: &str,
     e: Elementwise,
     value: f32,
+    df: Df,
     r: &[Region],
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -6429,14 +6442,15 @@ pub fn scalar_binary<T: crate::collective::Tp>(
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
     )?;
-    let c_name = registry_const(name, value, layout)?;
+    let c_name = registry_const(name, value, df, layout)?;
     let (x_h, out_h, c_h) = (
         rb(&x.name(), rows, store_cols),
         rb(&out.name(), rows, store_cols),
         rbo(&c_name),
     );
     let inputs = [In::full(&x_h).ew(), In::scalar(&c_h).ew()];
-    let mut tile_op = pointwise_tile_op(Extent::lit(rows), Extent::lit(cols), Extent::lit(1), 2);
+    let mut tile_op =
+        pointwise_tile_op_df(Extent::lit(rows), Extent::lit(cols), Extent::lit(1), 2, df);
     tile_op.kind = TileOpKind::PointwiseOrReduce { n_operands: 2 };
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
         &format!("{op_func}_o{}", out.tid),
@@ -6458,6 +6472,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
 pub fn fill<T: crate::collective::Tp>(
     name: &str,
     value: f32,
+    df: Df,
     out: &Region,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -6470,7 +6485,7 @@ pub fn fill<T: crate::collective::Tp>(
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
     )?;
-    let c_name = registry_const(name, value, layout)?;
+    let c_name = registry_const(name, value, df, layout)?;
     let (out_h, c_h) = (rb(&out.name(), rows, store_cols), rbo(&c_name));
     let inputs = [In::scalar(&c_h).ew()];
     // The width the output holds is the region's own, or the device's where it pads.
@@ -6479,7 +6494,7 @@ pub fn fill<T: crate::collective::Tp>(
     } else {
         Extent::lit(cols)
     };
-    let mut tile_op = pointwise_tile_op(out.r_len, cols_e, Extent::lit(1), 1);
+    let mut tile_op = pointwise_tile_op_df(out.r_len, cols_e, Extent::lit(1), 1, df);
     tile_op.kind = TileOpKind::PointwiseOrReduce { n_operands: 1 };
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
         &format!("fill_o{}", out.tid),
@@ -11300,6 +11315,8 @@ pub fn reshape<T: crate::collective::Tp>(
 pub fn scalarmul_at<T: crate::collective::Tp>(
     name: &str,
     scale: f32,
+    // The multiply's format — the op's own, so its constant is a slot of that format.
+    df: Df,
     // The gather this node's tile is read through, when it is read through one — [`gather_of`]'s
     // answer, so the whole-function door and the per-`Program` door cannot disagree about whether a
     // node gathers.
@@ -11308,9 +11325,9 @@ pub fn scalarmul_at<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let idx = scale_slot(layout, scale).ok_or_else(|| Error {
+    let idx = scale_slot_df(layout, scale, df).ok_or_else(|| Error {
         message: format!(
-            "ScalarMul {name}: multiplier {scale}, read off the program, is absent from \
+            "ScalarMul {name}: multiplier {scale} at {df:?}, read off the program, is absent from \
              `BundleLayout::scalarmul_scales` — the descriptor multiplies by a bound `[1,1]` const, so \
              the value the program uses must have a registry slot (registry desync)"
         ),
@@ -11319,6 +11336,7 @@ pub fn scalarmul_at<T: crate::collective::Tp>(
         name,
         &ScaleSource::Registry {
             slot: scalarmul_scale_tid(idx),
+            df,
         },
         gather,
         r,
@@ -11374,7 +11392,7 @@ pub fn scalarmul_bound<T: crate::collective::Tp>(
 enum ScaleSource {
     /// A baked constant: the operand name is the registry slot's scale tid, already excluded from
     /// arity by `split_out_excluding`'s reserved-tid filter — no extra skip needed.
-    Registry { slot: u32 },
+    Registry { slot: u32, df: Df },
     /// A launch binding: the operand name is the parameter's own binding tid, which is NOT a
     /// reserved slot and so must travel in the skip list explicitly.
     Bound { tid: u32 },
@@ -11407,9 +11425,10 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
     // silently mis-addressed now. Every other body keeps `split_out_excluding`'s guard.
     let (ins, out) = split_regions(name, r, layout, 1, &skip)?;
     base_addressed(name, &out, "output")?;
-    let scale_tid = match scale {
-        ScaleSource::Registry { slot } => *slot,
-        ScaleSource::Bound { tid } => *tid,
+    // The multiply's format: a registry slot's own; a launch binding is the one fp16 the runner binds.
+    let (scale_tid, df) = match scale {
+        ScaleSource::Registry { slot, df } => (*slot, *df),
+        ScaleSource::Bound { tid } => (*tid, Df::Fp16),
     };
     let x = ins[0].name();
     let out_name = out.name();
@@ -11493,7 +11512,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
     let x_in = if x_whole {
         In::col_window(&x_h, corner).ew()
     } else {
-        In::row_window(&x_band_h, band_corner(name, rows, &ins[0], Df::Fp16)?).ew()
+        In::row_window(&x_band_h, band_corner(name, rows, &ins[0], df)?).ew()
     };
     let inputs = [x_in, In::scalar(&scale_h).ew()];
     // ⭐ THE SAME `TileOp` `node_to_tile_ops`' ScalarMul arm declares: `out` at the DEVICE width
@@ -11506,7 +11525,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
     } else {
         Extent::lit(cols)
     };
-    let mut tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), 2);
+    let mut tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), 2, df);
     tile_op.kind = TileOpKind::PointwiseOrReduce { n_operands: 2 };
     // ⭐⭐⭐ THE GATHERED FORM IS THE SAME OP WITH AN INDEX OPERAND ON ITS FIRST INPUT — not a different
     // `opFuncName`. The shipped `dxp/test/test_gather_1core/sdsc_1.json` is an ordinary `identity`

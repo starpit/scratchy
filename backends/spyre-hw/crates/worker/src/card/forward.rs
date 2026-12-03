@@ -685,11 +685,8 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         .ok_or_else(|| werr("card launch with zero rows".to_string()))?;
     // ⭐ THE SESSION'S OWN FACTS: the constants this launch's bundle placed, index for index —
     // never the wiring's bundle's (a decode batch rung runs under the one-request decode's wiring).
-    let consts = scratchy_target_spyre::wiring::synthetic_constants(&pf.bake_facts().constant_env(
-        b.wiring,
-        mq_pad,
-        launch_rows,
-    ));
+    let const_env = pf.bake_facts().constant_env(b.wiring, mq_pad, launch_rows);
+    let consts = scratchy_target_spyre::wiring::synthetic_constants(&const_env);
     let shape = b.wiring.forward_shape_within(
         scratchy_target_spyre::wiring::RowCapacity::of_baked_rung(width),
         launch_rows,
@@ -744,6 +741,11 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let tables = launcher.tables;
     let acts = launcher.acts;
     let mut acts_i32 = launcher.acts_i32;
+    // The registry's fp32 slots, verbatim through the raw channel (the fp16 binds would narrow
+    // them).
+    acts_i32.extend(scratchy_target_spyre::wiring::registry_fp32_words(
+        &const_env,
+    ));
     let seeds = launcher.seeds;
     // ⭐ EVERY LAUNCH OF A BUNDLE THAT MINTS THE DRAW BINDS ITS SAMPLER SEAT, every row of it,
     // before anything runs — a [`Forwards`] launch included. Its suffix is skipped, but the

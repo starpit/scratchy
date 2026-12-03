@@ -195,9 +195,13 @@ pub(crate) fn forward_chunk(
         // `arith.constant` the card cannot read is not a constant the card has. They are ordinary
         // `func.arguments` here, so leaving one unbound is a zero, and a zero in this position is
         // silent — `x/(1+e)` becomes `x/e` and every scaled residual vanishes.
-        for (i, v) in b.scalarmul_scales.iter().enumerate() {
-            let tid = scratchy_target_spyre::lower_subtile_tape_to_superdsc::scalarmul_scale_tid(i);
-            dynamic.push((u64::from(tid), vec![*v], vec![1, 1]));
+        // The fp16 slots here; the fp32 ones ride the typed sources below, at their own dtype.
+        for (i, slot) in b.scalarmul_scales.iter().enumerate() {
+            if slot.df == scratchy_target_spyre::bundle_code::Df::Fp16 {
+                let tid =
+                    scratchy_target_spyre::lower_subtile_tape_to_superdsc::scalarmul_scale_tid(i);
+                dynamic.push((u64::from(tid), vec![slot.value], vec![1, 1]));
+            }
         }
         // Each rope table is tiled to the width its consumer reads, from THE
         // SOURCE'S OWN CLASS's rows. `classes` is cos-then-sin, so a sin
@@ -245,6 +249,19 @@ pub(crate) fn forward_chunk(
                 if !dynamic.iter().any(|(t, ..)| *t == u64::from(mask_tid)) {
                     dynamic.push((u64::from(mask_tid), mask, mask_shape));
                 }
+            }
+        }
+        // The registry's fp32 slots, at their own dtype — the f16 channel would narrow them.
+        for (i, slot) in b.scalarmul_scales.iter().enumerate() {
+            if slot.df == scratchy_target_spyre::bundle_code::Df::Fp32 {
+                let tid =
+                    scratchy_target_spyre::lower_subtile_tape_to_superdsc::scalarmul_scale_tid(i);
+                int32.push((
+                    tid as usize,
+                    slot.value.to_le_bytes().to_vec(),
+                    scratchy_tensors::DType::F32,
+                    vec![1, 1],
+                ));
             }
         }
         session

@@ -50,8 +50,9 @@ pub struct Carried {
     pub yielded: Ssa,
     pub result: Ssa,
     /// The one value the init states for every element — a `tensor.splat` of a constant, which is
-    /// the only seed the card's carried buffer takes (a fill from the registry's bound const).
-    pub seed: f32,
+    /// the only seed the card's carried buffer takes (a fill from the registry's bound const), at
+    /// the carried value's own format.
+    pub seed: crate::placement::ScalarConst,
 }
 
 /// What the card does with one of a walk's body descriptors: relaunch it `trips` times, the step's
@@ -86,7 +87,7 @@ pub struct LoopFold {
 
 impl LoopFold {
     /// The values the carried buffers are seeded with — registry constants the lowering reads.
-    pub fn seeds(&self) -> impl Iterator<Item = f32> + '_ {
+    pub fn seeds(&self) -> impl Iterator<Item = crate::placement::ScalarConst> + '_ {
         self.carried.iter().map(|c| c.seed)
     }
 }
@@ -298,9 +299,9 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
         ));
     }
     let def_of = |v: Ssa| f.operations.iter().find(|o| o.result == Some(v));
-    let seed_of = |init: Ssa| -> Result<f32, Error> {
-        def_of(init)
-            .filter(|o| o.op_type == OpKind::TensorSplat)
+    let seed_of = |init: Ssa| -> Result<crate::placement::ScalarConst, Error> {
+        let splat = def_of(init).filter(|o| o.op_type == OpKind::TensorSplat);
+        let value = splat
             .and_then(|o| o.operands.first().copied())
             .and_then(def_of)
             .filter(|o| o.op_type == OpKind::ArithConstant)
@@ -309,14 +310,20 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
                     (AttrKey::Value, Attr::Float(x)) => Some(*x as f32),
                     _ => None,
                 })
-            })
-            .ok_or_else(|| Error {
+            });
+        match (splat, value) {
+            (Some(splat), Some(value)) => Ok(crate::placement::ScalarConst {
+                value,
+                df: super::whole_function::result_df_of(f.name, splat)?,
+            }),
+            _ => Err(Error {
                 message: format!(
                     "{}: the walk's carried value %{} starts as something other than a splatted \
                      constant — the card seeds a carried buffer with ONE value",
                     f.name, init.0
                 ),
-            })
+            }),
+        }
     };
     let carried: Vec<Carried> = (0..args.len())
         .map(|i| {

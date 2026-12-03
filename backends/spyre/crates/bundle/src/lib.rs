@@ -276,7 +276,8 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{KvBank, WeightTail};
+pub use ktir_superdsc::placement::{KvBank, ScalarConst, WeightTail};
+pub use ktir_superdsc::superdsc_opspec::Df;
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -474,7 +475,7 @@ pub struct BundleLayout<'a> {
     /// Distinct ScalarMul scale VALUES, in a stable order. Index `i` ↔ the reserved const tid
     /// `scalarmul_scale_tid(i)`, which the worker binds as a `[1,1]` const so the on-device
     /// pointwise `mul` gets its real multiplier (unbound = 0 = wrong output).
-    pub scalarmul_scales: Cow<'a, [f32]>,
+    pub scalarmul_scales: Cow<'a, [ScalarConst]>,
     /// ⭐ THE SCALARMUL WEIGHT FOLDS — `(weight tensor id, multiplier)`: the compile-time
     /// multipliers that commuted into their matmul's weight and so never became device ops.
     /// The worker multiplies each listed weight's STAGED fp16 bytes by its multiplier at load

@@ -608,9 +608,14 @@ pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // a registry walk that minted its own pair from graph rows would agree with the
     // graph yet state the wrong per-request width the day a packed prefill arrives.
     query_rows: scratchy_triton_splice::GraphExtent,
-) -> Result<Vec<f32>, SuperDscError> {
+) -> Result<Vec<ktir_superdsc::placement::ScalarConst>, SuperDscError> {
     use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
-    let mut registry = scalar_registry(ir);
+    use ktir_superdsc::placement::ScalarConst;
+    // The node walk's scalars are the fp16 bodies' own slots.
+    let mut registry: Vec<ScalarConst> = scalar_registry(ir)
+        .into_iter()
+        .map(ScalarConst::fp16)
+        .collect();
     let rows_are_requests = paged_rows == scratchy_triton_splice::PagedRows::Batch;
     let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
@@ -628,7 +633,10 @@ pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             let values = triton_ktir_superdsc::layout::registry_constants(k)
                 .map_err(|e| SuperDscError(format!("{}: {}", k.func.name, e.message)))?;
             for v in values {
-                if !registry.iter().any(|x| x.to_bits() == v.to_bits()) {
+                if !registry
+                    .iter()
+                    .any(|x| x.df == v.df && x.value.to_bits() == v.value.to_bits())
+                {
                     registry.push(v);
                 }
             }
@@ -1612,7 +1620,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //    exactly like ATTN_SCALE). The pointwise `mul` the door lowers reads the index here →
     //    the const TID it multiplies by; the worker binds each `t{tid}=[scale]`.
     let scalarmul_scales = bundle_registry::<T, F>(ir, paged_rows, query_rows)?;
-    for i in 0..scalarmul_scales.len() {
+    for (i, slot) in scalarmul_scales.iter().enumerate() {
         let a = SegRole::Activation.segment();
         let off = seg_bytes[a];
         let tid = scalarmul_scale_tid(i);
@@ -1624,10 +1632,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 segment: a,
                 bank: 0,
                 offset: off,
-                size: 2,
+                // One word of the slot's own format.
+                size: slot.bytes(),
             },
         );
-        seg_bytes[a] = align128(off + 2);
+        seg_bytes[a] = align128(off + slot.bytes());
     }
 
     // The paged steps' host-staged tables, one step per attention class: page table, mask stack, KV
@@ -11007,7 +11016,7 @@ mod tests {
             !layout
                 .scalarmul_scales
                 .iter()
-                .any(|s| s.to_bits() == scale.to_bits()),
+                .any(|s| s.value.to_bits() == scale.to_bits()),
             "the folded multiplier must not occupy a registry slot: {:?}",
             layout.scalarmul_scales
         );
@@ -11082,7 +11091,7 @@ mod tests {
             layout
                 .scalarmul_scales
                 .iter()
-                .any(|s| s.to_bits() == scale.to_bits()),
+                .any(|s| s.value.to_bits() == scale.to_bits()),
             "the refused fold's multiplier must occupy a registry slot: {:?}",
             layout.scalarmul_scales
         );
@@ -11556,7 +11565,7 @@ mod tests {
         .expect("the wiring is a registry and never runs the budget pass");
         assert_eq!(
             wiring.scalarmul_scales,
-            vec![2.0],
+            vec![ktir_superdsc::placement::ScalarConst::fp16(2.0)],
             "the registry-only layout carries the node walk's scales"
         );
         assert_eq!(wiring.nodes.len(), 1, "the ScalarMul node still lowers");

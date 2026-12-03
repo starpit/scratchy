@@ -225,6 +225,40 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// ⭐ ONE SLOT OF THE SCALAR REGISTRY — the value a bound `[1,1]` const holds and the format the op
+/// reading it computes in. The slot's bytes ARE that format (`df.word_length()`: 2 for fp16, 4 for
+/// fp32), so an f32 op's constant is an f32 slot and an f16 op's an f16 one; the same value read by
+/// both is two slots.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ScalarConst {
+    pub value: f32,
+    pub df: Df,
+}
+
+impl ScalarConst {
+    /// An fp16 slot — every registry constant an fp16 op reads.
+    pub const fn fp16(value: f32) -> Self {
+        Self {
+            value,
+            df: Df::Fp16,
+        }
+    }
+
+    /// The bound const's bytes: one word of its format.
+    pub const fn bytes(self) -> u64 {
+        self.df.word_length() as u64
+    }
+
+    /// The slot that answers `value` read at `df`: an exact match, or for fp16 the f16 image —
+    /// the bound fp16 is that image either way (see `scale_slot`).
+    pub fn holds(self, value: f32, df: Df) -> bool {
+        self.df == df
+            && (self.value.to_bits() == value.to_bits()
+                || (df == Df::Fp16
+                    && half::f16::from_f32(self.value) == half::f16::from_f32(value)))
+    }
+}
+
 /// The whole-bundle memory plan: every tensor → (segment, offset, size, role),
 /// plus each segment's total packed bytes. Exported as `bundle_layout.json` for
 /// the resident executor (which allocates one region per occupied segment).
@@ -297,7 +331,7 @@ pub struct BundleLayout {
     /// `t{tid} = [scale]`. So the emitter and worker agree on scale↔TID by construction (no reward-hack
     /// fold, no host-route — the op is a real on-device pointwise `mul`).
     #[serde(default)]
-    pub scalarmul_scales: Vec<f32>,
+    pub scalarmul_scales: Vec<ScalarConst>,
     /// ⭐ THE WEIGHT FOLDS — `(weight tensor id, multiplier)`, one per fold the producer half
     /// recognized, of EITHER kind: a `ScalarMul` multiplier scaling a MATMUL's whole, unshared
     /// output (`scalar_mul_weight_folds`), or an attention's `√scale` scaling its `W_q`/`W_k`
@@ -879,8 +913,13 @@ impl std::hash::Hash for BundleLayout {
         kv_bank_bytes.hash(h);
         weight_tail.hash(h);
         kernel_weights.hash(h);
+        // An fp16 slot hashes as the bare value the registry held before slots had a format, so a
+        // bundle of fp16 constants keeps its fingerprint; any other format hashes beside its value.
         for s in scalarmul_scales {
-            s.to_bits().hash(h);
+            s.value.to_bits().hash(h);
+            if s.df != Df::Fp16 {
+                s.df.hash(h);
+            }
         }
         for (tid, m) in weight_scale_folds {
             (tid, m.to_bits()).hash(h);

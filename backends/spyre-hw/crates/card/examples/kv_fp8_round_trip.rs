@@ -197,7 +197,7 @@ fn reserved_inputs(
 ) -> Result<Vec<String>> {
     // `ConstantEnv::scalarmul_scales` is `'static` (the bake emits it as a `static`); this leg's are
     // computed once per program, so they are leaked to that lifetime for the run.
-    let scales: &'static [f32] = Box::leak(
+    let scales: &'static [scratchy_target_spyre::bundle_code::ScalarConst] = Box::leak(
         triton_ktir_superdsc::layout::registry_constants(node)
             .map_err(|e| anyhow!("{e}"))?
             .into_boxed_slice(),

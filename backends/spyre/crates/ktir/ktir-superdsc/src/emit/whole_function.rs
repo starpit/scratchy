@@ -2098,6 +2098,21 @@ pub fn splat_scale_of(
     }
 }
 
+/// The registry slot a scalar op's constant takes — [`splat_scale_of`]'s value at the op's own
+/// format ([`result_df_of`]): an f32 multiply's constant is an f32 slot.
+pub fn splat_scale_slot(
+    f: &IRFunction<'static>,
+    op: &ktir_core::ir::Operation<'static>,
+) -> Result<Option<crate::placement::ScalarConst>, Error> {
+    let Some((value, _)) = splat_scale_of(f, op) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::placement::ScalarConst {
+        value,
+        df: result_df_of(f.name, op)?,
+    }))
+}
+
 /// A rung-3 bound scale: the `[1,1]` parameter a `tensor.splat` reads through its load, and the
 /// tensor operand on the mulf's other side.
 #[derive(Clone, Copy, Debug)]
@@ -2315,7 +2330,10 @@ fn convert_kind_of(
 /// type at all — every op the real pipeline emits carries one, so `None` here is an omitted
 /// annotation, not a fact to refuse, and the only behavior-preserving reading is the fp16 basis
 /// every one of those programs was lowered under before the format became readable here.
-fn result_df_of(name: &str, op: &ktir_core::ir::Operation<'static>) -> Result<Df, Error> {
+pub(crate) fn result_df_of(
+    name: &str,
+    op: &ktir_core::ir::Operation<'static>,
+) -> Result<Df, Error> {
     match op.result_type.and_then(|t| t.elem()) {
         None => Ok(Df::Fp16),
         Some(DType::F16) => Ok(Df::Fp16),
@@ -5128,9 +5146,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
             }
             let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
             let tid = mint_inter(k, layout, floor, c.arg);
-            layout.synth(
+            layout.synth_df(
                 crate::place::SynthId::Act(tid),
                 &frame.map(crate::extent::Extent::get),
+                c.seed.df,
             );
             let r = Region::whole(tid, frame, false);
             inter.insert(c.arg, r);
@@ -5138,7 +5157,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             yield_target.insert(c.yielded, (c.arg, r));
             out.extend(super::lower_ktir_to_superdsc::fill(
                 f.name,
-                c.seed,
+                c.seed.value,
+                c.seed.df,
                 &Region { is_out: true, ..r },
                 sym_id_base,
                 Some(layout),
@@ -5185,10 +5205,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         if inter.contains_key(&v) {
                             continue;
                         }
-                        if let Some((r, value)) = splat_buffer(k, layout, floor, &frames, v)? {
+                        if let Some((r, value, df)) = splat_buffer(k, layout, floor, &frames, v)? {
                             out.extend(super::lower_ktir_to_superdsc::fill(
                                 f.name,
                                 value,
+                                df,
                                 &r,
                                 sym_id_base,
                                 layout,
@@ -7143,10 +7164,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // reads it keeps its own kind; only a multiply/min/max beside a dense tensor
                     // reads its constant side as a scalar instead (`ScalarMul`, `ScalarBinary`).
                     None => match splat_buffer(k, layout, floor, &frames, *v)? {
-                        Some((r, value)) => {
+                        Some((r, value, df)) => {
                             out.extend(super::lower_ktir_to_superdsc::fill(
                                 f.name,
                                 value,
+                                df,
                                 &r,
                                 sym_id_base,
                                 layout,
@@ -9184,7 +9206,9 @@ fn spray_operand_axis(
 /// binary op ([`splat_buffer`]), the registry constants its fills read. A splat a multiply, `min` or
 /// `max` reads beside a dense tensor is a scalar operand instead (`ScalarMul`, `ScalarBinary`), and a
 /// contraction's or reduction's init is the op's own seed; neither is materialized.
-pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
+pub fn splat_fill_values(
+    f: &IRFunction<'static>,
+) -> Result<Vec<crate::placement::ScalarConst>, Error> {
     let (bcasts, _) = program_broadcast_chains(f)?;
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
     let splat_value = |s: Ssa| -> Option<f32> {
@@ -9195,7 +9219,7 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
             _ => None,
         })
     };
-    let mut out: Vec<f32> = Vec::new();
+    let mut out: Vec<crate::placement::ScalarConst> = Vec::new();
     for op in f.operations.iter() {
         let scalar_side = matches!(
             op.op_type,
@@ -9214,8 +9238,20 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
             let Some(v) = splat_value(x) else { continue };
             let absorbed =
                 scalar_side && splat_value(other).is_none() && !bcasts.contains_key(&other);
-            if !absorbed && !out.iter().any(|y| y.to_bits() == v.to_bits()) {
-                out.push(v);
+            if absorbed {
+                continue;
+            }
+            // The buffer is the splat's own format, and so is the fill that seeds it.
+            let df = match def_of(x) {
+                Some(splat) => result_df_of(f.name, splat)?,
+                None => continue,
+            };
+            let slot = crate::placement::ScalarConst { value: v, df };
+            if !out
+                .iter()
+                .any(|y| y.df == slot.df && y.value.to_bits() == v.to_bits())
+            {
+                out.push(slot);
             }
         }
     }
@@ -9268,12 +9304,13 @@ fn splat_buffer(
     floor: u32,
     frames: &Frames,
     v: Ssa,
-) -> Result<Option<(Region, f32)>, Error> {
+) -> Result<Option<(Region, f32, Df)>, Error> {
     let f = &k.func;
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
     let Some(splat) = def_of(v).filter(|o| o.op_type == OpKind::TensorSplat) else {
         return Ok(None);
     };
+    let df = result_df_of(f.name, splat)?;
     let value = splat
         .operands
         .first()
@@ -9301,11 +9338,12 @@ fn splat_buffer(
         &k.value_dims(v).map_or_else(|| lits(dims), <[_]>::into_vec),
     )?;
     let tid = mint_inter(k, layout, floor, v);
-    layout.synth(
+    layout.synth_df(
         crate::place::SynthId::Act(tid),
         &frame.map(crate::extent::Extent::get),
+        df,
     );
-    Ok(Some((Region::whole(tid, frame, true), value)))
+    Ok(Some((Region::whole(tid, frame, true), value, df)))
 }
 
 /// ⭐ THE INT32 ZERO a chained index's run is copied against
@@ -10242,6 +10280,7 @@ fn emit_one<T: crate::collective::Tp>(
             return super::lower_ktir_to_superdsc::scalarmul_at(
                 name,
                 scale,
+                df,
                 gather,
                 per_op,
                 sym_id_base,
@@ -10316,6 +10355,7 @@ fn emit_one<T: crate::collective::Tp>(
                 name,
                 e,
                 value,
+                df,
                 per_op,
                 sym_id_base,
                 layout,
@@ -13424,7 +13464,7 @@ mod frame_pass_tests {
             init: seed,
             yielded: red,
             result: res,
-            seed: 0.0,
+            seed: crate::placement::ScalarConst::fp16(0.0),
         }]);
         let frames =
             assign_frames(&f, Some(&fold)).expect("the seed states its world by the carry");
@@ -13611,7 +13651,7 @@ mod frame_pass_tests {
             init: bc,
             yielded: red,
             result: res,
-            seed: 0.0,
+            seed: crate::placement::ScalarConst::fp16(0.0),
         }]);
         let e = match assign_frames(&f, Some(&fold)) {
             Ok(_) => panic!("a sprayed seed is held in no world — no carry through it"),
@@ -13652,7 +13692,7 @@ mod frame_pass_tests {
             init: seed,
             yielded: red,
             result: Ssa(6),
-            seed: 0.0,
+            seed: crate::placement::ScalarConst::fp16(0.0),
         }]);
         let frames = assign_frames(&f, Some(&fold))
             .expect("the per-row column beside its lanes is a reading");
@@ -14214,14 +14254,14 @@ mod frame_pass_tests {
                 init: m_init,
                 yielded: m_yld,
                 result: carry_m,
-                seed: 0.0,
+                seed: crate::placement::ScalarConst::fp16(0.0),
             },
             crate::emit::loop_fold::Carried {
                 arg: s_arg,
                 init: s_init,
                 yielded: s_yld,
                 result: carry_s,
-                seed: 0.0,
+                seed: crate::placement::ScalarConst::fp16(0.0),
             },
         ]);
         let frames =

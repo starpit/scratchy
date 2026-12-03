@@ -203,7 +203,7 @@ pub(crate) struct Parsed {
     pub(crate) output_ids: Vec<usize>,
     /// See [`crate::spyre_types::BundleMeta::scalarmul_scales`].
     #[cfg(not(feature = "spyre-hw"))]
-    pub(crate) scalarmul_scales: &'static [f32],
+    pub(crate) scalarmul_scales: &'static [scratchy_target_spyre::bundle_code::ScalarConst],
 }
 
 /// Parse one embedded [`KtirBundleData`]: manifest + runtime source ids +

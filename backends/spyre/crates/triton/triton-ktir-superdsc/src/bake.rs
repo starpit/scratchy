@@ -366,12 +366,17 @@ pub fn write_placements(
     s.push_str("  ],\n  \"scalarmul_scales\": [\n");
     let scales = &layout.scalarmul_scales;
     for (i, v) in scales.iter().enumerate() {
+        // An fp16 slot is the registry's original entry; any other format names itself.
+        let df = match v.df {
+            ktir_superdsc::superdsc_opspec::Df::Fp16 => String::new(),
+            other => format!(", \"df\": \"{other:?}\""),
+        };
         let _ = writeln!(
             s,
-            "    {{\"tid\": {}, \"index\": {}, \"value\": {:?}}}{}",
+            "    {{\"tid\": {}, \"index\": {}, \"value\": {:?}{df}}}{}",
             ktir_superdsc::reserved_tids::scalarmul_scale_tid(i),
             i,
-            v,
+            v.value,
             if i + 1 == scales.len() { "" } else { "," }
         );
     }

@@ -157,7 +157,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
             layout
                 .scalarmul_scales
                 .iter()
-                .any(|s| s.to_bits() == 1.0f32.to_bits()),
+                .any(|s| s.value.to_bits() == 1.0f32.to_bits()),
             "the OnePlusScale node's census must collect the convention's 1.0 (m={m} c={c})"
         );
 
@@ -230,7 +230,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
             !scale_layout
                 .scalarmul_scales
                 .iter()
-                .any(|s| s.to_bits() == 1.0f32.to_bits()),
+                .any(|s| s.value.to_bits() == 1.0f32.to_bits()),
             "a Scale-only model must not seed a 1.0 slot (m={m} c={c}) — the registry shifts \
              every later constant's tid"
         );

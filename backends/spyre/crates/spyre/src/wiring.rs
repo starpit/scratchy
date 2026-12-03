@@ -166,7 +166,7 @@ pub struct BakeFacts {
     /// The bundle placed `IDENTITY_TID` — the KV cachewr / GQA-replicate matmul-by-identity.
     pub uses_identity: bool,
     /// granite ScalarMul multipliers; index `i` is const tid `scalarmul_scale_tid(i)`.
-    pub scalarmul_scales: &'static [f32],
+    pub scalarmul_scales: &'static [bundle::ScalarConst],
 }
 
 impl BakeFacts {
@@ -1273,7 +1273,7 @@ pub struct Wiring {
     /// emulator through its own source binding. `BakeFacts` carries the same list for the card off the
     /// `BundleLayout`; this is the copy the emulator path has, on a program it resolved by fingerprint
     /// rather than through a layout it never asks for.
-    pub scalarmul_scales: &'static [f32],
+    pub scalarmul_scales: &'static [bundle::ScalarConst],
     /// ⭐ THE DENSE fp8 K-PADS — for every arity-3 MatmulTile weight whose contraction k is not a
     /// whole 128-elem SEN143_FP8 stick: `(source id, k_pad)`. The FIRST fp8 model with a
     /// non-legal K is gemma-4-26b (dense GeGLU DOWN, k=2112 → 2176): the quantize chain and the
@@ -2600,7 +2600,7 @@ pub struct ConstantEnv {
     /// ⛔ `'static`, NOT `'a`: a `[1,1]` scalarmul const is ONE ELEMENT of this array, handed out
     /// as a subslice rather than copied into a fresh `vec![sc]` per scale per forward. The array
     /// is already a `static` the macro emitted onto the layout, so the borrow is real.
-    pub scalarmul_scales: &'static [f32],
+    pub scalarmul_scales: &'static [bundle::ScalarConst],
 }
 
 // ── THE CONSTANTS THAT ARE LITERALLY CONSTANT ───────────────────────────────
@@ -2801,18 +2801,40 @@ pub fn synthetic_constants(env: &ConstantEnv) -> Vec<(u32, ConstValues)> {
         }
     }
 
-    // granite ScalarMul multipliers: `t{scalarmul_scale_tid(i)} = [scale_i]`, a
-    // [1,1] fp16 the on-device pointwise `mul` reads. Unbound = 0 = wrong output.
-    for i in 0..env.scalarmul_scales.len() {
-        // A SUBSLICE of the emitted scales, not a copy of one: the layout already carries this
-        // array as a `static`, and a `[1,1]` const is one element of it.
-        out.push((
-            sd::scalarmul_scale_tid(i),
-            ConstValues::Borrowed(&env.scalarmul_scales[i..=i]),
-        ));
+    // The registry's fp16 slots: `t{scalarmul_scale_tid(i)} = [value_i]`, a [1,1] fp16 the
+    // on-device pointwise op reads. Unbound = 0 = wrong output. Its fp32 slots ride the raw channel
+    // instead ([`registry_fp32_words`]): an fp16 bind would convert them to fp16.
+    for (i, slot) in env.scalarmul_scales.iter().enumerate() {
+        if slot.df == bundle::Df::Fp16 {
+            out.push((
+                sd::scalarmul_scale_tid(i),
+                ConstValues::Fill {
+                    value: slot.value,
+                    len: 1,
+                },
+            ));
+        }
     }
 
     out
+}
+
+/// The registry's fp32 slots as their IEEE words — bound VERBATIM through the raw channel (an
+/// fp32 slot's bytes ARE its value; the fp16 bind [`synthetic_constants`] states would convert
+/// them). `(place, little-endian word)`, one per fp32 slot.
+pub fn registry_fp32_words(env: &ConstantEnv) -> Vec<(bundle::PlaceId, Vec<u8>)> {
+    use crate::lower_subtile_tape_to_superdsc as sd;
+    env.scalarmul_scales
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.df == bundle::Df::Fp32)
+        .map(|(i, slot)| {
+            (
+                bundle::PlaceId::Act(sd::scalarmul_scale_tid(i)),
+                slot.value.to_le_bytes().to_vec(),
+            )
+        })
+        .collect()
 }
 
 // ── THE CONSTANTS, AS TAPE STEPS ────────────────────────────────────────────
@@ -3017,7 +3039,10 @@ mod constant_tape_tests {
             ones_reduce_len: None,
             uses_identity: true,
             rows,
-            scalarmul_scales: &[1.5, 2.5],
+            scalarmul_scales: &[
+                bundle::ScalarConst::fp16(1.5),
+                bundle::ScalarConst::fp16(2.5),
+            ],
             // A uniform-model class set: one rope class, one attention class, both the base 64 —
             // which resolves to the class-0 sentinels `ROPE_P_TID`/`IDENTITY_TID`, exactly what a
             // single-class model's bind must still name.

@@ -48,7 +48,8 @@ use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, regions};
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{
-    BundleLayout, SegRole, SynthAlloc, TensorPlacement, WeightTail, align128, synth_footprint_bytes,
+    BundleLayout, ScalarConst, SegRole, SynthAlloc, TensorPlacement, WeightTail, align128,
+    synth_footprint_bytes,
 };
 use ktir_superdsc::reserved_tids::{rope_p_class_tid, rope_p_table_class_hds, scalarmul_scale_tid};
 use ktir_superdsc::superdsc_opspec::Df;
@@ -73,7 +74,7 @@ const SCALE_BYTES: u64 = 2;
 /// ([`scales_for_program_shape`]) and, for a walk, its carried buffers' seeds. What a one-kernel
 /// layout's registry holds ([`for_regions`]), and what a bundle's registry must hold for every
 /// program it bakes.
-pub fn registry_constants(node: &KtirNode) -> Result<Vec<f32>, Error> {
+pub fn registry_constants(node: &KtirNode) -> Result<Vec<ScalarConst>, Error> {
     let flat = ktir_superdsc::emit::loop_fold::flatten(node).map_err(|e| Error {
         stage: "layout",
         message: format!("{e:?}"),
@@ -85,10 +86,13 @@ pub fn registry_constants(node: &KtirNode) -> Result<Vec<f32>, Error> {
 fn registry_at_trip0(
     node: &KtirNode,
     flat: Option<&ktir_superdsc::emit::loop_fold::Flattened>,
-) -> Result<Vec<f32>, Error> {
+) -> Result<Vec<ScalarConst>, Error> {
     let mut out = scales_for_program_shape(node.program, &node.func)?;
     for v in flat.iter().flat_map(|f| f.fold.seeds()) {
-        if !out.iter().any(|x| x.to_bits() == v.to_bits()) {
+        if !out
+            .iter()
+            .any(|x| x.df == v.df && x.value.to_bits() == v.value.to_bits())
+        {
             out.push(v);
         }
     }
@@ -469,16 +473,16 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // `compute_bundle_layout`'s scale loop puts them (`SegRole::Activation`, `size: 2`, high-water
     // bumped per const): the tensor is 2 B (the worker binds one fp16) and [`pack`] still advances a
     // whole granule, so one const's read can never reach the next.
-    for i in 0..scalarmul_scales.len() {
+    for (i, slot) in scalarmul_scales.iter().enumerate() {
         // Worker-bound per step, exactly like the parameters — and this is the ONE role scratchy's
         // own build guard asserts for a reserved const ("a WEIGHT-segment reserved tid is never
-        // bound ⇒ stays ZERO ⇒ silent wrong numerics").
+        // bound ⇒ stays ZERO ⇒ silent wrong numerics"). One word of the slot's own format.
         let tid = scalarmul_scale_tid(i);
         pack(
             name,
             tid,
             SegRole::Activation,
-            SCALE_BYTES,
+            slot.bytes(),
             &mut placements,
             &mut segment_bytes,
         )?;
@@ -1070,7 +1074,10 @@ fn overlaps_none(
 /// That is the whole reason the chain has to be recognised before the registry can be filled, and it
 /// is why this function calls THE SAME recogniser the emitter dispatches on — agreement is not
 /// something to maintain, it is the same call.
-fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f32>, crate::Error> {
+fn scales_for_program_shape(
+    p: Program,
+    f: &IRFunction<'static>,
+) -> Result<Vec<ScalarConst>, crate::Error> {
     use ktir_superdsc::emit::whole_function as W;
 
     // ⭐⭐⭐ THE CHAINS ARE READ ONCE, FOR BOTH PATHS — the OnePlusScale gain offset is a
@@ -1083,20 +1090,30 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
         message: e.message,
     })?;
     if is_per_program_node(f) {
-        return Ok(scales_for(p, f, &chains));
+        return Ok(scales_for(p, f, &chains)
+            .into_iter()
+            .map(ScalarConst::fp16)
+            .collect());
     }
 
-    let mut out: Vec<f32> = Vec::new();
-    let push = |v: f32, out: &mut Vec<f32>| {
-        if !out.iter().any(|x| x.to_bits() == v.to_bits()) {
+    let mut out: Vec<ScalarConst> = Vec::new();
+    let push = |v: ScalarConst, out: &mut Vec<ScalarConst>| {
+        if !out
+            .iter()
+            .any(|x| x.df == v.df && x.value.to_bits() == v.value.to_bits())
+        {
             out.push(v);
         }
     };
-    // (1) the epsilons and gain offsets, one pair per chain.
+    let layout_err = |e: ktir_superdsc::emit::lower_ktir_to_superdsc::Error| crate::Error {
+        stage: "layout",
+        message: e.message,
+    };
+    // (1) the epsilons and gain offsets, one pair per chain — the fp16 norm body's own.
     for c in &chains {
-        push(c.eps, &mut out);
+        push(ScalarConst::fp16(c.eps), &mut out);
         if let Some(ones) = c.gain_offset() {
-            push(ones, &mut out);
+            push(ScalarConst::fp16(ones), &mut out);
         }
     }
     // (2) the splat multipliers that survive the fusions. A chain-interior multiply is not a scalar
@@ -1107,10 +1124,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
         .collect();
     // (4) the splats the walk materializes as filled buffers — the same rule its operand
     // resolution applies (`splat_fill_values`).
-    for v in W::splat_fill_values(f).map_err(|e| crate::Error {
-        stage: "layout",
-        message: e.message,
-    })? {
+    for v in W::splat_fill_values(f).map_err(layout_err)? {
         push(v, &mut out);
     }
     for op in f.operations.iter() {
@@ -1120,7 +1134,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
         if matches!(
             op.op_type,
             ktir_core::opkind::OpKind::ArithMinnumf | ktir_core::opkind::OpKind::ArithMaxnumf
-        ) && let Some((v, _)) = W::splat_scale_of(f, op)
+        ) && let Some(v) = W::splat_scale_slot(f, op).map_err(layout_err)?
         {
             push(v, &mut out);
             continue;
@@ -1131,7 +1145,7 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
         if op.result.is_some_and(|r| interior.contains(&r)) {
             continue;
         }
-        if let Some((v, _)) = W::splat_scale_of(f, op) {
+        if let Some(v) = W::splat_scale_slot(f, op).map_err(layout_err)? {
             push(v, &mut out);
         }
     }
