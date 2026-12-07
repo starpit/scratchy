@@ -100,12 +100,12 @@ impl SpyreWorker {
                 }
                 Ok(picks)
             }
-            Owed::Prompt { id } => {
-                // ⭐ A PROMPT'S FIRST GENERATED TOKEN — the mint's consumed pick is the last
-                // baked row's ([`LaunchPicks::prompt_final`], the one rule). The prompt's
-                // pool count was set at submit (the chunk loop's own KV-history law); the
-                // drain owns only the pick.
-                let tok = picks.prompt_final();
+            Owed::Prompt { id, pick } => {
+                // ⭐ A PROMPT'S FIRST GENERATED TOKEN — the pick the submit named
+                // ([`OwedPick::pick`], the one resolver: a chunk's own launch answers its last
+                // baked row's, a packed window its slot's). The prompt's pool count was set at
+                // submit (the chunk loop's own KV-history law); the drain owns only the pick.
+                let tok = pick.pick(&picks);
                 tracing::debug!("[spyre-worker] pick {id} (prompt-final) = {tok}");
                 if requests.contains_key(&id) {
                     input_batch.push_generated(&id, tok);
@@ -201,6 +201,12 @@ impl SeatWidth {
     pub(crate) fn slots(self) -> impl Iterator<Item = SeatSlot> {
         (0..self.get()).map(|i| SeatSlot { slot: i })
     }
+
+    /// The first of [`Self::slots`] — TOTAL: the width is non-zero by type. The slot a lone
+    /// tail on a packed rung picks in, its rows being the rung's first window.
+    pub(crate) fn first(self) -> SeatSlot {
+        SeatSlot { slot: 0 }
+    }
 }
 
 impl LaunchPicks {
@@ -243,9 +249,11 @@ pub(crate) enum Owed {
     /// A DECODE BATCH: per live row, in submit order, `(request id, launch slot)`
     /// — the drain owns each row's pick.
     Decode { rows: Vec<(String, SeatSlot)> },
-    /// A PROMPT-FINAL PICK: one request's first generated token. The prompt's pool count
-    /// was set at submit (the chunk loop's KV-history law); the drain owns only the pick.
-    Prompt { id: String },
+    /// A PROMPT-FINAL PICK: one request's first generated token, at `pick` — the launch's
+    /// own answer for a chunk on its own rung ([`OwedPick::One`]), its window's slot for a
+    /// lone tail on a packed rung ([`OwedPick::Slot`]). The prompt's pool count was set at
+    /// submit (the chunk loop's KV-history law); the drain owns only the pick.
+    Prompt { id: String, pick: OwedPick },
     /// A WAVE'S TAILS: per tail, its request and its window's pick (a mid-prompt
     /// tail's is computed and never read — `None`). The tail's pool count was set
     /// at submit, with the wave's.
@@ -276,6 +284,7 @@ pub(crate) struct OwedRow {
 }
 
 /// Which pick of a piece's landed answer is a row's own token.
+#[derive(Clone, Copy)]
 pub(crate) enum OwedPick {
     /// A launch slot the request's token comes back in — minted by the launch's
     /// own width (a decode batch's row, a wave's window).
@@ -366,13 +375,13 @@ pub(crate) fn owe_piece(
         // A PROMPT-FINAL PICK: the request's first generated token — one
         // row, the piece's own answer. Its `order` entry is the caller's: the
         // per-request loop names the request before it asks for the step.
-        Owed::Prompt { id } => {
+        Owed::Prompt { id, pick } => {
             sampled.push(None);
             owed.push(OwedRow {
                 index: sampled.len() - 1,
                 id: id.clone(),
                 cell,
-                pick: OwedPick::One,
+                pick: *pick,
             });
         }
     }
