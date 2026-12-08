@@ -1729,6 +1729,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "triton-ktir",
  "triton-ktir-superdsc",
 ]
 
