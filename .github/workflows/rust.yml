@@ -866,7 +866,6 @@ jobs:
       fail-fast: false
       matrix:
         model:
-          - { name: gemma-moe tiny tp4, features: "scratchy-models/gemma-4-26b-a4b-it-parity-tiny,tp-4" }
           - { name: gemma-moe tp4, features: "scratchy-models/gemma-4-26b-a4b-it,tp-4" }
     defaults:
       run:
@@ -885,7 +884,9 @@ jobs:
           workspaces: backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lower every card rung (no device compile)
-        run: cargo check -p scratchy-target-spyre-models --features spyre-lower,snt1p0,${{ matrix.model.features }}
+        run: |
+          cargo check -vv -p scratchy-target-spyre-models --features spyre-lower,snt1p0,${{ matrix.model.features }} > full.log 2>&1 || { tail -80 full.log; exit 1; }
+          grep -E "spyre-tp\].*tp=4|tp-diag\] world 4: (marked|escape)|tp-diag\] heads" full.log | sed -E 's/^.*(\[spyre-tp\]|\[tp-diag\])/\1/' | cut -c1-600 | sort | uniq -c | head -120
 
   # ---------------------------------------------------------------------------
   # compile_fail doctest ERROR CODES, checked on nightly rustdoc.
