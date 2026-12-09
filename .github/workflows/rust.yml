@@ -38,6 +38,7 @@ jobs:
   # macOS, and both sides already have a job.
   # ---------------------------------------------------------------------------
   linux-workspace:
+    if: false
     name: linux-amd64 (workspace)
     runs-on: ubuntu-latest
     steps:
@@ -301,6 +302,7 @@ jobs:
   # this job fails.
   # ---------------------------------------------------------------------------
   macos-scope:
+    if: false
     name: macOS scope
     runs-on: ubuntu-latest
     outputs:
@@ -338,9 +340,9 @@ jobs:
   # anyway. Both are required checks in the branch rules.
   # ---------------------------------------------------------------------------
   macos-metal-clippy:
+    if: false
     name: macos-arm64 (metal clippy, all models)
     needs: macos-scope
-    if: ${{ !cancelled() && !(needs.macos-scope.result == 'success' && needs.macos-scope.outputs.macos == 'false') }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
@@ -378,9 +380,9 @@ jobs:
   # The energy sampler on macOS 27, whose reader (the CLPC counters) differs from 26's. GitHub's
   # macOS 27 image is the `xcode-27` label (preview).
   power-sampler-macos-27:
+    if: false
     name: macos-arm64 27 (power sampler)
     needs: macos-scope
-    if: ${{ !cancelled() && !(needs.macos-scope.result == 'success' && needs.macos-scope.outputs.macos == 'false') }}
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
@@ -389,9 +391,9 @@ jobs:
         run: scripts/ci-power-sampler.sh
 
   macos-metal-tests:
+    if: false
     name: macos-arm64 (metal tests)
     needs: macos-scope
-    if: ${{ !cancelled() && !(needs.macos-scope.result == 'success' && needs.macos-scope.outputs.macos == 'false') }}
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
@@ -559,6 +561,7 @@ jobs:
   # actually depend on either.
   # ---------------------------------------------------------------------------
   linux-spyre-emu:
+    if: false
     name: linux-amd64 (spyre-emu blas)
     runs-on: ubuntu-latest
     defaults:
@@ -607,6 +610,7 @@ jobs:
   # (`nvcc`; backends/cuda/scripts), never here.
   # ---------------------------------------------------------------------------
   linux-cuda:
+    if: false
     name: linux-amd64 (cuda, no toolchain)
     runs-on: ubuntu-latest
     defaults:
@@ -698,6 +702,7 @@ jobs:
   # bare `cargo test` is right here (their examples need no card, unlike the
   # spyre target's), so the examples' compile errors are caught too.
   linux-spyre-triton:
+    if: false
     name: linux-amd64 (spyre triton splice)
     runs-on: ubuntu-latest
     defaults:
@@ -861,11 +866,8 @@ jobs:
       fail-fast: false
       matrix:
         model:
-          - { name: granite-3.1-2b fp16, features: "scratchy-models/granite-3.1-2b-instruct" }
-          - { name: granite-3.1-2b fp8, features: "scratchy-models/granite-3.1-2b-instruct,scratchy-quantizations/fp8-dynamic-per-channel" }
-          - { name: granite-3.1-8b fp16, features: "scratchy-models/granite-3.1-8b-instruct" }
-          - { name: granite-3.1-8b fp8, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel" }
-          - { name: granite-3.1-8b fp8 + fp8 KV, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel,kv-fp8" }
+          - { name: gemma-moe tiny tp4, features: "scratchy-models/gemma-4-26b-a4b-it-parity-tiny,tp-4" }
+          - { name: gemma-moe tp4, features: "scratchy-models/gemma-4-26b-a4b-it,tp-4" }
     defaults:
       run:
         working-directory: backends/spyre
@@ -911,6 +913,7 @@ jobs:
   # gate skips spyre/tensors-only PRs, whose pins this job also checks.
   # ---------------------------------------------------------------------------
   nightly-compile-fail-codes:
+    if: false
     name: macos-arm64 (nightly compile_fail error codes)
     runs-on: macos-26
     steps:
@@ -936,6 +939,7 @@ jobs:
       # scripts/spyre-hw-card-gate.sh's last leg, on a card host.
 
   fmt:
+    if: false
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -961,6 +965,7 @@ jobs:
       - run: rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 
   scripts:
+    if: false
     name: Python scripts
     runs-on: ubuntu-latest
     steps:

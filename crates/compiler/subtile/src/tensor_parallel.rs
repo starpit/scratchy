@@ -1059,6 +1059,19 @@ impl<T: World> Weave<'_, T> {
     fn replicate(&mut self, i: usize) -> Result<Decision, ShardRefusal> {
         let desc = &self.input.ops[i];
         let (op, refs) = (desc.op, desc.inputs.clone());
+        let places: Vec<Option<Placement>> = refs
+            .iter()
+            .map(|r| match r {
+                InputRef::Op(j) => Some(self.place[*j]),
+                InputRef::Ext(_) => None,
+            })
+            .collect();
+        if places
+            .iter()
+            .any(|p| matches!(p, Some(Placement::Split(_))))
+        {
+            eprintln!("[tp-diag] replicate op {i} {op:?} inputs {refs:?} places {places:?}");
+        }
         let mut inputs = Vec::with_capacity(refs.len());
         for r in refs {
             inputs.push(self.whole(r)?);
@@ -1607,6 +1620,23 @@ impl<T: World> Weave<'_, T> {
             .iter()
             .all(|(k, p)| head_split(self, desc.inputs[*k], *p))
         {
+            for (k, p) in &split {
+                let r = desc.inputs[*k];
+                let state = match r {
+                    InputRef::Op(j) => format!(
+                        "op place {:?} padded {} shape {:?}",
+                        self.place[j], self.padded[j], self.shape[j]
+                    ),
+                    InputRef::Ext(e) => {
+                        format!("source law {:?} shape {:?}", self.src[e], self.src_shape(e))
+                    }
+                };
+                eprintln!(
+                    "[tp-diag] heads op {i} {:?}: operand {k} {r:?} wants {p:?} hd {hd} ok {}: {state}",
+                    desc.op,
+                    head_split(self, r, *p)
+                );
+            }
             return self.replicate(i);
         }
         let mut adopt: Vec<(usize, SourceShard)> = sinks.into_iter().collect();
@@ -1816,15 +1846,30 @@ fn kv_copy_projections<T: World>(input: &LoweringInput) -> Vec<Option<Placement>
             } => (attention, attn.class(), [0, 1]),
             _ => continue,
         };
+        let geom = attention.class(class);
+        eprintln!(
+            "[tp-diag] world {}: writer {:?} inputs {:?}: rank_local {} kv_heads {} kv_width {} copies {:?}",
+            T::RANKS,
+            od.op,
+            od.inputs,
+            attention.rank_local::<T>().is_some(),
+            geom.kv_heads().get(),
+            geom.kv_width(),
+            geom.kv_copies::<T>()
+        );
         if attention.rank_local::<T>().is_none() {
             continue;
         }
-        let geom = attention.class(class);
         if geom.kv_copies::<T>().is_none() {
             continue;
         }
         for k in kv_side {
             let behind = od.inputs.get(k).and_then(|r| projection_behind(input, *r));
+            eprintln!(
+                "[tp-diag]   operand {k} {:?}: behind {behind:?} {:?}",
+                od.inputs.get(k),
+                behind.map(|p| input.ops[p].op)
+            );
             if let Some(p) = behind
                 && matches!(input.ops[p].op, SubOp::MatmulTile { n, .. } if n == geom.kv_width())
             {
@@ -1852,12 +1897,26 @@ pub fn shard<T: World>(
     gathers: &[RowGather],
 ) -> Result<ShardedForward<T>, ShardRefusal> {
     let mut copy = kv_copy_projections::<T>(input);
+    eprintln!(
+        "[tp-diag] world {}: marked {:?}",
+        T::RANKS,
+        copy.iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.map(|p| (i, p)))
+            .collect::<Vec<_>>()
+    );
     loop {
         let escaped = match shard_copying::<T>(input, granule, settle, gathers, &copy) {
             Err(ShardRefusal::HeadCopyEscape { op }) => op,
             done => return done,
         };
         let behind = projection_behind(input, InputRef::Op(escaped));
+        eprintln!(
+            "[tp-diag] world {}: escape at op {escaped} {:?} inputs {:?}; behind {behind:?}",
+            T::RANKS,
+            input.ops[escaped].op,
+            input.ops[escaped].inputs
+        );
         if behind.and_then(|p| copy[p].take()).is_none() {
             return Err(ShardRefusal::HeadCopyEscape { op: escaped });
         }
