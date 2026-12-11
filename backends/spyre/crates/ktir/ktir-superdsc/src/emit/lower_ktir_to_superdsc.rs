@@ -7044,46 +7044,71 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     Ok(ops)
 }
 
-/// ⭐ A CONTRACTION AGAINST ONE BLOCK OF A FLOAT8 BANK — `linalg.batch_matmul` `[1, m, k] × [1, k, n]
-/// → [1, m, n]` whose kernel is one block of a bank of float8 kernel blocks, read where it lies (a
-/// walk's trip over the bank, unrolled, one block a trip): the dense W8A8 chain
-/// ([`super::ktir_matmul_fp8::bank_matmul_fp8_descriptors`]) with its kernel the block's own
-/// codes, `first · k · n` of them into the bank ([`kernel_run`]). `quantized` and `scratch` are
-/// that chain's.
+/// ⭐ A CONTRACTION AGAINST A RUN OF BLOCKS OF A FLOAT8 BANK — `linalg.batch_matmul` `[b, m, k] ×
+/// [b, k, n] → [b, m, n]` whose kernel is `b` blocks of a bank of float8 kernel blocks, read where
+/// they lie (a walk's trip over the bank, unrolled): the W8A8 chain
+/// ([`super::ktir_matmul_fp8::bank_matmul_fp8_descriptors`]) with its kernel the run's own codes,
+/// from block `first` of the bank ([`kernel_run`]). `quantized` and `scratch` are that chain's.
 ///
-/// ⛔ ONE BLOCK A CONTRACTION. A run of several blocks is [`batch_matmul`]'s batched forms, which
-/// read 16-bit operands, and none of them is card-proven over float8 ones: a wider run is refused
-/// by name.
+/// The run's forms are the 16-bit batched contraction's ([`batch_matmul`]), over float8 operands
+/// ([`super::ktir_matmul_fp8::BankKernel`]):
+/// - one block is the dense float8 contraction at the block's place;
+/// - under the scratchpad plan that divides the program by the run's batches, each batch's rows
+///   in several runs, ONE contraction over the flat frame, each batch's block read from HBM;
+/// - elsewhere one contraction a batch, each writing its rows of the output: a shared activation
+///   read in place by every batch, a flat frame's batches each from its own block of the chain's.
+///
+/// ⛔ ONE ROW RUN A BATCH UNDER THE PLAN IS NOT A BANK'S FORM. It is the decode trip's, whose
+/// kernel the plan keeps core-local in LX ([`batch_matmul`]); a bank's run is read from HBM, so
+/// that division is refused by name and the plan that offered it is not taken.
 pub fn block_matmul_fp8<T: crate::collective::Tp>(
     name: &str,
-    batch_e: Extent,
+    (batch_e, activation): (Extent, BatchFrame),
     r: &[Region],
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
     quantized: &mut super::ktir_matmul_fp8::QuantizedActivations,
     scratch: super::whole_function::OpScratch<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
+    use super::ktir_matmul_fp8::{BankKernel, RunRows};
     let (ins, out) = split_regions(name, r, layout, 2, &[])?;
     let (a, w) = (ins[0], ins[1]);
-    if batch_e.get() != 1 {
-        return err(format!(
-            "{name}: a {}-batch contraction against a run of blocks of the float8 bank t{} — a \
-             float8 bank's blocks are contracted one a contraction, the dense float8 form at the \
-             block's place; a run of several is the batched forms', which read 16-bit operands",
-            batch_e.get(),
-            w.tid
-        ));
-    }
     for (x, role) in [(&a, "activation"), (&out, "output")] {
         whole_view(name, role, x)?;
     }
-    let (m, k, n) = (a.v_rows.get(), a.v_cols.get(), w.v_cols.get());
-    let run = kernel_run(name, &w, k)?;
-    if w.r_len.get() != k || (out.v_rows.get(), out.v_cols.get()) != (m, n) {
+    let batch = batch_e.get();
+    // The activation's own block count: a shared activation is one block every batch reads.
+    let a_batches = match activation {
+        BatchFrame::Flat => batch,
+        BatchFrame::Shared => 1,
+        BatchFrame::Blocks | BatchFrame::HeadsInner { .. } => {
+            return err(format!(
+                "{name}: a contraction against the float8 bank t{} whose activation t{} is laid \
+                 {activation:?} — a float8 bank's run reads the flat frame, which its own chain \
+                 lays a block a batch, or one block every batch shares",
+                w.tid, a.tid
+            ));
+        }
+    };
+    if batch == 0 || !a.v_rows.get().is_multiple_of(a_batches) {
         return err(format!(
-            "{name}: the contraction does not state `[m, k] × [k, n] → [m, n]` over one block: A \
-             t{} `[{m}, {k}]`, its `[{}, {n}]` run of t{}, O t{} `[{}, {}]`",
+            "{name}: a {batch}-batch contraction over t{} `[{}, {}]` — its flat frame holds whole \
+             batches",
             a.tid,
+            a.v_rows.get(),
+            a.v_cols.get()
+        ));
+    }
+    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
+    let run = kernel_run(name, &w, k)?;
+    if w.r_len.get() != batch * k || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n) {
+        return err(format!(
+            "{name}: the contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` over a \
+             run of {batch} block(s): A t{} `[{}, {}]`, its `[{}, {n}]` run of t{}, O t{} `[{}, \
+             {}]`",
+            a.tid,
+            a.v_rows.get(),
+            a.v_cols.get(),
             w.r_len.get(),
             w.tid,
             out.tid,
@@ -7091,11 +7116,45 @@ pub fn block_matmul_fp8<T: crate::collective::Tp>(
             out.v_cols.get()
         ));
     }
-    let Some(first_elem) = run.first.checked_mul(k).and_then(|e| e.checked_mul(n)) else {
-        return err(format!(
-            "{name}: block {} of `[{k}, {n}]` blocks lies past what an element offset states",
-            run.first
-        ));
+    let kernel = match (batch, activation) {
+        (1, _) => {
+            let Some(first_elem) = run.first.checked_mul(k).and_then(|e| e.checked_mul(n)) else {
+                return err(format!(
+                    "{name}: block {} of `[{k}, {n}]` blocks lies past what an element offset \
+                     states",
+                    run.first
+                ));
+            };
+            BankKernel::Block { first_elem }
+        }
+        (_, BatchFrame::Shared) => BankKernel::Rows {
+            first: run.first,
+            batch: batch_e,
+            rows: RunRows::Shared,
+        },
+        _ => match layout
+            .and_then(|l| l.lx_division.get())
+            .and_then(|d| d.batch_runs(batch))
+        {
+            Some(chunks) if chunks.get() == 1 => {
+                return err(format!(
+                    "{name}: a {batch}-batch contraction against the float8 bank t{} under the \
+                     plan that gives each batch one row run — that form's kernel is core-local \
+                     in LX, and a bank's run of blocks is read from HBM",
+                    w.tid
+                ));
+            }
+            Some(chunks) => BankKernel::Run {
+                first: run.first,
+                batch: batch_e,
+                chunks,
+            },
+            None => BankKernel::Rows {
+                first: run.first,
+                batch: batch_e,
+                rows: RunRows::Blocks,
+            },
+        },
     };
     super::ktir_matmul_fp8::bank_matmul_fp8_descriptors(
         &super::ktir_matmul_fp8::Fp8Activation {
@@ -7105,7 +7164,7 @@ pub fn block_matmul_fp8<T: crate::collective::Tp>(
             scratch,
         },
         &w.name(),
-        super::ktir_matmul_fp8::BankKernel::Block { first_elem },
+        kernel,
         super::ktir_matmul_fp8::Fp8Dims {
             m: a.v_rows,
             k: a.v_cols,

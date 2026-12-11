@@ -9,7 +9,7 @@ use super::walk::{
 use crate::ir::island::tile_op::TileOp;
 use crate::sdsc_abstract::{MatK, MatM, MatN, MatY, PhysM};
 use crate::superdsc_opspec::{
-    Allocation, AnyTensorArg, DataFormat, Df, Fp16, KernelSpan, OpFunc, OpSpec, Role, Scale,
+    Allocation, AnyTensorArg, DataFormat, Df, Fp8, Fp16, KernelSpan, OpFunc, OpSpec, Role, Scale,
     StickExtent, TensorArg, WorkPlan,
 };
 use std::num::NonZeroU32;
@@ -149,6 +149,38 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
         // The strides ride ON the batch axis, so they arrive here already paired with the `y` extent
         // they describe — there is no slot for a caller to fill one without the other.
         batch.batch_strides(),
+        matmul_split_map_for(form),
+    )
+}
+
+/// [`matmul_opspec_off_operands`] over ROW SLICES of taller operands — one batch of a batched
+/// contraction over flat-frame operands ([`super::assemble::assemble_matmul_rows`]'s own spec) at an
+/// explicit operand residency: the activation and the output are each rows `[r0, r0 + m)` of a
+/// stick-major tensor of `phys` rows, addressed at the slice's element base (`a_off`, `o_off`) with
+/// the tensor's own row count as the `mb` pitch ([`PhysRows`]), and the kernel is the standalone
+/// `[k, n]` block at `w_off`.
+pub fn matmul_opspec_rows_operands<DF: DataFormat>(
+    (m, n, k): (MatM, MatN, MatK),
+    phys: PhysRows,
+    form: SharedKernelBmmForm,
+    (a_name, w_name, o_name): (&str, &str, &str),
+    (a_off, w_off, o_off): (u32, u32, u32),
+    operand_df: Df,
+) -> Result<OpSpec, String> {
+    matmul_opspec_split::<DF, _>(
+        m.extent(),
+        n.extent(),
+        k.extent(),
+        MatmulRows::unbatched(phys),
+        a_name,
+        w_name,
+        o_name,
+        a_off,
+        w_off,
+        o_off,
+        operand_df,
+        form,
+        None,
         matmul_split_map_for(form),
     )
 }
@@ -1077,7 +1109,35 @@ pub fn matmul_opspec_x_batched(
     dims: BatchDims,
     chunks: std::num::NonZeroU32,
     first: u32,
+    names: (&str, &str, &str),
+) -> Result<OpSpec, String> {
+    x_batched(dims, chunks, first, names, Df::Fp16)
+}
+
+/// [`matmul_opspec_x_batched`] over FLOAT8 operands — the grouped expert trip against a run of a
+/// float8 bank's blocks: the same `{x, mb}` division and the same frames in 16-bit stick geometry
+/// (the output is 16-bit, and a packed float8 kernel's `out` stick is the 16-bit one), with the
+/// contraction's `in` measured in the float8 sticks its activation and kernel hold — `k` is whole
+/// float8 sticks, or there is no spec. The caller paints the activation and the kernel float8, as
+/// every float8 contraction's are ([`matmul_opspec_off_operands`]).
+pub fn matmul_opspec_x_batched_fp8(
+    dims: BatchDims,
+    chunks: std::num::NonZeroU32,
+    first: u32,
+    names: (&str, &str, &str),
+) -> Result<OpSpec, String> {
+    StickExtent::<Fp8>::new(dims.k.get())?;
+    x_batched(dims, chunks, first, names, Df::Fp8)
+}
+
+/// The batch-divided contraction's one body; `operand_df` is the format the contraction's `in`
+/// sticks are measured in (its activation's and its kernel's).
+fn x_batched(
+    dims: BatchDims,
+    chunks: std::num::NonZeroU32,
+    first: u32,
     (a_name, w_name, o_name): (&str, &str, &str),
+    operand_df: Df,
 ) -> Result<OpSpec, String> {
     use crate::superdsc_opspec::{ItDim, ViewFrame};
     let (batch, m, n, k) = dims.numbers();
@@ -1108,7 +1168,10 @@ pub fn matmul_opspec_x_batched(
         dim(crate::wire::Dim::X, dims.batch, false, false),
         dim(MbAxis::DIM, dims.m, false, false),
         dim(OutAxis::DIM, dims.n, false, true),
-        dim(InAxis::DIM, dims.k, true, true),
+        ItDim {
+            df: operand_df,
+            ..dim(InAxis::DIM, dims.k, true, true)
+        },
     ];
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| splits)?;
     let active = [Scale::Active, Scale::Active, Scale::Active];

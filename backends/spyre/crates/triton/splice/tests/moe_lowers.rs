@@ -503,22 +503,66 @@ fn a_float8_blocks_persistent_form_contracts_one_expert_a_trip() {
     }
 }
 
-/// A float8 block's trip is one expert wide: a wider trip's batched contraction reads 16-bit
-/// operands, so the door refuses it by name and it is no candidate of the block's group
-/// ([`RoutedBlockGeometry::grouped`]).
+/// ⭐ A FLOAT8 BLOCK TAKES THE WIDE TRIPS THE 16-BIT BLOCK TAKES — a trip of several experts
+/// contracts against a run of its banks' float8 blocks, at the small geometry, gemma-4-26b's and
+/// glm-4.7-flash's own, at a row count the cores divide (the plan divides the trip by its batches:
+/// one contraction a projection) and at one they do not (a contraction a batch). At every width
+/// the block lowers, every contraction of it is the float8 one, and it costs fewer descriptors
+/// than the same block at one expert a trip — the launch groups a bake counts.
 #[test]
-fn a_float8_block_walks_one_expert_a_trip() {
-    let g = small_fp8(64);
-    let grouped = g.grouped().unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(grouped.group, ExpertGroup::ONE, "{grouped:?}");
+fn a_float8_block_walks_several_experts_a_trip() {
     let cores = ktir_superdsc::device_gen::BUILD_CORES;
-    let wide = RoutedBlockGeometry {
-        group: ExpertGroup::new(4, g.experts, cores).expect("four experts a trip"),
+    let fp8 = |g: RoutedBlockGeometry| RoutedBlockGeometry {
+        bank: ExpertBank::Fp8,
         ..g
     };
-    let refusal = lowered(wide).err().unwrap_or_default();
+    let descriptors = |ops: &[Op]| histogram(ops).values().sum::<usize>();
+    let mut failed = Vec::new();
+    for (g, what) in [
+        (small_fp8(64), "small, 64 rows"),
+        (small_fp8(17), "small, 17 rows"),
+        (fp8(gemma_4_26b(64)), "gemma-4-26b, 64 rows"),
+        (fp8(gemma_4_26b(17)), "gemma-4-26b, 17 rows"),
+        (fp8(gemma_4_26b(512)), "gemma-4-26b, 512 rows"),
+        (fp8(glm_4_7_flash(64)), "glm-4.7-flash, 64 rows"),
+        (fp8(glm_4_7_flash(17)), "glm-4.7-flash, 17 rows"),
+    ] {
+        let one = match lowered(g) {
+            Ok(ops) => descriptors(&ops),
+            Err(e) => {
+                failed.push(format!("{what}, one expert a trip: {e}"));
+                continue;
+            }
+        };
+        for group in [2, 4, 8, 16, 32] {
+            let Some(group) = ExpertGroup::new(group, g.experts, cores) else {
+                continue;
+            };
+            let at = format!("{what}, {} experts a trip", group.get());
+            match lowered(RoutedBlockGeometry { group, ..g }) {
+                Ok(ops) => {
+                    let (h, n) = (histogram(&ops), descriptors(&ops));
+                    eprintln!("moe_persistent_fp8 at {at}: {n} descriptors ({one} at one) {h:?}");
+                    if h.contains_key("batchmatmul") {
+                        failed.push(format!(
+                            "{at}: a 16-bit contraction in a float8 block: {h:?}"
+                        ));
+                    }
+                    if n >= one {
+                        failed.push(format!("{at}: {n} descriptors, {one} at one expert a trip"));
+                    }
+                }
+                Err(e) => failed.push(format!("{at}: {e}")),
+            }
+        }
+        match g.grouped() {
+            Ok(picked) => eprintln!("{what}: picks {} experts a trip", picked.group.get()),
+            Err(e) => failed.push(format!("{what}: no pick: {e}")),
+        }
+    }
     assert!(
-        refusal.contains("blocks are contracted one a contraction"),
-        "{refusal:?}"
+        failed.is_empty(),
+        "float8 routed block:\n{}",
+        failed.join("\n")
     );
 }

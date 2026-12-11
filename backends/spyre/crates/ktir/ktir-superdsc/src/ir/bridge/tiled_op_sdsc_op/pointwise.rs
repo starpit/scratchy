@@ -1249,6 +1249,75 @@ pub fn assemble_stick_runs_copy<T: crate::collective::Tp>(
         .map_err(|e| format!("assemble_stick_runs_copy {op_name}: {e}"))
 }
 
+/// ⭐ ONE COPY OF A HEAD-MAJOR PAIR'S RELAYOUT ([`head_major_runs`]): stick `stick` of the heads a
+/// chunk holds, from the head-major side to the block side.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadMajorRun {
+    /// The stick of a head the copy moves.
+    pub stick: u32,
+    /// The chunk of heads it moves, where the heads go out in several ([`stick_runs_chunks`]).
+    pub chunk: Option<u32>,
+    /// The copy, head-major to block; [`StickRuns::reversed`] is block to head-major.
+    pub to_block: StickRuns,
+}
+
+impl StickRuns {
+    /// The same runs copied the other way.
+    pub const fn reversed(self) -> StickRuns {
+        StickRuns {
+            src_pitch: self.dst_pitch,
+            dst_pitch: self.src_pitch,
+            src_elems: self.dst_elems,
+            dst_elems: self.src_elems,
+            ..self
+        }
+    }
+}
+
+/// ⭐ THE HEAD-MAJOR PAIR'S COPIES — between the head-major `[A·B, S·stick]` (head `a`'s stick `s`
+/// the run of `B` sticks at `s·A·B + a·B`) and the stick-major `[B, A·S·stick]` block (the same run
+/// at stick column `a·S + s`, so head `a` is the standalone `[B, S·stick]` block at `a·S·B`
+/// sticks): `S` copies, one a stick of a head, of `A` runs of `B` sticks at pitch `B` on the
+/// head-major side and `S·B` on the block's — a core's worth of heads an op past the cores
+/// ([`stick_runs_chunks`]). Every relayout between the two frames reads this.
+pub fn head_major_runs(
+    heads: crate::extent::Extent,
+    rows: crate::extent::Extent,
+    sticks: u32,
+) -> Vec<HeadMajorRun> {
+    let stick = Df::Fp16.elems_per_stick();
+    let (a, b) = (heads.get(), rows.get());
+    // ⛔ AT MOST ONE RUN A CORE — [`stick_runs_chunks`]'s own law, consumed here: past the cores,
+    // the runs go out a core's worth an op, each op's runs one a core.
+    let chunks = stick_runs_chunks(a);
+    let mut runs = Vec::with_capacity((sticks * chunks.len() as u32) as usize);
+    for s in 0..sticks {
+        for (k, (first, count)) in chunks.iter().copied().enumerate() {
+            runs.push(HeadMajorRun {
+                stick: s,
+                chunk: (chunks.len() > 1).then_some(k as u32),
+                to_block: StickRuns {
+                    // A run a head: every head's when one op holds them all, a core's worth
+                    // otherwise.
+                    runs: match chunks.len() {
+                        1 => heads,
+                        _ => crate::extent::Extent::lit(count),
+                    },
+                    run_sticks: rows,
+                    // Head-major side: run `a` at `s·A·B + a·B` sticks; block side: at
+                    // `a·S·B + s·B`.
+                    src_pitch: b,
+                    dst_pitch: sticks * b,
+                    src_elems: s * a * b * stick + first * b * stick,
+                    dst_elems: s * b * stick + first * sticks * b * stick,
+                    df: Df::Fp16,
+                },
+            });
+        }
+    }
+    runs
+}
+
 /// At most one run a core: a copy of more runs than cores would step a core by the run's
 /// device-extent pitch, which no copy has run with, so past the cores the runs go out one core's
 /// worth an op, `(first, count)` a chunk. Every multi-run copy emitter reads this.

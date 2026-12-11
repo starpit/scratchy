@@ -42,8 +42,15 @@ ktir_core::with_variant_names! {
         FqAmax,
         FqAmaxFl,
         FqAscale,
+        /// The activation's per-row scale ([`Self::FqAscale`]) laid out once a batch of a run of
+        /// float8 bank blocks: the `[batches · m, stick]` column the run's one dequant reads where
+        /// every batch contracts the same `[m, k]` activation.
+        FqAscaleRun,
         FqChi,
         FqCl,
+        /// [`Self::FqCl`] laid as a block a batch, the convert's input where a run of float8
+        /// bank blocks reads the activation a batch at a time.
+        FqClBlocks,
         FqInvS,
         FqSc,
         FqDqA,
@@ -198,8 +205,10 @@ impl fmt::Display for SynthRole {
             Self::FqAmax => f.write_str("fq_amax"),
             Self::FqAmaxFl => f.write_str("fq_amaxfl"),
             Self::FqAscale => f.write_str("fq_ascale"),
+            Self::FqAscaleRun => f.write_str("fq_ascalerun"),
             Self::FqChi => f.write_str("fq_chi"),
             Self::FqCl => f.write_str("fq_cl"),
+            Self::FqClBlocks => f.write_str("fq_clblocks"),
             Self::FqInvS => f.write_str("fq_invs"),
             Self::FqSc => f.write_str("fq_sc"),
             Self::FqDqA => f.write_str("fq_dqa"),

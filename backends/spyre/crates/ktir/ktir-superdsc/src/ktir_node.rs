@@ -854,6 +854,9 @@ pub enum Scratch {
     Fp8Scaled,
     /// The scaled activation clamped to the fp8 range — the convert's input.
     Fp8Clamped,
+    /// The clamped activation laid as a block a batch — the convert's input where a run of
+    /// contractions reads the activation a batch at a time.
+    Fp8ClampedBlocks,
     /// The contraction's raw output, before the dequant.
     Fp8Raw,
     /// The raw output times the per-token scale, before the per-channel one.

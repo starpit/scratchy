@@ -4545,8 +4545,9 @@ mod routed_block_lockstep {
     /// checkpoint's are) against the same block over 16-bit banks holding the values those codes
     /// and scales state; and the control, the float8 block with every scale doubled (at a scale of 1
     /// the block's products leave 16 bits' range, and a difference from a NaN measures nothing),
-    /// which a block that applies its scales must miss by far. The block takes `b`'s entry's float8 twin.
-    fn check_fp8(b: Block, seed: u64) {
+    /// which a block that applies its scales must miss by far. The block takes `b`'s entry's float8
+    /// twin, its walk `group` experts a trip; the 16-bit block walks one.
+    fn check_fp8(b: Block, group: ExpertGroup, seed: u64) {
         use scratchy_target_spyre::HostBytes;
         use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
         use scratchy_tensors::DType;
@@ -4568,6 +4569,7 @@ mod routed_block_lockstep {
         };
         let g8 = RoutedBlockGeometry {
             bank: ExpertBank::Fp8,
+            group,
             ..g16
         };
         let stage = |g: RoutedBlockGeometry, op: RoutedOperand, bytes: &[u8], elem, dt| -> Staged {
@@ -4631,7 +4633,10 @@ mod routed_block_lockstep {
         let got = run::<TpWorld<1>>(g8, float8, &c);
         let control = run::<TpWorld<1>>(g8, doubled, &c);
         let (err, off) = (worst(&got, &want), worst(&control, &want));
-        println!("{entry} at {tokens} rows: worst {err:.3e}, control {off:.3e}");
+        println!(
+            "{entry} at {tokens} rows, {} expert(s) a trip: worst {err:.3e}, control {off:.3e}",
+            group.get()
+        );
         assert!(
             err < TOLERANCE,
             "{entry} at {tokens} rows differs from the block over the values its codes state by \
@@ -4645,17 +4650,29 @@ mod routed_block_lockstep {
 
     #[test]
     fn gathered_fp8_one_token() {
-        check_fp8(GATHERED_ONE, 19);
+        check_fp8(GATHERED_ONE, ExpertGroup::ONE, 19);
     }
 
     #[test]
     fn gathered_fp8_two_tokens() {
-        check_fp8(GATHERED, 20);
+        check_fp8(GATHERED, ExpertGroup::ONE, 20);
     }
 
     /// The walk over the experts, one a trip: each trip's blocks and scales read where they lie.
     #[test]
     fn persistent_fp8() {
-        check_fp8(PERSISTENT, 21);
+        check_fp8(PERSISTENT, ExpertGroup::ONE, 21);
+    }
+
+    /// The same walk four experts a trip, and all eight in one: each trip's run of blocks and of
+    /// scales read where it lies.
+    #[test]
+    fn persistent_fp8_several_experts_a_trip() {
+        let cores = ktir_superdsc::device_gen::BUILD_CORES;
+        for group in [4, 8] {
+            let group = ExpertGroup::new(group, PERSISTENT.experts, cores)
+                .expect("a group that divides the cores and the experts");
+            check_fp8(PERSISTENT, group, 22);
+        }
     }
 }

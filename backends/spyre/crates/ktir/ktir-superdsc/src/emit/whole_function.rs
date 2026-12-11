@@ -1682,74 +1682,33 @@ impl<'a> HeadMajorCopies<'a> {
         sym_id_base: &mut i64,
         layout: &BundleLayout,
     ) -> Result<Vec<super::EmittedOp<T>>, Error> {
-        use crate::ir::bridge::tiled_op_sdsc_op::{
-            StickRuns, assemble_stick_runs_copy, stick_runs_chunks,
-        };
-        let stick = crate::work::FP16_ELEMS_PER_STICK;
-        let (a, b, n) = (self.a.get(), self.b.get(), self.sticks.get());
-        // ⛔ AT MOST ONE RUN A CORE — [`stick_runs_chunks`]'s own law, consumed here: past the
-        // cores, the runs go out a core's worth an op, each op's runs one a core.
-        let chunks = stick_runs_chunks(a);
-        let mut ops = Vec::with_capacity((n * chunks.len() as u32) as usize);
-        for s in 0..n {
-            for (k, (first, count)) in chunks.iter().copied().enumerate() {
-                // A run a head: every head's when one op holds them all, a core's worth otherwise.
-                let runs = match chunks.len() {
-                    1 => self.a,
-                    _ => crate::extent::Extent::lit(count),
-                };
-                // Block side: run `a` at `a·S·B + s·B` sticks; head-major side: at `s·A·B + a·B`.
-                let (block_pitch, block_elems) = (n * b, s * b * stick + first * n * b * stick);
-                let (heads_pitch, heads_elems) = (b, s * a * b * stick + first * b * stick);
+        use crate::ir::bridge::tiled_op_sdsc_op::{assemble_stick_runs_copy, head_major_runs};
+        head_major_runs(self.a, self.b, self.sticks.get())
+            .into_iter()
+            .map(|run| {
                 let (src, dst, runs) = if to_heads {
-                    (
-                        self.block,
-                        self.heads,
-                        StickRuns {
-                            runs,
-                            run_sticks: self.b,
-                            src_pitch: block_pitch,
-                            dst_pitch: heads_pitch,
-                            src_elems: block_elems,
-                            dst_elems: heads_elems,
-                            df: crate::superdsc_opspec::Df::Fp16,
-                        },
-                    )
+                    (self.block, self.heads, run.to_block.reversed())
                 } else {
-                    (
-                        self.heads,
-                        self.block,
-                        StickRuns {
-                            runs,
-                            run_sticks: self.b,
-                            src_pitch: heads_pitch,
-                            dst_pitch: block_pitch,
-                            src_elems: heads_elems,
-                            dst_elems: block_elems,
-                            df: crate::superdsc_opspec::Df::Fp16,
-                        },
-                    )
+                    (self.heads, self.block, run.to_block)
                 };
-                let op_name = match chunks.len() {
-                    1 => format!("heads{s}_o{}", dst.tid),
-                    _ => format!("heads{s}r{k}_o{}", dst.tid),
+                let s = run.stick;
+                let op_name = match run.chunk {
+                    None => format!("heads{s}_o{}", dst.tid),
+                    Some(k) => format!("heads{s}r{k}_o{}", dst.tid),
                 };
-                ops.push(
-                    assemble_stick_runs_copy(
-                        &op_name,
-                        &src.name(),
-                        &dst.name(),
-                        runs,
-                        sym_id_base,
-                        Some(layout),
-                    )
-                    .map_err(|message| Error {
-                        message: format!("{name}: {message}"),
-                    })?,
-                );
-            }
-        }
-        Ok(ops)
+                assemble_stick_runs_copy(
+                    &op_name,
+                    &src.name(),
+                    &dst.name(),
+                    runs,
+                    sym_id_base,
+                    Some(layout),
+                )
+                .map_err(|message| Error {
+                    message: format!("{name}: {message}"),
+                })
+            })
+            .collect()
     }
 }
 
@@ -9128,10 +9087,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         kernel,
                     }
                 }
+                // A 16-bit bank's: a float8 bank's activation is quantized in its flat frame, a
+                // scale a row, and its chain lays the result a block a batch
+                // ([`super::ktir_matmul_fp8::QuantFrame::Blocks`]).
                 Lowering::BatchMatmul {
                     batch: batch_e,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
-                    kernel,
+                    kernel: kernel @ super::lower_ktir_to_superdsc::BankFormat::Fp16,
                 } if batch_e.get() > 1
                     && !layout
                         .lx_division
@@ -11645,7 +11607,7 @@ fn emit_one<T: crate::collective::Tp>(
                 super::lower_ktir_to_superdsc::BankFormat::Fp8 => {
                     super::lower_ktir_to_superdsc::block_matmul_fp8(
                         name,
-                        batch,
+                        (batch, activation),
                         per_op,
                         sym_id_base,
                         layout,

@@ -99,6 +99,8 @@ pub(crate) struct Fp8Activation<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct QuantizedActivations {
     held: std::collections::HashMap<u32, QuantGeometry>,
+    /// The batches each held activation's per-row scale is laid out over ([`Self::first_run`]).
+    runs: std::collections::HashMap<u32, u32>,
 }
 
 /// The extents one activation quantize chain was emitted at.
@@ -106,7 +108,30 @@ pub struct QuantizedActivations {
 struct QuantGeometry {
     m: u32,
     k: u32,
-    pairs: u32,
+    frame: QuantFrame,
+}
+
+/// How an activation's quantize chain lays its float8 result ([`fp8_quantize_descriptors`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuantFrame {
+    /// The activation's own frame, `[m, k]`, its K axis this many pairs of lanes (the per-pair
+    /// tail law; a dense activation is one pair).
+    Pairs(u32),
+    /// ⭐ A BLOCK A BATCH — the activation's `m` rows are this many batches of `m / batches`, and
+    /// the float8 result is laid batch `i` the standalone stick-major `[m / batches, k]` block at
+    /// `i · (m / batches) · k`: what a run of contractions that reads the activation a batch at a
+    /// time reads ([`RunRows::Blocks`]). The chain itself runs in the activation's own frame, one
+    /// scale a row, and lays its clamped values as blocks just before the convert.
+    Blocks(Extent),
+}
+
+impl std::fmt::Display for QuantFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuantFrame::Pairs(pairs) => write!(f, "over {pairs} pair(s)"),
+            QuantFrame::Blocks(batches) => write!(f, "laid as {} block(s)", batches.get()),
+        }
+    }
 }
 
 impl QuantizedActivations {
@@ -120,10 +145,30 @@ impl QuantizedActivations {
             }
             Some(&held) if held == g => Ok(false),
             Some(held) => Err(SuperDscError(format!(
-                "fp8 quantize t{a_tid}: quantized at m={} k={} over {} pair(s) earlier in this \
-                 bundle and read again at m={} k={} over {} pair(s) — the chain's tensors are sized \
-                 by the first, so a reuse would read a quantize of other bytes",
-                held.m, held.k, held.pairs, g.m, g.k, g.pairs
+                "fp8 quantize t{a_tid}: quantized at m={} k={} {} earlier in this bundle and read \
+                 again at m={} k={} {} — the chain's tensors are sized and laid by the first, so a \
+                 reuse would read a quantize of other bytes",
+                held.m, held.k, held.frame, g.m, g.k, g.frame
+            ))),
+        }
+    }
+
+    /// Whether the held activation `a_tid`'s per-row scale must be LAID OUT once a batch over
+    /// `batches` batches (`true`, and the layout is now held), or was earlier in this bundle
+    /// (`false`): every contraction of a run that reads the one activation shares the one layout
+    /// ([`BankKernel::Rows`]). A second batch count is refused by name: the layout's tensor is
+    /// sized by the first.
+    fn first_run(&mut self, a_tid: u32, batches: u32) -> Result<bool, SuperDscError> {
+        match self.runs.get(&a_tid) {
+            None => {
+                self.runs.insert(a_tid, batches);
+                Ok(true)
+            }
+            Some(&held) if held == batches => Ok(false),
+            Some(held) => Err(SuperDscError(format!(
+                "fp8 quantize t{a_tid}: its per-row scale is laid out over {held} batch(es) \
+                 earlier in this bundle and read again over {batches} — the layout's tensor is \
+                 sized by the first"
             ))),
         }
     }
@@ -131,6 +176,7 @@ impl QuantizedActivations {
     /// Forget `tid`: a program wrote it, so its held quantize names bytes that are gone.
     pub fn written(&mut self, tid: u32) {
         self.held.remove(&tid);
+        self.runs.remove(&tid);
     }
 }
 
@@ -158,11 +204,16 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // The activation's rows and columns, each with the dim it is the value of.
     m_e: Extent,
     k_e: Extent,
-    pairs: u32,
+    frame: QuantFrame,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
     quantized: &mut QuantizedActivations,
 ) -> Result<Vec<EmittedOp<T>>, SuperDscError> {
+    // A block a batch is one pair of lanes, laid again after the clamp.
+    let (pairs, batches) = match frame {
+        QuantFrame::Pairs(pairs) => (pairs, None),
+        QuantFrame::Blocks(batches) => (1, Some(batches)),
+    };
     // fp8 W8A8 PREFILL (m>1). torch-spyre's `quantize_fp8_with_scale`
     // (decompositions.py:966) takes `scale` as an input computed by the CALLER via native `torch.abs` +
     // `torch.ops.aten.amax` (confirmed via grep — no L2-norm substitute anywhere in torch-spyre); the
@@ -203,6 +254,25 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // door's whole-stick `inn`), so `cl` reserves `k + (inn_pad − inn)` and the fill below
     // covers the overhang. At `pairs == 1` this is `k_pad` itself (the dense law).
     let cl_reach = (pairs - 1) * inn + inn_pad;
+    // ⭐ A BLOCK A BATCH IS WHOLE STICKS OF BOTH FORMATS: each batch's block starts where the
+    // one before ends, which is a float8 stick only at a `k` of whole float8 sticks, and the
+    // blocks are the rows' whole batches.
+    if let Some(batches) = batches
+        && (inn_pad != inn || batches.get() < 2 || !m.is_multiple_of(batches.get()))
+    {
+        return Err(SuperDscError(format!(
+            "fp8 quantize t{}: `[{m}, {k}]` laid as {} block(s) — a block a batch needs several \
+             whole batches of rows and a `k` of whole {}-lane float8 sticks",
+            facts.a_tid,
+            batches.get(),
+            Df::Fp8.elems_per_stick()
+        )));
+    }
+    // The float8 result's frame: the activation's own at the padded width, or a block a batch.
+    let afp8_frame = match batches {
+        None => [m, k_pad],
+        Some(batches) => [m / batches.get(), batches.get() * k],
+    };
     let ops = {
         let m_rows = crate::sdsc_abstract::RowCount::of_token_rows(m_e);
         let k_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(k_e);
@@ -246,7 +316,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // `afp8` is the fp8 contraction operand, reserved at the PER-PAIR PADDED width — the
             // one layout the convert, the per-pair matmul A windows, and the packed weight's K rows
             // all share.
-            l.synth_df(a_id.synth(R::FqAfp8), &[m, k_pad], Df::Fp8); // 1-byte / 128-stick residency (½ fp16)
+            l.synth_df(a_id.synth(R::FqAfp8), &afp8_frame, Df::Fp8); // 1-byte / 128-stick residency (½ fp16)
             for r in [R::FqAmax, R::FqAmaxFl, R::FqAscale] {
                 l.synth(a_id.synth(r), &[m, stk]);
             }
@@ -262,7 +332,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
         // the whole abs→amax→scale→clamp→qfp8ch chain is skipped and its `afp8`/`ascale` (both keyed
         // by `a_tid`) are read back; only the per-matmul legs stay per-matmul. (The chain is a
         // launch/op cost paid ONCE per distinct activation instead of once per matmul.)
-        let already_quantized = !quantized.first(facts.a_tid, QuantGeometry { m, k, pairs })?;
+        let already_quantized = !quantized.first(facts.a_tid, QuantGeometry { m, k, frame })?;
         if !already_quantized {
             // ⭐ THE CHAIN'S OWN TENSORS, minted by the program that emits the chain
             // ([`Fp8Facts::scratch`]) — a reuse emits none of them, so mints none. The tail widens
@@ -576,7 +646,53 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // `Df::Fp8` is intrinsic to the op (`convert_dtypes`). ⭐ AT THE PADDED WIDTH: the convert's own
             // `assert_df_stick_multiple` (128-elem SEN143_FP8 law) is the guard that refused 2112 — the
             // pad exists so THIS op sees a whole stick count — and its input reads the zero-filled `cl`.
-            if pairs == 1 || inn_pad == inn {
+            if let Some(batch_e) = batches {
+                // ⭐ A BLOCK A BATCH: the clamped values, in the activation's frame `[m, k]`, are
+                // laid batch `i` the standalone `[m / batches, k]` block — the head-major pair's
+                // own copies, one a 16-bit stick of `k`
+                // ([`crate::ir::bridge::tiled_op_sdsc_op::head_major_runs`]) — and ONE convert
+                // over the blocks' buffer (the stick-major `[m / batches, batches · k]`, whole
+                // float8 sticks by the guard above) writes the float8 blocks.
+                let batch_m_e = m_e.per(batch_e);
+                let [batch_m, blocks_k] = afp8_frame;
+                let clb_id = own(Scratch::Fp8ClampedBlocks, R::FqClBlocks)?;
+                if let Some(l) = layout {
+                    l.synth(clb_id, &afp8_frame);
+                }
+                let clb = syn(layout, clb_id);
+                for run in crate::ir::bridge::tiled_op_sdsc_op::head_major_runs(
+                    batch_e,
+                    batch_m_e,
+                    k / stk,
+                ) {
+                    let s = run.stick;
+                    let name = match run.chunk {
+                        None => opn(&format!("fq_clb{s}_op")),
+                        Some(c) => opn(&format!("fq_clb{s}r{c}_op")),
+                    };
+                    ops.push(
+                        crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_runs_copy(
+                            &name,
+                            &cl,
+                            &clb,
+                            run.to_block,
+                            sym_id_base,
+                            layout,
+                        )
+                        .map_err(SuperDscError)?,
+                    );
+                }
+                ops.push(assemble_convert(
+                    &opn("fq_afp8_op"),
+                    "qfp8ch",
+                    batch_m_e,
+                    k_e.times(batch_e),
+                    &rb(&clb, batch_m, blocks_k),
+                    &rb_df(&afp8, batch_m, blocks_k, Df::Fp8),
+                    sym_id_base,
+                    layout,
+                )?);
+            } else if pairs == 1 || inn_pad == inn {
                 // ONE whole-tensor convert — the padded layout IS the logical one: an aligned
                 // `inn` (every existing model's geometry, and the expert door's gate/up at
                 // inn=2816) or the dense `pairs == 1` law (`cl_reach == k_pad`). Byte-identical
@@ -677,7 +793,7 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
         &facts.activation(),
         m_e,
         k_e,
-        1,
+        QuantFrame::Pairs(1),
         sym_id_base,
         layout,
         quantized,
@@ -824,6 +940,39 @@ pub(crate) enum BankKernel {
     /// One block where it lies, `first_elem` codes into the bank: the dense `matmulfp8`
     /// ([`matmul_fp8_descriptors`]'s), its kernel at that offset.
     Block { first_elem: u32 },
+    /// ⭐ A RUN OF `batch` BLOCKS FROM BLOCK `first`, AS ONE CONTRACTION — batch `i` of the
+    /// activation's flat frame `[batch · m, k]` against block `first + i`, under the scratchpad
+    /// plan that divides the program by those batches, each batch's rows into `chunks` runs: the
+    /// 16-bit grouped expert trip's own descriptor
+    /// ([`matmul_opspec_x_batched`](crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_x_batched))
+    /// over float8 operands, each core reading its batch's block from HBM.
+    Run {
+        first: u32,
+        batch: Extent,
+        chunks: std::num::NonZeroU32,
+    },
+    /// The same run where no plan divides the program by its batches: one contraction a batch,
+    /// each writing its batch's rows of the output's flat frame
+    /// ([`matmul_opspec_rows_operands`](crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_operands)).
+    Rows {
+        first: u32,
+        batch: Extent,
+        rows: RunRows,
+    },
+}
+
+/// Where the batches of a run contracted one a batch ([`BankKernel::Rows`]) read their activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunRows {
+    /// Batch `i` its own block. The activation's flat frame `[batch · m, k]` holds a batch's rows
+    /// stick by stick among every other batch's, and the card steps a contraction's activation
+    /// by the contraction's own rows whatever the descriptor states (the 16-bit batched forms'
+    /// measured law), so the chain lays the float8 activation a block a batch
+    /// ([`QuantFrame::Blocks`]) and batch `i` reads the standalone `[m, k]` block at `i · m · k`.
+    Blocks,
+    /// Every batch the one `[m, k]` activation: a source sprayed down the batch axis, which no op
+    /// writes. The output still holds a block of `m` rows a batch.
+    Shared,
 }
 
 /// ⭐ THE fp8 W8A8 CONTRACTION OVER A BANK OF KERNEL BLOCKS — `[m, k] × block(s) → [m, n]`, the
@@ -845,13 +994,37 @@ pub(crate) fn bank_matmul_fp8_descriptors<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     quantized: &mut QuantizedActivations,
 ) -> Result<Vec<EmittedOp<T>>, SuperDscError> {
+    use crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec;
+    use crate::sdsc_abstract::{MatK, MatM, MatN};
+    // `m` is the ACTIVATION's rows; the output's are the same but under a shared activation, whose
+    // output holds a block of them a batch.
     let Fp8Dims {
         m: m_e,
         k: k_e,
         n: n_e,
     } = dims;
-    let (m, n) = (m_e.get(), n_e.get());
-    let mut ops = fp8_quantize_descriptors(facts, m_e, k_e, 1, sym_id_base, layout, quantized)?;
+    let (m, k, n) = (m_e.get(), k_e.get(), n_e.get());
+    // What the kernel's form states of the chain around the contraction: the batches that share
+    // the one activation, the frame the chain lays its float8 result in, and whether the dequant
+    // divides as the contraction that wrote its input did (one contraction's; a run's divides by
+    // the law — the plan's batches where it divides the program by them).
+    let (shared_batches, frame, writer_divides) = match kernel {
+        BankKernel::Gathered(_) | BankKernel::Block { .. } => (None, QuantFrame::Pairs(1), true),
+        BankKernel::Run { .. } => (None, QuantFrame::Pairs(1), false),
+        BankKernel::Rows {
+            batch,
+            rows: RunRows::Blocks,
+            ..
+        } => (None, QuantFrame::Blocks(batch), false),
+        BankKernel::Rows {
+            batch,
+            rows: RunRows::Shared,
+            ..
+        } => (Some(batch), QuantFrame::Pairs(1), false),
+    };
+    let out_rows_e = shared_batches.map_or(m_e, |batch| m_e.times(batch));
+    let out_rows = out_rows_e.get();
+    let mut ops = fp8_quantize_descriptors(facts, m_e, k_e, frame, sym_id_base, layout, quantized)?;
     let out = crate::place::act_name(facts.out_tid);
     use SynthRole as R;
     let a_id = PlaceId::Act(facts.a_tid);
@@ -861,23 +1034,24 @@ pub(crate) fn bank_matmul_fp8_descriptors<T: crate::collective::Tp>(
     let ascale = syn(layout, a_id.synth(R::FqAscale));
     let raw_id = facts.scratch.id(Scratch::Fp8Raw, out_id.synth(R::FqRaw))?;
     if let Some(l) = layout {
-        l.synth(raw_id, &[m, n]);
+        l.synth(raw_id, &[out_rows, n]);
     }
     let raw = syn(layout, raw_id);
     let (m_d, n_d, k_d) = (
-        crate::sdsc_abstract::MatM::of_declared_rows(m_e),
-        crate::sdsc_abstract::MatN::of_declared_features(n_e),
-        crate::sdsc_abstract::MatK::of_declared_features(k_e),
+        MatM::of_declared_rows(m_e),
+        MatN::of_declared_features(n_e),
+        MatK::of_declared_features(k_e),
     );
     let y = crate::sdsc_abstract::MatY::unbatched();
     let form = crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
         bmm_site::TapeLoweringSite::witness(),
     );
-    let (spec, op) = match kernel {
-        BankKernel::Gathered(index) => (
-            crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
-                Fp16,
-            >(
+    let stk = Fp16::ELEMS_PER_STICK;
+    // Each contraction of the run, with its op's name: one, but for a run contracted a batch at a
+    // time.
+    let specs: Vec<(Result<crate::superdsc_opspec::OpSpec, String>, String)> = match kernel {
+        BankKernel::Gathered(index) => vec![(
+            opspec::matmul_opspec_off_operands_phys_gathered::<Fp16>(
                 m_d,
                 n_d,
                 k_d,
@@ -893,9 +1067,9 @@ pub(crate) fn bank_matmul_fp8_descriptors<T: crate::collective::Tp>(
                 None,
                 Some(index),
             ),
-            "fq_gmm",
-        ),
-        BankKernel::Block { first_elem } => (
+            "fq_gmm".to_string(),
+        )],
+        BankKernel::Block { first_elem } => vec![(
             crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off_operands::<Fp16>(
                 m_d,
                 n_d,
@@ -910,38 +1084,142 @@ pub(crate) fn bank_matmul_fp8_descriptors<T: crate::collective::Tp>(
                 0,
                 Df::Fp8,
             ),
-            "fq_mm",
-        ),
-    };
-    let mut spec = spec.map_err(SuperDscError)?;
-    for arg in spec.args_mut() {
-        if !matches!(arg.view().role, Role::Output | Role::Index) {
-            arg.set_df(Df::Fp8)?;
+            "fq_mm".to_string(),
+        )],
+        BankKernel::Run {
+            first,
+            batch,
+            chunks,
+        } => vec![(
+            opspec::matmul_opspec_x_batched_fp8(
+                opspec::BatchDims {
+                    batch,
+                    m: m_e.per(batch),
+                    n: n_e,
+                    k: k_e,
+                },
+                chunks,
+                first,
+                (&afp8, bank, &raw),
+            ),
+            "fq_mm".to_string(),
+        )],
+        BankKernel::Rows { first, batch, rows } => {
+            // A batch's rows: its share of the activation's, or the one shared block.
+            let batch_m_e = match rows {
+                RunRows::Blocks => m_e.per(batch),
+                RunRows::Shared => m_e,
+            };
+            let batch_m = batch_m_e.get();
+            (0..batch.get())
+                .map(|i| {
+                    // Batch `i`'s activation: its own block of the chain's blocks, or the one
+                    // every batch reads.
+                    let a_off = match rows {
+                        RunRows::Blocks => i * batch_m * k,
+                        RunRows::Shared => 0,
+                    };
+                    let spec = (first + i)
+                        .checked_mul(k)
+                        .and_then(|e| e.checked_mul(n))
+                        .ok_or_else(|| {
+                            format!(
+                                "block {} of `[{k}, {n}]` blocks lies past what an element offset \
+                                 states",
+                                first + i
+                            )
+                        })
+                        .and_then(|w_off| {
+                            opspec::matmul_opspec_rows_operands::<Fp16>(
+                                (MatM::of_declared_rows(batch_m_e), n_d, k_d),
+                                opspec::PhysRows {
+                                    activation: batch_m,
+                                    output: out_rows,
+                                },
+                                form,
+                                (&afp8, bank, &raw),
+                                (a_off, w_off, i * batch_m * stk),
+                                Df::Fp8,
+                            )
+                        });
+                    (spec, format!("fq_mm{i}"))
+                })
+                .collect()
         }
+    };
+    let mut division = crate::work::EwDivision::Law;
+    for (spec, op) in specs {
+        let mut spec = spec.map_err(SuperDscError)?;
+        for arg in spec.args_mut() {
+            if !matches!(arg.view().role, Role::Output | Role::Index) {
+                arg.set_df(Df::Fp8)?;
+            }
+        }
+        let folds = SdscFoldSet::new(spec.iter.cores_used());
+        if writer_divides {
+            division = crate::work::WriterSplit::of(&spec.iter).map_or(
+                crate::work::EwDivision::Law,
+                crate::work::EwDivision::Writer,
+            );
+        }
+        ops.push(emit_sdsc_tiled(
+            &opn(&op),
+            &spec,
+            &folds,
+            sym_id_base,
+            layout,
+        )?);
     }
-    let folds = SdscFoldSet::new(spec.iter.cores_used());
-    // The dequant divides as the contraction that wrote its input did.
-    let division = crate::work::WriterSplit::of(&spec.iter).map_or(
-        crate::work::EwDivision::Law,
-        crate::work::EwDivision::Writer,
-    );
-    ops.push(emit_sdsc_tiled(
-        &opn(op),
-        &spec,
-        &folds,
-        sym_id_base,
-        layout,
-    )?);
-    let ascale_h = rb(&ascale, m, Fp16::ELEMS_PER_STICK);
-    let raw_h = rb(&raw, m, n);
-    let out_h = rb(&out, m, n);
+    // The activation's scale, one a row of the output: the chain's own, or under a shared
+    // activation that scale laid out once a batch — one flat copy a batch into a one-stick column
+    // (the form the card runs an outer spray as), once however many contractions of the bundle
+    // read the activation over these batches.
+    let scale = match shared_batches {
+        Some(batch) => {
+            let run_id = a_id.synth(R::FqAscaleRun);
+            if let Some(l) = layout {
+                l.synth(run_id, &[out_rows, stk]);
+            }
+            let run = syn(layout, run_id);
+            if quantized.first_run(facts.a_tid, batch.get())? {
+                let tile_op = super::lower_ktir_to_superdsc::pointwise_tile_op(
+                    m_e,
+                    Extent::lit(stk),
+                    Extent::lit(1),
+                    2,
+                );
+                let (src_h, dst_h) = (rb(&ascale, m, stk), rb(&run, out_rows, stk));
+                for j in 0..batch.get() {
+                    ops.push(
+                        crate::ir::bridge::tiled_op_sdsc_op::assemble_pointwise_broadcast_off_from_tile(
+                            &opn(&format!("fq_asr{j}_op")),
+                            &tile_op,
+                            "identity",
+                            m,
+                            stk,
+                            &[In::sliced(&src_h, crate::addr::DevOff::ZERO).ew()],
+                            &dst_h,
+                            crate::addr::DevOff::from_view_step(j * m * stk),
+                            sym_id_base,
+                            layout,
+                        )?,
+                    );
+                }
+            }
+            run
+        }
+        None => ascale,
+    };
+    let scale_h = rb(&scale, out_rows, stk);
+    let raw_h = rb(&raw, out_rows, n);
+    let out_h = rb(&out, out_rows, n);
     ops.push(assemble_pointwise_broadcast_divided(
         PointwiseDivided {
             op_name: &opn("fq_dqa_op"),
             op_func: "mul",
-            rows: crate::sdsc_abstract::RowCount::of_token_rows(m_e),
+            rows: crate::sdsc_abstract::RowCount::of_token_rows(out_rows_e),
             cols: crate::sdsc_abstract::BlockCols::of_feature_cols(n_e),
-            inputs: &[In::full(&raw_h).ew(), In::col(&ascale_h).ew()],
+            inputs: &[In::full(&raw_h).ew(), In::col(&scale_h).ew()],
             o: &out_h,
             out_offset: crate::addr::DevOff::ZERO.into(),
             division,
@@ -1225,7 +1503,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
-            1,
+            QuantFrame::Pairs(1),
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1482,7 +1760,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
-            pairs,
+            QuantFrame::Pairs(pairs),
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1591,7 +1869,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
-            pairs,
+            QuantFrame::Pairs(pairs),
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1642,7 +1920,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(1),
             Extent::lit(9),
-            2,
+            QuantFrame::Pairs(2),
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1667,7 +1945,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
-            pairs,
+            QuantFrame::Pairs(pairs),
             &mut 0,
             Some(&l2),
             &mut quantized2,
@@ -1771,7 +2049,7 @@ mod tests {
             &facts().activation(),
             Extent::lit(2),
             Extent::lit(2048),
-            2,
+            QuantFrame::Pairs(2),
             &mut 0,
             Some(&l3),
             &mut quantized3,
@@ -1788,5 +2066,65 @@ mod tests {
             !ops.iter().any(|o| o.op_name.contains("fq_afp8_p")),
             "no per-pair convert at an aligned inn, prefill included"
         );
+    }
+
+    /// ⭐ A BLOCK A BATCH ([`QuantFrame::Blocks`]): the chain quantizes the flat frame, one scale
+    /// a row, then lays its clamped values a block a batch — one copy a 16-bit stick of `k` — and
+    /// converts the blocks' buffer once, so the float8 result is `[m / batches, batches · k]`.
+    /// A `k` that is not whole float8 sticks, or rows that are not whole batches, have no such
+    /// frame; and a second reader of the activation in its own frame is refused, the float8
+    /// result being laid by the first.
+    #[test]
+    fn a_block_a_batch_is_laid_after_the_clamp() {
+        let (batches, batch_m, k, n) = (4u32, 3u32, 256u32, 128u32);
+        let m = batches * batch_m;
+        let chain = |m: u32, k: u32, frame: QuantFrame, quantized: &mut QuantizedActivations| {
+            let l = fp8_layout(m, k, n);
+            fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
+                &facts().activation(),
+                Extent::lit(m),
+                Extent::lit(k),
+                frame,
+                &mut 0,
+                Some(&l),
+                quantized,
+            )
+            .map(|ops| (ops, l))
+        };
+        let blocks = QuantFrame::Blocks(Extent::lit(batches));
+        let mut quantized = QuantizedActivations::default();
+        let (ops, l) = chain(m, k, blocks, &mut quantized).expect("a block a batch emits");
+        let named = |part: &str| ops.iter().filter(|o| o.op_name.contains(part)).count();
+        assert_eq!(
+            named("fq_clb"),
+            (k / Fp16::ELEMS_PER_STICK) as usize,
+            "one copy a 16-bit stick of k"
+        );
+        assert_eq!(named("fq_afp8_op"), 1, "one convert over the blocks");
+        assert_eq!(named("fq_qspt_op"), 1, "one scale a row of the flat frame");
+        let synth = l.synth.borrow();
+        let a7 = PlaceId::Act(7);
+        assert_eq!(
+            synth.size(&a7.synth(SynthRole::FqAfp8).to_string()),
+            Some(u64::from(m) * u64::from(k)),
+            "the float8 result holds every batch's `[m / batches, k]` block"
+        );
+        assert_eq!(
+            synth.size(&a7.synth(SynthRole::FqAscale).to_string()),
+            Some(u64::from(m) * u64::from(Fp16::ELEMS_PER_STICK) * 2),
+            "a scale a row of the flat frame"
+        );
+        // The held result is laid as blocks: a reader of the activation's own frame is refused.
+        let e = chain(m, k, QuantFrame::Pairs(1), &mut quantized)
+            .err()
+            .expect("the frame is part of the held quantize");
+        assert!(e.0.contains("laid as 4 block(s)"), "{}", e.0);
+        // No such frame at half a float8 stick of k, or at rows that are not whole batches.
+        for (m, k) in [(m, 192), (m + 1, k)] {
+            let e = chain(m, k, blocks, &mut QuantizedActivations::default())
+                .err()
+                .expect("no block a batch");
+            assert!(e.0.contains("a block a batch needs"), "{}", e.0);
+        }
     }
 }
