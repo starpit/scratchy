@@ -3078,6 +3078,16 @@ impl Route {
 }
 
 impl RoutedBlockGeometry {
+    /// The kernel parameter that binds `op`: the operand's own name, but for the one row the
+    /// route's router states where the banks are float8 — the float8 entries compute either
+    /// route, and name that row `router_row`.
+    fn parameter(&self, op: RoutedOperand) -> &'static str {
+        match self.bank {
+            ExpertBank::Fp8 if op == self.route.router_row() => "router_row",
+            ExpertBank::Fp8 | ExpertBank::Fp16 => op.name(),
+        }
+    }
+
     /// The block's kernel parameters the graph states, in the kernel's order; the compiler's
     /// buffers follow them. The routes differ in the one `[1, experts]` row their router states,
     /// and a float8 block states each bank's scales after it.
@@ -3186,7 +3196,8 @@ pub enum RoutedOperand {
 }
 
 impl RoutedOperand {
-    /// The parameter's name in `kernels/moe.py`.
+    /// The operand's name: its parameter in `kernels/moe.py`'s 16-bit entries
+    /// ([`RoutedBlockGeometry::parameter`] names a float8 entry's).
     pub const fn name(self) -> &'static str {
         match self {
             RoutedOperand::X => "x",
@@ -3564,7 +3575,7 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     // Each parameter at its format ([`RoutedBlockGeometry::operand_format`]).
     let mut pointers = Vec::new();
     for p in g.operands() {
-        pointers.push((p.name(), fixed(g.operand_format(p).pointer())?));
+        pointers.push((g.parameter(p), fixed(g.operand_format(p).pointer())?));
     }
     let mut constexprs = vec![
         ("TOKENS", int(g.tokens)),
@@ -7154,8 +7165,7 @@ mod production_ktir_dump {
             // The block's banks at the kernel's own parameters, allocated as the bake does.
             let g = moe_geometry(name, tokens);
             let at = |op: RoutedOperand| {
-                g.route
-                    .position(op)
+                g.position(op)
                     .and_then(|i| node.bindings.get(i))
                     .map(|b| b.get())
                     .ok_or_else(|| format!("{name}: no binding for `{}`", op.name()))
