@@ -392,6 +392,24 @@ fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
     }
 }
 
+/// A float8 block binds its intermediate at whole float8 sticks, the `k` of its down blocks:
+/// gemma-4-26b's 704 at 768 whether or not its gate splits there (1024 experts read it whole, where
+/// the 16-bit block binds its own 704), glm-4.7-flash's 1536 as it is.
+#[test]
+fn a_float8_block_binds_its_intermediate_at_whole_float8_sticks() {
+    let fp8 = |g: RoutedBlockGeometry| RoutedBlockGeometry {
+        bank: ExpertBank::Fp8,
+        ..g
+    };
+    assert_eq!(fp8(gemma_4_26b(1)).bound_inter(), Ok(768));
+    let whole = RoutedBlockGeometry {
+        experts: 1024,
+        ..gemma_4_26b(1)
+    };
+    assert_eq!(fp8(whole).bound_inter(), Ok(768));
+    assert_eq!(fp8(glm_4_7_flash(1)).bound_inter(), Ok(1536));
+}
+
 /// ⭐ A FLOAT8 BLOCK'S GATHERED FORM READS ITS EXPERTS' CODES WHERE THEY LIE — at the small
 /// geometry, gemma-4-26b's and glm-4.7-flash's, either route: each token's gate, up and down are
 /// one float8 contraction each (`…_fq_gmm`, its kernel read through the token's expert index),

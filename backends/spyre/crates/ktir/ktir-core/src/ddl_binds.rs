@@ -719,24 +719,39 @@ pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u
 }
 
 /// ⭐ THE WIDTH A GATHERED CONTRACTION'S `n` IS BOUND AT — of the whole-stick widths at or past
-/// `n`, the one whose [`gathered_column_blocks`] leave the fewest sticks a core (a width with no
-/// blocks is one block), and of those the narrowest. A core streams its block's sticks, so the
-/// slowest core's sticks are the contraction's time; columns past `n` are zero weights, which a
-/// contraction makes inert. An `n` of a prime count of sticks (eleven) that its entries leave cores
-/// idle at binds one stick past it (twelve, in four blocks of three at eight entries).
+/// `n` that are whole `grain`s of elements too, the one whose [`gathered_column_blocks`] leave the
+/// fewest sticks a core (a width with no blocks is one block), and of those the narrowest. A core
+/// streams its block's sticks, so the slowest core's sticks are the contraction's time; columns
+/// past `n` are zero weights, which a contraction makes inert. An `n` of a prime count of sticks
+/// (eleven) that its entries leave cores idle at binds one stick past it (twelve, in four blocks
+/// of three at eight entries).
 ///
-/// The search ends at twice `n`'s sticks: the narrowest width of `s` blocks of `p` sticks covering
-/// `n`'s `t` sticks is `s · ⌈t / s⌉ < t + s`, and `s ≤ t` (`s` divides the width's sticks, and
-/// more blocks than `t` would leave a core one stick, which `t` sticks in `t` blocks already does).
-/// `None` for an empty axis or no entries.
-pub fn gathered_column_width(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
+/// The `grain` is the elements another reader of the same axis holds it whole at: 1 where the
+/// sticks are the only law, a float8 kernel block's `k` grain where the axis is the `k` of a
+/// second bank. The width steps `g` sticks, the fewest that are whole grains.
+///
+/// The search ends at `1 + g` times the narrowest width's sticks `t`: the narrowest width of `s`
+/// blocks covering `t` sticks is the first multiple of `lcm(s, g)` at or past `t`, under
+/// `t + s · g`, and `s ≤ t` (`s` divides the width's sticks, and more blocks than `t` would leave
+/// a core one stick, which `t` sticks in `t` blocks already does). `None` for an empty axis, no
+/// entries or no grain.
+pub fn gathered_column_width(entries: u32, n: u32, word_bytes: u64, grain: u32) -> Option<u32> {
     let stick = stick_elems(word_bytes);
-    if entries == 0 || n == 0 {
+    if entries == 0 || n == 0 || grain == 0 {
         return None;
     }
-    let sticks = n.div_ceil(stick);
+    let common = {
+        let (mut a, mut b) = (stick, grain);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let step = grain / common;
+    let sticks = n.div_ceil(stick).div_ceil(step) * step;
     let per_core = |w: u32| w / gathered_column_blocks(entries, w * stick, word_bytes).unwrap_or(1);
-    (sticks..=2 * sticks)
+    (sticks..=(1 + step) * sticks)
+        .step_by(step as usize)
         .min_by_key(|&w| (per_core(w), w))
         .map(|w| w * stick)
 }
@@ -1471,7 +1486,7 @@ mod tests {
     /// 11-stick blocks; entries that already hold the cores bind at whole sticks alone.
     #[test]
     fn a_gathered_width_splits_over_the_cores_at_the_fewest_sticks_a_core() {
-        let w = |entries, n| gathered_column_width(entries, n, 2);
+        let w = |entries, n| gathered_column_width(entries, n, 2, 1);
         assert_eq!(w(8, 704), Some(768));
         assert_eq!(gathered_column_blocks(8, 768, 2), Some(4));
         assert_eq!(w(8, 2816), Some(2816));
@@ -1484,6 +1499,21 @@ mod tests {
         assert_eq!(w(8, 64), Some(64));
         assert_eq!(w(0, 704), None);
         assert_eq!(w(8, 0), None);
+    }
+
+    /// A width another reader holds whole at a grain of elements steps that grain's sticks: nine
+    /// sticks (576) at eight entries bind as they are in three 3-stick blocks, and at a 128 grain
+    /// (two sticks) at twelve in four; entries that hold the cores bind at the first whole grain.
+    #[test]
+    fn a_gathered_width_is_whole_at_its_grain() {
+        let w = |entries, n, grain| gathered_column_width(entries, n, 2, grain);
+        assert_eq!(w(8, 576, 1), Some(576));
+        assert_eq!(w(8, 576, 128), Some(768));
+        assert_eq!(w(8, 704, 128), Some(768));
+        assert_eq!(w(32, 704, 128), Some(768));
+        assert_eq!(w(32, 768, 128), Some(768));
+        assert_eq!(w(8, 1536, 128), Some(1536));
+        assert_eq!(w(8, 704, 0), None);
     }
 
     /// THE LAW THIS TABLE EXISTS FOR: exp is bound fp32 alone in the

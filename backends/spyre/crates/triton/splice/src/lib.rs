@@ -3288,7 +3288,9 @@ impl RoutedBlockGeometry {
         ))
     }
 
-    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a
+    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter` at the down blocks' `k` grain
+    /// (the intermediate is the `k` of a down block, which a float8 kernel holds in whole float8
+    /// sticks: [`ktir_superdsc::sdsc_abstract::StickLayout::kernel_grain`]), or the wider width a
     /// gathered contraction of the gate bank splits over the cores at
     /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered kernel bound there reads
     /// its gate in more entries than at `inter` (its column blocks: the split pass's own claim,
@@ -3307,17 +3309,22 @@ impl RoutedBlockGeometry {
                 .ok_or("the block states no gate operand")?;
             gathered_rows(&module, at)
         };
+        let df = self.bank.df();
+        let (grain, _) = ktir_superdsc::sdsc_abstract::StickLayout::kernel_grain(df)
+            .ok_or_else(|| format!("the block at {self:?}: no kernel block is staged {df:?}"))?;
+        let whole = self.inter.div_ceil(grain) * grain;
         let (entries, word) = gate_rows(self.inter)?;
-        let width = ktir_core::ddl_binds::gathered_column_width(entries, self.inter, word)
-            .ok_or_else(|| {
-                format!(
-                    "the block at {self:?}: a gathered contraction of {entries} entries over a \
-                     {}-wide gate binds at no whole-stick width",
-                    self.inter
-                )
-            })?;
-        if width == self.inter || gate_rows(width)?.0 <= entries {
-            return Ok(self.inter);
+        let none = || {
+            format!(
+                "the block at {self:?}: a gathered contraction of {entries} entries over a \
+                 {}-wide gate binds at no whole-stick width",
+                self.inter
+            )
+        };
+        let width = ktir_core::ddl_binds::gathered_column_width(entries, self.inter, word, grain)
+            .ok_or_else(none)?;
+        if width == whole || gate_rows(width)?.0 <= entries {
+            return Ok(whole);
         }
         Ok(width)
     }
