@@ -4190,7 +4190,7 @@ mod routed_block_lockstep {
     };
     use scratchy_target_spyre::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_SPLIT_GRANULE};
     use scratchy_triton_splice::{
-        ExpertGroup, ROUTED_BLOCK_OPERANDS, RoutedBlockGeometry, RoutedOperand,
+        ExpertGroup, ROUTED_BLOCK_OPERANDS, Route, RoutedBlockGeometry, RoutedOperand,
     };
 
     /// A block's rows and shape; each case states its intermediate.
@@ -4296,7 +4296,8 @@ mod routed_block_lockstep {
             inter: inter_local,
             experts: b.experts,
             top_k: b.top_k,
-            route_scale: ROUTE_SCALE,
+            route: Route::ScaledSoftmax { scale: ROUTE_SCALE },
+            act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
             group: ExpertGroup::ONE,
         }
         .grouped()
@@ -4324,10 +4325,7 @@ mod routed_block_lockstep {
             .and_then(|k| k.program())
             .unwrap_or_else(|e| panic!("{e}"));
         let tid = |op: RoutedOperand| -> u64 {
-            let at = ROUTED_BLOCK_OPERANDS
-                .iter()
-                .position(|&o| o == op)
-                .expect("a stated operand of the block");
+            let at = g.route.position(op).expect("a stated operand of the block");
             u64::from(node.bindings[at].get())
         };
         let f16 = |v: &[f32]| -> Vec<u8> {
@@ -4365,10 +4363,7 @@ mod routed_block_lockstep {
         ));
         let consts = scratchy_target_spyre::routed_block::compiler_buffer_consts(g)
             .unwrap_or_else(|e| panic!("{e}"));
-        for ((_, k), b) in consts
-            .iter()
-            .zip(&node.bindings[ROUTED_BLOCK_OPERANDS.len()..])
-        {
+        for ((_, k), b) in consts.iter().zip(&node.bindings[ROUTED_BLOCK_OPERANDS..]) {
             let (bytes, dt, [rows, cols]) = k.build::<T>(None);
             weights.push((
                 b.get() as usize,

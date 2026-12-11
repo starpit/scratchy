@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `kernels/moe.py`'s two entry points as the splice binds them ([`routed_block_kernel`]), from
+//! `kernels/moe.py`'s entry points as the splice binds them ([`routed_block_kernel`]), from
 //! Triton source to SuperDSC through the whole-function door, their banks allocated as the bake
 //! allocates them ([`allocate_routed_block_banks`]).
 
+use scratchy_subtile::subtile_ir::GatedAct;
 use scratchy_triton_splice::{
-    ExpertGroup, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
+    ExpertGroup, PickRenorm, Route, RoutedBlockGeometry, lower_routed_block_alone,
+    routed_block_kernel,
 };
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
@@ -17,7 +19,8 @@ fn small(tokens: u32) -> RoutedBlockGeometry {
         inter: 64,
         experts: 64,
         top_k: 8,
-        route_scale: 0.25,
+        route: Route::ScaledSoftmax { scale: 0.25 },
+        act: GatedAct::Gelu,
         group: ExpertGroup::ONE,
     }
 }
@@ -31,7 +34,27 @@ fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
         inter: 704,
         experts: 128,
         top_k: 8,
-        route_scale: 0.25,
+        route: Route::ScaledSoftmax { scale: 0.25 },
+        act: GatedAct::Gelu,
+        group: ExpertGroup::ONE,
+    }
+}
+
+/// glm-4.7-flash's own (`configs/glm4-moe-lite/glm-4.7-flash.json`: hidden 2048, moe intermediate
+/// 1536, 64 experts, top-4, the picks renormalised and scaled by 1.8, silu experts), at `tokens`
+/// rows.
+fn glm_4_7_flash(tokens: u32) -> RoutedBlockGeometry {
+    RoutedBlockGeometry {
+        tokens,
+        hidden: 2048,
+        inter: 1536,
+        experts: 64,
+        top_k: 4,
+        route: Route::CorrectedSigmoid {
+            renorm: PickRenorm::BySum,
+            scale: Some(1.8),
+        },
+        act: GatedAct::Silu,
         group: ExpertGroup::ONE,
     }
 }
@@ -266,4 +289,92 @@ fn the_persistent_entry_point_lowers_at_gemma_4_26b_geometry() {
         histogram(&ops)
     );
     assert!(!ops.is_empty());
+}
+
+/// The corrected-sigmoid route's two entry points, at the small geometry: one token takes the
+/// gathered form, a whole stick of them the persistent.
+#[test]
+fn the_corrected_sigmoid_entry_points_lower_to_superdsc() {
+    for (tokens, entry) in [
+        (1, "moe_gathered_corrected_sigmoid"),
+        (64, "moe_persistent_corrected_sigmoid"),
+    ] {
+        let g = RoutedBlockGeometry {
+            route: Route::CorrectedSigmoid {
+                renorm: PickRenorm::BySum,
+                scale: Some(1.8),
+            },
+            act: GatedAct::Silu,
+            ..small(tokens)
+        };
+        let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert_eq!(k.spec.kernel, entry, "{tokens} tokens");
+        let ops = lowered(g).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert!(!ops.is_empty(), "{entry} emitted no ops");
+    }
+}
+
+/// A corrected-sigmoid route that states neither `RouteRenorm` nor `RouteScale`, and one over gelu
+/// experts, lower too: each is a constexpr of the same two entries.
+#[test]
+fn the_corrected_sigmoid_route_lowers_without_its_stated_steps() {
+    for (renorm, scale, act) in [
+        (PickRenorm::Unstated, None, GatedAct::Silu),
+        (PickRenorm::BySum, None, GatedAct::Gelu),
+    ] {
+        for tokens in [1, 64] {
+            let g = RoutedBlockGeometry {
+                route: Route::CorrectedSigmoid { renorm, scale },
+                act,
+                ..small(tokens)
+            };
+            let ops = lowered(g).unwrap_or_else(|e| panic!("{g:?}: {e}"));
+            assert!(!ops.is_empty(), "{g:?} emitted no ops");
+        }
+    }
+}
+
+/// A route and activation no entry of `kernels/moe.py` computes is refused by name, never bound
+/// to another's entry: the scaled-softmax entries compute gelu experts alone, and none computes
+/// gpt-oss's SwiGLU.
+#[test]
+fn a_route_no_entry_computes_is_refused() {
+    for g in [
+        RoutedBlockGeometry {
+            act: GatedAct::Silu,
+            ..small(1)
+        },
+        RoutedBlockGeometry {
+            act: GatedAct::SwigluOai,
+            ..glm_4_7_flash(1)
+        },
+    ] {
+        let refusal = routed_block_kernel(g).err().unwrap_or_default();
+        assert!(
+            refusal.contains("has no entry computing"),
+            "{g:?}: {refusal:?}"
+        );
+    }
+}
+
+/// Every decode batch and prompt chunk glm-4.7-flash's ladder asks for lowers in the form its
+/// token count takes: the gathered form up to 16 tokens (4 picks each of 64 experts), the
+/// persistent form past it.
+#[test]
+fn every_batch_lowers_at_glm_4_7_flash_geometry() {
+    let failed: Vec<String> = [1, 2, 4, 8, 16, 17, 32, 64, 128, 256, 512]
+        .into_iter()
+        .filter_map(|tokens| {
+            let g = match glm_4_7_flash(tokens).grouped() {
+                Ok(g) => g,
+                Err(e) => return Some(format!("{tokens} tokens: its group: {e}")),
+            };
+            match lowered(g) {
+                Ok(ops) if !ops.is_empty() => None,
+                Ok(_) => Some(format!("{tokens} tokens: no ops")),
+                Err(e) => Some(format!("{tokens} tokens: {e}")),
+            }
+        })
+        .collect();
+    assert!(failed.is_empty(), "routed block:\n{}", failed.join("\n"));
 }

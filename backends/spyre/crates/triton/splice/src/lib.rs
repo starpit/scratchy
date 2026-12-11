@@ -3013,8 +3013,9 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
 
 /// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
 /// routed block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
-/// projection's width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant —
-/// and the experts the persistent form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
+/// projection's width (`inter`), the sort's `experts` and `top_k`, the score steps between its
+/// picks and its combine (`route`), the gate's activation (`act`) — and the experts the persistent
+/// form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoutedBlockGeometry {
     pub tokens: u32,
@@ -3022,8 +3023,61 @@ pub struct RoutedBlockGeometry {
     pub inter: u32,
     pub experts: u32,
     pub top_k: u32,
-    pub route_scale: f32,
+    pub route: Route,
+    pub act: scratchy_subtile::subtile_ir::GatedAct,
     pub group: ExpertGroup,
+}
+
+/// ⭐ THE ROUTE A BLOCK'S KERNEL COMPUTES — the tape's own steps from the router logits to the
+/// combine's weights, each variant the steps one pair of `kernels/moe.py`'s entries computes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Route {
+    /// The picks' logits through `RouteScale { scale }`, a `RouteSoftmax` over the picks and
+    /// `RouteExpertScale` (`moe_gathered`, `moe_persistent`).
+    ScaledSoftmax { scale: f32 },
+    /// `RouteSigmoidBias` ahead of the picks, whose sigmoids then pass `RouteRenorm` and
+    /// `RouteScale { scale }` where the tape states each (`moe_gathered_corrected_sigmoid`,
+    /// `moe_persistent_corrected_sigmoid`).
+    CorrectedSigmoid {
+        renorm: PickRenorm,
+        scale: Option<f32>,
+    },
+}
+
+/// Whether a corrected-sigmoid route states `RouteRenorm` over its picks' scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickRenorm {
+    /// The picks' scores as gathered.
+    Unstated,
+    /// The picks' scores divided by their sum.
+    BySum,
+}
+
+impl Route {
+    /// The block's kernel parameters the graph states under this route, in the kernel's order;
+    /// the compiler's buffers follow them. The routes differ in the one `[1, experts]` row their
+    /// router states.
+    pub const fn operands(self) -> [RoutedOperand; ROUTED_BLOCK_OPERANDS] {
+        use RoutedOperand as O;
+        let router_row = match self {
+            Route::ScaledSoftmax { .. } => O::PerExpertScale,
+            Route::CorrectedSigmoid { .. } => O::CorrectionBias,
+        };
+        [
+            O::X,
+            O::RouterLogits,
+            O::Gate,
+            O::Up,
+            O::Down,
+            router_row,
+            O::Out,
+        ]
+    }
+
+    /// Where `op` stands among this route's parameters, when it is one of them.
+    pub fn position(self, op: RoutedOperand) -> Option<usize> {
+        self.operands().iter().position(|&o| o == op)
+    }
 }
 
 /// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `moe_persistent`'s `GROUP`, the
@@ -3065,7 +3119,10 @@ pub enum RoutedOperand {
     Gate,
     Up,
     Down,
+    /// `RouteExpertScale`'s `[1, experts]` scale ([`Route::ScaledSoftmax`]).
     PerExpertScale,
+    /// `RouteSigmoidBias`'s `[1, experts]` bias ([`Route::CorrectedSigmoid`]).
+    CorrectionBias,
     Out,
 }
 
@@ -3079,25 +3136,15 @@ impl RoutedOperand {
             RoutedOperand::Up => "up",
             RoutedOperand::Down => "down",
             RoutedOperand::PerExpertScale => "per_expert_scale",
+            RoutedOperand::CorrectionBias => "correction_bias",
             RoutedOperand::Out => "out",
         }
     }
 }
 
-/// The block's kernel parameters the graph states, in the kernel's order; the compiler's buffers
-/// follow them.
-pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
-    use RoutedOperand as O;
-    [
-        O::X,
-        O::RouterLogits,
-        O::Gate,
-        O::Up,
-        O::Down,
-        O::PerExpertScale,
-        O::Out,
-    ]
-};
+/// How many kernel parameters the graph states for a block, whatever its route
+/// ([`Route::operands`]); the compiler's buffers follow them.
+pub const ROUTED_BLOCK_OPERANDS: usize = 7;
 
 /// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
 /// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), and as a contraction's kernel
@@ -3166,16 +3213,16 @@ impl RoutedBlockGeometry {
     /// never restated here). The entries are the rows the gathered kernel's own gathers of the gate
     /// bank state. Both forms bind it, for both read the one bank: the gate and up blocks' columns
     /// past `inter` and the down blocks' rows past it are zero weights, inert to every contraction
-    /// they enter (a pad column's gate and up are 0, `gelu(0) · 0 = 0`, and `0 · w` adds 0 to the
-    /// down).
+    /// they enter (a pad column's gate and up are 0, `act(0) · 0 = 0` whatever the activation, and
+    /// `0 · w` adds 0 to the down).
     pub fn bound_inter(&self) -> Result<u32, String> {
         let gate_rows = |inter: u32| {
             let gathered = RoutedBlockGeometry { tokens: 1, ..*self };
             let k = routed_block_kernel_at(gathered, inter)?;
             let module = compile_kernel(k.src, &k.spec, &[1])?;
-            let at = ROUTED_BLOCK_OPERANDS
-                .iter()
-                .position(|&o| o == RoutedOperand::Gate)
+            let at = self
+                .route
+                .position(RoutedOperand::Gate)
                 .ok_or("the block states no gate operand")?;
             gathered_rows(&module, at)
         };
@@ -3240,6 +3287,7 @@ impl RoutedBlockGeometry {
             RoutedOperand::X
             | RoutedOperand::RouterLogits
             | RoutedOperand::PerExpertScale
+            | RoutedOperand::CorrectionBias
             | RoutedOperand::Out => return None,
         };
         std::num::NonZeroU32::new(k).zip(std::num::NonZeroU32::new(n))
@@ -3347,26 +3395,59 @@ fn gathered_rows(module: &triton_ktir::ir::Module, at: usize) -> Result<(u32, u6
     }
 }
 
-/// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry, by token count, its
-/// pointers in the kernel's order and its constexprs off the geometry.
+/// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry of the block's
+/// route, by token count, its pointers in the kernel's order and its constexprs off the geometry.
 pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String> {
     routed_block_kernel_at(g, g.bound_inter()?)
 }
 
 /// [`routed_block_kernel`] with its intermediate bound at `inter`.
 fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
+    use scratchy_subtile::subtile_ir::GatedAct;
+    // Each route's entries, and the constexprs its score steps and its activation state. The
+    // scaled-softmax entries compute the one activation the reference's block has.
+    let form = |gathered: &'static str, persistent: &'static str| match g.gathered() {
+        true => gathered,
+        false => persistent,
+    };
+    let (entry, route) = match (g.route, g.act) {
+        (Route::ScaledSoftmax { scale }, GatedAct::Gelu) => (
+            form("moe_gathered", "moe_persistent"),
+            vec![("ROUTE_SCALE", Bound::Float(f64::from(scale)))],
+        ),
+        (Route::CorrectedSigmoid { renorm, scale }, act @ (GatedAct::Silu | GatedAct::Gelu)) => (
+            form(
+                "moe_gathered_corrected_sigmoid",
+                "moe_persistent_corrected_sigmoid",
+            ),
+            vec![
+                ("RENORM", int(u32::from(renorm == PickRenorm::BySum))),
+                // A route stating no `RouteScale` scales by 1, which the kernel leaves out.
+                ("ROUTE_SCALE", Bound::Float(f64::from(scale.unwrap_or(1.0)))),
+                (
+                    "ACT",
+                    Bound::Str(match act == GatedAct::Silu {
+                        true => "silu",
+                        false => "gelu",
+                    }),
+                ),
+            ],
+        ),
+        (route, act) => {
+            return Err(format!(
+                "triton splice: `kernels/moe.py` has no entry computing a {route:?} route with \
+                 {act:?} experts"
+            ));
+        }
+    };
     let row = TritonKernelRow::Spliced {
         src: include_str!("../../../../kernels/moe.py"),
         file: "moe.py",
-        entry: if g.gathered() {
-            "moe_gathered"
-        } else {
-            "moe_persistent"
-        },
+        entry,
         program: Program::Walk,
     };
     let mut pointers = Vec::new();
-    for p in ROUTED_BLOCK_OPERANDS {
+    for p in g.route.operands() {
         pointers.push((p.name(), fixed("*fp16")?));
     }
     let mut constexprs = vec![
@@ -3375,13 +3456,15 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
         ("I", int(inter)),
         ("E", int(g.experts)),
         ("TOP_K", int(g.top_k)),
-        ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
+    ];
+    constexprs.extend(route);
+    constexprs.push(
         // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
         (
             "STICK",
             int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
         ),
-    ];
+    );
     // The walk's trip width, the persistent entry's alone: the gathered form walks no experts.
     if !g.gathered() {
         constexprs.push(("GROUP", int(g.group.get())));
@@ -3412,10 +3495,7 @@ fn allocate_routed_block_banks_at(
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
     for op in ROUTED_BLOCK_ROW_GATHERED {
-        let (Some(at), Some((k, n))) = (
-            ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op),
-            g.block_at(op, inter),
-        ) else {
+        let (Some(at), Some((k, n))) = (g.route.position(op), g.block_at(op, inter)) else {
             return Err(format!(
                 "{}: `{}` is not a stated bank of the block at {g:?}",
                 node.func.name,
@@ -3460,9 +3540,8 @@ pub fn lower_routed_block_alone(
     let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
         .map_err(|e| format!("layout: {e}"))?;
     let tid_of = |op: RoutedOperand| {
-        ROUTED_BLOCK_OPERANDS
-            .iter()
-            .position(|&o| o == op)
+        g.route
+            .position(op)
             .and_then(|i| node.bindings.get(i))
             .map(|b| b.get())
             .ok_or_else(|| format!("no binding for `{}`", op.name()))
@@ -3491,9 +3570,9 @@ pub fn routed_block_compiler_buffers(
 }
 
 /// The routed block's operands, each the graph tensor its step states — the block's input (the
-/// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
-/// the per-expert scale (`RouteExpertScale`'s), the combine's output — and the compiler's
-/// buffers, in the kernel's parameter order.
+/// sort's), the router logits, the three expert banks (the projections' weights), the router's row
+/// (`RouteExpertScale`'s scale or `RouteSigmoidBias`'s bias), the combine's output — and the
+/// compiler's buffers, in the kernel's parameter order.
 pub struct RoutedBlockOperands<'a> {
     pub tensors: RoutedBlockTensors<'a>,
     pub compiler_buffers: &'a [BufferId],
@@ -3507,7 +3586,8 @@ pub struct RoutedBlockTensors<'a> {
     pub gate: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub up: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub down: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub per_expert_scale: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    /// The `[1, experts]` row the block's route states ([`Route::operands`]).
+    pub router_row: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub out: &'a scratchy_subtile::subtile_ir::TensorRegion,
 }
 
@@ -3520,7 +3600,7 @@ impl<'a> RoutedBlockTensors<'a> {
             RoutedOperand::Gate => self.gate,
             RoutedOperand::Up => self.up,
             RoutedOperand::Down => self.down,
-            RoutedOperand::PerExpertScale => self.per_expert_scale,
+            RoutedOperand::PerExpertScale | RoutedOperand::CorrectionBias => self.router_row,
             RoutedOperand::Out => self.out,
         }
     }
@@ -3535,7 +3615,9 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
     o: RoutedBlockOperands<'_>,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     let positional = routed_block_kernel(g)?.program()?;
-    let mut bindings: Vec<BufferId> = ROUTED_BLOCK_OPERANDS
+    let mut bindings: Vec<BufferId> = g
+        .route
+        .operands()
         .iter()
         .map(|&op| BufferId::new(o.tensors.get(op).tensor.index() as u32))
         .collect();
@@ -4080,10 +4162,12 @@ fn paged_kernel(
     })
 }
 
-/// A paged kernel's constexpr binding: an integer at the extent it is the value of, or a float.
+/// A paged kernel's constexpr binding: an integer at the extent it is the value of, a float, or
+/// one of the names a kernel tells its variants apart by.
 enum Bound {
     Int(ktir_superdsc::extent::Extent),
     Float(f64),
+    Str(&'static str),
 }
 
 /// A fixed-type pointer parameter.
@@ -5183,6 +5267,7 @@ fn bind(
             Val::Int(i128::from(e.get()))
         }
         Bound::Float(f) => Val::Float(f),
+        Bound::Str(s) => Val::Str(s.to_string()),
     };
     constexprs.insert(k.to_string(), v);
 }
@@ -6082,17 +6167,35 @@ mod production_ktir_dump {
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
     const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
-    /// `moe.py`'s two forms, each at the token count the splice picks it at.
-    const MOE_FORMS: [(&str, u32); 2] = [("moe_gathered", 1), ("moe_persistent", 64)];
-    /// The routed block at the emulator tests' small geometry, `tokens` rows.
-    fn moe_geometry(tokens: u32) -> RoutedBlockGeometry {
+    /// `moe.py`'s two forms of each route, each at the token count the splice picks it at.
+    const MOE_FORMS: [(&str, u32); 4] = [
+        ("moe_gathered", 1),
+        ("moe_persistent", 64),
+        ("moe_gathered_corrected_sigmoid", 1),
+        ("moe_persistent_corrected_sigmoid", 64),
+    ];
+    /// The routed block at the emulator tests' small geometry, `tokens` rows, under the route
+    /// and activation the entry `form` computes.
+    fn moe_geometry(form: &str, tokens: u32) -> RoutedBlockGeometry {
+        use scratchy_subtile::subtile_ir::GatedAct;
+        let (route, act) = match form.ends_with("corrected_sigmoid") {
+            true => (
+                Route::CorrectedSigmoid {
+                    renorm: PickRenorm::BySum,
+                    scale: Some(1.8),
+                },
+                GatedAct::Silu,
+            ),
+            false => (Route::ScaledSoftmax { scale: 0.25 }, GatedAct::Gelu),
+        };
         RoutedBlockGeometry {
             tokens,
             hidden: 128,
             inter: 64,
             experts: 64,
             top_k: 8,
-            route_scale: 0.25,
+            route,
+            act,
             group: ExpertGroup::ONE,
         }
     }
@@ -6683,15 +6786,15 @@ mod production_ktir_dump {
                 ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
             ]
         };
-        // `moe.py`: both entry points as the splice binds them (`routed_block_kernel`), at the
-        // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
-        // persistent.
+        // `moe.py`: each route's entry points as the splice binds them (`routed_block_kernel`), at
+        // the emulator tests' small geometry — one token runs the gathered form, a whole-stick 64
+        // the persistent.
         for (name, tokens) in MOE_FORMS {
-            let k =
-                routed_block_kernel(moe_geometry(tokens)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let k = routed_block_kernel(moe_geometry(name, tokens))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(
                 k.spec.kernel, name,
-                "the splice picks the entry by token count"
+                "the splice picks the entry by route and token count"
             );
             v.push((name, k.src, k.spec, vec![1]));
         }
@@ -6827,7 +6930,10 @@ mod production_ktir_dump {
             | "paged_kv_write_hd128"
             | "paged_kv_write_rows_hd128"
             | "paged_kv_write_prompt_hd128" => Program::PagedKvWrite,
-            "moe_gathered" | "moe_persistent" => Program::Walk,
+            "moe_gathered"
+            | "moe_persistent"
+            | "moe_gathered_corrected_sigmoid"
+            | "moe_persistent_corrected_sigmoid" => Program::Walk,
             other => panic!(
                 "`{other}` is in the dump table but `program_of` states no Program for it — \
                  a dumped kernel with no program is a silent skip of the SDSC leg, which the \
@@ -6911,15 +7017,15 @@ mod production_ktir_dump {
         }
         if let Some(&(_, tokens)) = MOE_FORMS.iter().find(|(form, _)| *form == name) {
             // The block's banks at the kernel's own parameters, allocated as the bake does.
+            let g = moe_geometry(name, tokens);
             let at = |op: RoutedOperand| {
-                ROUTED_BLOCK_OPERANDS
-                    .iter()
-                    .position(|&o| o == op)
+                g.route
+                    .position(op)
                     .and_then(|i| node.bindings.get(i))
                     .map(|b| b.get())
                     .ok_or_else(|| format!("{name}: no binding for `{}`", op.name()))
             };
-            allocate_routed_block_banks(node, moe_geometry(tokens), at, &layout)?;
+            allocate_routed_block_banks(node, g, at, &layout)?;
         }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
