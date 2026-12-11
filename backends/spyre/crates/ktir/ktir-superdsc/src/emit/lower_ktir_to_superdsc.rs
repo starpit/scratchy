@@ -2599,12 +2599,14 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
     // places the row at each column.
     // ⭐ AND ONE ROW OF A ROW-OUTERMOST BUFFER ([`row_major_row`]): its sticks lie one after
-    // another at a known element of the buffer, at any width.
+    // another at a known element of the buffer, at any width. SEVERAL OF ITS ROWS, SPRAYED, are
+    // each that row ([`row_major_spray`]), one op a row.
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
         let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
             || mb_row_at(x, mode, df).is_some()
             || row_major_row(x, mode, df, layout).is_some()
+            || row_major_spray(x, mode, df, layout).is_some()
             || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
     };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
@@ -3501,7 +3503,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
                 other => *other,
             })
             .collect();
-        return elementwise_y_by_column(
+        return elementwise_spray(
             BcastReq {
                 name,
                 what,
@@ -3511,6 +3513,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
                 bcast: &as_rows,
                 df,
             },
+            StickMajorArm::ByColumn,
             (rows, rows_e),
             sym_id_base,
             layout,
@@ -3524,7 +3527,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             matches!(b, Some(BcastAxis::Y(_))) && (x.r_start, x.r_len.get()) != (0, x.v_rows.get())
         }))
     {
-        return elementwise_y_by_column(
+        return elementwise_spray(
             BcastReq {
                 name,
                 what,
@@ -3534,6 +3537,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
                 bcast,
                 df,
             },
+            StickMajorArm::ByColumn,
             (y, rows_e),
             sym_id_base,
             layout,
@@ -3562,14 +3566,11 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             bcast,
             df,
         };
-        return match sp.order {
-            crate::emit::SprayOrder::Outer => {
-                elementwise_by_outer_spray(req, (sp.count, rows_e), sym_id_base, layout)
-            }
-            crate::emit::SprayOrder::Inner => {
-                elementwise_by_inner_spray(req, (sp.count, rows_e), sym_id_base, layout)
-            }
+        let arm = match sp.order {
+            crate::emit::SprayOrder::Outer => StickMajorArm::Outer,
+            crate::emit::SprayOrder::Inner => StickMajorArm::Inner,
         };
+        return elementwise_spray(req, arm, (sp.count, rows_e), sym_id_base, layout);
     }
     let ymode: Option<u32> = bcast.iter().find_map(|b| match b {
         Some(BcastAxis::Y(sp)) => Some(sp.count),
@@ -3823,20 +3824,13 @@ fn row_major_row(
     df: Df,
     layout: Option<&BundleLayout>,
 ) -> Option<RowMajorRow> {
-    let stick = df.elems_per_stick();
-    let (rows, cols) = (x.v_rows.get(), x.v_cols.get());
-    (mode == Some(BcastAxis::Mb)
-        && x.r_len.get() == 1
-        && x.c_start == 0
-        && x.c_len.get() == cols
-        && rows > 1
-        && cols > stick
-        && cols.is_multiple_of(stick)
-        && layout.and_then(|l| l.row_order(x.tid)) == Some(crate::placement::RowOrder::Elements))
-    .then(|| RowMajorRow {
-        elems: rows * cols,
-        at: crate::addr::DevOff::from_view_step(x.r_start * cols),
-    })
+    (mode == Some(BcastAxis::Mb) && x.r_len.get() == 1)
+        .then(|| row_major_rows(x, df, layout))
+        .flatten()
+        .map(|rows| RowMajorRow {
+            elems: rows.elems,
+            at: rows.row(0),
+        })
 }
 
 /// A row of a row-outermost buffer ([`row_major_row`]).
@@ -3845,6 +3839,307 @@ struct RowMajorRow {
     elems: u32,
     /// The row's first element.
     at: crate::addr::DevOff,
+}
+
+/// ⭐ WHOLE ROWS OF A ROW-OUTERMOST BUFFER, WHERE THEY LIE — the one statement of which operand
+/// that is: a window of whole rows (every column of them) of a buffer allocated row-outermost
+/// with its rows' elements in order ([`crate::placement::RowOrder::Elements`]), several rows of
+/// several whole sticks each. Row `r` of it is the `cols` elements `r · cols` in, its sticks one
+/// after another — NOT the stick planes a stick-major reading of the same `[rows, cols]` view
+/// addresses (stick `c` of row `r` at `c · rows + r` sticks), which hold other rows' lanes.
+/// `None` for any other operand, a view of one row or one stick among them: there the two
+/// readings are the same bytes.
+fn row_major_rows(x: &Region, df: Df, layout: Option<&BundleLayout>) -> Option<RowMajorRows> {
+    let stick = df.elems_per_stick();
+    let (rows, cols) = (x.v_rows.get(), x.v_cols.get());
+    (x.c_start == 0
+        && x.c_len.get() == cols
+        && rows > 1
+        && cols > stick
+        && cols.is_multiple_of(stick)
+        && layout.and_then(|l| l.row_order(x.tid)) == Some(crate::placement::RowOrder::Elements))
+    .then_some(RowMajorRows {
+        elems: rows * cols,
+        cols,
+        first: x.r_start,
+        rows: x.r_len.get(),
+    })
+}
+
+/// The rows a TILE spray reads out of a row-outermost buffer ([`row_major_rows`]); `None` for
+/// any other operand.
+fn row_major_spray(
+    x: &Region,
+    mode: Option<BcastAxis>,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> Option<RowMajorRows> {
+    matches!(
+        mode,
+        Some(BcastAxis::Y(Spray {
+            of: SprayOf::Tile,
+            ..
+        }))
+    )
+    .then(|| row_major_rows(x, df, layout))
+    .flatten()
+}
+
+/// A window of whole rows of a row-outermost buffer ([`row_major_rows`]).
+#[derive(Clone, Copy, Debug)]
+struct RowMajorRows {
+    /// The buffer's elements: its own frame is the one row of them, in order.
+    elems: u32,
+    /// A row's elements, whole sticks.
+    cols: u32,
+    /// The window's first row.
+    first: u32,
+    /// The window's rows.
+    rows: u32,
+}
+
+impl RowMajorRows {
+    /// The first element of the window's row `b`.
+    fn row(&self, b: u32) -> crate::addr::DevOff {
+        crate::addr::DevOff::from_view_step((self.first + b) * self.cols)
+    }
+}
+
+/// ⭐⭐⭐ A ROW SPRAY, BY HOW ITS SOURCE'S BUFFER HOLDS ITS ROWS — the type every spray arm takes
+/// its request as. The stick-major arms ([`elementwise_y_by_column`],
+/// [`elementwise_by_outer_spray`], [`elementwise_by_inner_spray`]) address a source's rows as the
+/// stick planes of its `[rows, cols]` view; a row-outermost table's rows are not there
+/// ([`row_major_rows`]), and read that way a spray of a float8 expert bank's scale rows multiplies
+/// each expert's outputs by lanes of other experts' scales — a clean build of wrong numbers. So
+/// those arms take a [`StickMajorSpray`], which only [`SpraySource::of`] makes, and it makes one
+/// only of a request none of whose tile sprays reads such rows; the request that does is a
+/// [`RowMajorSpray`], which only [`elementwise_by_row_major_spray`] takes.
+mod spray_source {
+    use super::{BcastReq, BundleLayout, RowMajorRows, row_major_spray};
+
+    /// A row spray every source of which its buffer holds stick-major.
+    pub(super) struct StickMajorSpray<'a>(BcastReq<'a>);
+
+    impl<'a> StickMajorSpray<'a> {
+        pub(super) fn into_req(self) -> BcastReq<'a> {
+            self.0
+        }
+    }
+
+    impl<'a> std::ops::Deref for StickMajorSpray<'a> {
+        type Target = BcastReq<'a>;
+        fn deref(&self) -> &BcastReq<'a> {
+            &self.0
+        }
+    }
+
+    /// A row spray whose source — input `at` — is `rows` of a row-outermost buffer.
+    pub(super) struct RowMajorSpray<'a> {
+        pub(super) req: BcastReq<'a>,
+        pub(super) at: usize,
+        pub(super) rows: RowMajorRows,
+    }
+
+    pub(super) enum SpraySource<'a> {
+        StickMajor(StickMajorSpray<'a>),
+        RowMajor(RowMajorSpray<'a>),
+    }
+
+    impl<'a> SpraySource<'a> {
+        pub(super) fn of(req: BcastReq<'a>, layout: Option<&BundleLayout>) -> Self {
+            let found = req
+                .ins
+                .iter()
+                .zip(req.bcast)
+                .enumerate()
+                .find_map(|(at, (x, mode))| {
+                    row_major_spray(x, *mode, req.df, layout).map(|rows| (at, rows))
+                });
+            match found {
+                Some((at, rows)) => SpraySource::RowMajor(RowMajorSpray { req, at, rows }),
+                None => SpraySource::StickMajor(StickMajorSpray(req)),
+            }
+        }
+    }
+}
+use spray_source::{RowMajorSpray, SpraySource, StickMajorSpray};
+
+/// The stick-major arm a row spray's routing picked ([`elementwise_spray`]).
+#[derive(Clone, Copy, Debug)]
+enum StickMajorArm {
+    ByColumn,
+    Outer,
+    Inner,
+}
+
+/// ⭐ A ROW SPRAY GOES TO THE ARM ITS SOURCE'S ARRANGEMENT ADMITS ([`SpraySource`]): rows of a
+/// row-outermost table to [`elementwise_by_row_major_spray`], whatever stick-major arm the
+/// shapes would have picked; any other spray to that arm.
+fn elementwise_spray<T: crate::collective::Tp>(
+    req: BcastReq<'_>,
+    arm: StickMajorArm,
+    spray: (u32, Extent),
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    match (SpraySource::of(req, layout), arm) {
+        (SpraySource::RowMajor(req), _) => {
+            elementwise_by_row_major_spray(req, spray, sym_id_base, layout)
+        }
+        (SpraySource::StickMajor(req), StickMajorArm::ByColumn) => {
+            elementwise_y_by_column(req, spray, sym_id_base, layout)
+        }
+        (SpraySource::StickMajor(req), StickMajorArm::Outer) => {
+            elementwise_by_outer_spray(req, spray, sym_id_base, layout)
+        }
+        (SpraySource::StickMajor(req), StickMajorArm::Inner) => {
+            elementwise_by_inner_spray(req, spray, sym_id_base, layout)
+        }
+    }
+}
+
+/// ⭐⭐⭐ ROWS OF A ROW-OUTERMOST TABLE, EACH REPEATED IN A ROW, AS ONE ROW-VECTOR BROADCAST A ROW —
+/// a float8 expert bank's scale rows over a trip of several experts (`out * scale[:, None, :]`:
+/// `mb` experts' rows, each over its expert's `y` token rows).
+///
+/// Source row `b` is one run of whole sticks where the table holds it ([`RowMajorRows::row`]),
+/// the row vector it is; the rows it is repeated down are rows `b · y..(b + 1) · y` of the dense
+/// operands and the output, a row band of each. So row `b` is one flat op over that band, the
+/// source its row vector ([`In::mb_at`], the form one expert's scale row takes) and every other
+/// operand its band at the parent's pitch ([`In::row_window`], the dense arm's own form) — two
+/// card-proven two-axis forms, `mb` ops. The one `[mb, y, out]` op is the three-axis form the card
+/// mis-addresses with a broadcast operand (see [`elementwise_by_outer_spray`]), and no
+/// stick-major reading of the table reaches these rows at all ([`row_major_rows`]).
+///
+/// An outer spray of such rows (each COPY of the source one band) has no program stating it and
+/// is refused by name.
+fn elementwise_by_row_major_spray<T: crate::collective::Tp>(
+    spray: RowMajorSpray<'_>,
+    (y, rows_e): (u32, Extent),
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let RowMajorSpray {
+        req,
+        at: src,
+        rows: table,
+    } = spray;
+    let BcastReq {
+        name,
+        what,
+        op_func,
+        ins,
+        out,
+        bcast,
+        df,
+    } = req;
+    let rows = rows_e.get();
+    let (mb, cols) = (table.rows, table.cols);
+    if y == 0 || rows != mb * y {
+        return err(format!(
+            "{what} {name}: {mb} row(s) of the row-outermost t{} repeated {y} time(s) each under              the {rows}-row output t{} — each source row's copies are one band of the output, so              the output's rows are the source's times the spray",
+            ins[src].tid, out.tid
+        ));
+    }
+    for (i, (x, mode)) in ins.iter().zip(bcast).enumerate() {
+        let stated = match mode {
+            None => i != src,
+            Some(BcastAxis::Y(Spray {
+                order: crate::emit::SprayOrder::Inner,
+                of: SprayOf::Tile,
+                count,
+            })) => i == src && *count == y,
+            Some(_) => false,
+        };
+        if !stated {
+            return err(format!(
+                "{what} {name}: input {i} t{} is a {mode:?} operand of an op that sprays rows of                  the row-outermost t{} — that op states one inner spray of the table's rows and                  dense operands beside it, each source row one row-vector broadcast over its band",
+                x.tid, ins[src].tid
+            ));
+        }
+    }
+    // The dense operands and the output: the op's rows at every column of their whole-stick views,
+    // so row `b`'s copies are a band of each.
+    let banded = |x: &Region| {
+        x.r_len.get() == rows && x.c_start == 0 && x.c_len.get() == cols && x.v_cols.get() == cols
+    };
+    let dense = ins.iter().enumerate().filter(|(i, _)| *i != src);
+    if let Some(x) = dense
+        .map(|(_, x)| x)
+        .chain(std::iter::once(out))
+        .find(|x| !banded(x))
+    {
+        return err(format!(
+            "{what} {name}: t{} takes `[{}, {}]` at column {} of its `[{}, {}]` view beside              {mb} row(s) of the row-outermost t{} sprayed {y} time(s) each — every dense operand              and the output hold the op's `[{rows}, {cols}]` at every column of their view",
+            x.tid,
+            x.r_len.get(),
+            x.c_len.get(),
+            x.c_start,
+            x.v_rows.get(),
+            x.v_cols.get(),
+            ins[src].tid
+        ));
+    }
+    let y_e = rows_e.per(ins[src].r_len);
+    let tile_op = pointwise_tile_op_df(y_e, out.c_len, Extent::lit(1), ins.len() as u32 + 1, df);
+    let out_h = rb(&out.name(), out.v_rows.get(), cols);
+    let handles: Vec<_> = ins
+        .iter()
+        .enumerate()
+        .map(|(i, x)| match i == src {
+            // The table's own frame: the one row of its elements, in order.
+            true => rb(&x.name(), 1, table.elems),
+            false => rb(&x.name(), x.v_rows.get(), cols),
+        })
+        .collect();
+    // Source row `b`'s copies in a dense operand: its rows `b · y..(b + 1) · y`.
+    let band = |x: &Region, b: u32| Region {
+        r_start: x.r_start + b * y,
+        r_len: y_e,
+        r_cover: (x.r_start + b * y, x.r_start + (b + 1) * y),
+        ..*x
+    };
+    (0..mb)
+        .map(|b| {
+            let ew = handles
+                .iter()
+                .zip(ins)
+                .enumerate()
+                .map(|(i, (h, x))| {
+                    if i == src {
+                        return Ok(In::mb_at(h, table.row(b)).ew());
+                    }
+                    let x = band(x, b);
+                    Ok(if is_whole_view(&x, y) {
+                        In::full(h).ew()
+                    } else {
+                        In::row_window(h, band_corner(name, y, &x, df)?).ew()
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            let o = band(out, b);
+            let out_off: crate::addr::OutCorner = if is_whole_view(&o, y) {
+                crate::addr::DevOff::ZERO.into()
+            } else {
+                crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?)
+            };
+            Ok(assemble_pointwise_broadcast_off_from_tile(
+                &match mb {
+                    1 => format!("{op_func}_o{}", out.tid),
+                    _ => format!("{op_func}{b}_o{}", out.tid),
+                },
+                &tile_op,
+                op_func,
+                y,
+                cols,
+                &ew,
+                &out_h,
+                out_off,
+                sym_id_base,
+                layout,
+            )?)
+        })
+        .collect()
 }
 
 /// ⭐ THE OPERAND A ROW SPLIT SPRAYS — the `Y` operand, whose rows are one spray's (`mb`: its arm has
@@ -3874,7 +4169,7 @@ fn spray_operand<'r>(ins: &'r [Region], bcast: &[Option<BcastAxis>]) -> Option<&
 /// `j·R·stick + r0·stick`, so every operand, its window included, is a base offset per column.
 /// Only dense and `Y` operands ride it; a `Col`/`Mb` operand beside a row split is refused.
 fn elementwise_y_by_column<T: crate::collective::Tp>(
-    req: BcastReq<'_>,
+    req: StickMajorSpray<'_>,
     (y, rows_e): (u32, Extent),
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -3898,7 +4193,7 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
         out,
         bcast,
         df,
-    } = req;
+    } = req.into_req();
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
     if y < 2 || !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) || out.c_start != 0 {
@@ -3993,7 +4288,7 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
 /// their stick planes one after another, each a one-stick buffer of every row: one such op per
 /// plane, every operand read at its plane.
 fn elementwise_by_inner_spray<T: crate::collective::Tp>(
-    req: BcastReq<'_>,
+    req: StickMajorSpray<'_>,
     (y, rows_e): (u32, Extent),
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -4007,7 +4302,7 @@ fn elementwise_by_inner_spray<T: crate::collective::Tp>(
         out,
         bcast,
         df,
-    } = req;
+    } = req.into_req();
     let stick = df.elems_per_stick();
     let planes = out.c_len.get().div_ceil(stick).max(1);
     if y < 2 || !rows.is_multiple_of(y) || (planes > 1 && !out.c_len.get().is_multiple_of(stick)) {
@@ -4146,7 +4441,7 @@ fn sprays_outermost(bcast: &[Option<BcastAxis>]) -> bool {
 ///   rows `j · mb..(j + 1) · mb`, one stick a row, read as that op's per-row scalars
 ///   ([`In::col_at`]).
 fn elementwise_by_outer_spray<T: crate::collective::Tp>(
-    req: BcastReq<'_>,
+    req: StickMajorSpray<'_>,
     (y, rows_e): (u32, Extent),
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -4160,7 +4455,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
         out,
         bcast,
         df,
-    } = req;
+    } = req.into_req();
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
     // A row is stored at whole sticks (the mint's footprint), its last stick padded when its
@@ -9198,6 +9493,99 @@ mod elementwise_tests {
         assert_eq!(bound_at(&ops[0], "t6"), 3 * 128, "the row's first element");
         for buf in ["t5", "t7"] {
             assert_eq!(bound_at(&ops[0], buf), 0, "{buf} read from its first byte");
+        }
+        // Row 3 is no block of the op's 8 rows (`3 · 128` of `8 · 128`), and the op is stick-major
+        // all the same: the tile's two stick planes pair with the row's two sticks.
+        assert_stick_major(&ops[0]);
+    }
+
+    /// Every tensor of `op` presented rank-2 stick-major: no `y` in any allocate's layout.
+    fn assert_stick_major(op: &EmittedOp<crate::collective::TpWorld<1>>) {
+        let dsc = op.op.as_ref().expect("descriptor").dscs_.dsc();
+        for n in dsc
+            .scheduleTree_
+            .iter()
+            .filter(|n| n.nodeType_ == "allocate")
+        {
+            assert_eq!(
+                n.layoutDimOrder_.to_vec(),
+                vec![Dim::Mb, Dim::Out],
+                "{}: a multi-stick op over several rows is stick-major",
+                op.op_name
+            );
+        }
+    }
+
+    /// ⭐⭐⭐ ROWS OF A ROW-OUTERMOST TABLE, EACH REPEATED IN A ROW, ARE ONE ROW-VECTOR BROADCAST A
+    /// ROW — a float8 expert bank's scales under a trip of four experts over 17 token rows: rows
+    /// `first..first + 4` of the `[16, 128]` table, each over its expert's 17 rows of the
+    /// `[68, 128]` tile. Four flat ops, op `b` reading table row `first + b` where the table holds
+    /// it and rows `17 · b..` of the dense operand and the output as a band — at the trip that
+    /// starts the table (`first == 0`) as at any other, where a stick-major reading of the table
+    /// would have taken stick planes holding other experts' lanes.
+    #[test]
+    fn rows_of_a_row_outermost_table_sprayed_in_a_row_are_one_row_vector_each() {
+        use crate::placement::{FlitOffset, SegRole, TensorPlacement};
+        for first in [0u32, 8] {
+            let mut layout = BundleLayout::default();
+            layout.placements.insert(
+                6,
+                TensorPlacement {
+                    tid: 6,
+                    role: SegRole::Weight,
+                    segment: SegRole::Weight.segment(),
+                    bank: 0,
+                    offset: FlitOffset::mint(0),
+                    size: 16 * 128 * 2,
+                },
+            );
+            layout
+                .ids
+                .borrow_mut()
+                .insert(crate::place::act_name(6), crate::place::PlaceId::Act(6));
+            layout
+                .allocate_row_outermost::<Fp16>(6)
+                .unwrap_or_else(|e| panic!("{}", e.0));
+            layout.synth(crate::place::SynthId::Act(5), &[68, 128]);
+            layout.synth(crate::place::SynthId::Act(7), &[68, 128]);
+            let mut scales = reg(6, 16, 128, false);
+            scales.r_start = first;
+            scales.r_len = Extent::lit(4);
+            scales.r_cover = (first, first + 4);
+            let r = node(reg(5, 68, 128, false), scales, reg(7, 68, 128, true));
+            let mut sym = 0i64;
+            let ops = match elementwise::<crate::collective::TpWorld<1>>(
+                "mul_s3",
+                Elementwise::Mul,
+                &r,
+                &[None, Some(BcastAxis::Y(Spray::inner(17)))],
+                &mut sym,
+                Some(&layout),
+            ) {
+                Ok(ops) => ops,
+                Err(e) => panic!("rows {first}..: {}", e.message),
+            };
+            assert_eq!(ops.len(), 4, "rows {first}..: one op a source row");
+            for (b, op) in (0u32..).zip(&ops) {
+                assert_eq!(
+                    bound_at(op, "t6"),
+                    (first + b) * 128,
+                    "rows {first}..: op {b} reads its own row of the table, where it lies"
+                );
+                let band = crate::addr::row_window_of(68, 128, 17 * b, 0, 128, Df::Fp16)
+                    .expect("a band at a whole stick")
+                    .dev()
+                    .into_raw_elems();
+                for buf in ["t5", "t7"] {
+                    assert_eq!(
+                        bound_at(op, buf),
+                        band,
+                        "rows {first}..: op {b} takes rows {}.. of {buf}",
+                        17 * b
+                    );
+                }
+                assert_stick_major(op);
+            }
         }
     }
 

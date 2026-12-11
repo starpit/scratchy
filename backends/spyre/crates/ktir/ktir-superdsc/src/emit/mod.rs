@@ -592,6 +592,29 @@ impl SprayOrder {
     }
 }
 
+/// ⭐ WHERE A POINTWISE OPERAND'S BYTES LIE — one variant per operand mode, so the one decision
+/// read off it (whether the op presents its tensors stick-major,
+/// `pointwise_broadcast_opspec_from_tile`) is a match on the mode. An element base means a
+/// different thing in each mode — a dense tensor's block, a row vector's first element, a per-row
+/// scalar's first row — so no mode is admitted by testing the base as another mode's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lies {
+    /// One value per row, read at the stick's stride 0: its columns collapse, so it lies the
+    /// same way under either presentation, at any base.
+    RowScalars,
+    /// One row of values, read at the rows' stride 0. A tensor of one row holds its sticks one
+    /// after another — stick-major and row-major are the same bytes — so it is stick-major at
+    /// any base: a table's row is where the table holds it, not at a block of the op's rows.
+    RowVector,
+    /// A row band of a taller stick-major parent, stated at the parent's pitch.
+    Band(crate::addr::RowWindow),
+    /// A whole-stick column window of a stick-major parent, and its element base.
+    Cols(crate::addr::ColWindow, u32),
+    /// Dense rows at an element base: a stick-major tensor of its own when the base is whole
+    /// `[rows, cols]` blocks.
+    At(u32),
+}
+
 #[derive(Clone, Copy)]
 pub struct EwOperand<'a> {
     // Fields are PRIVATE and there are NO raw ctors: the ONLY way to build an EwOperand is `In::ew()`,
@@ -691,9 +714,20 @@ impl<'a> EwOperand<'a> {
     pub(crate) fn col_offset(&self) -> u32 {
         self.col_offset
     }
-    /// Whether this operand is a [`crate::addr::ColWindow`] whose `[rows, ·]` view is stick-major.
-    pub(crate) fn is_stick_major_window_for(&self, rows: u32) -> bool {
-        self.col_window.is_some_and(|w| w.is_stick_major_for(rows))
+    /// Where this operand's bytes lie ([`Lies`]), read off the mode its `In` door stated.
+    pub(crate) fn lies(&self) -> Lies {
+        match (
+            self.out_broadcast,
+            self.mb_broadcast,
+            self.row_window,
+            self.col_window,
+        ) {
+            (true, ..) => Lies::RowScalars,
+            (false, true, ..) => Lies::RowVector,
+            (false, false, Some(band), _) => Lies::Band(band),
+            (false, false, None, Some(cols)) => Lies::Cols(cols, self.col_offset),
+            (false, false, None, None) => Lies::At(self.col_offset),
+        }
     }
     /// The row band of a taller parent, when `col_offset` came from [`In::row_window`] — the
     /// parent's row count is carried by the window, never re-derived from the offset.

@@ -4,7 +4,7 @@
 //! than folded into a bigger one.
 
 use crate::addr::OutCorner;
-use crate::emit::{EmittedOp, EwOperand, op_func_from_str};
+use crate::emit::{EmittedOp, EwOperand, Lies, op_func_from_str};
 use crate::ir::island::tile_op::TileOp;
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{KindTag, StickKind, Stk};
@@ -1899,17 +1899,23 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // so the walk strides at the parent's pitch. A multi-stick band must be rank-2 even at `rows ==
     // 1` (a rank-3 flat walk wider than one stick mis-strides the parent's column planes), hence
     // `any_row_window`.
+    //
+    // ⭐ A ROW VECTOR IS STICK-MAJOR WHEREVER IT LIES ([`Lies::RowVector`]): one row's sticks are
+    // one after another under either presentation, so its base — a table's row, `r · cols`
+    // elements in — says nothing about the op's rank. Read as a dense operand's base it would be
+    // a block of the op's rows only at every `rows`-th row of the table, and the op over any
+    // other row would fall to the flat form, pairing the dense operands' stick planes with the
+    // wrong lanes of the row.
     let any_row_window =
         out_row_window.is_some() || inputs.iter().any(|i| i.row_window().is_some());
     let stickmajor = !head_major
         && (rows > 1 || any_row_window)
         && cols > Fp16::ELEMS_PER_STICK
         && (out_window || out_row_window.is_some() || block_aligned(out_offset))
-        && inputs.iter().all(|i| {
-            i.out_broadcast()
-                || i.is_stick_major_window_for(rows)
-                || i.row_window().is_some()
-                || block_aligned(i.col_offset())
+        && inputs.iter().all(|i| match i.lies() {
+            Lies::RowScalars | Lies::RowVector | Lies::Band(_) => true,
+            Lies::Cols(w, base) => w.is_stick_major_for(rows) || block_aligned(base),
+            Lies::At(base) => block_aligned(base),
         });
     // ⭐ THE DIVISION FOLLOWS THE LAYOUT JUST DECIDED for an ungathered op — the same
     // `stickmajor`, so the operands' rank and the cores' cut are one decision. See `EwDivision`.
