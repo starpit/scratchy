@@ -66,6 +66,59 @@ fn lowered(g: RoutedBlockGeometry) -> Result<Vec<Op>, String> {
     lower_routed_block_alone(g).map(|(ops, _)| ops)
 }
 
+/// A block lowered at one trip width, with what the picker weighs it by
+/// ([`RoutedBlockGeometry::device_time`]'s own count, over the same lowering) and the launches
+/// that time's fixed term counts.
+struct Priced {
+    ops: Vec<Op>,
+    launches: u64,
+    nanos: u64,
+}
+
+fn priced(g: RoutedBlockGeometry) -> Result<Priced, String> {
+    let (ops, layout) = lower_routed_block_alone(g)?;
+    let launches = ops
+        .iter()
+        .map(|o| u64::from(o.time) * u64::from(o.walk.map_or(1, |w| w.trips)))
+        .sum();
+    let time = ktir_superdsc::emit::device_time(&ops, &layout, &std::collections::BTreeSet::new());
+    Ok(Priced {
+        ops,
+        launches,
+        nanos: time.femtos() / 1_000_000,
+    })
+}
+
+/// `g` lowered at every trip width its picker weighs (one expert a trip, then each group the
+/// cores and the experts admit), each printed with its descriptors, launches and device time.
+fn priced_widths(
+    g: RoutedBlockGeometry,
+    what: &str,
+) -> std::collections::BTreeMap<u32, Result<Priced, String>> {
+    let cores = ktir_superdsc::device_gen::BUILD_CORES;
+    std::iter::once(ExpertGroup::ONE)
+        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, g.experts, cores)))
+        .map(|group| {
+            let at = priced(RoutedBlockGeometry { group, ..g });
+            match &at {
+                Ok(p) => eprintln!(
+                    "{what}, {} experts a trip: {} descriptors, {} launches, {} ns {:?}",
+                    group.get(),
+                    histogram(&p.ops).values().sum::<usize>(),
+                    p.launches,
+                    p.nanos,
+                    histogram(&p.ops)
+                ),
+                Err(e) => eprintln!(
+                    "{what}, {} experts a trip: does not lower: {e}",
+                    group.get()
+                ),
+            }
+            (group.get(), at)
+        })
+        .collect()
+}
+
 /// Each device op's descriptor count, the price's first term.
 fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
     let mut h = std::collections::BTreeMap::new();
@@ -86,6 +139,12 @@ fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
 /// the operand it reads last ([`ktir_superdsc::placement::ResultPlacement`]), and win over two by 3%.
 #[test]
 fn gemma_4_26b_groups_its_experts_by_the_blocks_device_time() {
+    for tokens in [256, 512] {
+        priced_widths(
+            gemma_4_26b(tokens),
+            &format!("gemma-4-26b 16-bit, {tokens} rows"),
+        );
+    }
     let grouped: Vec<(u32, u32)> = [64, 128, 256, 512]
         .into_iter()
         .map(|tokens| {
@@ -512,57 +571,49 @@ fn a_float8_blocks_persistent_form_contracts_one_expert_a_trip() {
 /// expert a trip — the launch groups a bake counts.
 #[test]
 fn a_float8_block_walks_several_experts_a_trip() {
-    let cores = ktir_superdsc::device_gen::BUILD_CORES;
     let fp8 = |g: RoutedBlockGeometry| RoutedBlockGeometry {
         bank: ExpertBank::Fp8,
         ..g
     };
-    let descriptors = |ops: &[Op]| histogram(ops).values().sum::<usize>();
+    let descriptors = |p: &Priced| histogram(&p.ops).values().sum::<usize>();
     let mut failed = Vec::new();
     for (g, what) in [
         (small_fp8(64), "small, 64 rows"),
         (small_fp8(17), "small, 17 rows"),
         (fp8(gemma_4_26b(64)), "gemma-4-26b, 64 rows"),
         (fp8(gemma_4_26b(17)), "gemma-4-26b, 17 rows"),
+        (fp8(gemma_4_26b(256)), "gemma-4-26b, 256 rows"),
         (fp8(gemma_4_26b(512)), "gemma-4-26b, 512 rows"),
         (fp8(glm_4_7_flash(64)), "glm-4.7-flash, 64 rows"),
         (fp8(glm_4_7_flash(17)), "glm-4.7-flash, 17 rows"),
     ] {
-        let one = match lowered(g) {
-            Ok(ops) => descriptors(&ops),
+        let at_width = priced_widths(g, what);
+        let one = match &at_width[&1] {
+            Ok(p) => descriptors(p),
             Err(e) => {
                 failed.push(format!("{what}, one expert a trip: {e}"));
                 continue;
             }
         };
-        let mut at_width = std::collections::BTreeMap::from([(1, one)]);
-        for group in 2..=cores {
-            let Some(group) = ExpertGroup::new(group, g.experts, cores) else {
-                continue;
-            };
-            let at = format!("{what}, {} experts a trip", group.get());
-            match lowered(RoutedBlockGeometry { group, ..g }) {
-                Ok(ops) => {
-                    let (h, n) = (histogram(&ops), descriptors(&ops));
-                    eprintln!("moe_persistent_fp8 at {at}: {n} descriptors ({one} at one) {h:?}");
-                    if h.contains_key("batchmatmul") {
-                        failed.push(format!(
-                            "{at}: a 16-bit contraction in a float8 block: {h:?}"
-                        ));
-                    }
-                    at_width.insert(group.get(), n);
-                }
-                Err(e) => failed.push(format!("{at}: {e}")),
+        for (width, at) in &at_width {
+            match at {
+                Ok(p) if histogram(&p.ops).contains_key("batchmatmul") => failed.push(format!(
+                    "{what}, {width} experts a trip: a 16-bit contraction in a float8 block: {:?}",
+                    histogram(&p.ops)
+                )),
+                Ok(_) => {}
+                Err(e) => failed.push(format!("{what}, {width} experts a trip: {e}")),
             }
         }
         match g.grouped() {
             Ok(picked) => {
                 let width = picked.group.get();
                 eprintln!("{what}: picks {width} experts a trip");
-                match at_width.get(&width) {
-                    Some(&n) if n <= one => {}
-                    Some(&n) => failed.push(format!(
-                        "{what}: picks {width} experts a trip at {n} descriptors, {one} at one"
+                match at_width.get(&width).and_then(|at| at.as_ref().ok()) {
+                    Some(p) if descriptors(p) <= one => {}
+                    Some(p) => failed.push(format!(
+                        "{what}: picks {width} experts a trip at {} descriptors, {one} at one",
+                        descriptors(p)
                     )),
                     None => failed.push(format!(
                         "{what}: picks {width} experts a trip, a width that did not lower"
