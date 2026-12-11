@@ -67,12 +67,79 @@ fn lowered(g: RoutedBlockGeometry) -> Result<Vec<Op>, String> {
 }
 
 /// A block lowered at one trip width, with what the picker weighs it by
-/// ([`RoutedBlockGeometry::device_time`]'s own count, over the same lowering) and the launches
-/// that time's fixed term counts.
+/// ([`RoutedBlockGeometry::device_time`]'s own count, over the same lowering), the launches
+/// that time's fixed term counts and the bytes its byte term counts.
 struct Priced {
     ops: Vec<Op>,
     launches: u64,
     nanos: u64,
+    hbm: HbmBytes,
+}
+
+/// The bytes a lowering moves outside the scratchpad, as [`ktir_superdsc::emit::device_time`]
+/// counts them: by the kind of op that binds them, and by the buffer bound with the kinds of op
+/// that write and read it there.
+#[derive(Default)]
+struct HbmBytes {
+    by_op: std::collections::BTreeMap<String, u64>,
+    by_buffer: std::collections::BTreeMap<String, BufferBytes>,
+}
+
+#[derive(Default)]
+struct BufferBytes {
+    bytes: u64,
+    writers: std::collections::BTreeSet<String>,
+    readers: std::collections::BTreeSet<String>,
+}
+
+impl HbmBytes {
+    fn of(ops: &[Op], layout: &ktir_superdsc::placement::BundleLayout) -> HbmBytes {
+        let mut hbm = HbmBytes::default();
+        for o in ops {
+            let kind = o
+                .dsc()
+                .dscs_
+                .dsc()
+                .computeOp_
+                .first()
+                .map_or_else(|| o.op_name.clone(), |c| c.opFuncName.to_string());
+            let relaunches = u64::from(o.walk.map_or(1, |w| w.trips));
+            for (ti, a) in o.arg_bindings.iter().enumerate() {
+                if layout.lx_pin(&a.buffer).is_some() {
+                    continue;
+                }
+                let bytes = a.footprint_bytes * o.footprint_passes(ti) * relaunches;
+                *hbm.by_op.entry(kind.clone()).or_insert(0) += bytes;
+                let b = hbm.by_buffer.entry(a.buffer.clone()).or_default();
+                b.bytes += bytes;
+                if a.is_input {
+                    b.readers.insert(kind.clone());
+                } else {
+                    b.writers.insert(kind.clone());
+                }
+            }
+        }
+        hbm
+    }
+
+    fn total(&self) -> u64 {
+        self.by_op.values().sum()
+    }
+
+    /// The `n` buffers that move the most bytes, largest first.
+    fn largest(&self, n: usize) -> Vec<String> {
+        let mut all: Vec<(&String, &BufferBytes)> = self.by_buffer.iter().collect();
+        all.sort_by_key(|(_, b)| std::cmp::Reverse(b.bytes));
+        all.into_iter()
+            .take(n)
+            .map(|(name, b)| {
+                format!(
+                    "{name} {} B written by {:?} read by {:?}",
+                    b.bytes, b.writers, b.readers
+                )
+            })
+            .collect()
+    }
 }
 
 fn priced(g: RoutedBlockGeometry) -> Result<Priced, String> {
@@ -82,15 +149,18 @@ fn priced(g: RoutedBlockGeometry) -> Result<Priced, String> {
         .map(|o| u64::from(o.time) * u64::from(o.walk.map_or(1, |w| w.trips)))
         .sum();
     let time = ktir_superdsc::emit::device_time(&ops, &layout, &std::collections::BTreeSet::new());
+    let hbm = HbmBytes::of(&ops, &layout);
     Ok(Priced {
         ops,
         launches,
         nanos: time.femtos() / 1_000_000,
+        hbm,
     })
 }
 
 /// `g` lowered at every trip width its picker weighs (one expert a trip, then each group the
-/// cores and the experts admit), each printed with its descriptors, launches and device time.
+/// cores and the experts admit), each printed with its descriptors, launches, device time and
+/// the bytes it moves outside the scratchpad.
 fn priced_widths(
     g: RoutedBlockGeometry,
     what: &str,
@@ -101,14 +171,25 @@ fn priced_widths(
         .map(|group| {
             let at = priced(RoutedBlockGeometry { group, ..g });
             match &at {
-                Ok(p) => eprintln!(
-                    "{what}, {} experts a trip: {} descriptors, {} launches, {} ns {:?}",
-                    group.get(),
-                    histogram(&p.ops).values().sum::<usize>(),
-                    p.launches,
-                    p.nanos,
-                    histogram(&p.ops)
-                ),
+                Ok(p) => {
+                    eprintln!(
+                        "{what}, {} experts a trip: {} descriptors, {} launches, {} ns {:?}",
+                        group.get(),
+                        histogram(&p.ops).values().sum::<usize>(),
+                        p.launches,
+                        p.nanos,
+                        histogram(&p.ops)
+                    );
+                    eprintln!(
+                        "{what}, {} experts a trip: {} HBM bytes {:?}",
+                        group.get(),
+                        p.hbm.total(),
+                        p.hbm.by_op
+                    );
+                    for line in p.hbm.largest(14) {
+                        eprintln!("{what}, {} experts a trip: HBM {line}", group.get());
+                    }
+                }
                 Err(e) => eprintln!(
                     "{what}, {} experts a trip: does not lower: {e}",
                     group.get()
