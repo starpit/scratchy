@@ -997,6 +997,168 @@ fn spliced_mla_rope_executes_the_real_program() {
     );
 }
 
+/// The latent attention's shared rope key — one head, all rope — at decode, at prefill rungs and
+/// at a rope part two sticks wide. (M, ROPE).
+const MLA_KEY_ROPE_SHAPES: &[(u32, u32)] = &[(1, 64), (31, 64), (64, 64), (5, 128)];
+
+/// `mla_rope_ir(m, 1, 0, rope)`'s rotation as the key's two programs: the contraction against the
+/// permutation into the output, then the turn over it.
+fn spliced_mla_key_rope(
+    ir: &SubtileIR,
+    rope: u32,
+) -> [ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>; 2] {
+    let whole = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: ir.tensors[t].whole(),
+    };
+    scratchy_triton_splice::lower_mla_key_rope(
+        &ir.nodes[0],
+        ir,
+        scratchy_triton_splice::MlaRopeOperands {
+            x: whole(0),
+            cos: whole(1),
+            sin: whole(2),
+            p: whole(3),
+            out: whole(4),
+        },
+        scratchy_triton_splice::RotDim::new(rope),
+        "mlakey_s0",
+    )
+    .unwrap_or_else(|e| panic!("splice compiled rope={rope}: {e}"))
+}
+
+/// ⭐ THE KEY'S ROTATION IS A CONTRACTION, THEN A TURN — two programs through the door: the key
+/// against the pairing's permutation, and two multiplies and an add over what that left.
+#[test]
+fn spliced_mla_key_rope_lowers_through_the_door() {
+    for &(m, rope) in MLA_KEY_ROPE_SHAPES {
+        let what = format!("m={m} rope={rope}");
+        let ir = mla_rope_ir(m, 1, 0, rope);
+        let weight_ids: HashSet<u32> = [1u32, 2u32, 3u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let [partner, turn] = spliced_mla_key_rope(&ir, rope);
+        assert_eq!(partner.op_name, "mlakey_s0_partner", "op_name ({what})");
+        assert_eq!(turn.op_name, "mlakey_s0_turn", "op_name ({what})");
+        let mut sym = 0i64;
+        let mut funcs_of =
+            |e: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>| {
+                let emitted = door_lower(
+                    e.ktir.as_ref().expect("spliced op carries its program"),
+                    &mut sym,
+                    Some(&layout),
+                )
+                .unwrap_or_else(|err| panic!("{} lowered ({what}): {}", e.op_name, err.message));
+                let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+                for o in &emitted {
+                    for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                        *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+                    }
+                }
+                funcs
+            };
+        let contraction = funcs_of(&partner);
+        eprintln!("{what}: the contraction lowers to {contraction:?}");
+        assert!(
+            !contraction.is_empty(),
+            "the contraction emits its descriptors ({what})"
+        );
+        assert_eq!(
+            funcs_of(&turn),
+            [("add".to_string(), 1), ("mul".to_string(), 2)]
+                .into_iter()
+                .collect(),
+            "two multiplies and an add, and nothing else ({what})"
+        );
+    }
+}
+
+/// ⭐ THE KEY TURNS BY ITS ROW'S ANGLE — the two real spliced programs, one after the other
+/// through the production session entry, against a host reference: lanes `(2i, 2i + 1)` rotated
+/// by the angle the tables hold for the row and the pair. The turn reads the partner out of the
+/// output and writes the rotated key over it, so a turn that read its own writes, or a
+/// contraction that landed anywhere else, misses.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn spliced_mla_key_rope_executes_the_real_programs() {
+    let mut failed = Vec::new();
+    for &(m, rope) in MLA_KEY_ROPE_SHAPES {
+        let what = format!("m={m} rope={rope}");
+        let ir = mla_rope_ir(m, 1, 0, rope);
+        let noise = |i: u32| -> f32 {
+            let x = i.wrapping_mul(2654435761).wrapping_add(11).rotate_left(13);
+            (x.wrapping_mul(2246822519) >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let x: Vec<f32> = (0..m * rope).map(noise).collect();
+        let angle = |r: u32, lane: u32| 0.37 * (r + 1) as f32 + 0.11 * (lane / 2) as f32;
+        let table = |f: fn(f32) -> f32| -> Vec<f32> {
+            (0..m)
+                .flat_map(|r| (0..rope).map(move |lane| f(angle(r, lane))))
+                .collect()
+        };
+        let (cos, sin) = (table(f32::cos), table(f32::sin));
+        // The adjacent pairing's permutation, presented `[out, in]`.
+        let mut p = vec![0.0f32; (rope * rope) as usize];
+        for i in 0..rope / 2 {
+            p[(2 * i * rope + 2 * i + 1) as usize] = -1.0;
+            p[((2 * i + 1) * rope + 2 * i) as usize] = 1.0;
+        }
+        let mut want = vec![0.0f32; (m * rope) as usize];
+        for r in 0..m {
+            for i in 0..rope / 2 {
+                let o = (r * rope + 2 * i) as usize;
+                let (x0, x1) = (x[o], x[o + 1]);
+                let (c, s) = (angle(r, 2 * i).cos(), angle(r, 2 * i).sin());
+                want[o] = x0 * c - x1 * s;
+                want[o + 1] = x1 * c + x0 * s;
+            }
+        }
+        let [partner, turn] = spliced_mla_key_rope(&ir, rope);
+        let group = |e: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>| {
+            ktir_node_group(e.ktir.as_ref().expect("spliced op carries its program"))
+        };
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[group(&partner), group(&turn)], &[4u64])],
+            Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("build the two-program session ({what}): {e:?}"));
+        let out = session
+            .run_step(
+                0,
+                vec![
+                    (0, x, vec![m as usize, rope as usize]),
+                    (1, cos, vec![m as usize, rope as usize]),
+                    (2, sin, vec![m as usize, rope as usize]),
+                    (3, p, vec![rope as usize, rope as usize]),
+                ],
+                &[(4, 0)],
+            )
+            .unwrap_or_else(|e| panic!("run the key's rotation ({what}): {e:?}"));
+        let got = &out[&4];
+        let max_abs = max_abs_err(got, &want);
+        if max_abs >= 0.01 {
+            failed.push(format!(
+                "{what}: max abs err {max_abs}; row 0 got {:?} want {:?}",
+                &got[..8],
+                &want[..8]
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "the key's rotation diverged from the host reference:\n{}",
+        failed.join("\n")
+    );
+}
+
 /// ⛔ THE GOLDEN IS NOT EXECUTION. The byte-identity gate pins the DESCRIPTOR emission
 /// through the door, but the E2E serving path (`spyre-emu`) executes the spliced KTIR
 /// programs themselves through the emulator's fused/resident path — a different consumer

@@ -5022,23 +5022,16 @@ pub struct MlaRopeOperands {
     pub out: scratchy_subtile::subtile_ir::TensorRegion,
 }
 
-/// THE LATENT ATTENTION'S ROTATION — `kernels/mlarope.py` over `at`'s tensors at geometry `g`:
-/// one spliced program named `name`, writing each head's rope part of `at.out` and nothing else
-/// of it. `node` is the tape op the rotation realizes (`MlaRopeQ`) — its id and op key the program
-/// like every other; its tables and `P` are the lowering's own tensors, which the tape's node does
-/// not state.
-pub fn lower_mla_rope<
-    T: ktir_superdsc::collective::Tp,
-    F: scratchy_subtile::subtile_ir::RopeForm,
->(
-    node: &SubtileNode<F>,
+/// The rows a rotation at `g` over `at`'s tensors turns — refused, naming the operand, unless
+/// each is its whole tensor (the kernel's descriptors state the tensors' own shapes) at the shape
+/// `g` makes it.
+fn rotation_operands<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
-    at: MlaRopeOperands,
+    at: &MlaRopeOperands,
     g: MlaRopeGeometry,
     name: &str,
-) -> Result<EmittedOp<T>, String> {
+) -> Result<scratchy_subtile::subtile_ir::Range, String> {
     let refuse = |why: String| format!("triton splice: {name}: {why}");
-    // Every operand is its whole tensor: the kernel's descriptors state the tensors' own shapes.
     for (what, tr) in [
         ("plane", &at.x),
         ("cos table", &at.cos),
@@ -5077,6 +5070,25 @@ pub fn lower_mla_rope<
             )));
         }
     }
+    Ok(rows)
+}
+
+/// THE LATENT ATTENTION'S ROTATION — `kernels/mlarope.py` over `at`'s tensors at geometry `g`:
+/// one spliced program named `name`, writing each head's rope part of `at.out` and nothing else
+/// of it. `node` is the tape op the rotation realizes (`MlaRopeQ`) — its id and op key the program
+/// like every other; its tables and `P` are the lowering's own tensors, which the tape's node does
+/// not state.
+pub fn lower_mla_rope<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    at: MlaRopeOperands,
+    g: MlaRopeGeometry,
+    name: &str,
+) -> Result<EmittedOp<T>, String> {
+    let rows = rotation_operands(ir, &at, g, name)?;
     let mut signature: HashMap<String, ArgSpec> = HashMap::new();
     let mut constexprs: HashMap<String, Val> = HashMap::new();
     let mut ints: Vec<(&'static str, ktir_superdsc::extent::Extent)> = Vec::new();
@@ -5117,6 +5129,80 @@ pub fn lower_mla_rope<
     let mut e = EmittedOp::bare(name.to_string());
     e.ktir = Some(k);
     Ok(e)
+}
+
+/// [`MLA_ROPE_SRC`]'s one-head entry.
+const MLA_ROPE_TURN_ENTRY: &str = "mla_rope_turn";
+
+/// THE LATENT ATTENTION'S KEY ROTATION — the shared rope key, a plane that is one head and all
+/// rope (`kernels/mlarope.py`'s one-head form), over `at`'s tensors: two programs. The first,
+/// `{name}_partner`, is `matmul.py`'s contraction of the key against the permutation into
+/// `at.out`; the second, `{name}_turn`, is `mla_rope_turn`, which reads that partner where it
+/// lies and writes the rotated key over it. `node` is the tape op the rotation realizes
+/// (`MlaAppend`); its tables and `P` are the lowering's own tensors.
+pub fn lower_mla_key_rope<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    at: MlaRopeOperands,
+    rope: RotDim,
+    name: &str,
+) -> Result<[EmittedOp<T>; 2], String> {
+    let g = MlaRopeGeometry::of(QueryHeads::new(1), 0, rope)
+        .map_err(|why| format!("triton splice: {name}: {why}"))?;
+    let rows = rotation_operands(ir, &at, g, name)?;
+    let named = |mut k: KtirNode, name: String| {
+        k.func.name = Arena::global().str(name.clone());
+        let mut e = EmittedOp::bare(name);
+        e.ktir = Some(k);
+        e
+    };
+    // x @ P: a contraction and nothing beside it is the matmul it is.
+    let contraction = SubtileNode {
+        id: node.id,
+        op: SubOp::MatmulTile {
+            n: g.rope(),
+            weight: GemmWeight::Dense,
+        },
+        inputs: vec![at.x, at.p],
+        output: at.out,
+    };
+    let partner = lower_one::<T, F>(&contraction, ir, false)?
+        .ktir
+        .ok_or_else(|| format!("triton splice: {name}: its contraction minted no program"))?;
+    let mut signature: HashMap<String, ArgSpec> = HashMap::new();
+    let mut constexprs: HashMap<String, Val> = HashMap::new();
+    let mut ints: Vec<(&'static str, ktir_superdsc::extent::Extent)> = Vec::new();
+    for p in ["desc_x", "desc_cos", "desc_sin", "desc_o"] {
+        signature.insert(p.to_string(), fixed("*fp16")?);
+    }
+    for (k, v) in [
+        ("M", declared_extent(rows.extent())),
+        ("ROPE", ktir_superdsc::extent::Extent::lit(g.rope())),
+    ] {
+        bind(&mut signature, &mut constexprs, &mut ints, k, Bound::Int(v));
+    }
+    let spec = KernelSpec {
+        file: MLA_ROPE_FILE.to_string(),
+        kernel: MLA_ROPE_TURN_ENTRY.to_string(),
+        signature,
+        constexprs,
+    };
+    let module = compile_kernel(MLA_ROPE_SRC, &spec, &[1])?;
+    let turn = SubtileNode {
+        id: node.id,
+        op: node.op,
+        inputs: vec![at.x, at.cos, at.sin],
+        output: at.out,
+    };
+    let mut k = mint(&turn, &module, &Program::Walk, default_bindings(&turn))?;
+    k.values = Some(declared_values(MLA_ROPE_SRC, &spec, &ints, &module)?);
+    Ok([
+        named(partner, format!("{name}_partner")),
+        named(k, format!("{name}_turn")),
+    ])
 }
 
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(

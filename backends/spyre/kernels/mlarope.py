@@ -19,6 +19,10 @@ lowers op by op. At one head it would be a single dot beside other compute, whic
 matmul contract (`spyre-dot-to-linalg`) refuses: a one-head rotation states its `x @ P` as the
 matmul it is.
 
+ONE HEAD — the shared rope key, a plane that is one head and all rope — is two programs:
+`matmul.py`'s contraction of the key against `P` into the output, then `mla_rope_turn`, which
+reads that partner where it lies and writes the rotated key over it (`out = x * cos + out * sin`).
+
 THE UN-ROTATED LANES ARE NOT THIS KERNEL'S. It writes each head's rope part and nothing else; a
 head's `NOPE` lanes reach the output as a block copy (`blockcopy.py`), the lowering's own.
 
@@ -28,10 +32,18 @@ THE SPLICE'S CONTRACT:
 * CONSTEXPRS: `M` rows, `HEADS`, `LANES` (a head's lanes), `NOPE` (the lanes of them before its
   rope part), `ROPE`. `LANES`, `NOPE` and `ROPE` are whole sticks: the splice refuses any other.
 * GRID: `[1]`.
+
+`mla_rope_turn`'s: PARAMETERS `desc_x`, `desc_cos`, `desc_sin`, `desc_o` (the partner on entry,
+the rotated key on return); CONSTEXPRS `M` rows and `ROPE`, whole sticks; GRID `[1]`.
 """
 
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _turn(x, partner, c, s):
+    return x * c + partner * s
 
 
 @triton.jit
@@ -61,4 +73,23 @@ def mla_rope_fwd(desc_x, desc_cos, desc_sin, desc_p, desc_o,  #
         # output lane sums one nonzero term, so the partner is exact.
         acc = tl.zeros([M, ROPE], dtype=tl.float16)
         rot = tl.dot(x, p, acc)
-        o_desc.store([0, col], x * c + rot * s)
+        o_desc.store([0, col], _turn(x, rot, c, s))
+
+
+@triton.jit
+def mla_rope_turn(desc_x, desc_cos, desc_sin, desc_o,  #
+                  M: tl.constexpr, ROPE: tl.constexpr):
+    x_desc = tl.make_tensor_descriptor(desc_x, shape=[M, ROPE], strides=[ROPE, 1],
+                                       block_shape=[M, ROPE])
+    cos_desc = tl.make_tensor_descriptor(desc_cos, shape=[M, ROPE], strides=[ROPE, 1],
+                                         block_shape=[M, ROPE])
+    sin_desc = tl.make_tensor_descriptor(desc_sin, shape=[M, ROPE], strides=[ROPE, 1],
+                                         block_shape=[M, ROPE])
+    o_desc = tl.make_tensor_descriptor(desc_o, shape=[M, ROPE], strides=[ROPE, 1],
+                                       block_shape=[M, ROPE])
+    x = x_desc.load([0, 0])
+    c = cos_desc.load([0, 0])
+    s = sin_desc.load([0, 0])
+    # x @ P, where the contraction left it
+    partner = o_desc.load([0, 0])
+    o_desc.store([0, 0], _turn(x, partner, c, s))
