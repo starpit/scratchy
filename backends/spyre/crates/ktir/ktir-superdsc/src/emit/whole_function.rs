@@ -6862,7 +6862,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // lands stick-major one after another (`batch_blocks`), the frame the trip's
                     // batched restickify and contractions read a block of at its base — so no
                     // piece and no scaled index follows, and a permute follows only where the
-                    // frame is rank-2 over several multi-stick entries (below).
+                    // frame states ROWS wider than one stick — rank-2 over several entries, or
+                    // one-row blocks (a table's gathered rows beside a unit axis: a float8 bank's
+                    // scale rows, `scale.gather(experts, 0)[:, None, :]`) — which every reader
+                    // reads in the flat frame (below).
                     // ⭐ THE GATHER'S OWN TYPED VIEW, MINTED ONCE — the entries and plane at the
                     // gather's own fold ([`page_gather_of`]), the landing frame off the reshape's
                     // `to` against them: every extent the op takes is a TYPE from here down
@@ -10640,9 +10643,10 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
         widened.insert(held);
     }
     match frame {
-        // ⭐ THE RANK-2 FRAME, RESTICKIFIED — a `[T, w]` read of several gathered planes wider than
-        // one stick: the entries land as ONE-ROW blocks (row-major `[T, w]`) in a minted scratch, and
-        // one whole stick permute restickifies them into the frame's own column.
+        // ⭐ THE ROWS' FRAME, RESTICKIFIED — a `[T, w]` read of several gathered planes wider than
+        // one stick, or a frame of one-row blocks that wide: the entries land as ONE-ROW blocks
+        // (row-major `[T, w]`) in a minted scratch, and one whole stick permute restickifies them
+        // into the frame's own column.
         crate::superdsc_opspec::LandingFrame::Restickify { t_rows, w, .. } => {
             let land_tid = mint_scratch(
                 k,
@@ -10698,8 +10702,8 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
         }
         // ⭐ THE DIRECT LANDING — rank ≥ 3 `[..., blocks, rows, w]` (each entry `blocks` stick-major
         // `[rows, w]` blocks, one after another — the frame the trip's batched restickify and
-        // contractions read a block of at its base) or a rank-2 `[T, w]` whose landing IS the
-        // frame's own bytes. A rank ≥ 3 frame stated its blocks, so the landing registers them.
+        // contractions read a block of at its base) or a frame of rows whose landing IS the
+        // frame's own bytes. A `Blocks` frame stated its blocks, so the landing registers them.
         frame => {
             let w = frame.width();
             let landing_rows = frame.landing_rows();

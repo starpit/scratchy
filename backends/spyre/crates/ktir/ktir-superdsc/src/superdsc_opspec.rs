@@ -4190,8 +4190,9 @@ impl PagePlane {
 /// a narrower page lands the same frame at its own format ([`Self::in_format`]).
 #[derive(Clone, Copy, Debug)]
 pub enum LandingFrame<DF: DataFormat = Fp16> {
-    /// Rank ≥ 3 `[..., blocks, rows, w]` — each entry is `blocks` stick-major `[rows, w]`
-    /// blocks, landed one after another (`batch_blocks`: the only frame that registers them).
+    /// Rank ≥ 3 `[..., blocks, rows, w]` of blocks two rows or more, or one stick wide — each
+    /// entry is `blocks` stick-major `[rows, w]` blocks, landed one after another
+    /// (`batch_blocks`: the only frame that registers them).
     Blocks {
         /// The gather's TOTAL entry count — stored here (minted once, at [`LandingFrame::of`])
         /// so every reader reads it off the frame and no other count can be passed in.
@@ -4201,22 +4202,23 @@ pub enum LandingFrame<DF: DataFormat = Fp16> {
         rows: NonZeroU32,
         w: StickExtent<DF>,
     },
-    /// Rank-2 `[T, w]` with one entry or a one-stick width, or a rank ≥ 3 frame one stick wide
-    /// whose blocks span several entries — the landing IS the frame's own bytes (a single stick
-    /// column), no permute follows.
+    /// Rank-2 `[T, w]` with one entry or a one-stick width, a rank ≥ 3 frame one stick wide
+    /// whose blocks span several entries, or a rank ≥ 3 frame that is ONE row in all — the
+    /// landing IS the frame's own bytes, no permute follows.
     Flat {
         entries: NonZeroU32,
         rows: NonZeroU32,
         w: StickExtent<DF>,
     },
-    /// Rank-2 `[T, w]`, several entries, `w` wider than one stick — each entry lands as
-    /// one-row blocks (row-major `[T, w]`) and ONE whole-stick `RowToStick` permute
-    /// restickifies the landing into the frame's own column.
+    /// Rank-2 `[T, w]`, several entries, `w` wider than one stick — or a rank ≥ 3 frame of
+    /// ONE-ROW blocks that wide, `T` of them in all: each entry lands as one-row blocks
+    /// (row-major `[T, w]`) and ONE whole-stick `RowToStick` permute restickifies the landing
+    /// into the frame's own column.
     Restickify {
         entries: NonZeroU32,
         /// The whole landing's rows — `T` of the row-major `[T, w]`.
         t_rows: NonZeroU32,
-        /// ONE ENTRY'S one-row blocks — `t_rows / entries`, the division the rank-2 law
+        /// ONE ENTRY'S one-row blocks — `t_rows / entries`, the division the frame's law
         /// guarantees exact (stored here so no reader re-derives it).
         rows: NonZeroU32,
         w: StickExtent<DF>,
@@ -4352,6 +4354,32 @@ impl LandingFrame<Fp16> {
                 slab,
                 frame: to.to_vec(),
             })?;
+            // ⭐ ONE-ROW BLOCKS ARE ROWS. A stick-major `[1, w]` block is one row, its sticks in
+            // order, so a frame of one-row blocks states the rows of a `[T, w]` one after
+            // another — row-major — and no block a batched reader takes at its base: every
+            // reader of it reads the flat frame (a unit axis is no axis of the flat frame).
+            // Wider than one stick, that is the rank-2 frame's landing, one whole-stick permute
+            // from the frame's own column; ONE row in all is the same bytes in both. At one stick
+            // wide the blocks below ARE the flat frame's bytes, and register nothing.
+            if rows.get() == 1 && width > stick {
+                let t_rows = nz(blocks_per_entry * entries.get() as u64).ok_or_else(|| {
+                    FrameError::CrossesEntry {
+                        entries: entries.get(),
+                        slab,
+                        frame: to.to_vec(),
+                    }
+                })?;
+                return Ok(if t_rows.get() == 1 {
+                    LandingFrame::Flat { entries, rows, w }
+                } else {
+                    LandingFrame::Restickify {
+                        entries,
+                        t_rows,
+                        rows: blocks,
+                        w,
+                    }
+                });
+            }
             Ok(LandingFrame::Blocks {
                 entries,
                 blocks,

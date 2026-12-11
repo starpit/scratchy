@@ -16,6 +16,10 @@
 //! * rank ≥ 3 states its blocks: `Blocks`, and the landing registers them —
 //!   except at one stick wide, where a stick-major block IS its rows, so a block
 //!   spanning several whole-row entries is those entries back to back: `Flat`;
+//! * and except ONE-ROW blocks wider than a stick, which are rows: a stick-major
+//!   `[1, w]` block is one row, so the frame states the rows of `[T, w]`, one
+//!   whole-stick permute away (`Restickify`) or, one row in all, its own bytes
+//!   (`Flat`);
 //! * rank 2 states none: the landing is the frame's own bytes when there is one
 //!   entry or one stick (`Flat`), and one whole-stick permute away otherwise
 //!   (`Restickify`).
@@ -88,6 +92,17 @@ fn expect(to: &[i64], sticks: u32, entries: u32) -> Expected {
         let blocks_per_entry = slab / block;
         if total != blocks_per_entry * entries as u64 * block {
             return Expected::CrossesEntry;
+        }
+        // One-row blocks wider than a stick are rows.
+        if rows == 1 && w > STICK {
+            let t_rows = blocks_per_entry * entries as u64;
+            return if t_rows == 1 {
+                Expected::Flat { rows: 1 }
+            } else {
+                Expected::Restickify {
+                    t_rows: t_rows as u32,
+                }
+            };
         }
         Expected::Blocks {
             blocks: blocks_per_entry as u32,
@@ -257,6 +272,54 @@ fn one_stick_wide_a_block_may_span_whole_row_entries() {
         LandingFrame::of(&[8, 128, 64], plane(128), nz(8)),
         Ok(LandingFrame::Blocks { .. })
     ));
+}
+
+/// ⭐ ONE-ROW BLOCKS ARE ROWS — a float8 expert bank's gathered scale rows read beside a unit
+/// axis (`scale.gather(experts, 0)[:, None, :]`): 8 entries of a 12-stick row framed
+/// `[8, 1, 768]` are the rows of `[8, 768]`, the landing the rank-2 frame states — row-major,
+/// one permute from the flat frame every reader of them reads. Its near-misses keep their own
+/// frames: one row in all (the same bytes either way), one stick wide (the blocks are the flat
+/// frame's bytes), and blocks of two rows (blocks).
+#[test]
+fn one_row_blocks_wider_than_a_stick_are_rows() {
+    let rows_of = |to: &[i64], sticks: u32, entries: u32| match LandingFrame::of(
+        to,
+        plane(sticks),
+        nz(entries),
+    ) {
+        Ok(LandingFrame::Restickify {
+            entries,
+            t_rows,
+            rows,
+            w,
+        }) => (entries.get(), t_rows.get(), rows.get(), w.elems()),
+        other => panic!("{to:?}: expected the rows' landing, got {other:?}"),
+    };
+    assert_eq!(rows_of(&[8, 1, 768], 12, 8), (8, 8, 1, 768));
+    assert_eq!(rows_of(&[8, 1, 768], 12, 8), rows_of(&[8, 768], 12, 8));
+    // two one-row blocks an entry
+    assert_eq!(rows_of(&[8, 1, 128], 4, 4), (4, 8, 2, 128));
+    // a unit axis further out states nothing either
+    assert_eq!(rows_of(&[1, 8, 1, 128], 2, 8), (8, 8, 1, 128));
+    // one row in all: its own bytes
+    match LandingFrame::of(&[1, 1, 768], plane(12), nz(1)) {
+        Ok(LandingFrame::Flat { entries, rows, w }) => {
+            assert_eq!((entries.get(), rows.get(), w.elems()), (1, 1, 768));
+        }
+        other => panic!("expected the flat landing, got {other:?}"),
+    }
+    // one stick wide: one-row blocks are the flat frame's bytes, as they were
+    assert!(matches!(
+        LandingFrame::of(&[8, 1, 64], plane(1), nz(8)),
+        Ok(LandingFrame::Blocks { .. })
+    ));
+    // two rows a block: blocks
+    match LandingFrame::of(&[4, 2, 128], plane(4), nz(4)) {
+        Ok(LandingFrame::Blocks {
+            blocks, rows, w, ..
+        }) => assert_eq!((blocks.get(), rows.get(), w.elems()), (1, 2, 128)),
+        other => panic!("expected blocks, got {other:?}"),
+    }
 }
 
 /// ⭐ THE CHUNK ITERATOR'S OWN LAW — every total entry count from 1 to 200
