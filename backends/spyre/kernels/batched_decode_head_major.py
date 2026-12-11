@@ -184,18 +184,24 @@ def batched_decode_head_major_kernel(query, rep_row_ids, k_pages, v_pages,  #
 # THE BATCHED DECODE ABOVE OVER A LATENT CACHE (multi-head latent attention, absorbed): one kv head
 # every query head shares, its key `K_SIZE` lanes (the token's rotated rope key) and its value
 # `V_SIZE` lanes (the token's latent). A head's score over a cached token is its key query against
-# the key PLUS its value query against the value — `query_k` `[num_tokens, num_heads * K_SIZE]`,
-# `query_v` `[num_tokens, num_heads * V_SIZE]` — and its output is the softmax-weighted values,
+# the key PLUS its value query against the value, and its output is the softmax-weighted values,
 # `out` `[num_tokens, num_heads * V_SIZE]`. The index tables, the masks, the chunking and both
 # softmax forms are the kernel above's at `num_kv_heads = 1`; a page's `ROWS_PER_PAGE` rows cut
 # its keys and its values alike.
+#
+# A HEAD'S KEY QUERY IS `K_SIZE` OF ITS `Q_SIZE` LANES OF `query` `[num_tokens, num_heads * Q_SIZE]`
+# (the rotated part of the head's query, where the model's projection left it): `key_lanes`
+# `[Q_SIZE, K_SIZE]` holds a one where a head's lane is that key lane and a zero elsewhere, so one
+# `tl.dot` against it reads every head's key query. Its value query is its `V_SIZE` lanes of
+# `query_v` `[num_tokens, num_heads * V_SIZE]`.
 @triton.jit
-def batched_decode_latent_kernel(query_k, query_v, rep_row_ids, k_pages, v_pages,  #
+def batched_decode_latent_kernel(query, key_lanes, query_v, rep_row_ids, k_pages, v_pages,  #
                                  chunk_page_ids, mask_by_chunk, out,  #
                                  NUM_TOKENS: tl.constexpr, NUM_SEQS: tl.constexpr,  #
                                  BLOCKS_PER_CHUNK: tl.constexpr, NUM_CHUNKS: tl.constexpr,  #
                                  NUM_HEADS: tl.constexpr, BLOCK_SIZE: tl.constexpr,  #
-                                 K_SIZE: tl.constexpr, V_SIZE: tl.constexpr,  #
+                                 Q_SIZE: tl.constexpr, K_SIZE: tl.constexpr,  #
+                                 V_SIZE: tl.constexpr,  #
                                  NUM_PAGES: tl.constexpr, ROWS_PER_PAGE: tl.constexpr,  #
                                  SCALE: tl.constexpr):
     B: tl.constexpr = NUM_SEQS
@@ -208,9 +214,11 @@ def batched_decode_latent_kernel(query_k, query_v, rep_row_ids, k_pages, v_pages
     V_PAGE: tl.constexpr = BLOCK_SIZE * V_SIZE
 
     # Each query `[num_tokens * P, width / P]`: token t's row r is row t * P + r.
-    qk_rows_desc = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS * P, G * K_SIZE // P],
-                                             strides=[G * K_SIZE // P, 1],
-                                             block_shape=[1, G * K_SIZE // P])
+    q_rows_desc = tl.make_tensor_descriptor(query, shape=[NUM_TOKENS * P, G * Q_SIZE // P],
+                                            strides=[G * Q_SIZE // P, 1],
+                                            block_shape=[1, G * Q_SIZE // P])
+    lanes = tl.make_tensor_descriptor(key_lanes, shape=[Q_SIZE, K_SIZE], strides=[K_SIZE, 1],
+                                      block_shape=[Q_SIZE, K_SIZE])
     qv_rows_desc = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS * P, G * V_SIZE // P],
                                              strides=[G * V_SIZE // P, 1],
                                              block_shape=[1, G * V_SIZE // P])
@@ -231,7 +239,10 @@ def batched_decode_latent_kernel(query_k, query_v, rep_row_ids, k_pages, v_pages
                                          strides=[G * V_SIZE, 1], block_shape=[B, G * V_SIZE])
 
     rep = rep_desc.load([0])
-    qk = tl.reshape(qk_rows_desc.gather(rep, 0), [ENTRIES, G, K_SIZE])
+    # each head's key query: the lanes of its query `key_lanes` picks
+    qk = tl.reshape(tl.dot(tl.reshape(q_rows_desc.gather(rep, 0), [1, ENTRIES * G, Q_SIZE]),
+                           tl.reshape(lanes.load([0, 0]), [1, Q_SIZE, K_SIZE]),
+                           out_dtype=tl.float16), [ENTRIES, G, K_SIZE])
     qv = tl.reshape(qv_rows_desc.gather(rep, 0), [ENTRIES, G, V_SIZE])
 
     if NUM_CHUNKS > 1:

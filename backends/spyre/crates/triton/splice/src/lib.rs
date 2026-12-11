@@ -4816,7 +4816,8 @@ pub struct LatentAttnGeometry {
     pub seq: PagedSequence,
     /// `NUM_TOKENS` — the query's rows.
     pub rows: TokenRows,
-    /// `NUM_HEADS`, `K_SIZE` (its rope part), `V_SIZE` (its latent) and `SCALE`.
+    /// `NUM_HEADS`, `Q_SIZE` (a head's query), `K_SIZE` (its rope part), `V_SIZE` (its latent) and
+    /// `SCALE`.
     pub latent: Mla,
     /// `BLOCK_SIZE` — the scheduler's block.
     pub block: SchedulerBlockTokens,
@@ -4828,9 +4829,14 @@ pub struct LatentAttnGeometry {
 
 /// ⭐ A LATENT CACHE'S LANES — its key's (the latent attention's rope part) and its value's (its
 /// latent), each whole sticks: a cached page's key rows and value rows are then whole stick planes.
-/// Refused, naming the width, where one is not.
+/// And a head's query's, whole sticks as every activation row is, with the lane of them its key
+/// part starts at: the model's projection leaves a head's rope part after its other lanes, and the
+/// attention reads it there ([`Self::picks`]). Refused, naming the width, where one is not whole
+/// sticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LatentLanes {
+    query: u32,
+    key_first: u32,
     key: u32,
     value: u32,
 }
@@ -4844,14 +4850,28 @@ impl LatentLanes {
                 .map_err(|e| format!("triton splice: a latent cache's {what}: {e}"))
         };
         Ok(Self {
+            query: whole("head's query", latent.q_head())?,
+            key_first: latent.nope().get(),
             key: whole("key (its rope part)", latent.rope().get())?,
             value: whole("value (its latent)", latent.latent().get())?,
         })
     }
 
+    /// A head's lanes of the query: the kernels' `Q_SIZE`.
+    pub const fn query(self) -> u32 {
+        self.query
+    }
+
     /// The key's lanes: the kernels' `K_SIZE`.
     pub const fn key(self) -> u32 {
         self.key
+    }
+
+    /// ⭐ THE KERNELS' `key_lanes` — `[Q_SIZE, K_SIZE]`, a one where this holds and a zero
+    /// elsewhere: lane `lane` of a head's query is lane `key_lane` of its key query. The one
+    /// statement of where a head's rope part lies in its query.
+    pub const fn picks(self, lane: u32, key_lane: u32) -> bool {
+        key_lane < self.key && lane == self.key_first + key_lane
     }
 
     /// The value's lanes: the kernels' `V_SIZE`.
@@ -4860,15 +4880,20 @@ impl LatentLanes {
     }
 
     /// ⭐ A DECODE BATCH'S CHUNKING OVER THIS CACHE — [`BatchChunking::of`] at one kv head. A page's
-    /// rows cut its keys and its values alike, and a query row's cut its key part and its value
-    /// part, so the law reads the WIDER of the two as the head (a finer cut needs every head one
-    /// stick) and the NARROWER query row as the query's (the share that stops being whole sticks
-    /// first).
+    /// rows cut its keys and its values alike, and a query row's cut the query and its value part,
+    /// so the law reads the WIDER of the cache's two as the head (a finer cut needs every head one
+    /// stick) and the NARROWER of the two query rows as the query's (the share that stops being
+    /// whole sticks first).
     pub const fn chunking(self, seqs: u32, blocks: WalkBlocks, heads: QueryHeads) -> BatchChunking {
-        let (narrow, wide) = if self.key < self.value {
-            (self.key, self.value)
+        let wide = if self.key < self.value {
+            self.value
         } else {
-            (self.value, self.key)
+            self.key
+        };
+        let narrow = if self.query < self.value {
+            self.query
+        } else {
+            self.value
         };
         BatchChunking::of(
             seqs,
@@ -4881,9 +4906,10 @@ impl LatentLanes {
 }
 
 /// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent kernel for `g.seq` at `g` with its pools held
-/// at format `P` (`[query_k, query_v, query_row_index, k_pages, v_pages, page_index_table,
-/// (kv_row_pool,) mask_stack, out]`): [`paged_attn_kernel`]'s operands with the query in its two
-/// parts.
+/// at format `P` (`[query, key_lanes, query_v, query_row_index, k_pages, v_pages,
+/// page_index_table, (kv_row_pool,) mask_stack, out]`): [`paged_attn_kernel`]'s operands with the
+/// query in its two parts, the key part read out of the heads' whole query through `key_lanes`
+/// ([`LatentLanes::picks`]).
 pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
     let LatentAttnGeometry {
         seq,
@@ -4895,7 +4921,8 @@ pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedK
     } = g;
     let lanes = LatentLanes::of(latent)?;
     let mut pointers = vec![
-        ("query_k", fixed("*fp16")?),
+        ("query", fixed("*fp16")?),
+        ("key_lanes", fixed("*fp16")?),
         ("query_v", fixed("*fp16")?),
         ("query_row_index", fixed("*i32")?),
         ("k_pages", pool_ptr::<P>()),
@@ -4909,6 +4936,7 @@ pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedK
     let mut constexprs = vec![
         ("NUM_TOKENS", int(rows.get())),
         ("NUM_HEADS", int(latent.heads().get())),
+        ("Q_SIZE", int(lanes.query())),
         ("K_SIZE", int(lanes.key())),
         ("V_SIZE", int(lanes.value())),
         ("BLOCK_SIZE", int(block.get())),
@@ -4948,8 +4976,9 @@ pub struct LatentBatchedDecodeGeometry {
 }
 
 /// ⭐ A LATENT CACHE'S BATCHED DECODE KERNEL — `batched_decode_latent_kernel` at `g` with its pools
-/// held at format `P` (`[query_k, query_v, rep_row_ids, k_pages, v_pages, chunk_page_ids,
-/// mask_by_chunk, out]`): [`batched_decode_kernel`]'s operands with the query in its two parts.
+/// held at format `P` (`[query, key_lanes, query_v, rep_row_ids, k_pages, v_pages,
+/// chunk_page_ids, mask_by_chunk, out]`): [`batched_decode_kernel`]'s operands with the query in
+/// its two parts, the key part read as [`latent_attn_kernel`]'s is.
 pub fn latent_batched_decode_kernel<P: DataFormat>(
     g: LatentBatchedDecodeGeometry,
 ) -> Result<PagedKernel, String> {
@@ -4964,7 +4993,8 @@ pub fn latent_batched_decode_kernel<P: DataFormat>(
     paged_kernel(
         latent_batched_decode_row(),
         vec![
-            ("query_k", fixed("*fp16")?),
+            ("query", fixed("*fp16")?),
+            ("key_lanes", fixed("*fp16")?),
             ("query_v", fixed("*fp16")?),
             ("rep_row_ids", fixed("*i32")?),
             ("k_pages", pool_ptr::<P>()),
@@ -4980,6 +5010,7 @@ pub fn latent_batched_decode_kernel<P: DataFormat>(
             ("NUM_CHUNKS", int(chunking.num_chunks)),
             ("NUM_HEADS", int(latent.heads().get())),
             ("BLOCK_SIZE", int(block.get())),
+            ("Q_SIZE", int(lanes.query())),
             ("K_SIZE", int(lanes.key())),
             ("V_SIZE", int(lanes.value())),
             ("NUM_PAGES", int(pages.get())),
