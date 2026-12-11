@@ -492,6 +492,16 @@ pub struct RopeFreqs {
     hd: usize,
     /// One per ROTATED pair, ascending; pairs past it pass through.
     inv_freq: Vec<f32>,
+    pairs: PairLanes,
+}
+
+/// Which two lanes of a head pair `i` is.
+#[derive(Clone, Copy)]
+enum PairLanes {
+    /// `(i, i + half)`: the head's halves.
+    Halves,
+    /// `(2i, 2i + 1)`: adjacent lanes.
+    Adjacent,
 }
 
 impl RopeFreqs {
@@ -504,9 +514,12 @@ impl RopeFreqs {
     pub fn of_in(kind: crate::wiring::RotaryKind, mut inv_freq: Vec<f32>) -> RopeFreqs {
         let (hd, theta) = (kind.head_dim() as usize, kind.theta());
         let half = hd / 2;
-        let rotated_pairs = match kind {
-            crate::wiring::RotaryKind::Default { .. } => half,
-            crate::wiring::RotaryKind::Proportional { rotated, .. } => (rotated / 2) as usize,
+        let (rotated_pairs, pairs) = match kind {
+            crate::wiring::RotaryKind::Default { .. } => (half, PairLanes::Halves),
+            crate::wiring::RotaryKind::Proportional { rotated, .. } => {
+                ((rotated / 2) as usize, PairLanes::Halves)
+            }
+            crate::wiring::RotaryKind::Interleaved { .. } => (half, PairLanes::Adjacent),
         };
         // The exponent's denominator is the FULL hd — the Default class's own law at rotated ==
         // hd, and ProportionalRoPE's defining difference from ordinary partial rope.
@@ -514,7 +527,11 @@ impl RopeFreqs {
         inv_freq.extend(
             (0..rotated_pairs.min(half)).map(|i| theta.powf(-(2.0 * i as f32) / hd as f32)),
         );
-        RopeFreqs { hd, inv_freq }
+        RopeFreqs {
+            hd,
+            inv_freq,
+            pairs,
+        }
     }
 
     /// The frequency row's allocation, for the next [`Self::of_in`].
@@ -522,28 +539,46 @@ impl RopeFreqs {
         self.inv_freq
     }
 
-    /// The class's `(cos, sin)` rows at `pos` — each pair `(i, i + half)` holding one angle's.
+    /// The class's `(cos, sin)` rows at `pos` — each pair's two lanes holding its one angle's.
     pub fn cos_sin(&self, pos: u32) -> (Vec<f32>, Vec<f32>) {
         let half = self.half();
         let mut cos = vec![0.0f32; self.hd];
         let mut sin = vec![0.0f32; self.hd];
         for i in 0..half {
-            let (c, s) = self.pair(pos, i);
-            cos[i] = c;
-            sin[i] = s;
-            cos[i + half] = c;
-            sin[i + half] = s;
+            (cos[i], sin[i]) = self.pair(pos, i);
         }
+        self.lay_pairs(&mut cos);
+        self.lay_pairs(&mut sin);
         (cos, sin)
     }
 
-    /// The pairs of a head — columns `i` and `i + half` share pair `i`'s angle.
+    /// The pairs of a head — pair `i`'s two lanes share its angle.
     pub fn half(&self) -> usize {
         self.hd / 2
     }
 
+    /// A head holding pair `i`'s value at lane `i` (`i < `[`Self::half`]), laid as the class
+    /// pairs its lanes: each pair's value at both of its lanes — `(i, i + half)` for the classes
+    /// that pair the head's halves, `(2i, 2i + 1)` for the one that pairs adjacent lanes. The one
+    /// statement of which lanes a pair is, for every stager of a class's table.
+    pub fn lay_pairs<T: Copy>(&self, head: &mut [T]) {
+        let half = self.half();
+        match self.pairs {
+            PairLanes::Halves => head.copy_within(..half, half),
+            // From the last pair down: pair `i` reads lane `i`, which no later pair's lanes
+            // (`2j`, `2j + 1` with `j > i`) have written.
+            PairLanes::Adjacent => {
+                for i in (0..half).rev() {
+                    let v = head[i];
+                    head[2 * i] = v;
+                    head[2 * i + 1] = v;
+                }
+            }
+        }
+    }
+
     /// Pair `i`'s `(cos, sin)` at `pos` (`i < `[`Self::half`]) — the one angle [`Self::cos_sin`]
-    /// writes at columns `i` and `i + half`, for a stager writing a row in place.
+    /// writes at the pair's two lanes, for a stager writing a row in place.
     pub fn pair(&self, pos: u32, i: usize) -> (f32, f32) {
         match self.inv_freq.get(i) {
             Some(&inv_freq) => {
@@ -597,6 +632,39 @@ mod rope_tests {
                     "sin repeat pos={pos} hd={hd} i={i}"
                 );
             }
+        }
+    }
+
+    /// A latent attention's rope part pairs ADJACENT lanes: lanes `2i` and `2i + 1` hold pair
+    /// `i`'s angle `pos · θ^(-2i / hd)`, the exponent over the part's own width — and the two
+    /// lanes of a halves pair (`i`, `i + half`) do not share one, which a table laid by the other
+    /// classes' pairing would.
+    #[test]
+    fn an_interleaved_class_pairs_adjacent_lanes() {
+        for &(pos, hd, theta) in &[(1u32, 64u32, 1e6f32), (37, 64, 1e6), (5, 128, 1e4)] {
+            let kind = crate::wiring::RotaryKind::Interleaved {
+                head_dim: hd,
+                theta_bits: theta.to_bits(),
+            };
+            let (cos, sin) = super::rope_cos_sin_kind(pos, kind);
+            assert_eq!(cos.len(), hd as usize);
+            for i in 0..(hd / 2) as usize {
+                let (s, c) = (pos as f32 * theta.powf(-(2.0 * i as f32) / hd as f32)).sin_cos();
+                for lane in [2 * i, 2 * i + 1] {
+                    assert_eq!(
+                        (cos[lane].to_bits(), sin[lane].to_bits()),
+                        (c.to_bits(), s.to_bits()),
+                        "pos={pos} hd={hd} pair {i} lane {lane}"
+                    );
+                }
+            }
+            let half = (hd / 2) as usize;
+            assert_ne!(
+                sin[1].to_bits(),
+                sin[1 + half].to_bits(),
+                "pos={pos} hd={hd}: lanes 1 and {} are different pairs",
+                1 + half
+            );
         }
     }
 }

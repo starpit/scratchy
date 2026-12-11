@@ -536,8 +536,9 @@ impl CardTable for RotaryRows<'_> {
     }
     /// Written in place — [`tile_rotary_row`] of [`crate::manifest::RopeFreqs::cos_sin`]'s row,
     /// value for value, with no row built on the way: each pair's angle once, narrowed a stick at a
-    /// time into the first head's column `i` ([`crate::sen_convert::f32_to_sen_slice`]), copied to
-    /// its pair column `i + half`, then the head copied into every whole head. A column no pair
+    /// time into the first head's column `i` ([`crate::sen_convert::f32_to_sen_slice`]), laid at
+    /// its pair's two lanes ([`crate::manifest::RopeFreqs::lay_pairs`]), then the head copied into
+    /// every whole head. A column no pair
     /// writes (past the last whole head, or an odd head dim's last) stays zero, as the tiled row
     /// leaves it.
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
@@ -555,7 +556,7 @@ impl CardTable for RotaryRows<'_> {
                 }
                 crate::sen_convert::f32_to_sen_slice(vals, dst);
             }
-            head.copy_within(..half, half);
+            self.freqs.lay_pairs(head);
             for h in rest.chunks_exact_mut(hd) {
                 h.copy_from_slice(head);
             }

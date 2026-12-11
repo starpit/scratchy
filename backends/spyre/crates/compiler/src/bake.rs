@@ -692,6 +692,18 @@ fn emit_superdsc_wiring(
                     }
                 }
             }
+            scratchy_target_spyre::wiring::RotaryKind::Interleaved {
+                head_dim,
+                theta_bits,
+            } => {
+                let hd_lit = u32l(head_dim);
+                let tb = u32l(theta_bits);
+                quote! {
+                    ::scratchy_target_spyre::wiring::RotaryKind::Interleaved {
+                        head_dim: #hd_lit, theta_bits: #tb,
+                    }
+                }
+            }
         }
     };
     let rot_srcs = |want_cos: bool| -> Vec<(u32, u32, bool)> {

@@ -589,6 +589,8 @@ impl Geometry {
 ///   `2i < rotated`, INFINITE past it (the pass-through lanes — identity, the
 ///   tail stays unrotated). The exponent's denominator is the FULL hd, not
 ///   `rotated`: that is the class's defining difference.
+/// - `Interleaved` — a latent attention's rope part (`mla.metal`'s `mla_rotate`): `freq_i =
+///   θ^(-2i/hd)` over the part's own width, pairing ADJACENT lanes `(2i, 2i + 1)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RotaryKind {
     /// The base class: full rotary at the class's own head dim and θ.
@@ -608,22 +610,31 @@ pub enum RotaryKind {
         /// pass-through (freq = ∞ ⇒ cos 1, sin 0).
         rotated: u32,
     },
+    /// Multi-head latent attention's rope part: full rotary over the part's own `head_dim`
+    /// lanes, each pair two ADJACENT lanes.
+    Interleaved {
+        /// The rope part's width — a query head's rotated lanes, and the shared key's.
+        head_dim: u32,
+        theta_bits: u32,
+    },
 }
 
 impl RotaryKind {
     /// The class's head dim — the width one row of its table spans.
     pub const fn head_dim(self) -> u32 {
         match self {
-            Self::Default { head_dim, .. } | Self::Proportional { head_dim, .. } => head_dim,
+            Self::Default { head_dim, .. }
+            | Self::Proportional { head_dim, .. }
+            | Self::Interleaved { head_dim, .. } => head_dim,
         }
     }
 
     /// The class's rope base θ, as bits (see [`Geometry::rope_theta_bits`]).
     pub const fn theta(self) -> f32 {
         match self {
-            Self::Default { theta_bits, .. } | Self::Proportional { theta_bits, .. } => {
-                f32::from_bits(theta_bits)
-            }
+            Self::Default { theta_bits, .. }
+            | Self::Proportional { theta_bits, .. }
+            | Self::Interleaved { theta_bits, .. } => f32::from_bits(theta_bits),
         }
     }
 }
@@ -633,6 +644,11 @@ impl RotaryKind {
 /// source ([`Wiring::sin_srcs`]). A head dim with no factored rotate is a build error naming the
 /// model.
 pub fn sin_table_of(kind: RotaryKind, model: &str) -> SinTable<Vec<RotSign>> {
+    // A latent attention's rotation contracts against its pairing's permutation, an operand of
+    // its kernel (`kernels/mlarope.py`) that carries the sign: its table is the plain one.
+    if let RotaryKind::Interleaved { .. } = kind {
+        return SinTable::Plain;
+    }
     let hd = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
         u64::from(kind.head_dim()),
         model,
