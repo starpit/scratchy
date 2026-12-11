@@ -815,6 +815,189 @@ fn spliced_head_matmul_executes_the_real_program() {
     );
 }
 
+/// The latent attention's rotations: glm-4.7-flash's query plane (20 heads, each 192 un-rotated
+/// lanes then a 64-lane rope part) and its shared key (one head, all rope), at decode and a
+/// prefill rung; and a small plane whose rope part is two sticks. (M, HEADS, NOPE, ROPE).
+const MLA_ROPE_SHAPES: &[(u32, u32, u32, u32)] = &[
+    (1, 20, 192, 64),
+    (31, 20, 192, 64),
+    (1, 1, 0, 64),
+    (31, 1, 0, 64),
+    (1, 4, 64, 128),
+];
+
+/// ⭐ A LATENT ATTENTION'S ROTATION IS FOUR OPS A HEAD — `kernels/mlarope.py` through the door:
+/// each head's rope part contracted against the pairing's permutation, multiplied by each table,
+/// and summed, and nothing else.
+#[test]
+fn spliced_mla_rope_lowers_through_the_door() {
+    for &(m, heads, nope, rope) in MLA_ROPE_SHAPES {
+        let what = format!("m={m} heads={heads} nope={nope} rope={rope}");
+        let ir = mla_rope_ir(m, heads, nope, rope);
+        let weight_ids: HashSet<u32> = [1u32, 2u32, 3u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let spliced = spliced_mla_rope(&ir, heads, nope, rope);
+        assert_eq!(spliced.op_name, "mlarope_s0", "op_name ({what})");
+        let mut sym = 0i64;
+        let emitted = door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| panic!("spliced program lowered ({what}): {}", e.message));
+        let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+        for o in &emitted {
+            for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+            }
+        }
+        let heads = heads as usize;
+        assert_eq!(
+            funcs,
+            [
+                ("add".to_string(), heads),
+                ("batchmatmul".to_string(), heads),
+                ("multiply".to_string(), 2 * heads),
+            ]
+            .into_iter()
+            .collect(),
+            "a contraction, two multiplies and an add a head, and nothing else ({what})"
+        );
+    }
+}
+
+/// ⭐ A HEAD'S PARTS ARE WHOLE STICKS — the rotation's geometry refuses, by name, a rope part or
+/// an un-rotated part that is not: a window of a stick-major tensor is a run of whole stick
+/// columns.
+#[test]
+fn an_mla_rope_off_whole_sticks_is_refused_by_name() {
+    for (nope, rope, names) in [(192u32, 96u32, "rope part"), (96, 64, "un-rotated lanes")] {
+        let err = scratchy_triton_splice::MlaRopeGeometry::of(
+            scratchy_triton_splice::QueryHeads::new(4),
+            nope,
+            scratchy_triton_splice::RotDim::new(rope),
+        )
+        .expect_err("a part off whole sticks");
+        assert!(err.contains(names), "nope={nope} rope={rope}: {err}");
+    }
+}
+
+/// ⭐ THE ROTATION TURNS EACH PAIR BY ITS ROW'S ANGLE — the real spliced program through the
+/// production session entry, against a host reference: lanes `(2i, 2i + 1)` of every head's rope
+/// part rotated by the angle the tables hold for the row and the pair, `(x0·c − x1·s, x1·c +
+/// x0·s)`. Every row's and every pair's angle differs and every head's lanes differ, so a
+/// neighbour's window, another row's angle or the permutation read transposed (the rotation the
+/// other way) each miss. The un-rotated lanes are not the program's: only the rope parts are read
+/// back.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn spliced_mla_rope_executes_the_real_program() {
+    let mut failed = Vec::new();
+    for &(m, heads, nope, rope) in MLA_ROPE_SHAPES {
+        let what = format!("m={m} heads={heads} nope={nope} rope={rope}");
+        let lanes = nope + rope;
+        let ir = mla_rope_ir(m, heads, nope, rope);
+        // A value in (-1, 1) that repeats along no axis of the plane.
+        let noise = |i: u32| -> f32 {
+            let x = i.wrapping_mul(2654435761).wrapping_add(7).rotate_left(13);
+            (x.wrapping_mul(2246822519) >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let x: Vec<f32> = (0..m * heads * lanes).map(noise).collect();
+        // Row `r`, pair `i`: its own angle, at both of the pair's lanes.
+        let angle = |r: u32, lane: u32| 0.37 * (r + 1) as f32 + 0.11 * (lane / 2) as f32;
+        let table = |f: fn(f32) -> f32| -> Vec<f32> {
+            (0..m)
+                .flat_map(|r| (0..rope).map(move |lane| f(angle(r, lane))))
+                .collect()
+        };
+        let (cos, sin) = (table(f32::cos), table(f32::sin));
+        // The adjacent pairing's permutation, presented `[out, in]`: lane `2i` reads `−x[2i + 1]`,
+        // lane `2i + 1` reads `x[2i]`.
+        let mut p = vec![0.0f32; (rope * rope) as usize];
+        for i in 0..rope / 2 {
+            p[(2 * i * rope + 2 * i + 1) as usize] = -1.0;
+            p[((2 * i + 1) * rope + 2 * i) as usize] = 1.0;
+        }
+        let at = |r: u32, h: u32, lane: u32| (r * heads * lanes + h * lanes + nope + lane) as usize;
+        let mut want = vec![0.0f32; (m * heads * rope) as usize];
+        for r in 0..m {
+            for h in 0..heads {
+                for i in 0..rope / 2 {
+                    let (x0, x1) = (x[at(r, h, 2 * i)], x[at(r, h, 2 * i + 1)]);
+                    let (c, s) = (angle(r, 2 * i).cos(), angle(r, 2 * i).sin());
+                    let o = ((r * heads + h) * rope + 2 * i) as usize;
+                    want[o] = x0 * c - x1 * s;
+                    want[o + 1] = x1 * c + x0 * s;
+                }
+            }
+        }
+        let spliced = spliced_mla_rope(&ir, heads, nope, rope);
+        let group = ktir_node_group(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+        );
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[group], &[4u64])],
+            Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("build the one-program session ({what}): {e:?}"));
+        let out = session
+            .run_step(
+                0,
+                vec![
+                    (0, x, vec![m as usize, (heads * lanes) as usize]),
+                    (1, cos, vec![m as usize, rope as usize]),
+                    (2, sin, vec![m as usize, rope as usize]),
+                    (3, p, vec![rope as usize, rope as usize]),
+                ],
+                &[(4, 0)],
+            )
+            .unwrap_or_else(|e| panic!("run the spliced rotation ({what}): {e:?}"));
+        let plane = &out[&4];
+        let got: Vec<f32> = (0..m)
+            .flat_map(|r| (0..heads).flat_map(move |h| (0..rope).map(move |l| (r, h, l))))
+            .map(|(r, h, l)| plane[at(r, h, l)])
+            .collect();
+        let max_abs = max_abs_err(&got, &want);
+        if max_abs >= 0.01 {
+            let per_head: Vec<String> = (0..heads)
+                .map(|h| {
+                    let worst = (0..m)
+                        .flat_map(|r| (0..rope).map(move |l| ((r * heads + h) * rope + l) as usize))
+                        .map(|o| (got[o] - want[o]).abs())
+                        .fold(0f32, f32::max);
+                    format!("{worst:.3}")
+                })
+                .collect();
+            failed.push(format!(
+                "{what}: max abs err {max_abs}; per head [{}]; head 0 row 0 got {:?} want {:?}",
+                per_head.join(", "),
+                &got[..8],
+                &want[..8]
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "the rotation diverged from the host reference:\n{}",
+        failed.join("\n")
+    );
+}
+
 /// ⛔ THE GOLDEN IS NOT EXECUTION. The byte-identity gate pins the DESCRIPTOR emission
 /// through the door, but the E2E serving path (`spyre-emu`) executes the spliced KTIR
 /// programs themselves through the emulator's fused/resident path — a different consumer
@@ -2136,6 +2319,83 @@ fn head_matmul_ir(m: u32, heads: u32, lanes: u32, k: u32, n: u32) -> SubtileIR {
         result: TensorId::from_index(2),
         op_output: Vec::new(),
     }
+}
+
+/// A latent attention's rotation as its own graph: the plane t0, the position tables t1 (cos) and
+/// t2 (sin), the pairing's permutation t3, and the rotated plane t4. The tape's node states the
+/// plane alone; the tables and the permutation are the lowering's own tensors.
+fn mla_rope_ir(m: u32, heads: u32, nope: u32, rope: u32) -> SubtileIR {
+    use scratchy_ir::model_facts as mf;
+    let width = heads * (nope + rope);
+    let tensors = vec![
+        TensorShape::lit(m, width),
+        TensorShape::lit(m, rope),
+        TensorShape::lit(m, rope),
+        TensorShape::lit(rope, rope),
+        TensorShape::lit(m, width),
+    ];
+    let whole = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: tensors[t].whole(),
+    };
+    // The op's facts: the rotation reads its geometry from the splice's own statement, so the
+    // un-rotated width here only has to be a head dim (the shared key's plane has none).
+    let mla = mf::Mla::new(
+        mf::QueryHeads::new(heads),
+        mf::LatentRank::new(512),
+        mf::HeadDim::new(nope.max(64)),
+        mf::RotDim::new(rope),
+        mf::HeadDim::new(256),
+        mf::AttnScale::new(0.0625),
+    )
+    .expect("the shape's latent attention");
+    let node = SubtileNode {
+        id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
+        op: SubOp::MlaRopeQ { mla },
+        inputs: vec![whole(0)],
+        output: whole(4),
+    };
+    SubtileIR {
+        dims: Dims::default(),
+        tensors,
+        num_sources: 4,
+        nodes: vec![node],
+        result: TensorId::from_index(4),
+        op_output: Vec::new(),
+    }
+}
+
+/// `mla_rope_ir`'s rotation, spliced: every operand its whole tensor.
+fn spliced_mla_rope(
+    ir: &SubtileIR,
+    heads: u32,
+    nope: u32,
+    rope: u32,
+) -> ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
+    let whole = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: ir.tensors[t].whole(),
+    };
+    let g = scratchy_triton_splice::MlaRopeGeometry::of(
+        scratchy_triton_splice::QueryHeads::new(heads),
+        nope,
+        scratchy_triton_splice::RotDim::new(rope),
+    )
+    .unwrap_or_else(|e| panic!("the rotation's geometry: {e}"));
+    scratchy_triton_splice::lower_mla_rope(
+        &ir.nodes[0],
+        ir,
+        scratchy_triton_splice::MlaRopeOperands {
+            x: whole(0),
+            cos: whole(1),
+            sin: whole(2),
+            p: whole(3),
+            out: whole(4),
+        },
+        g,
+        "mlarope_s0",
+    )
+    .unwrap_or_else(|e| panic!("splice compiled heads={heads} nope={nope} rope={rope}: {e}"))
 }
 
 /// The rope shapes that matter for the delivery scope: granite 2b (hd 64, the lane factor

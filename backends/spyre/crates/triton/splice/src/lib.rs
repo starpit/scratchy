@@ -4939,6 +4939,186 @@ impl HeadKernelGeometry {
     }
 }
 
+/// `kernels/mlarope.py`: multi-head latent attention's rotation, a whole-function body the walk
+/// lowers op by op — each head's contraction against the pairing's `P`, its two table multiplies
+/// and their sum. Placed by [`lower_mla_rope`], which the spyre emitter's own arms call; no
+/// `SubOp` reaches it through [`row`].
+const MLA_ROPE_SRC: &str = include_str!("../../../../kernels/mlarope.py");
+/// [`MLA_ROPE_SRC`]'s file, as a refusal names it.
+const MLA_ROPE_FILE: &str = "mlarope.py";
+/// [`MLA_ROPE_SRC`]'s entry.
+const MLA_ROPE_ENTRY: &str = "mla_rope_fwd";
+
+/// ⭐ A LATENT ATTENTION'S ROTATED PLANE — `heads` heads side by side, each `nope` un-rotated lanes
+/// then the `rope` lanes its rotation turns (`mlarope.py`'s constexprs). The query plane is the
+/// model's heads; the shared key is one head with no un-rotated lanes.
+///
+/// The one constructor holds the laws the kernel's tiles and the walk's windows rest on: a head
+/// has a rope part, and both parts are whole sticks — head `h`'s rope part then starts on stick
+/// column `(h · lanes + nope) / 64`, the only corner a stick-major tensor has an address for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlaRopeGeometry {
+    heads: u32,
+    nope: u32,
+    rope: u32,
+}
+
+impl MlaRopeGeometry {
+    /// `heads` heads of `nope` un-rotated lanes then `rope` rotated ones — refused, naming the
+    /// numbers, where a law breaks.
+    pub fn of(heads: QueryHeads, nope: u32, rope: RotDim) -> Result<Self, String> {
+        use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+        let whole = |what: &str, v: u32| {
+            StickExtent::<Fp16>::new(v)
+                .map(|s| s.elems())
+                .map_err(|e| format!("a head's {what}: {e}"))
+        };
+        Ok(Self {
+            heads: heads.get(),
+            // No un-rotated lanes is the shared key's own shape, and has no stick law to hold.
+            nope: match nope {
+                0 => 0,
+                n => whole("un-rotated lanes", n)?,
+            },
+            rope: whole("rope part", rope.get())?,
+        })
+    }
+
+    /// A head's lanes: its un-rotated part, then its rope part.
+    pub const fn lanes(self) -> u32 {
+        self.nope + self.rope
+    }
+
+    /// The plane's width: every head side by side.
+    pub const fn width(self) -> u32 {
+        self.heads * self.lanes()
+    }
+
+    /// The heads.
+    pub const fn heads(self) -> u32 {
+        self.heads
+    }
+
+    /// A head's un-rotated lanes.
+    pub const fn nope(self) -> u32 {
+        self.nope
+    }
+
+    /// A head's rope part.
+    pub const fn rope(self) -> u32 {
+        self.rope
+    }
+}
+
+/// The tensors a latent attention's rotation reads and writes ([`lower_mla_rope`]): the plane,
+/// the position tables `[rows, rope]`, the pairing's `[rope, rope]` permutation presented `[out,
+/// in]`, and the rotated plane.
+#[derive(Clone, Copy, Debug)]
+pub struct MlaRopeOperands {
+    pub x: scratchy_subtile::subtile_ir::TensorRegion,
+    pub cos: scratchy_subtile::subtile_ir::TensorRegion,
+    pub sin: scratchy_subtile::subtile_ir::TensorRegion,
+    pub p: scratchy_subtile::subtile_ir::TensorRegion,
+    pub out: scratchy_subtile::subtile_ir::TensorRegion,
+}
+
+/// THE LATENT ATTENTION'S ROTATION — `kernels/mlarope.py` over `at`'s tensors at geometry `g`:
+/// one spliced program named `name`, writing each head's rope part of `at.out` and nothing else
+/// of it. `node` is the tape op the rotation realizes (`MlaRopeQ`, or `MlaAppend` for the shared
+/// key) — its id and op key the program like every other; its tables and `P` are the lowering's
+/// own tensors, which the tape's node does not state.
+pub fn lower_mla_rope<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    at: MlaRopeOperands,
+    g: MlaRopeGeometry,
+    name: &str,
+) -> Result<EmittedOp<T>, String> {
+    let refuse = |why: String| format!("triton splice: {name}: {why}");
+    // Every operand is its whole tensor: the kernel's descriptors state the tensors' own shapes.
+    for (what, tr) in [
+        ("plane", &at.x),
+        ("cos table", &at.cos),
+        ("sin table", &at.sin),
+        ("permutation", &at.p),
+        ("output", &at.out),
+    ] {
+        if !whole_region(ir, tr) {
+            return Err(refuse(format!(
+                "its {what} is a window of t{} — the rotation reads and writes whole tensors",
+                tr.tensor.index()
+            )));
+        }
+    }
+    let rows = at.out.region.rows;
+    let shape = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
+        (tr.region.rows.len(), tr.region.cols.len())
+    };
+    let plane = (rows.len(), g.width());
+    for (what, tr, want) in [
+        ("plane", &at.x, plane),
+        ("output", &at.out, plane),
+        ("cos table", &at.cos, (rows.len(), g.rope())),
+        ("sin table", &at.sin, (rows.len(), g.rope())),
+        ("permutation", &at.p, (g.rope(), g.rope())),
+    ] {
+        if shape(tr) != want {
+            return Err(refuse(format!(
+                "its {what} t{} is {:?}, and {} heads of {} + {} lanes over {} rows make it {want:?}",
+                tr.tensor.index(),
+                shape(tr),
+                g.heads(),
+                g.nope(),
+                g.rope(),
+                rows.len()
+            )));
+        }
+    }
+    let mut signature: HashMap<String, ArgSpec> = HashMap::new();
+    let mut constexprs: HashMap<String, Val> = HashMap::new();
+    let mut ints: Vec<(&'static str, ktir_superdsc::extent::Extent)> = Vec::new();
+    for p in ["desc_x", "desc_cos", "desc_sin", "desc_p", "desc_o"] {
+        signature.insert(p.to_string(), fixed("*fp16")?);
+    }
+    let lit = ktir_superdsc::extent::Extent::lit;
+    for (k, v) in [
+        ("M", declared_extent(rows.extent())),
+        ("HEADS", lit(g.heads())),
+        ("LANES", lit(g.lanes())),
+        ("NOPE", lit(g.nope())),
+        ("ROPE", lit(g.rope())),
+    ] {
+        bind(&mut signature, &mut constexprs, &mut ints, k, Bound::Int(v));
+    }
+    let spec = KernelSpec {
+        file: MLA_ROPE_FILE.to_string(),
+        kernel: MLA_ROPE_ENTRY.to_string(),
+        signature,
+        constexprs,
+    };
+    let module = compile_kernel(MLA_ROPE_SRC, &spec, &[1])?;
+    let rotation = SubtileNode {
+        id: node.id,
+        op: node.op,
+        inputs: vec![at.x, at.cos, at.sin, at.p],
+        output: at.out,
+    };
+    let mut k = mint(
+        &rotation,
+        &module,
+        &Program::Walk,
+        default_bindings(&rotation),
+    )?;
+    k.values = Some(declared_values(MLA_ROPE_SRC, &spec, &ints, &module)?);
+    k.func.name = Arena::global().str(name.to_string());
+    let mut e = EmittedOp::bare(name.to_string());
+    e.ktir = Some(k);
+    Ok(e)
+}
+
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
