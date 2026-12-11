@@ -539,23 +539,39 @@ impl CardTable for RotaryRows<'_> {
     /// time into the first head's column `i` ([`crate::sen_convert::f32_to_sen_slice`]), copied to
     /// its pair column `i + half`, then the head copied into every whole head. A column no pair
     /// writes (past the last whole head, or an odd head dim's last) stays zero, as the tiled row
-    /// leaves it.
+    /// leaves it. A window's head ([`crate::manifest::RopeFreqs::window`]) is the identity's value
+    /// in every lane, then each of the window's pairs at its two lanes.
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
         let hd = self.kind.head_dim() as usize;
         let (half, pos) = (self.freqs.half(), self.positions[r]);
         row.fill(crate::sen_convert::SenF16::default());
         if let Some((head, rest)) = row.split_at_mut_checked(hd) {
             const STICK: usize = ktir_superdsc::sdsc_abstract::POOL_STICK as usize;
-            let mut stick = [0.0f32; STICK];
-            for (n, dst) in head[..half].chunks_mut(STICK).enumerate() {
-                let vals = &mut stick[..dst.len()];
-                for (k, v) in vals.iter_mut().enumerate() {
-                    let (c, s) = self.freqs.pair(pos, n * STICK + k);
-                    *v = if self.want_cos { c } else { s };
+            if let Some(window) = self.freqs.window() {
+                head.fill(crate::sen_convert::f32_to_sen(if self.want_cos {
+                    1.0
+                } else {
+                    0.0
+                }));
+                for i in 0..window.pairs() {
+                    let (c, s) = self.freqs.pair(pos, i as usize);
+                    let v = crate::sen_convert::f32_to_sen(if self.want_cos { c } else { s });
+                    let (a, b) = window.lanes_of(i);
+                    head[a as usize] = v;
+                    head[b as usize] = v;
                 }
-                crate::sen_convert::f32_to_sen_slice(vals, dst);
+            } else {
+                let mut stick = [0.0f32; STICK];
+                for (n, dst) in head[..half].chunks_mut(STICK).enumerate() {
+                    let vals = &mut stick[..dst.len()];
+                    for (k, v) in vals.iter_mut().enumerate() {
+                        let (c, s) = self.freqs.pair(pos, n * STICK + k);
+                        *v = if self.want_cos { c } else { s };
+                    }
+                    crate::sen_convert::f32_to_sen_slice(vals, dst);
+                }
+                head.copy_within(..half, half);
             }
-            head.copy_within(..half, half);
             for h in rest.chunks_exact_mut(hd) {
                 h.copy_from_slice(head);
             }
@@ -1057,6 +1073,20 @@ mod tests {
             theta_bits: 1_232_348_160,
             rotated: 128,
         };
+        // A window's heads: a latent attention's query head (its rope part after 192 other lanes,
+        // adjacent lanes paired) and its shared key (all window), and a window paired by halves.
+        const QUERY: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Window {
+            theta_bits: 1_232_348_160,
+            window: crate::wiring::RopeWindow::baked(256, 192, 64, 2),
+        };
+        const KEY: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Window {
+            theta_bits: 1_232_348_160,
+            window: crate::wiring::RopeWindow::baked(64, 0, 64, 2),
+        };
+        const HALVES: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Window {
+            theta_bits: 1_232_348_160,
+            window: crate::wiring::RopeWindow::baked(256, 192, 64, 64),
+        };
         for (rows, stick_major) in [(1usize, true), (3, true), (4, true), (3, false)] {
             let sh = ForwardShape {
                 rows,
@@ -1065,6 +1095,9 @@ mod tests {
                     (7, 64, KIND),
                     (10, 768, WIDE),
                     (11, 1024, PROPORTIONAL),
+                    (14, 512, QUERY),
+                    (16, 64, KEY),
+                    (18, 512, HALVES),
                 ],
                 sin_srcs: &[
                     (6, 128, KIND, crate::wiring::SinTable::Plain),
@@ -1072,6 +1105,9 @@ mod tests {
                     (9, 256, KIND, SIGNED),
                     (12, 768, WIDE, SIGNED),
                     (13, 1024, PROPORTIONAL, SIGNED),
+                    (15, 512, QUERY, crate::wiring::SinTable::Plain),
+                    (17, 64, KEY, crate::wiring::SinTable::Plain),
+                    (19, 512, HALVES, crate::wiring::SinTable::Plain),
                 ],
                 ..shape()
             };
