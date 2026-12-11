@@ -662,6 +662,9 @@ impl GraphExtent {
                 SubOp::AttnDecode { .. } => {
                     Some(("AttnDecode query rows", node.output.region.rows.len()))
                 }
+                SubOp::MlaAttend { .. } => {
+                    Some(("MlaAttend query rows", node.output.region.rows.len()))
+                }
                 SubOp::MatmulTile { .. }
                     if is_prefill_lm_head_tail(node, ir, rows_are_requests) =>
                 {
@@ -2170,6 +2173,7 @@ pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
         .iter()
         .find_map(|n| match &n.op {
             SubOp::AttnDecode { attention, .. } => Some(AttnStepKey::classes(attention)),
+            SubOp::MlaAttend { .. } => Some(vec![AttnStepKey::latent()]),
             _ => None,
         })
         .unwrap_or_default()
@@ -2219,6 +2223,16 @@ impl AttnStepKey {
             ))
             .map(|mask| AttnStepKey::of_attention(&mask, attention))
             .collect()
+    }
+
+    /// The key a latent cache's attention states (`MlaAttend`, and `MlaAppend` its writer): causal,
+    /// over the cache's one kv head, and its model's one class.
+    pub fn latent() -> AttnStepKey {
+        AttnStepKey {
+            window: None,
+            kv_heads: scratchy_ir::model_facts::KvHeads::new(1),
+            class: 0,
+        }
     }
 
     /// The op's window, `None` for a causal one.
@@ -3004,16 +3018,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     let windows = if batch || decode {
         1
     } else {
-        let s = query_rows.requests().get();
-        if s > ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
-            return Err(format!(
-                "triton splice: AttnDecode t{}: a packed prefill of {s} window(s) — the reserved \
-                 tid space holds {} (PAGED_MAX_WINDOWS); the bake's packed table outgrew it",
-                node.output.tensor.index(),
-                ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS,
-            ));
-        }
-        s
+        packed_windows(
+            &format!("AttnDecode t{}", node.output.tensor.index()),
+            query_rows,
+        )?
     };
     // ⭐ THE BINDINGS ARE THE WINDOW'S WHOLE REACH. A window's activation-segment operands are
     // EXACTLY its three per-request tables (`query_row_index`, `page_index_table`, `mask_stack`)
@@ -3023,14 +3031,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // KV, and the decode-only `kv_row_pool` stays the step's own (decode never packs). A new
     // activation-segment operand added here is a new table the host must stage per window — it
     // does not ride for free.
-    let KtirNode {
-        func,
-        program,
-        values,
-        ..
-    } = positional;
-    let mut out = Vec::with_capacity(windows as usize);
-    for r in 0..windows {
+    window_family(positional, node.id.index(), windows, |r| {
         // ⭐ THE WINDOW FAMILY AT THE OP'S OWN CLASS — the query row index is the graph's own rows
         // (shared), the page table and mask stack are the class's own ([`paged_window_of_class`],
         // the one law the wiring's mask-family check also reads).
@@ -3046,10 +3047,52 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             bindings.push(BufferId::new(tids.kv_row_pool));
         }
         bindings.extend([window(WindowTable::Mask), t(&node.output)]);
+        (bindings, window(WindowTable::Mask))
+    })
+}
+
+/// A packed prefill's window count — its pair's request capacity, refused by name past the
+/// reserved tid space ([`ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS`]): the bake's packed
+/// table outgrew what the region holds, a bake bug, never a wrap onto another region's tids. `at`
+/// names the attention.
+fn packed_windows(
+    at: &str,
+    query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+) -> Result<u32, String> {
+    let s = query_rows.requests().get();
+    if s > ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
+        return Err(format!(
+            "triton splice: {at}: a packed prefill of {s} window(s) — the reserved tid space \
+             holds {} (PAGED_MAX_WINDOWS); the bake's packed table outgrew it",
+            ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS,
+        ));
+    }
+    Ok(s)
+}
+
+/// ⭐ THE WINDOW FAMILY'S OPS — the one compiled module `positional` restated once a window:
+/// window `r` is named `attn_s{id}` (`_w{r}` past the first) over `window(r)`'s bindings and reads
+/// `window(r)`'s mask. Refused, by the window's name, where the kernel's parameter list and a
+/// window's bindings disagree in length.
+fn window_family<T: ktir_superdsc::collective::Tp>(
+    positional: KtirNode,
+    id: usize,
+    windows: u32,
+    window: impl Fn(u32) -> (Vec<BufferId>, BufferId),
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let KtirNode {
+        func,
+        program,
+        values,
+        ..
+    } = positional;
+    let mut out = Vec::with_capacity(windows as usize);
+    for r in 0..windows {
+        let (bindings, mask) = window(r);
         let name = if r == 0 {
-            format!("attn_s{}", node.id.index())
+            format!("attn_s{id}")
         } else {
-            format!("attn_s{}_w{}", node.id.index(), r)
+            format!("attn_s{id}_w{r}")
         };
         if func.arguments.len() != bindings.len() {
             return Err(format!(
@@ -3066,7 +3109,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             },
             program,
             bindings,
-            mask: Some(window(WindowTable::Mask)),
+            mask: Some(mask),
             node_out_tid: None,
             answer_rows: None,
             values: values.clone(),
@@ -3078,6 +3121,367 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         out.push(e);
     }
     Ok(out)
+}
+
+/// The rotation unit `MlaRopeQ` and `MlaAppend` state: their op pairs lanes `(2i, 2i + 1)`, a
+/// rotate-half over two lanes.
+const LATENT_ROPE_UNIT: HeadDim = HeadDim::new(2);
+
+/// ⭐ A ROTATION'S TABLES — the `cos` and `sin` sources a rotary's rows read, a row a token. A
+/// latent attention's tape states none on its ops (their positions are the forward's), so the
+/// target states the sources and names them here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotaryTables {
+    pub cos: scratchy_subtile::subtile_ir::TensorId,
+    pub sin: scratchy_subtile::subtile_ir::TensorId,
+}
+
+/// ⭐ ONE LAYER'S LATENT CACHE — its key pool (each token's rotated rope key) and its value pool
+/// (each token's latent): the layer's paged pools at one kv head, a token's cached row
+/// `[latent | rotated key]` held once across the two. The tape names a layer's cache by the
+/// layer alone, so the target names the pools here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentPools {
+    pub key: scratchy_subtile::subtile_ir::TensorId,
+    pub value: scratchy_subtile::subtile_ir::TensorId,
+}
+
+/// A latent cache's two pools, verified one cache: the key pool `[slots, key]` and the value pool
+/// `[slots, value]` over the same whole number of pages ([`pool_pages`]).
+struct LatentCache {
+    pages: std::num::NonZeroU32,
+    view: ContextPages,
+}
+
+impl LatentCache {
+    /// The sole constructor — both pools stated, both verified one cache.
+    fn of<F: scratchy_subtile::subtile_ir::RopeForm>(
+        ir: &SubtileIR<F>,
+        pools: LatentPools,
+        lanes: LatentLanes,
+        at: &str,
+    ) -> Result<Self, String> {
+        let whole_of = |t: scratchy_subtile::subtile_ir::TensorId| {
+            scratchy_subtile::subtile_ir::TensorRegion {
+                tensor: t,
+                region: ir.tensors[t.index()].whole(),
+            }
+        };
+        let pages = pool_pages(ir, &whole_of(pools.key), lanes.key(), "latent key")?;
+        let v_pages = pool_pages(ir, &whole_of(pools.value), lanes.value(), "latent value")?;
+        if v_pages != pages {
+            return Err(format!(
+                "triton splice: {at}: the key pool is {pages} page(s) and the value pool \
+                 {v_pages} — they are one cache's and must state the same page count"
+            ));
+        }
+        // ⭐ THE KERNELS' VIEW IS THE CACHE'S OWN PAGES: a latent attention's ops state no context,
+        // and its pools are the context's (the bake's pool law), so the write, the attention and
+        // the wiring's step all read the view off the key pool's rows.
+        let slots = positive(
+            ir.tensors[pools.key.index()].rows.len(),
+            "the latent cache's slots",
+        )?;
+        Ok(Self {
+            pages,
+            view: ContextPages::of_slots(slots),
+        })
+    }
+
+    /// The verified page count.
+    fn pages(&self) -> u32 {
+        self.pages.get()
+    }
+
+    /// The pages every kernel over this cache views.
+    fn view(&self) -> ContextPages {
+        self.view
+    }
+}
+
+/// ⭐ A LATENT ATTENTION'S ROTATION — `MlaRopeQ` (each head's rope part of the query) and the
+/// rotation `MlaAppend` states (the shared key's): the op pairs lanes `(2i, 2i + 1)`, which is the
+/// rotary `rope.py` computes at a rotation unit of two lanes ([`LATENT_ROPE_UNIT`], [`rope_unit`])
+/// over the node's whole plane against `tables` — whose rows are the identity (cos 1, sin 0) on
+/// every lane the op leaves unrotated. Lowered as that rotary is: the node restated as a
+/// `RopeRotate` of the unit over `[x, cos, sin]`, its output the node's own.
+pub fn lower_latent_rope<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    tables: RotaryTables,
+    rows_are_requests: bool,
+) -> Result<EmittedOp<T>, String> {
+    let x = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaRopeQ { .. }, [q]) => q,
+        (SubOp::MlaAppend { .. }, [_, k_pe]) => k_pe,
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_rope called on {} t{} with {} inputs — a latent \
+                 attention's rotation is an MlaRopeQ `[q]` or an MlaAppend `[latent, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    // A table's rows are the rotated plane's own window; its columns are the whole plane's.
+    let table =
+        |t: scratchy_subtile::subtile_ir::TensorId| scratchy_subtile::subtile_ir::TensorRegion {
+            tensor: t,
+            region: scratchy_subtile::subtile_ir::Region {
+                rows: x.region.rows,
+                cols: ir.tensors[t.index()].whole().cols,
+            },
+        };
+    let rotate = SubtileNode {
+        id: node.id,
+        op: SubOp::RopeRotate {
+            head_dim: LATENT_ROPE_UNIT,
+            _form: std::marker::PhantomData,
+        },
+        inputs: vec![*x, table(tables.cos), table(tables.sin)],
+        output: node.output,
+    };
+    lower_one(&rotate, ir, rows_are_requests)
+}
+
+/// ⭐ A LATENT CACHE'S WRITE — the paged write `MlaAppend` states beside its rotation: the rotated
+/// key (the node's own output) and the latent (its first operand) scattered into the layer's
+/// `pools` ([`latent_cache_kernel`], `[key, value, k_rows, v_rows, row_index]`), the write rows its
+/// reader's step's ([`AttnStepKey::latent`]). The pools hold the model's 16-bit values
+/// ([`kv_pool_format`]).
+pub fn lower_latent_write<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    pools: LatentPools,
+) -> Result<EmittedOp<T>, String> {
+    let (latent, value) = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaAppend { mla, .. }, [latent, _]) => (*mla, latent),
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_write called on {} t{} with {} inputs — a latent \
+                 cache's writer is an MlaAppend `[latent, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    let key = &node.output;
+    let lanes = LatentLanes::of(latent)?;
+    let at = format!("MlaAppend t{}", node.output.tensor.index());
+    let rows = key.region.rows.len();
+    whole(ir, key, rows, lanes.key(), "latent cache's key")?;
+    whole(ir, value, rows, lanes.value(), "latent cache's value")?;
+    let cache = LatentCache::of(ir, pools, lanes, &at)?;
+    let positional = latent_cache_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+        Some(declared_extent(key.region.rows.extent())),
+        LatentCacheGeometry {
+            rows: TokenRows::new(positive(rows, "the latent cache write's token rows")?),
+            latent,
+            block: SchedulerBlockTokens::REFERENCE,
+            pages: cache.view(),
+        },
+    )?
+    .program_declared()?;
+    let pool = |t: scratchy_subtile::subtile_ir::TensorId| BufferId::new(t.index() as u32);
+    let bindings = vec![
+        BufferId::new(key.tensor.index() as u32),
+        BufferId::new(value.tensor.index() as u32),
+        pool(pools.key),
+        pool(pools.value),
+        BufferId::new(PagedStepTids::of_class(AttnStepKey::latent().class()).write_rows),
+    ];
+    let name = format!("kvwrite_s{}", node.id.index());
+    let k = rebind(positional, name.clone(), bindings, None)?;
+    let mut e = EmittedOp::bare(name);
+    e.ktir = Some(k);
+    Ok(e)
+}
+
+/// ⭐ A LATENT CACHE'S ATTENTION — `MlaAttend` over its layer's `pools`: the latent kernel for this
+/// node's rows, dispatched as [`lower_attn`] dispatches (the decode kernel at one row, the prefill
+/// kernel past it, the batched decode kernel for a decode batch), at the cache's step
+/// ([`AttnStepKey::latent`], [`LatentLanes::step`]) and the rung's walk ([`walk_pages_at`]). Its
+/// operands are [`lower_attn`]'s with the query in its two parts — `[query, key_lanes, query_v,
+/// …]`: the heads' whole rotated query (the node's second operand), the table that reads each
+/// head's key part out of it (`key_lanes`, [`LatentLanes::picks`]), and the latent queries (its
+/// first). A packed prefill is the window family [`lower_attn`]'s is.
+pub fn lower_latent_attn<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    pools: LatentPools,
+    key_lanes: scratchy_subtile::subtile_ir::TensorId,
+    active_cap: ktir_superdsc::ktir_node::ActiveCap,
+    query_rows: GraphExtent,
+    paged_rows: PagedRows,
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let batch = paged_rows == PagedRows::Batch;
+    let decode = !batch && node.output.region.rows.len() == 1;
+    let (latent, q_latent, q) = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaAttend { mla, .. }, [q_latent, q, _]) => (*mla, q_latent, q),
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_attn called on {} t{} with {} inputs — a latent \
+                 cache's attention is an MlaAttend `[q_latent, q, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    let at = format!("MlaAttend t{}", node.output.tensor.index());
+    let lanes = LatentLanes::of(latent)?;
+    let heads = latent.heads().get();
+    let query_rows = query_rows.extent();
+    let mq = query_rows.graph_rows().get();
+    let cache = LatentCache::of(ir, pools, lanes, &at)?;
+    let view = cache.view();
+    whole(ir, q, mq, heads * lanes.query(), "query")?;
+    whole(ir, q_latent, mq, heads * lanes.value(), "latent query")?;
+    whole(
+        ir,
+        &node.output,
+        mq,
+        heads * lanes.value(),
+        "attention output",
+    )?;
+    let picks = &ir.tensors[key_lanes.index()];
+    if (picks.rows.len(), picks.cols.len()) != (lanes.query(), lanes.key()) {
+        return Err(format!(
+            "triton splice: {at}: its key lanes t{} are [{}, {}], and a head's {} query lanes pick \
+             its {} key lanes through a [{}, {}] table",
+            key_lanes.index(),
+            picks.rows.len(),
+            picks.cols.len(),
+            lanes.query(),
+            lanes.key(),
+            lanes.query(),
+            lanes.key()
+        ));
+    }
+    // The walk's extent is [`lower_attn`]'s: one request's rows for a prefill chunk, the graph's
+    // rows for the decode and batched kernels. A latent attention is causal.
+    let rows_e = declared_extent(node.output.region.rows.extent());
+    let blocks_e = walk_pages_at(
+        view.get(),
+        if batch || decode {
+            rows_e
+        } else {
+            AttnExtents::per_request_of(rows_e, query_rows)
+        },
+        query_rows.per_request().get(),
+        active_cap,
+        None,
+    );
+    let blocks = WalkBlocks::new(positive(blocks_e.get(), "the attention's walked pages")?);
+    let class = AttnStepKey::latent().class();
+    let tids = PagedStepTids::of_class(class);
+    let dims = AttnExtents {
+        rows: Some(rows_e),
+        per_request: (query_rows.requests().get() == 1).then_some(rows_e),
+        blocks: Some(blocks_e),
+        ..AttnExtents::NONE
+    };
+    let t =
+        |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
+    let pool = |t: scratchy_subtile::subtile_ir::TensorId| BufferId::new(t.index() as u32);
+    if batch {
+        // [`lower_attn`]'s eligibility, at this cache: a chunk gathering the whole pool faults the
+        // card, and this port has no per-sequence loop to serve that step.
+        let chunking = lanes.chunking(mq, blocks, latent.heads());
+        if !chunk_fits_pool(&chunking, cache.pages()) {
+            return Err(format!(
+                "triton splice: {at}: a {mq}-sequence decode walking {} block(s) gathers {} \
+                 page(s) a chunk, and the pool holds {} — a gather of the whole pool faults the \
+                 card, so spyre-inference serves this step with its per-sequence loop, one launch \
+                 a sequence, which this port does not have",
+                blocks.get(),
+                chunking.entries(),
+                cache.pages()
+            ));
+        }
+        let positional = latent_batched_decode_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+            dims,
+            LatentBatchedDecodeGeometry {
+                rows: TokenRows::new(query_rows.graph_rows().rows()),
+                latent,
+                block: SchedulerBlockTokens::REFERENCE,
+                pages: view,
+                chunking,
+            },
+        )?
+        .program_declared()?;
+        let name = format!("attn_s{}", node.id.index());
+        let k = rebind(
+            positional,
+            name.clone(),
+            vec![
+                t(q),
+                pool(key_lanes),
+                t(q_latent),
+                BufferId::new(tids.rep_rows),
+                pool(pools.key),
+                pool(pools.value),
+                BufferId::new(tids.chunk_pages),
+                BufferId::new(tids.chunk_masks),
+                t(&node.output),
+            ],
+            Some(BufferId::new(tids.chunk_masks)),
+        )?;
+        let mut e = EmittedOp::bare(name);
+        e.ktir = Some(k);
+        return Ok(vec![e]);
+    }
+    let positional = latent_attn_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+        dims,
+        LatentAttnGeometry {
+            seq: if decode {
+                PagedSequence::Decode
+            } else {
+                PagedSequence::Prefill {
+                    padded_query_len: TokenRows::new(query_rows.per_request().rows()),
+                }
+            },
+            rows: TokenRows::new(query_rows.graph_rows().rows()),
+            latent,
+            block: SchedulerBlockTokens::REFERENCE,
+            pages: view,
+            blocks,
+        },
+    )?
+    .program_declared()?;
+    let windows = if decode {
+        1
+    } else {
+        packed_windows(&at, query_rows)?
+    };
+    window_family(positional, node.id.index(), windows, |r| {
+        let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
+        let mut bindings = vec![
+            t(q),
+            pool(key_lanes),
+            t(q_latent),
+            window(WindowTable::QueryRows),
+            pool(pools.key),
+            pool(pools.value),
+            window(WindowTable::PageTable),
+        ];
+        if decode {
+            bindings.push(BufferId::new(tids.kv_row_pool));
+        }
+        bindings.extend([window(WindowTable::Mask), t(&node.output)]);
+        (bindings, window(WindowTable::Mask))
+    })
 }
 
 /// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
@@ -4102,7 +4506,7 @@ pub fn kv_pool_format<F: scratchy_subtile::subtile_ir::RopeForm>(
         })
     };
     match (&writer.op, &writer.inputs[..]) {
-        (SubOp::RopeAppend { .. }, _) => Ok(KvPoolFormat::Fp16),
+        (SubOp::RopeAppend { .. } | SubOp::MlaAppend { .. }, _) => Ok(KvPoolFormat::Fp16),
         (SubOp::KvAppend { .. }, [k, v, _, _]) => match (quantized(k), quantized(v)) {
             (Some(ks), Some(vs)) if ks == vs => Ok(KvPoolFormat::Fp8(ks)),
             (None, None) => Ok(KvPoolFormat::Fp16),
@@ -4878,29 +5282,37 @@ impl LatentLanes {
         self.value
     }
 
-    /// ⭐ A DECODE BATCH'S CHUNKING OVER THIS CACHE — [`BatchChunking::of`] at one kv head. A page's
-    /// rows cut its keys and its values alike, and a query row's cut the query and its value part,
-    /// so the law reads the WIDER of the cache's two as the head (a finer cut needs every head one
-    /// stick) and the NARROWER of the two query rows as the query's (the share that stops being
-    /// whole sticks first).
-    pub const fn chunking(self, seqs: u32, blocks: WalkBlocks, heads: QueryHeads) -> BatchChunking {
-        let wide = if self.key < self.value {
+    /// The wider of the cache's two rows, its key's and its value's.
+    pub const fn head(self) -> u32 {
+        if self.key < self.value {
             self.value
         } else {
             self.key
-        };
-        let narrow = if self.query < self.value {
-            self.query
-        } else {
-            self.value
-        };
-        BatchChunking::of(
-            seqs,
-            blocks.get(),
+        }
+    }
+
+    /// ⭐ THE PAGED STEP A LATENT CACHE'S ATTENTION IS — `heads` query heads over the cache's ONE kv
+    /// head, at the WIDER of the cache's two rows as the head: what a page's tiles, a trip's
+    /// ([`TripWalk::of`]) and a batch's cut ([`BatchChunking::of`]) grow with, and the only width a
+    /// finer cut reads (it needs every head one stick, so the key's, the value's and a head's
+    /// query's alike). The one geometry the kernels' builders and the wiring's step
+    /// (`PagedStep::heads`) both read, so the tables the host stages are the ones the kernels were
+    /// compiled over. Its rot window is the key, the rope part.
+    pub const fn step(self, heads: QueryHeads) -> HeadGeometry {
+        HeadGeometry::new(
+            heads,
             KvHeads::new(1),
-            heads.get() * narrow,
-            HeadDim::new(wide),
+            HeadDim::new(self.head()),
+            RotDim::new(self.key),
+            BlockSize::new(SchedulerBlockTokens::REFERENCE.get()),
         )
+    }
+
+    /// ⭐ A DECODE BATCH'S CHUNKING OVER THIS CACHE — [`BatchChunking::of`] at the cache's step
+    /// ([`Self::step`]).
+    pub const fn chunking(self, seqs: u32, blocks: WalkBlocks, heads: QueryHeads) -> BatchChunking {
+        let g = self.step(heads);
+        BatchChunking::of(seqs, blocks.get(), g.kv_heads(), g.q_width(), g.head_dim())
     }
 }
 
@@ -4910,6 +5322,16 @@ impl LatentLanes {
 /// query in its two parts, the key part read out of the heads' whole query through `key_lanes`
 /// ([`LatentLanes::picks`]).
 pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
+    latent_attn_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`latent_attn_kernel`] with the constexprs `d` states bound at their extents ([`AttnExtents`]):
+/// the query's rows, one request's width and the walk's pages. A latent cache's head counts and
+/// widths are its attention's own facts, numbers of the model.
+pub fn latent_attn_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: LatentAttnGeometry,
+) -> Result<PagedKernel, String> {
     let LatentAttnGeometry {
         seq,
         rows,
@@ -4933,26 +5355,30 @@ pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedK
     }
     pointers.extend([("mask_stack", fixed("*fp16")?), ("out", fixed("*fp16")?)]);
     let mut constexprs = vec![
-        ("NUM_TOKENS", int(rows.get())),
+        ("NUM_TOKENS", int_at(d.rows, rows.get())),
         ("NUM_HEADS", int(latent.heads().get())),
         ("Q_SIZE", int(lanes.query())),
         ("K_SIZE", int(lanes.key())),
         ("V_SIZE", int(lanes.value())),
         ("BLOCK_SIZE", int(block.get())),
         ("NUM_PAGES", int(pages.get())),
-        ("NUM_BLOCKS", int(blocks.get())),
+        ("NUM_BLOCKS", int_at(d.blocks, blocks.get())),
         ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
     ];
     let row = match seq {
         PagedSequence::Decode => latent_attn_decode_row(),
         PagedSequence::Prefill { padded_query_len } => {
-            constexprs.push(("PADDED_QUERY_LEN", int(padded_query_len.get())));
-            // The trip's tiles grow with the WIDER of the two: the value.
+            constexprs.push((
+                "PADDED_QUERY_LEN",
+                int_at(d.per_request, padded_query_len.get()),
+            ));
+            // The trip's law at the cache's step: its one kv head, the wider of its two rows.
+            let step = lanes.step(latent.heads());
             let trip = TripWalk::of(
                 padded_query_len.get(),
                 blocks,
-                KvHeads::new(1),
-                HeadDim::new(lanes.value()),
+                step.kv_heads(),
+                step.head_dim(),
             );
             constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
             latent_attn_row()
@@ -4981,6 +5407,15 @@ pub struct LatentBatchedDecodeGeometry {
 pub fn latent_batched_decode_kernel<P: DataFormat>(
     g: LatentBatchedDecodeGeometry,
 ) -> Result<PagedKernel, String> {
+    latent_batched_decode_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`latent_batched_decode_kernel`] with the constexprs `d` states bound at their extents
+/// ([`AttnExtents`]): one query row a sequence, so `NUM_SEQS` is the rows.
+pub fn latent_batched_decode_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: LatentBatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
     let LatentBatchedDecodeGeometry {
         rows,
         latent,
@@ -5003,8 +5438,8 @@ pub fn latent_batched_decode_kernel<P: DataFormat>(
             ("out", fixed("*fp16")?),
         ],
         vec![
-            ("NUM_TOKENS", int(rows.get())),
-            ("NUM_SEQS", int(chunking.seqs)),
+            ("NUM_TOKENS", int_at(d.rows, rows.get())),
+            ("NUM_SEQS", int_at(d.rows, chunking.seqs)),
             ("BLOCKS_PER_CHUNK", int(chunking.blocks_per_chunk)),
             ("NUM_CHUNKS", int(chunking.num_chunks)),
             ("NUM_HEADS", int(latent.heads().get())),
@@ -5033,6 +5468,14 @@ pub struct LatentCacheGeometry {
 /// ⭐ A LATENT CACHE'S WRITE KERNEL — `latent_cache_kernel` at `g` with its pools held at format `P`
 /// (`[key, value, k_rows, v_rows, row_index]`): [`kv_write_kernel`]'s operands at one kv head.
 pub fn latent_cache_kernel<P: DataFormat>(g: LatentCacheGeometry) -> Result<PagedKernel, String> {
+    latent_cache_kernel_of::<P>(None, g)
+}
+
+/// [`latent_cache_kernel`] with `T` bound at `rows_at`, the graph's extent of the token rows.
+pub fn latent_cache_kernel_of<P: DataFormat>(
+    rows_at: Option<ktir_superdsc::extent::Extent>,
+    g: LatentCacheGeometry,
+) -> Result<PagedKernel, String> {
     let LatentCacheGeometry {
         rows,
         latent,
@@ -5050,7 +5493,7 @@ pub fn latent_cache_kernel<P: DataFormat>(g: LatentCacheGeometry) -> Result<Page
             ("row_index", fixed("*i32")?),
         ],
         vec![
-            ("T", int(rows.get())),
+            ("T", int_at(rows_at, rows.get())),
             ("K_SIZE", int(lanes.key())),
             ("V_SIZE", int(lanes.value())),
             ("NUM_ROWS", int(pages.get() * block.get())),
