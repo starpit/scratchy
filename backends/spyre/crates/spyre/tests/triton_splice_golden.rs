@@ -4190,7 +4190,7 @@ mod routed_block_lockstep {
     };
     use scratchy_target_spyre::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_SPLIT_GRANULE};
     use scratchy_triton_splice::{
-        ExpertGroup, RoutedBlockGeometry, RoutedOperand, RoutedParameter, RoutedParameters,
+        ExpertGroup, Route, RoutedBlockGeometry, RoutedOperand, RoutedParameter, RoutedParameters,
     };
 
     /// A block's rows and shape; each case states its intermediate.
@@ -4296,7 +4296,8 @@ mod routed_block_lockstep {
             inter: inter_local,
             experts: b.experts,
             top_k: b.top_k,
-            route_scale: ROUTE_SCALE,
+            route: Route::ScaledSoftmax { scale: ROUTE_SCALE },
+            act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
             group: ExpertGroup::ONE,
             // The fixture's checkpoint is dense values, every bank of it.
             banks: scratchy_triton_splice::RoutedBanks::DENSE,

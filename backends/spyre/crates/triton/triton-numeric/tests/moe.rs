@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE MoE KERNEL THROUGH THE FRONT END AND THE EMULATOR: `kernels/moe.py`'s two entry points
-//! against an f64 model of the tape's MoE block (each routing `SubOp`'s doc, `subtile_ir.rs`).
+//! THE MoE KERNEL THROUGH THE FRONT END AND THE EMULATOR: `kernels/moe.py`'s entry points — the
+//! gathered and the persistent form of each route — against an f64 model of the tape's MoE block
+//! (each routing `SubOp`'s doc, `subtile_ir.rs`).
 //!
 //! The weights are drawn as the CHECKPOINT's arrays (`gate_up_proj [E, 2I, H]`, `down_proj
-//! [E, H, I]`, `per_expert_scale [E]`) and bound as the tape's sources state them: the gate and up
-//! banks `[E·I, H]` (each expert's rows of `gate_up_proj`, the gate's then the up's), the down bank
-//! `[E·H, I]` and the `[1, E]` scale. The f64 model reads the checkpoint arrays.
+//! [E, H, I]`, and the route's `[E]` row: `per_expert_scale` or the correction bias) and bound as
+//! the tape's sources state them: the gate and up banks `[E·I, H]` (each expert's rows of
+//! `gate_up_proj`, the gate's then the up's), the down bank `[E·H, I]` and the `[1, E]` row. The
+//! f64 model reads the checkpoint arrays.
 
 use std::collections::HashMap;
 
@@ -29,42 +31,102 @@ struct Geometry {
     k: usize,
 }
 
-/// The kernel's entry point, with the constexpr only the persistent one takes: `GROUP`, the experts
-/// it walks a trip.
+/// The kernel's form, with the constexpr only the persistent one takes: `GROUP`, the experts it
+/// walks a trip.
 #[derive(Clone, Copy)]
 enum Entry {
     Gathered,
     Persistent { group: usize },
 }
 
-impl Entry {
-    fn kernel(self) -> &'static str {
+/// The persistent entry one expert a trip.
+const PERSISTENT: Entry = Entry::Persistent { group: 1 };
+
+/// The block's route and its experts' activation: the pairs `kernels/moe.py` has an entry for.
+#[derive(Clone, Copy)]
+enum Block {
+    /// `RouteScale` (a softmax temperature) → `RouteSoftmax` over the picks → `RouteExpertScale`,
+    /// gelu experts.
+    ScaledSoftmax,
+    /// `RouteSigmoidBias` — the picks ordered by sigmoid plus bias, scored by the sigmoid alone —
+    /// then `RouteRenorm` and `RouteScale` where the tape states each.
+    CorrectedSigmoid {
+        renorm: Renorm,
+        scale: Option<f64>,
+        act: Act,
+    },
+}
+
+/// Whether the tape states `RouteRenorm`: the picks' scores divided by their sum.
+#[derive(Clone, Copy, PartialEq)]
+enum Renorm {
+    Unstated,
+    BySum,
+}
+
+/// `ExpertGatedAct`'s activation.
+#[derive(Clone, Copy)]
+enum Act {
+    Gelu,
+    Silu,
+}
+
+impl Block {
+    fn kernel(self, entry: Entry) -> &'static str {
+        match (self, entry) {
+            (Block::ScaledSoftmax, Entry::Gathered) => "moe_gathered",
+            (Block::ScaledSoftmax, Entry::Persistent { .. }) => "moe_persistent",
+            (Block::CorrectedSigmoid { .. }, Entry::Gathered) => "moe_gathered_corrected_sigmoid",
+            (Block::CorrectedSigmoid { .. }, Entry::Persistent { .. }) => {
+                "moe_persistent_corrected_sigmoid"
+            }
+        }
+    }
+
+    /// The entry's pointer parameters, in its order: the sixth is the route's `[1, E]` row.
+    fn ptrs(self) -> [&'static str; 7] {
+        let row = match self {
+            Block::ScaledSoftmax => "per_expert_scale",
+            Block::CorrectedSigmoid { .. } => "correction_bias",
+        };
+        ["x", "router_logits", "gate", "up", "down", row, "out"]
+    }
+
+    /// The route's constexprs, as the splice binds them.
+    fn constexprs(self) -> Vec<(&'static str, Val)> {
         match self {
-            Entry::Gathered => "moe_gathered",
-            Entry::Persistent { .. } => "moe_persistent",
+            Block::ScaledSoftmax => vec![("ROUTE_SCALE", Val::Float(ROUTE_SCALE))],
+            Block::CorrectedSigmoid { renorm, scale, act } => vec![
+                ("RENORM", Val::Int(i128::from(renorm == Renorm::BySum))),
+                ("ROUTE_SCALE", Val::Float(scale.unwrap_or(1.0))),
+                (
+                    "ACT",
+                    Val::Str(
+                        match act {
+                            Act::Silu => "silu",
+                            Act::Gelu => "gelu",
+                        }
+                        .to_string(),
+                    ),
+                ),
+            ],
+        }
+    }
+
+    fn act(self) -> Act {
+        match self {
+            Block::ScaledSoftmax => Act::Gelu,
+            Block::CorrectedSigmoid { act, .. } => act,
         }
     }
 }
 
-/// The persistent entry one expert a trip.
-const PERSISTENT: Entry = Entry::Persistent { group: 1 };
-
-const PTRS: [&str; 7] = [
-    "x",
-    "router_logits",
-    "gate",
-    "up",
-    "down",
-    "per_expert_scale",
-    "out",
-];
-
-/// `RouteScale`'s constant (a softmax temperature), as the op states it.
+/// The scaled-softmax route's `RouteScale` constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
 
-fn spec(entry: Entry, g: Geometry) -> KernelSpec {
+fn spec(entry: Entry, block: Block, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
-    for p in PTRS {
+    for p in block.ptrs() {
         signature.insert(
             p.to_string(),
             ArgSpec::parse("*fp16").expect("pointer spec"),
@@ -84,11 +146,13 @@ fn spec(entry: Entry, g: Geometry) -> KernelSpec {
         );
         constexprs.insert(k.to_string(), Val::Int(v as i128));
     }
-    signature.insert(
-        "ROUTE_SCALE".to_string(),
-        ArgSpec::parse("constexpr").expect("constexpr"),
-    );
-    constexprs.insert("ROUTE_SCALE".to_string(), Val::Float(ROUTE_SCALE));
+    for (k, v) in block.constexprs() {
+        signature.insert(
+            k.to_string(),
+            ArgSpec::parse("constexpr").expect("constexpr"),
+        );
+        constexprs.insert(k.to_string(), v);
+    }
     // The device's fp16 stick, as the splice binds it.
     signature.insert(
         "STICK".to_string(),
@@ -106,7 +170,7 @@ fn spec(entry: Entry, g: Geometry) -> KernelSpec {
         constexprs.insert("GROUP".to_string(), Val::Int(group as i128));
     }
     KernelSpec {
-        kernel: entry.kernel().to_string(),
+        kernel: block.kernel(entry).to_string(),
         signature,
         constexprs,
         file: "moe.py".to_string(),
@@ -116,9 +180,10 @@ fn spec(entry: Entry, g: Geometry) -> KernelSpec {
 /// The lowered kernel and the buffers the compiler appended to its parameters.
 fn lowered(
     entry: Entry,
+    block: Block,
     g: Geometry,
 ) -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
-    let mut tt = codegen::compile(SRC, &spec(entry, g), Target::spyre())
+    let mut tt = codegen::compile(SRC, &spec(entry, block, g), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused: {e}"));
     let mut m =
@@ -160,6 +225,9 @@ struct Checkpoint {
     gate_up_proj: Vec<f64>,
     down_proj: Vec<f64>,
     per_expert_scale: Vec<f64>,
+    /// The corrected-sigmoid route's bias: as wide as the sigmoids it is added to, so it decides
+    /// picks the sigmoids alone would not make.
+    correction_bias: Vec<f64>,
 }
 
 impl Checkpoint {
@@ -172,6 +240,7 @@ impl Checkpoint {
             gate_up_proj: r.fill(g.e * 2 * g.i * g.h, 1.0 / (g.h as f64).sqrt()),
             down_proj: r.fill(g.e * g.h * g.i, 1.0 / (g.i as f64).sqrt()),
             per_expert_scale: (0..g.e).map(|_| r.next(1.0).abs() + 0.5).collect(),
+            correction_bias: r.fill(g.e, 1.0),
         }
     }
 
@@ -192,14 +261,52 @@ fn gelu_tanh(x: f64) -> f64 {
     0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
-/// The f64 model of the tape's block off the CHECKPOINT arrays: the top `k` of the logits the
-/// kernel is handed (the f16 ones), in `torch.topk`'s order (descending, ties to the lower index
-/// — the tape states no tie rule, and this is the reference kernel's); their logits times
-/// `ROUTE_SCALE`, a softmax over the `k`, each weight times its expert's `per_expert_scale`; then
-/// Σ_slot w · down_e(gelu(x·gate_e) ⊙ (x·up_e)) in slot order. `shift` moves every selected expert
-/// to its neighbour: the control.
-fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
+fn silu(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `RouteSigmoidBias`'s key — the sigmoid plus the expert's bias — at the kernel's precision:
+/// the exponential in f32, then each step rounded to f16 as the emulator rounds it. The picks are
+/// a comparison of these values, so two experts that tie at this precision tie here.
+fn key(logit: f64, bias: f64) -> f64 {
+    let r = |v: f32| f16(f64::from(v)) as f32;
+    let e = r((-(logit as f32)).exp());
+    let sig = r(1.0 / r(1.0 + e));
+    f64::from(r(sig + bias as f32))
+}
+
+/// What [`reference`] computes: the block, or a control that must land far from it.
+#[derive(Clone, Copy, PartialEq)]
+enum Model {
+    Block,
+    /// Every selected expert moved to its neighbour.
+    NeighbourExperts,
+    /// The corrected-sigmoid route's picks ordered by the sigmoids alone.
+    BiasLeftOut,
+}
+
+/// The `k` picks of `keys` in `torch.topk`'s order: descending, ties to the lower index — the
+/// tape states no tie rule, and this is the reference kernel's.
+fn top_k(keys: &[f64], k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by(|&a, &b| keys[b].total_cmp(&keys[a]));
+    order.truncate(k);
+    order
+}
+
+/// The f64 model of the tape's block off the CHECKPOINT arrays. The scaled-softmax route: the top
+/// `k` of the logits the kernel is handed (the f16 ones); their logits times `ROUTE_SCALE`, a
+/// softmax over the `k`, each weight times its expert's `per_expert_scale`. The corrected-sigmoid
+/// route: the top `k` of [`key`]; each pick's own sigmoid, divided by the picks' sum where the
+/// tape states `RouteRenorm`, times `RouteScale`'s constant where it states one. Then
+/// Σ_slot w · down_e(act(x·gate_e) ⊙ (x·up_e)) in slot order.
+fn reference(c: &Checkpoint, block: Block, model: Model) -> Vec<f64> {
     let Geometry { tokens, h, i, e, k } = c.g;
+    let shift = usize::from(model == Model::NeighbourExperts);
     let mut out = vec![0.0; tokens * h];
     for t in 0..tokens {
         let l: Vec<f64> = ktir_core::codec::f16_units_to_f32(&ktir_core::codec::f32_to_f16_units(
@@ -211,16 +318,42 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
         .into_iter()
         .map(f64::from)
         .collect();
-        let mut order: Vec<usize> = (0..e).collect();
-        order.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
-        let chosen = &order[..k];
-        let s: Vec<f64> = chosen.iter().map(|&x| l[x] * ROUTE_SCALE).collect();
-        let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let ex: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();
-        let total: f64 = ex.iter().sum();
+        let (chosen, weights): (Vec<usize>, Vec<f64>) = match block {
+            Block::ScaledSoftmax => {
+                let chosen = top_k(&l, k);
+                let s: Vec<f64> = chosen.iter().map(|&x| l[x] * ROUTE_SCALE).collect();
+                let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let ex: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();
+                let total: f64 = ex.iter().sum();
+                let weights = chosen
+                    .iter()
+                    .zip(&ex)
+                    .map(|(&sel, v)| v / total * c.per_expert_scale[sel])
+                    .collect();
+                (chosen, weights)
+            }
+            Block::CorrectedSigmoid { renorm, scale, .. } => {
+                let keys: Vec<f64> = (0..e)
+                    .map(|x| match model {
+                        Model::BiasLeftOut => key(l[x], 0.0),
+                        Model::Block | Model::NeighbourExperts => key(l[x], c.correction_bias[x]),
+                    })
+                    .collect();
+                let chosen = top_k(&keys, k);
+                let scores: Vec<f64> = chosen.iter().map(|&x| sigmoid(l[x])).collect();
+                let total: f64 = match renorm {
+                    Renorm::BySum => scores.iter().sum(),
+                    Renorm::Unstated => 1.0,
+                };
+                let weights = scores
+                    .iter()
+                    .map(|v| v / total * scale.unwrap_or(1.0))
+                    .collect();
+                (chosen, weights)
+            }
+        };
         let xr = &c.x[t * h..(t + 1) * h];
-        for (slot, &sel) in chosen.iter().enumerate() {
-            let w = ex[slot] / total * c.per_expert_scale[sel];
+        for (&sel, &w) in chosen.iter().zip(&weights) {
             let ex = (sel + shift) % e;
             let mut act = vec![0.0; i];
             for (ii, a) in act.iter_mut().enumerate() {
@@ -229,7 +362,11 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
                     gs += xv * c.gate_up_proj[(ex * 2 * i + ii) * h + hh];
                     us += xv * c.gate_up_proj[(ex * 2 * i + i + ii) * h + hh];
                 }
-                *a = gelu_tanh(gs) * us;
+                *a = us
+                    * match block.act() {
+                        Act::Gelu => gelu_tanh(gs),
+                        Act::Silu => silu(gs),
+                    };
             }
             for hh in 0..h {
                 let d: f64 = act
@@ -265,11 +402,11 @@ fn padded(
 
 /// The kernel bound at the intermediate `inter` (at least the checkpoint's), over the checkpoint's
 /// banks with each expert's rows widened to it by zeros: the gate and up rows, the down columns.
-fn executed_at(entry: Entry, c: &Checkpoint, inter: usize) -> Vec<f64> {
+fn executed_at(entry: Entry, block: Block, c: &Checkpoint, inter: usize) -> Vec<f64> {
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
     let g = Geometry { i: inter, ..c.g };
-    let (f, compiler_buffers) = lowered(entry, g);
+    let (f, compiler_buffers) = lowered(entry, block, g);
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
@@ -277,13 +414,17 @@ fn executed_at(entry: Entry, c: &Checkpoint, inter: usize) -> Vec<f64> {
     let i = c.g.i;
     let gate_up = |first| padded(&c.bank(first), g.e, [i, g.h], [inter, g.h]);
     let down = padded(&c.down_proj, g.e, [g.h, i], [g.h, inter]);
+    let router_row = match block {
+        Block::ScaledSoftmax => &c.per_expert_scale,
+        Block::CorrectedSigmoid { .. } => &c.correction_bias,
+    };
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
         (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
         (f16b(&gate_up(0)), vec![g.e, g.i * g.h], DType::F16),
         (f16b(&gate_up(i)), vec![g.e, g.i * g.h], DType::F16),
         (f16b(&down), vec![g.e, g.h * g.i], DType::F16),
-        (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
+        (f16b(router_row), vec![1, g.e], DType::F16),
         (
             f16b(&vec![0.0; g.tokens * g.h]),
             vec![g.tokens, g.h],
@@ -341,17 +482,23 @@ fn check(entry: Entry, g: Geometry, seed: u64) {
 /// [`check`] with the kernel bound at the intermediate `inter` over zero-widened banks
 /// ([`executed_at`]), against the reference at the checkpoint's own.
 fn check_at(entry: Entry, g: Geometry, inter: usize, seed: u64) {
+    check_block(entry, Block::ScaledSoftmax, g, inter, seed);
+}
+
+/// The entry `block` names, bound at the intermediate `inter`, against the reference and its
+/// controls: the neighbour experts and, for the corrected-sigmoid route, the bias left out.
+fn check_block(entry: Entry, block: Block, g: Geometry, inter: usize, seed: u64) {
     let c = Checkpoint::draw(g, seed);
-    let got = executed_at(entry, &c, inter);
-    let err = worst(&got, &reference(&c, 0));
-    let control = worst(&got, &reference(&c, 1));
+    let got = executed_at(entry, block, &c, inter);
+    let err = worst(&got, &reference(&c, block, Model::Block));
+    let control = worst(&got, &reference(&c, block, Model::NeighbourExperts));
     let group = match entry {
         Entry::Gathered => String::new(),
         Entry::Persistent { group } => format!(" GROUP={group}"),
     };
     println!(
         "{} T={} H={} I={} (bound {inter}) E={} K={}{group}: worst {err:.3e}, control {control:.3e}",
-        entry.kernel(),
+        block.kernel(entry),
         g.tokens,
         g.h,
         g.i,
@@ -366,6 +513,14 @@ fn check_at(entry: Entry, g: Geometry, inter: usize, seed: u64) {
         control > 10.0 * TOLERANCE,
         "the control is only {control:.3e} away"
     );
+    if let Block::CorrectedSigmoid { .. } = block {
+        let unbiased = worst(&got, &reference(&c, block, Model::BiasLeftOut));
+        println!("  the bias left out: {unbiased:.3e}");
+        assert!(
+            unbiased > 10.0 * TOLERANCE,
+            "the picks ordered without the bias are only {unbiased:.3e} away"
+        );
+    }
 }
 
 /// The small geometry: TOP_K = 8 is Triton's gather floor.
@@ -528,7 +683,10 @@ fn check_fp8(g: Geometry, seed: u64) {
         inter: g.i as u32,
         experts: g.e as u32,
         top_k: g.k as u32,
-        route_scale: ROUTE_SCALE as f32,
+        route: scratchy_triton_splice::Route::ScaledSoftmax {
+            scale: ROUTE_SCALE as f32,
+        },
+        act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
         group: scratchy_triton_splice::ExpertGroup::ONE,
         banks: scratchy_triton_splice::RoutedBanks {
             gate: Fp8Dynamic,
@@ -605,7 +763,8 @@ fn check_fp8(g: Geometry, seed: u64) {
         }
     };
     let name = |ix: triton_frontend::ttir::ParamIx| {
-        *PTRS
+        *Block::ScaledSoftmax
+            .ptrs()
             .get(ix.0 as usize)
             .unwrap_or_else(|| panic!("moe.py's parameter {} is no pointer", ix.0))
     };
@@ -644,8 +803,11 @@ fn check_fp8(g: Geometry, seed: u64) {
         .iter()
         .map(|&v| v as f64)
         .collect();
-    let err = worst(&got, &reference(&c, 0));
-    let control = worst(&got, &reference(&c, 1));
+    let err = worst(&got, &reference(&c, Block::ScaledSoftmax, Model::Block));
+    let control = worst(
+        &got,
+        &reference(&c, Block::ScaledSoftmax, Model::NeighbourExperts),
+    );
     println!(
         "{} fp8 T={t} H={h} I={i} (bound {inter}) E={e} K={}: worst {err:.3e}, control {control:.3e}",
         k.spec.kernel, g.k
@@ -700,4 +862,79 @@ fn persistent_multi_stick() {
         },
         6,
     );
+}
+
+/// The corrected-sigmoid route with both of its stated steps and silu experts: top-4 of 16, the
+/// picks' sigmoids divided by their sum, times 1.8.
+const RENORMED_SCALED_SILU: Block = Block::CorrectedSigmoid {
+    renorm: Renorm::BySum,
+    scale: Some(1.8),
+    act: Act::Silu,
+};
+
+/// The corrected-sigmoid route with neither stated step, gelu experts: each pick weighs its own
+/// sigmoid.
+const BARE_GELU: Block = Block::CorrectedSigmoid {
+    renorm: Renorm::Unstated,
+    scale: None,
+    act: Act::Gelu,
+};
+
+#[test]
+fn corrected_sigmoid_gathered_one_token() {
+    check_block(Entry::Gathered, RENORMED_SCALED_SILU, SMALL, SMALL.i, 12);
+}
+
+/// Top-4: the picks ride one 8-row gather group whose four pad slots weigh 0, and the sum the
+/// scores are divided by is the four picks' alone.
+#[test]
+fn corrected_sigmoid_gathered_top4() {
+    let g = Geometry { k: 4, ..SMALL };
+    check_block(Entry::Gathered, RENORMED_SCALED_SILU, g, g.i, 13);
+}
+
+#[test]
+fn corrected_sigmoid_gathered_two_tokens_bare() {
+    let g = Geometry {
+        tokens: 2,
+        k: 4,
+        ..SMALL
+    };
+    check_block(Entry::Gathered, BARE_GELU, g, g.i, 14);
+}
+
+#[test]
+fn corrected_sigmoid_persistent_eight_tokens() {
+    let g = Geometry {
+        tokens: 8,
+        k: 4,
+        ..SMALL
+    };
+    check_block(PERSISTENT, RENORMED_SCALED_SILU, g, g.i, 15);
+}
+
+#[test]
+fn corrected_sigmoid_persistent_grouped_eight_tokens() {
+    let g = Geometry {
+        tokens: 8,
+        k: 4,
+        ..SMALL
+    };
+    check_block(
+        Entry::Persistent { group: 4 },
+        RENORMED_SCALED_SILU,
+        g,
+        g.i,
+        16,
+    );
+}
+
+#[test]
+fn corrected_sigmoid_persistent_bare() {
+    let g = Geometry {
+        tokens: 8,
+        k: 4,
+        ..SMALL
+    };
+    check_block(PERSISTENT, BARE_GELU, g, g.i, 17);
 }
