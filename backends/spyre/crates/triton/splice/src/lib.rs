@@ -3230,6 +3230,11 @@ impl RoutedBlockGeometry {
     /// the persistent walk takes the one whose whole block, lowered as the bake lowers it, the device
     /// runs soonest ([`Self::device_time`]); on a tie, the fewest trips. A cost that is the same at
     /// every group drops out of the comparison by itself. The gathered form walks no experts: one.
+    ///
+    /// The reference's fit says nothing of the scratchpad: a group wider than one whose block the
+    /// ladder does not lower at this geometry (a trip's rows — the tokens times the group — past
+    /// what a core's scratchpad holds) is no candidate. One expert a trip is the block itself, so
+    /// its refusal is the block's.
     pub fn grouped(self) -> Result<RoutedBlockGeometry, String> {
         let one = RoutedBlockGeometry {
             group: ExpertGroup::ONE,
@@ -3239,18 +3244,18 @@ impl RoutedBlockGeometry {
             return Ok(one);
         }
         let cores = ktir_superdsc::device_gen::BUILD_CORES;
-        let mut best: Option<((ktir_core::ddl_binds::DeviceTime, u32), RoutedBlockGeometry)> = None;
-        for group in std::iter::once(ExpertGroup::ONE)
-            .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)))
-        {
+        let mut best = ((one.device_time()?, self.experts), one);
+        for group in (2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)) {
             let at = RoutedBlockGeometry { group, ..self };
-            let trips = self.experts / group.get();
-            let score = (at.device_time()?, trips);
-            if best.as_ref().is_none_or(|(b, _)| score < *b) {
-                best = Some((score, at));
+            let Ok(time) = at.device_time() else {
+                continue;
+            };
+            let score = (time, self.experts / group.get());
+            if score < best.0 {
+                best = (score, at);
             }
         }
-        Ok(best.map_or(one, |(_, at)| at))
+        Ok(best.1)
     }
 
     /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
