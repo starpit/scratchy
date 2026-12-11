@@ -1149,11 +1149,13 @@ fn unary_chain_from(
     let mut interiors: Vec<Ssa> = Vec::new();
     let mut stack = vec![cubic];
     while let Some(cur) = stack.pop() {
-        // A leaf needs no defining op — `x` is a function ARGUMENT (or any value this
-        // function did not compute here), and the splat is a `tensor.splat`, not a multiply.
-        // Only a MULTIPLY continues the tree.
+        // A leaf needs no defining op — the splat is a `tensor.splat`, not a multiply — and `x`
+        // is a leaf whatever defines it: a function argument, a contraction's result, or a
+        // product of its own (a float8 contraction times its scale), which is the base's
+        // definition and no part of the cubic. Only a MULTIPLY that is not `x` continues the
+        // tree.
         match def_of(cur) {
-            Some(op) if op.op_type == OpKind::ArithMulf => {
+            Some(op) if cur != x && op.op_type == OpKind::ArithMulf => {
                 if readers(cur).count() != 1 {
                     return Ok(None);
                 }
@@ -14341,6 +14343,41 @@ mod gelu_chain_tests {
         assert!(
             !c.consumed.contains(&c.out),
             "the terminal is the op that BECOMES the gelu, never its own interior"
+        );
+    }
+
+    /// The base is a leaf whatever defines it: a gelu of a product (a float8 contraction times
+    /// its scale) is the same chain over that product, which the fold reads and does not consume.
+    #[test]
+    fn a_gelu_of_a_product_is_recognised_with_the_product_as_its_input() {
+        let a: &'static Arena = Arena::global();
+        let f = matching();
+        let (p, q) = (Ssa(20), Ssa(21));
+        let mut ops = vec![Operation::new(a, Some(Ssa(0)), OpKind::ArithMulf, &[p, q])];
+        ops.extend(f.operations.iter().copied());
+        let f = IRFunction {
+            name: "gelu_of_a_product",
+            arguments: a.args(vec![
+                (p, IrType::Index),
+                (q, IrType::Index),
+                (Ssa(1), IrType::Index),
+            ]),
+            operations: a.ops(ops),
+            grid: (1, 1, 1),
+            return_type: None,
+        };
+        let cs = program_unary_chains(&f).expect("a gelu of a product is a gelu");
+        assert_eq!(cs.len(), 1, "one `arith.negf` heads one chain");
+        assert_eq!(cs[0].func, UnaryFunc::Gelu);
+        assert_eq!(cs[0].x, Ssa(0), "the input is the product");
+        assert!(
+            !cs[0].consumed.contains(&Ssa(0)),
+            "the product is the fold's input, lowered as the multiply it is"
+        );
+        assert!(
+            program_silu_mul_chains(&f)
+                .expect("a closed gelu is no silu attempt")
+                .is_empty()
         );
     }
 

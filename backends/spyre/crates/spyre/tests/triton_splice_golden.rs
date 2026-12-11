@@ -4543,8 +4543,9 @@ mod routed_block_lockstep {
 
     /// The block `b` over float8 banks (their codes and scales staged as an fp8-dynamic
     /// checkpoint's are) against the same block over 16-bit banks holding the values those codes
-    /// and scales state; and the control, the float8 block with every scale 1, which a block that
-    /// applies its scales must miss by far. The block takes `b`'s entry's float8 twin.
+    /// and scales state; and the control, the float8 block with every scale doubled (at a scale of 1
+    /// the block's products leave 16 bits' range, and a difference from a NaN measures nothing),
+    /// which a block that applies its scales must miss by far. The block takes `b`'s entry's float8 twin.
     fn check_fp8(b: Block, seed: u64) {
         use scratchy_target_spyre::HostBytes;
         use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
@@ -4600,12 +4601,12 @@ mod routed_block_lockstep {
         };
         let mut dense = Vec::new();
         let mut float8 = Vec::new();
-        let mut unscaled = Vec::new();
+        let mut doubled = Vec::new();
         for (op, bank) in &banks {
             dense.push(stage(g16, *op, &f16(&bank.values), f16_elem, DType::F16));
             for (staged, scales) in [
                 (&mut float8, bank.scales.clone()),
-                (&mut unscaled, vec![1.0; bank.scales.len()]),
+                (&mut doubled, bank.scales.iter().map(|s| 2.0 * s).collect()),
             ] {
                 staged.push(stage(
                     g8,
@@ -4628,7 +4629,7 @@ mod routed_block_lockstep {
         assert_eq!(kernel.spec.kernel, entry, "the form {g8:?} takes");
         let want = run::<TpWorld<1>>(g16, dense, &c);
         let got = run::<TpWorld<1>>(g8, float8, &c);
-        let control = run::<TpWorld<1>>(g8, unscaled, &c);
+        let control = run::<TpWorld<1>>(g8, doubled, &c);
         let (err, off) = (worst(&got, &want), worst(&control, &want));
         println!("{entry} at {tokens} rows: worst {err:.3e}, control {off:.3e}");
         assert!(
