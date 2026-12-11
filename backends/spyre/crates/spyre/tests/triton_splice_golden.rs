@@ -4116,6 +4116,494 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
     );
 }
 
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// THE LATENT ATTENTION GOLDEN
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+
+/// One latent attention step's shape: the attention's query heads and latent rank (a head's rope
+/// part and the lanes ahead of it are [`LatentShape::ROPE`] and [`LatentShape::NOPE`], GLM's), its
+/// query rows, its cache's pages and the rung it walks.
+#[derive(Clone, Copy, Debug)]
+struct LatentShape {
+    heads: u32,
+    latent: u32,
+    mq: u32,
+    pages: u32,
+    rung: ktir_superdsc::ktir_node::ActiveCap,
+}
+
+impl LatentShape {
+    /// A head's un-rotated query lanes, ahead of its rope part.
+    const NOPE: u32 = 192;
+    /// A head's rope part: the cache's key.
+    const ROPE: u32 = 64;
+    /// A head's whole query.
+    const Q: u32 = Self::NOPE + Self::ROPE;
+    /// One page's slots.
+    const P: u32 = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
+
+    fn mla(self) -> scratchy_triton_splice::Mla {
+        use scratchy_triton_splice::{AttnScale, HeadDim, LatentRank, Mla, QueryHeads, RotDim};
+        Mla::new(
+            QueryHeads::new(self.heads),
+            LatentRank::new(self.latent),
+            HeadDim::new(Self::NOPE),
+            RotDim::new(Self::ROPE),
+            HeadDim::new(256),
+            AttnScale::new(0.0625),
+        )
+        .expect("a latent attention")
+    }
+}
+
+/// The two attentions the latent goldens lower: the one the emulator's kernel tests run (four
+/// heads over a latent of two sticks) and glm-4.7-flash's own (twenty heads over a latent of
+/// eight).
+const LATENT_ATTENTIONS: [(u32, u32); 2] = [(4, 128), (20, 512)];
+
+/// The sequence walks a latent attention lowers at: a decode row on the ceiling rung and on a
+/// two-page one, a prompt's first chunk (no cached prefix), a later one over the whole cache, a
+/// chunk shorter than the descriptor floor of eight rows, and, at GLM's own attention, a 512-row
+/// chunk over a cache of sixteen pages.
+fn latent_sequence_shapes() -> Vec<LatentShape> {
+    use ktir_superdsc::ktir_node::ActiveCap;
+    let mut shapes = Vec::new();
+    for (heads, latent) in LATENT_ATTENTIONS {
+        let at = |mq, pages, rung| LatentShape {
+            heads,
+            latent,
+            mq,
+            pages,
+            rung,
+        };
+        shapes.extend([
+            at(1, 4, ActiveCap::FULL),
+            at(1, 4, ActiveCap::new(2 * LatentShape::P)),
+            at(64, 4, ActiveCap::NONE),
+            at(64, 4, ActiveCap::FULL),
+            at(7, 4, ActiveCap::NONE),
+        ]);
+    }
+    shapes.push(LatentShape {
+        heads: 20,
+        latent: 512,
+        mq: 512,
+        pages: 16,
+        rung: ktir_superdsc::ktir_node::ActiveCap::FULL,
+    });
+    shapes
+}
+
+/// One layer's latent attention as a `lower_region`-bound graph, with the sources the tape's ops
+/// do not name: the rotations' tables, the layer's two pools and the key-lane table.
+struct LatentGraph {
+    ir: SubtileIR,
+    query_tables: scratchy_triton_splice::RotaryTables,
+    key_tables: scratchy_triton_splice::RotaryTables,
+    pools: scratchy_triton_splice::LatentPools,
+    key_lanes: TensorId,
+}
+
+impl LatentGraph {
+    /// The `MlaRopeQ`: the heads' query, rotated.
+    fn rope_q(&self) -> &SubtileNode {
+        &self.ir.nodes[0]
+    }
+
+    /// The `MlaAppend`: the shared key rotated, and the layer's cache written.
+    fn append(&self) -> &SubtileNode {
+        &self.ir.nodes[1]
+    }
+
+    /// The `MlaAttend`.
+    fn attend(&self) -> &SubtileNode {
+        &self.ir.nodes[2]
+    }
+}
+
+/// The three ops the shared tape states for a layer's latent attention, at their own operands
+/// (`MlaRopeQ [q]`, `MlaAppend [latent, k_pe]`, `MlaAttend [q_latent, q', k']`), over sources that
+/// stand in for the projections ahead of them. The tables, pools and key lanes are further sources
+/// of the same graph, which no op names — the target names them to its lowerings.
+fn latent_ir(s: LatentShape) -> LatentGraph {
+    use scratchy_subtile::lower::{
+        InputRef::{Ext, Op},
+        LoweringInput, OpDesc,
+    };
+    let mla = s.mla();
+    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
+    let (q_plane, v_plane) = (s.heads * LatentShape::Q, s.heads * s.latent);
+    let slots = s.pages * LatentShape::P;
+    let input = LoweringInput {
+        dims: Dims::default(),
+        sources: vec![
+            shape(s.mq, q_plane),                     // 0: the heads' query
+            shape(s.mq, v_plane),                     // 1: the latent queries
+            shape(s.mq, s.latent),                    // 2: the latent
+            shape(s.mq, LatentShape::ROPE),           // 3: the shared key
+            shape(s.mq, q_plane),                     // 4: the query's cos
+            shape(s.mq, q_plane),                     // 5: the query's sin
+            shape(s.mq, LatentShape::ROPE),           // 6: the key's cos
+            shape(s.mq, LatentShape::ROPE),           // 7: the key's sin
+            shape(slots, LatentShape::ROPE),          // 8: the key pool
+            shape(slots, s.latent),                   // 9: the value pool
+            shape(LatentShape::Q, LatentShape::ROPE), // 10: the key lanes
+        ],
+        ops: vec![
+            OpDesc::literal(SubOp::MlaRopeQ { mla }, s.mq, vec![Ext(0)]),
+            OpDesc::literal(
+                SubOp::MlaAppend { mla, layer: 0 },
+                s.mq,
+                vec![Ext(2), Ext(3)],
+            ),
+            OpDesc::literal(
+                SubOp::MlaAttend { mla, layer: 0 },
+                s.mq,
+                vec![Ext(1), Op(0), Op(1)],
+            ),
+        ],
+        result: 2,
+        exported: None,
+    };
+    let ir = scratchy_subtile::subtile_ir::lower_region(
+        &input,
+        std::num::NonZeroU32::new(8192).expect("8192 != 0"),
+    );
+    assert_eq!(ir.nodes.len(), 3, "{s:?}: one node an op");
+    let t = TensorId::from_index;
+    LatentGraph {
+        ir,
+        query_tables: scratchy_triton_splice::RotaryTables {
+            cos: t(4),
+            sin: t(5),
+        },
+        key_tables: scratchy_triton_splice::RotaryTables {
+            cos: t(6),
+            sin: t(7),
+        },
+        pools: scratchy_triton_splice::LatentPools {
+            key: t(8),
+            value: t(9),
+        },
+        key_lanes: t(10),
+    }
+}
+
+/// A one-kernel layout for a latent program with the layer's two pools allocated row-outermost
+/// where the program binds them — by tensor id, as the bake places a model's cache: the latent
+/// attention binds its pools after the query's two parts, so not at the standard kernels' operands.
+fn latent_layout(
+    k: &ktir_superdsc::ktir_node::KtirNode,
+    pools: scratchy_triton_splice::LatentPools,
+    at: &str,
+) -> ktir_superdsc::placement::BundleLayout {
+    let layout =
+        triton_ktir_superdsc::layout::for_node(k).unwrap_or_else(|e| panic!("{at}: layout: {e:?}"));
+    for pool in [pools.key, pools.value] {
+        let tid = pool.index() as u32;
+        let param = k
+            .bindings
+            .iter()
+            .position(|b| b.get() == tid)
+            .unwrap_or_else(|| panic!("{at}: the program binds pool t{tid}"));
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            k,
+            param,
+            tid,
+            triton_ktir_superdsc::layout::ParamRows::Elements,
+            &layout,
+        )
+        .unwrap_or_else(|e| panic!("{at}: pool t{tid}: {e}"));
+    }
+    layout
+}
+
+/// ⭐ A LATENT ATTENTION'S TWO ROTATIONS LOWER AS THE LANE FACTOR — `MlaRopeQ` over the heads' whole
+/// query and `MlaAppend`'s over the shared key, each the rotary of a unit of two lanes over its
+/// tables: named `rope_s{id}`, bound `[x, cos, sin, out]`, and through the door the lane factor's
+/// four ops (`a_rope_of_adjacent_lanes_lowers_as_the_lane_factor`), whatever the plane's rows.
+#[test]
+fn a_latent_attentions_rotations_lower_as_the_lane_factor() {
+    for s in latent_sequence_shapes() {
+        let g = latent_ir(s);
+        for (what, node, x, tables) in [
+            ("query", g.rope_q(), g.rope_q().inputs[0], g.query_tables),
+            ("key", g.append(), g.append().inputs[1], g.key_tables),
+        ] {
+            let at = format!("{s:?} {what}");
+            let spliced = scratchy_triton_splice::lower_latent_rope::<
+                ktir_superdsc::collective::TpWorld<1>,
+                _,
+            >(node, &g.ir, tables, false)
+            .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+            assert_eq!(
+                spliced.op_name,
+                format!("rope_s{}", node.id.index()),
+                "{at}"
+            );
+            let k = spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program");
+            assert_eq!(k.program, ktir_superdsc::ktir_node::Program::Rope, "{at}");
+            let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+            assert_eq!(
+                bound,
+                [
+                    x.tensor.index() as u32,
+                    tables.cos.index() as u32,
+                    tables.sin.index() as u32,
+                    node.output.tensor.index() as u32,
+                ],
+                "{at}"
+            );
+            let layout = triton_ktir_superdsc::layout::for_node(k)
+                .unwrap_or_else(|e| panic!("{at}: layout: {e:?}"));
+            let mut sym = 0i64;
+            let ops = door_lower(k, &mut sym, Some(&layout))
+                .unwrap_or_else(|e| panic!("{at}: the rotation lowers: {}", e.message));
+            let stems: Vec<&str> = ops
+                .iter()
+                .map(|o| {
+                    o.op_name
+                        .rsplit_once("_o")
+                        .map_or(&o.op_name[..], |(s, _)| s)
+                })
+                .collect();
+            assert_eq!(
+                stems,
+                ["rope_xc", "rope_rot", "rope_rs", "rope_out"],
+                "{at}: a unit of two is the lane factor's four ops"
+            );
+        }
+    }
+}
+
+/// ⭐ A LATENT CACHE'S WRITE SPLICES WITH ITS CONTRACT — `MlaAppend`'s scatter of the rotated key
+/// (its own output) and the latent (its first operand) into the layer's two pools: named
+/// `kvwrite_s{id}`, bound `[key, value, key pool, value pool, write rows]` at the latent step's
+/// reserved write rows, and lowered through the door with the pools allocated row-outermost.
+#[test]
+fn a_latent_caches_write_splices_with_its_contract() {
+    for s in latent_sequence_shapes() {
+        let g = latent_ir(s);
+        let node = g.append();
+        let at = format!("{s:?}");
+        let spliced = scratchy_triton_splice::lower_latent_write::<
+            ktir_superdsc::collective::TpWorld<1>,
+            _,
+        >(node, &g.ir, g.pools)
+        .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+        assert_eq!(
+            spliced.op_name,
+            format!("kvwrite_s{}", node.id.index()),
+            "{at}"
+        );
+        let k = spliced
+            .ktir
+            .as_ref()
+            .expect("spliced op carries its program");
+        assert_eq!(
+            k.program,
+            ktir_superdsc::ktir_node::Program::PagedKvWrite,
+            "{at}"
+        );
+        let tids = scratchy_triton_splice::PagedStepTids::of_class(
+            scratchy_triton_splice::AttnStepKey::latent().class(),
+        );
+        let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+        assert_eq!(
+            bound,
+            [
+                node.output.tensor.index() as u32,
+                node.inputs[0].tensor.index() as u32,
+                g.pools.key.index() as u32,
+                g.pools.value.index() as u32,
+                tids.write_rows,
+            ],
+            "{at}"
+        );
+        let layout = latent_layout(k, g.pools, &at);
+        let mut sym = 0i64;
+        let ops = door_lower(k, &mut sym, Some(&layout))
+            .unwrap_or_else(|e| panic!("{at}: the write lowers: {}", e.message));
+        assert!(!ops.is_empty(), "{at}: the write emitted nothing");
+    }
+}
+
+/// ⭐ THE LATENT ATTENTION SPLICES WITH ITS CONTRACT — `MlaAttend` over its layer's pools at every
+/// sequence walk: one window named `attn_s{id}`, bound `the_paged_attention_splices_with_its_contract`'s
+/// operands with the query in its two parts (`[query, key lanes, latent queries, query rows, key
+/// pool, value pool, page table, (row pool,) mask, out]`), and lowered through the door under a
+/// layout whose pools are row-outermost — its body marked for the card's per-trip relaunch exactly
+/// when the walk loops, and with no fold-fused twin.
+#[test]
+fn the_latent_attention_splices_with_its_contract() {
+    for s in latent_sequence_shapes() {
+        let g = latent_ir(s);
+        let node = g.attend();
+        let at = format!("{s:?}");
+        let spliced =
+            scratchy_triton_splice::lower_latent_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
+                node,
+                &g.ir,
+                g.pools,
+                g.key_lanes,
+                s.rung,
+                pair_of_one_request(&g.ir, s.mq),
+                PagedRows::Sequence,
+            )
+            .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+        assert_eq!(spliced.len(), 1, "{at}: one window at one request");
+        let spliced = &spliced[0];
+        assert_eq!(
+            spliced.op_name,
+            format!("attn_s{}", node.id.index()),
+            "{at}"
+        );
+        let k = spliced
+            .ktir
+            .as_ref()
+            .expect("spliced op carries its program");
+        assert_eq!(
+            k.program,
+            ktir_superdsc::ktir_node::Program::PagedAttn,
+            "{at}"
+        );
+        let tids = scratchy_triton_splice::PagedStepTids::of_class(
+            scratchy_triton_splice::AttnStepKey::latent().class(),
+        );
+        let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+        let mut want = vec![
+            g.rope_q().output.tensor.index() as u32,
+            g.key_lanes.index() as u32,
+            node.inputs[0].tensor.index() as u32,
+            tids.query_rows,
+            g.pools.key.index() as u32,
+            g.pools.value.index() as u32,
+            tids.page_table,
+        ];
+        if s.mq == 1 {
+            want.push(tids.kv_row_pool);
+        }
+        want.extend([tids.mask, node.output.tensor.index() as u32]);
+        assert_eq!(bound, want, "{at}");
+        assert_eq!(k.mask.map(|m| m.get()), Some(tids.mask), "{at}");
+        let layout = latent_layout(k, g.pools, &at);
+        let mut sym = 0i64;
+        let ops = door_lower(k, &mut sym, Some(&layout))
+            .unwrap_or_else(|e| panic!("{at}: the walk lowers: {}", e.message));
+        assert!(!ops.is_empty(), "{at}: the walk emitted nothing");
+        let walking = ktir_superdsc::emit::loop_fold::flatten(k)
+            .expect("the program flattens")
+            .is_some();
+        assert_eq!(
+            ops.iter().any(|e| e.walk.is_some()),
+            walking,
+            "{at}: the body is marked for the relaunch exactly when the walk loops"
+        );
+        assert!(
+            !scratchy_target_spyre::lower_subtile_tape_to_superdsc::has_fused_twin(&ops),
+            "{at}: the latent attention has a fold-fused twin"
+        );
+    }
+}
+
+/// ⭐ A DECODE BATCH OVER A LATENT CACHE SPLICES WITH ITS CONTRACT — the batched kernel, the one a
+/// served decode step runs: `[query, key lanes, latent queries, rep rows, key pool, value pool,
+/// chunk pages, chunk masks, out]` over the batch's reserved operands and no page table, lowered
+/// through the door, at a batch of four over the whole 64-page cache and on its four-page rung and
+/// a batch of one on the one-page rung. And a cache no bigger than a chunk is refused by name, as
+/// the standard batch is (`a_pool_no_bigger_than_a_chunk_is_refused`).
+#[test]
+fn a_latent_decode_batch_splices_with_its_contract() {
+    use ktir_superdsc::ktir_node::ActiveCap;
+    let lower = |s: LatentShape| {
+        let g = latent_ir(s);
+        let spliced =
+            scratchy_triton_splice::lower_latent_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
+                g.attend(),
+                &g.ir,
+                g.pools,
+                g.key_lanes,
+                s.rung,
+                batch_pair_of_one_row_each(&g.ir, s.mq),
+                PagedRows::Batch,
+            );
+        (g, spliced)
+    };
+    for (heads, latent) in LATENT_ATTENTIONS {
+        let at_rung = |mq, rung| LatentShape {
+            heads,
+            latent,
+            mq,
+            pages: 64,
+            rung,
+        };
+        for s in [
+            at_rung(4, ActiveCap::FULL),
+            at_rung(4, ActiveCap::new(4 * LatentShape::P)),
+            at_rung(1, ActiveCap::new(LatentShape::P)),
+        ] {
+            let at = format!("{s:?}");
+            let (g, spliced) = lower(s);
+            let spliced = spliced.unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+            assert_eq!(spliced.len(), 1, "{at}: one batched walk");
+            let node = g.attend();
+            assert_eq!(
+                spliced[0].op_name,
+                format!("attn_s{}", node.id.index()),
+                "{at}"
+            );
+            let k = spliced[0]
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program");
+            let tids = scratchy_triton_splice::PagedStepTids::of_class(
+                scratchy_triton_splice::AttnStepKey::latent().class(),
+            );
+            let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+            assert_eq!(
+                bound,
+                [
+                    g.rope_q().output.tensor.index() as u32,
+                    g.key_lanes.index() as u32,
+                    node.inputs[0].tensor.index() as u32,
+                    tids.rep_rows,
+                    g.pools.key.index() as u32,
+                    g.pools.value.index() as u32,
+                    tids.chunk_pages,
+                    tids.chunk_masks,
+                    node.output.tensor.index() as u32,
+                ],
+                "{at}"
+            );
+            assert_eq!(k.mask.map(|m| m.get()), Some(tids.chunk_masks), "{at}");
+            let layout = latent_layout(k, g.pools, &at);
+            let mut sym = 0i64;
+            let ops = door_lower(k, &mut sym, Some(&layout))
+                .unwrap_or_else(|e| panic!("{at}: the batched walk lowers: {}", e.message));
+            assert!(!ops.is_empty(), "{at}: the batched walk emitted nothing");
+        }
+        // One request over a four-page cache on its ceiling rung: a chunk would gather all four.
+        let small = LatentShape {
+            heads,
+            latent,
+            mq: 1,
+            pages: 4,
+            rung: ActiveCap::FULL,
+        };
+        let (_, spliced) = lower(small);
+        let Err(e) = spliced else {
+            panic!("{small:?}: a chunk gathering the whole pool must be refused");
+        };
+        assert!(
+            e.contains("and the pool holds 4") && e.contains("per-sequence loop"),
+            "{small:?}: the refusal must name the pool and their loop: {e}"
+        );
+    }
+}
+
 /// ⭐⭐ THE TWO RMSNORM RECOGNIZERS, PINNED TO EACH OTHER. The door recognizes
 /// rmsnorm chains to fuse them (`ktir_superdsc`'s `program_rmsnorm_chains`); the
 /// emulator re-derives the same walk to land the scalar chain's sticks on the
