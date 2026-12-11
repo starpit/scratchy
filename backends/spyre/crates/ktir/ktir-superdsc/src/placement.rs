@@ -2102,7 +2102,7 @@ impl BundleLayout {
     /// the layout a dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s
     /// `["in", "out"]` tile), one block a row. A contraction reads a row where it lies, as its kernel,
     /// and a gather of rows lands the blocks a batched contraction reads. The buffer's elements must
-    /// be whole blocks, and `n` whole `DF` sticks.
+    /// be whole blocks, and a block whole at its format's grain ([`StickLayout::kernel_grain`]).
     pub fn allocate_kernel_rows<DF: DataFormat>(
         &self,
         tid: u32,
@@ -2113,12 +2113,16 @@ impl BundleLayout {
         let held = self.row_outermost_layout(tid, DF::DF)?;
         let elems = (held.rows * held.cols) as u64;
         let block_elems = u64::from(k.get()) * u64::from(n.get());
-        if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) || !elems.is_multiple_of(block_elems) {
+        let grain = StickLayout::kernel_grain(DF::DF);
+        let whole = grain.is_some_and(|(k_grain, n_grain)| {
+            k.get().is_multiple_of(k_grain) && n.get().is_multiple_of(n_grain)
+        });
+        if !whole || !elems.is_multiple_of(block_elems) {
             return Err(SuperDscError(format!(
-                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's `n` \
-                 must be whole {}-element sticks and the buffer whole blocks",
-                DF::DF.dataformat(),
-                DF::ELEMS_PER_STICK
+                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's \
+                 `[k, n]` must be whole at its format's kernel grain ({grain:?}) and the buffer \
+                 whole blocks",
+                DF::DF.dataformat()
             )));
         }
         self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block))

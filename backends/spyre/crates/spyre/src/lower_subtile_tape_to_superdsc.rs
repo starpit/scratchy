@@ -875,12 +875,16 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             _ => None,
         }
     };
-    // ⭐ A BANK ALLOCATED AS ROWS OF KERNEL BLOCKS RESERVES ITS TRUE ROW BYTES — its rows sit one
-    // after another and are never core-split ([`row_stick_bytes`]' flat-buffer law, the KV page's),
-    // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
-    // count of elements no whole number of its blocks fills. The rows are the STAGED ones
-    // ([`scratchy_triton_splice::BankRows`]): the blocks its kernel binds, every expert's.
-    let banks = blocks.banks(ir).map_err(SuperDscError)?;
+    // ⭐ A BANK RESERVES ITS TRUE ROW BYTES — one expert's staged rows are one row of a flat buffer
+    // ([`crate::routed_block::Bank::bytes`], [`row_stick_bytes`]' law, the KV page's), the rows one
+    // after another and never core-split, so the streamed-width occupancy pad of
+    // [`row_footprint_bytes`] would only make the buffer a count of elements no whole number of
+    // its rows fills. The rows are the STAGED ones ([`scratchy_triton_splice::BankRows`]): what its
+    // kernel binds, every expert's, at the bank's own format (a float8 block's codes are 1 byte).
+    let mut bank_bytes: std::collections::BTreeMap<u32, u64> = Default::default();
+    for (tid, bank) in blocks.banks(ir).map_err(SuperDscError)? {
+        bank_bytes.insert(tid, bank.bytes().map_err(SuperDscError)?);
+    }
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -921,9 +925,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 * DeviceWidth::for_convert(s.cols.len()).get() as u64
                 * df.word_length() as u64;
         }
-        if let Some(bank) = banks.get(&tid) {
-            let (rows, cols) = bank.staged_shape();
-            return rows * row_stick_bytes(cols.get(), df);
+        if let Some(&bytes) = bank_bytes.get(&tid) {
+            return bytes;
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };

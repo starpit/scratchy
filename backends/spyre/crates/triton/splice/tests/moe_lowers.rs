@@ -5,7 +5,7 @@
 
 use scratchy_subtile::subtile_ir::GatedAct;
 use scratchy_triton_splice::{
-    ExpertGroup, PickRenorm, Route, RoutedBlockGeometry, lower_routed_block_alone,
+    ExpertBank, ExpertGroup, PickRenorm, Route, RoutedBlockGeometry, lower_routed_block_alone,
     routed_block_kernel,
 };
 
@@ -21,6 +21,7 @@ fn small(tokens: u32) -> RoutedBlockGeometry {
         top_k: 8,
         route: Route::ScaledSoftmax { scale: 0.25 },
         act: GatedAct::Gelu,
+        bank: ExpertBank::Fp16,
         group: ExpertGroup::ONE,
     }
 }
@@ -36,6 +37,7 @@ fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
         top_k: 8,
         route: Route::ScaledSoftmax { scale: 0.25 },
         act: GatedAct::Gelu,
+        bank: ExpertBank::Fp16,
         group: ExpertGroup::ONE,
     }
 }
@@ -55,6 +57,7 @@ fn glm_4_7_flash(tokens: u32) -> RoutedBlockGeometry {
             scale: Some(1.8),
         },
         act: GatedAct::Silu,
+        bank: ExpertBank::Fp16,
         group: ExpertGroup::ONE,
     }
 }
@@ -377,4 +380,77 @@ fn every_batch_lowers_at_glm_4_7_flash_geometry() {
         })
         .collect();
     assert!(failed.is_empty(), "routed block:\n{}", failed.join("\n"));
+}
+
+/// A float8 block's small geometry: [`small`]'s at an intermediate the down bank's float8 blocks
+/// are whole at (a float8 kernel block's `k` is whole 128-code sticks).
+fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
+    RoutedBlockGeometry {
+        inter: 128,
+        bank: ExpertBank::Fp8,
+        ..small(tokens)
+    }
+}
+
+/// ⭐ A FLOAT8 BLOCK'S GATHERED FORM READS ITS EXPERTS' CODES WHERE THEY LIE — at the small
+/// geometry, gemma-4-26b's and glm-4.7-flash's, either route: each token's gate, up and down are
+/// one float8 contraction each (`…_fq_gmm`, its kernel read through the token's expert index),
+/// and no 16-bit contraction reads a bank.
+#[test]
+fn a_float8_blocks_gathered_form_contracts_against_its_codes() {
+    for (g, what) in [
+        (small_fp8(1), "small"),
+        (small_fp8(2), "small, two tokens"),
+        (
+            RoutedBlockGeometry {
+                bank: ExpertBank::Fp8,
+                ..gemma_4_26b(1)
+            },
+            "gemma-4-26b",
+        ),
+        (
+            RoutedBlockGeometry {
+                bank: ExpertBank::Fp8,
+                ..glm_4_7_flash(1)
+            },
+            "glm-4.7-flash",
+        ),
+    ] {
+        let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(k.spec.kernel, "moe_gathered_fp8", "{what}");
+        let ops = lowered(g).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let h = histogram(&ops);
+        eprintln!(
+            "moe_gathered_fp8 at {what}: {} descriptors {h:?}",
+            ops.len()
+        );
+        let fp8 = ops
+            .iter()
+            .filter(|o| o.op_name.ends_with("_fq_gmm"))
+            .count();
+        assert_eq!(
+            fp8,
+            3 * g.tokens as usize,
+            "{what}: one float8 contraction a projection a token: {h:?}"
+        );
+        assert_eq!(
+            h.get("batchmatmul"),
+            None,
+            "{what}: a 16-bit contraction in a float8 block: {h:?}"
+        );
+    }
+}
+
+/// A float8 block past the gathered form's tokens is refused by name: the persistent form's
+/// contraction of a loaded run of blocks reads 16-bit blocks.
+#[test]
+fn a_float8_block_past_the_gathered_form_is_refused() {
+    let g = small_fp8(64);
+    let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(k.spec.kernel, "moe_persistent_fp8");
+    let refusal = lowered(g).err().unwrap_or_default();
+    assert!(
+        refusal.contains("float8 bank is a contraction's kernel through a gather"),
+        "{refusal:?}"
+    );
 }

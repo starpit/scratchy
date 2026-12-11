@@ -1471,14 +1471,30 @@ impl StickLayout {
             kind: StickKind::Kernel,
         }
     }
+    /// ⭐ A KERNEL BLOCK'S GRAIN — the `(k, n)` elements a `[k, n]` kernel block of `df` is whole
+    /// at. A 16-bit kernel is stick-blocked on `n`, any `k`. A packed float8 kernel holds a stick
+    /// as 64 `n` columns of 2 `k` bytes ([`crate::work::FP8_PACKED_KERNEL_OUT_GRAN`]), so its `n`
+    /// steps the 16-bit stick too, and its `k` is the quantized activation's whole float8 sticks
+    /// ([`crate::work::fp8_k_pad`]). `None` for a format no kernel block is staged in.
+    pub const fn kernel_grain(df: Df) -> Option<(u32, u32)> {
+        match df {
+            Df::Fp16 => Some((1, Df::Fp16.elems_per_stick())),
+            Df::Fp8 => Some((
+                Df::Fp8.elems_per_stick(),
+                crate::work::FP8_PACKED_KERNEL_OUT_GRAN,
+            )),
+            Df::Fp32 | Df::SenInt8 | Df::Bf16 | Df::SenUint32 => None,
+        }
+    }
     /// ⭐ A KERNEL BLOCK'S WHOLE-STICK COLUMN BLOCKS — the `[k, n']` kernel block each run of
-    /// `elems` elements of this `[k, n]` kernel block holds. Stick-blocked on `n`, the block is its
-    /// `n / stick` stick columns of `k` sticks one after another, so each run of `n' / stick` of them
-    /// is a stick-major `[k, n']` block, contiguous: column block `q` is elements `q·k·n'..`. The
-    /// block itself where `elems` is all of it; `None` unless this is a kernel block and `elems` is
-    /// `k · n'` with `n'` whole sticks dividing `n`.
+    /// `elems` elements of this `[k, n]` kernel block holds. Stick-blocked on `n`
+    /// ([`Self::kernel_grain`]), the block is its `n / stick` stick columns of `k` rows one after
+    /// another, so each run of `n' / stick` of them is a `[k, n']` kernel block, contiguous: column
+    /// block `q` is elements `q·k·n'..`. The block itself where `elems` is all of it; `None` unless
+    /// this is a kernel block and `elems` is `k · n'` with `n'` whole sticks dividing `n`.
     pub fn column_block(self, elems: u64) -> Option<StickLayout> {
-        let (k, n, stick) = (self.rows as u64, self.cols as u64, self.lanes() as u64);
+        let (k, n) = (self.rows as u64, self.cols as u64);
+        let stick = u64::from(Self::kernel_grain(self.df)?.1);
         let cols = (self.kind == StickKind::Kernel && k > 0 && elems.is_multiple_of(k))
             .then_some(elems / k)
             .filter(|c| *c > 0 && c.is_multiple_of(stick) && n.is_multiple_of(*c))?;

@@ -52,6 +52,33 @@ pub(crate) struct Fp8Facts<'a> {
     pub scratch: OpScratch<'a>,
 }
 
+impl<'a> Fp8Facts<'a> {
+    /// What the contraction's quantize chain reads of it ([`Fp8Activation`]).
+    pub(crate) fn activation(&self) -> Fp8Activation<'a> {
+        Fp8Activation {
+            a_tid: self.a_tid,
+            a_name: self.a_name.clone(),
+            out_tid: self.out_tid,
+            scratch: self.scratch,
+        }
+    }
+}
+
+/// What an fp8 W8A8 contraction's quantize chain reads of its program
+/// ([`fp8_quantize_descriptors`]), whatever kernel the contraction reads: the activation it
+/// quantizes, the output its ops are spelled by, and where its own tensors are minted.
+pub(crate) struct Fp8Activation<'a> {
+    /// The activation's tensor id — the chain's SHARED tensors (the fp8 activation and its
+    /// per-token scale) are keyed off it, so every contraction of one activation shares a single
+    /// quantize.
+    pub a_tid: u32,
+    pub a_name: String,
+    /// The output tensor id.
+    pub out_tid: u32,
+    /// Where the chain's OWN tensors are minted ([`OpScratch`]).
+    pub scratch: OpScratch<'a>,
+}
+
 /// ⭐⭐⭐ THE ACTIVATIONS A BUNDLE HAS QUANTIZED, so far in program order — what lets every fp8
 /// matmul on one activation share ONE quantize chain (granite's q/k/v read one rms output, gate/up
 /// another: three chains become one, two become one).
@@ -127,7 +154,7 @@ impl QuantizedActivations {
 /// convert stands (byte-identical to the pre-pair emission), and at `pairs == 1` this is the
 /// dense law verbatim (`cl_reach = k_pad = fp8_k_pad(k)`, one tail window, one convert).
 pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
-    facts: &Fp8Facts<'_>,
+    facts: &Fp8Activation<'_>,
     // The activation's rows and columns, each with the dim it is the value of.
     m_e: Extent,
     k_e: Extent,
@@ -646,7 +673,15 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
         n: n_e,
     } = dims;
     let (m, k, n) = (m_e.get(), k_e.get(), n_e.get());
-    let mut ops = fp8_quantize_descriptors(facts, m_e, k_e, 1, sym_id_base, layout, quantized)?;
+    let mut ops = fp8_quantize_descriptors(
+        &facts.activation(),
+        m_e,
+        k_e,
+        1,
+        sym_id_base,
+        layout,
+        quantized,
+    )?;
     let stk = Fp16::ELEMS_PER_STICK; // 64
     // ⭐ THE 26b K-PAD (dense form) — the contraction width the packed weight was staged at.
     let k_pad = crate::work::fp8_k_pad(k);
@@ -774,6 +809,104 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
             o: &out_h,
             out_offset: crate::addr::DevOff::ZERO.into(),
             division: offer,
+        },
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+/// ⭐ THE GATHERED fp8 W8A8 CONTRACTION — `[m, k] × gather(bank, index) → [m, n]` over a bank of
+/// float8 kernel blocks, one row an entry: the dense form's chain ([`matmul_fp8_descriptors`])
+/// around the device's token-plane gathered `batchmatmulfp8`. The activation is quantized a row
+/// ([`fp8_quantize_descriptors`], one chain however many contractions read it), its float8 rows
+/// are contracted against the blocks the index names, read where they lie in `bank`, and the
+/// product is multiplied by each row's activation scale. That product is `x · codes`: the
+/// weights' own scales are the program's multiply, which its walk lowers as the op it is.
+///
+/// The contraction is the card-probed spelling: 16-bit stick geometry, every operand but the
+/// output and the index painted float8, the index left the device's own word.
+pub(crate) fn gathered_matmul_fp8_descriptors<T: crate::collective::Tp>(
+    facts: &Fp8Activation<'_>,
+    bank: &str,
+    index: crate::superdsc_opspec::GatherIndex,
+    dims: Fp8Dims,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+    quantized: &mut QuantizedActivations,
+) -> Result<Vec<EmittedOp<T>>, SuperDscError> {
+    let Fp8Dims {
+        m: m_e,
+        k: k_e,
+        n: n_e,
+    } = dims;
+    let (m, n) = (m_e.get(), n_e.get());
+    let mut ops = fp8_quantize_descriptors(facts, m_e, k_e, 1, sym_id_base, layout, quantized)?;
+    let out = crate::place::act_name(facts.out_tid);
+    use SynthRole as R;
+    let a_id = PlaceId::Act(facts.a_tid);
+    let out_id = PlaceId::Act(facts.out_tid);
+    let opn = |s: &str| format!("{out}_{s}");
+    let afp8 = syn(layout, a_id.synth(R::FqAfp8));
+    let ascale = syn(layout, a_id.synth(R::FqAscale));
+    let raw_id = facts.scratch.id(Scratch::Fp8Raw, out_id.synth(R::FqRaw))?;
+    if let Some(l) = layout {
+        l.synth(raw_id, &[m, n]);
+    }
+    let raw = syn(layout, raw_id);
+    let mut spec =
+        crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
+            Fp16,
+        >(
+            crate::sdsc_abstract::MatM::of_declared_rows(m_e),
+            crate::sdsc_abstract::MatN::of_declared_features(n_e),
+            crate::sdsc_abstract::MatK::of_declared_features(k_e),
+            crate::sdsc_abstract::MatY::unbatched(),
+            crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
+                bmm_site::TapeLoweringSite::witness(),
+            ),
+            &afp8,
+            bank,
+            &raw,
+            0,
+            0,
+            0,
+            Df::Fp8,
+            None,
+            Some(index),
+        )
+        .map_err(SuperDscError)?;
+    for arg in spec.args_mut() {
+        if !matches!(arg.view().role, Role::Output | Role::Index) {
+            arg.set_df(Df::Fp8)?;
+        }
+    }
+    let folds = SdscFoldSet::new(spec.iter.cores_used());
+    // The dequant divides as the contraction that wrote its input did.
+    let division = crate::work::WriterSplit::of(&spec.iter).map_or(
+        crate::work::EwDivision::Law,
+        crate::work::EwDivision::Writer,
+    );
+    ops.push(emit_sdsc_tiled(
+        &opn("fq_gmm"),
+        &spec,
+        &folds,
+        sym_id_base,
+        layout,
+    )?);
+    let ascale_h = rb(&ascale, m, Fp16::ELEMS_PER_STICK);
+    let raw_h = rb(&raw, m, n);
+    let out_h = rb(&out, m, n);
+    ops.push(assemble_pointwise_broadcast_divided(
+        PointwiseDivided {
+            op_name: &opn("fq_dqa_op"),
+            op_func: "mul",
+            rows: crate::sdsc_abstract::RowCount::of_token_rows(m_e),
+            cols: crate::sdsc_abstract::BlockCols::of_feature_cols(n_e),
+            inputs: &[In::full(&raw_h).ew(), In::col(&ascale_h).ew()],
+            o: &out_h,
+            out_offset: crate::addr::DevOff::ZERO.into(),
+            division,
         },
         sym_id_base,
         layout,
@@ -1051,7 +1184,7 @@ mod tests {
         let l = fp8_layout(m, k, n);
         let mut quantized = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
-            &facts(),
+            &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
             1,
@@ -1308,7 +1441,7 @@ mod tests {
         let l = fp8_layout(m, k, n);
         let mut quantized = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors(
-            &facts(),
+            &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
             pairs,
@@ -1417,7 +1550,7 @@ mod tests {
         let l = fp8_layout(m, k, n);
         let mut quantized = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
-            &facts(),
+            &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
             pairs,
@@ -1468,7 +1601,7 @@ mod tests {
         let l = fp8_layout(1, 9, 128);
         let mut quantized = QuantizedActivations::default();
         let e = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
-            &facts(),
+            &facts().activation(),
             Extent::lit(1),
             Extent::lit(9),
             2,
@@ -1493,7 +1626,7 @@ mod tests {
         let l2 = fp8_layout(m, k, 128);
         let mut quantized2 = QuantizedActivations::default();
         let ops2 = fp8_quantize_descriptors(
-            &facts(),
+            &facts().activation(),
             Extent::lit(m),
             Extent::lit(k),
             pairs,
@@ -1597,7 +1730,7 @@ mod tests {
         let l3 = fp8_layout(2, 2048, 128);
         let mut quantized3 = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
-            &facts(),
+            &facts().activation(),
             Extent::lit(2),
             Extent::lit(2048),
             2,

@@ -1365,46 +1365,79 @@ fn sole_reader_in<'f>(deep: &[&'f Operation<'static>], v: Ssa) -> Option<&'f Ope
 /// ⭐ ROWS OF KERNEL BLOCKS ARE A BATCHED CONTRACTION'S KERNEL WHERE THEY LIE — the one statement
 /// every reader of a buffer allocated as rows of `[k, n]` kernel blocks takes
 /// ([`crate::placement::RowOrder::KernelBlock`]; a gather of its rows, a load of it whole): `res`,
-/// a reshape of `b` such rows into `[b, n, k]`, read only by the `[0, 2, 1]` transpose into
-/// `[b, k, n]`. Each row's bytes ARE batch `i`'s f16 `[k, n]` kernel block, so the two shape ops
-/// move no byte. The transpose's result where `res` is that pair; `None` otherwise.
+/// a reshape of `b` such rows into `[b, n, k]`, read only — as it lies where the bank is 16-bit,
+/// through its one widen to f16 where the bank is float8 — by the `[0, 2, 1]` transpose into
+/// `[b, k, n]`. Each row's bytes ARE batch `i`'s `[k, n]` kernel block at the bank's own format,
+/// so the shape ops move no byte, and a float8 bank's widen is the contraction's own float8 form
+/// ([`super::lower_ktir_to_superdsc::BankFormat::Fp8`]), never an op. `None` where `res` is not
+/// that chain.
 fn kernel_block_pair(
     f: &IRFunction<'static>,
     res: Ssa,
     to: &[i64],
     block: &crate::sdsc_abstract::StickLayout,
     b: i64,
-) -> Option<Ssa> {
+) -> Option<KernelBlocks> {
+    use super::lower_ktir_to_superdsc::BankFormat;
     let (bk, bn) = (block.rows as i64, block.cols as i64);
+    if to != [b, bn, bk] {
+        return None;
+    }
     let deep = f.ops_deep();
-    let transpose = sole_reader_in(&deep, res).filter(|o| {
+    let (format, read) = match block.df {
+        Df::Fp16 => (BankFormat::Fp16, res),
+        Df::Fp8 => {
+            let widen = sole_reader_in(&deep, res).filter(|o| {
+                o.op_type == OpKind::ArithExtf
+                    && o.result_type.and_then(|t| t.elem()) == Some(DType::F16)
+            })?;
+            (BankFormat::Fp8, widen.result?)
+        }
+        Df::Fp32 | Df::SenInt8 | Df::Bf16 | Df::SenUint32 => return None,
+    };
+    let transpose = sole_reader_in(&deep, read).filter(|o| {
         o.op_type == OpKind::LinalgTranspose
             && o.attributes.iter().any(|(key, v)| {
                 matches!((key, v), (AttrKey::Permutation, Attr::IntList(p)) if *p == [0, 2, 1])
             })
     })?;
-    (to == [b, bn, bk] && block.df == Df::Fp16)
-        .then_some(transpose.result)
-        .flatten()
+    Some(KernelBlocks {
+        format,
+        read,
+        transpose: transpose.result?,
+    })
+}
+
+/// A bank's rows read as a batched contraction's kernel ([`kernel_block_pair`]).
+#[derive(Clone, Copy)]
+struct KernelBlocks {
+    /// The bank's format.
+    format: super::lower_ktir_to_superdsc::BankFormat,
+    /// The value the transpose reads: the reshape itself, or a float8 bank's widen of it.
+    read: Ssa,
+    /// The transpose's result, the contraction's kernel.
+    transpose: Ssa,
 }
 
 /// ⭐ GATHERED KERNEL BLOCKS A CONTRACTION OF ONE ROW AN ENTRY READS — the device's token-plane
 /// gathered matmul ([`super::lower_ktir_to_superdsc::gathered_matmul`]) IS that chain: `load` the
-/// gathered rows, read only by the reshape `res` into `[b, n, k]` blocks, read only by the
-/// transpose `t` ([`kernel_block_pair`]), read only by a `linalg.batch_matmul` as its kernel over
-/// an activation that states one row a batch (`[b, 1, k]`) — row `i` against the block entry `i`
-/// names — whose `b` entries the device divides one a core
-/// ([`crate::superdsc_opspec::OneEntryACore`]). Every interior value has that one reader, since
-/// the fold reads the bank where it lies and none of them is ever written. A chain that does not
-/// close lands its rows, and the contraction reads them ([`land_page`]).
-fn one_row_an_entry(f: &IRFunction<'static>, load: Ssa, res: Ssa, t: Ssa) -> bool {
+/// gathered rows, read only by the reshape `res` into `[b, n, k]` blocks, read only (through a
+/// float8 bank's widen) by the transpose ([`kernel_block_pair`]), read only by a
+/// `linalg.batch_matmul` as its kernel over an activation that states one row a batch
+/// (`[b, 1, k]`) — row `i` against the block entry `i` names — whose `b` entries the device divides
+/// one a core ([`crate::superdsc_opspec::OneEntryACore`]). Every interior value has that one
+/// reader, since the fold reads the bank where it lies and none of them is ever written. A chain
+/// that does not close lands its rows, and the contraction reads them ([`land_page`]).
+fn one_row_an_entry(f: &IRFunction<'static>, load: Ssa, res: Ssa, blocks: KernelBlocks) -> bool {
     let deep = f.ops_deep();
     let read_by = |v: Ssa, by: Ssa| sole_reader_in(&deep, v).and_then(|o| o.result) == Some(by);
+    let t = blocks.transpose;
     let Some(dot) = sole_reader_in(&deep, t) else {
         return false;
     };
     read_by(load, res)
-        && read_by(res, t)
+        && (blocks.read == res || read_by(res, blocks.read))
+        && read_by(blocks.read, t)
         && dot.op_type == OpKind::LinalgBatchMatmul
         && dot.operands.get(1) == Some(&t)
         && dot
@@ -6037,7 +6070,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 let row_blocks = row_elems / block_elems;
                 let frame_rows =
                     |bank_rows: i64| u32::try_from(bank_rows * row_blocks * block.rows as i64);
-                let (Some(t_res), Ok(rows), Ok(first), Ok(bank_rows)) = (
+                let (Some(pair), Ok(rows), Ok(first), Ok(bank_rows)) = (
                     pair,
                     u32::try_from(b * block.rows as i64),
                     frame_rows(i64::from(r.r_start)),
@@ -6046,8 +6079,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     return err(format!(
                         "{}: t{}'s rows of `[{}, {}]` kernel blocks are read as {to:?} through a \
                          `[{}, {}]` window of its `[{}, {}]` — a bank of kernel blocks is read by \
-                         whole rows, as the `[b, {}, {}]` f16 reshape the `[0, 2, 1]` transpose \
-                         alone reads, the batched contraction's kernel",
+                         whole rows, as the `[b, {}, {}]` reshape the `[0, 2, 1]` transpose alone \
+                         reads (through its widen to f16, where the bank is float8), the batched \
+                         contraction's kernel",
                         f.name,
                         r.tid,
                         block.rows,
@@ -6059,6 +6093,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         block.cols,
                         block.rows
                     ));
+                };
+                // ⛔ A FLOAT8 BANK'S BLOCKS READ BY WHOLE ROWS HAVE NO CONTRACTION HERE: the batched
+                // contraction of a run of blocks is the 16-bit one, which would read the codes as
+                // 16-bit values.
+                let t_res = match pair.format {
+                    super::lower_ktir_to_superdsc::BankFormat::Fp16 => pair.transpose,
+                    super::lower_ktir_to_superdsc::BankFormat::Fp8 => {
+                        return err(format!(
+                            "{}: t{}'s float8 `[{}, {}]` kernel blocks are loaded by whole rows — \
+                             a float8 bank is a contraction's kernel through a gather of its rows, \
+                             one row an entry; the batched contraction of a loaded run reads \
+                             16-bit blocks",
+                            f.name, r.tid, block.rows, block.cols
+                        ));
+                    }
                 };
                 let bank = reframed(
                     Region { is_out: false, ..r },
@@ -6835,7 +6884,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     {
                         let Some(block) = bank_block.column_block(plane.elems()) else {
                             return err(format!(
-                                "{}: a gather of {}-element rows of t{}'s `[{}, {}]` f16 kernel \
+                                "{}: a gather of {}-element rows of t{}'s `[{}, {}]` kernel \
                                  blocks — a gathered row of kernel blocks is a block's whole-stick \
                                  column block, `k · n'` elements with `n'` whole sticks dividing `n`",
                                 f.name,
@@ -6847,24 +6896,31 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         };
                         let (bk, bn) = (block.rows as i64, block.cols as i64);
                         let b = i64::from(entries.get());
-                        let Some(t_res) = kernel_block_pair(f, res, &to, &block, b) else {
+                        let Some(pair) = kernel_block_pair(f, res, &to, &block, b) else {
                             return err(format!(
-                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` f16 kernel blocks is \
+                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` kernel blocks is \
                                  read as {to:?} — rows of kernel blocks are read as the `[{b}, \
-                                 {bn}, {bk}]` f16 reshape the `[0, 2, 1]` transpose alone reads, \
-                                 the batched contraction's kernel",
+                                 {bn}, {bk}]` reshape the `[0, 2, 1]` transpose alone reads \
+                                 (through its widen to f16, where the bank is float8), the batched \
+                                 contraction's kernel",
                                 f.name, gathers[gi].value_tid
                             ));
                         };
+                        let t_res = pair.transpose;
                         // ⭐ READ ONE ROW AN ENTRY, THE BLOCKS STAY WHERE THEY LIE
                         // ([`one_row_an_entry`]): the contraction reads the bank through the
                         // index, so nothing lands. The kernel it names is the bank, in the
-                        // `[b·k, n]` frame the contraction states.
-                        if one_row_an_entry(f, gathers[gi].load, res, t_res) {
+                        // `[b·k, n]` frame the contraction states, at the bank's own format — a
+                        // float8 bank's widen is that contraction's, and lowers nothing.
+                        if one_row_an_entry(f, gathers[gi].load, res, pair) {
+                            if pair.read != res {
+                                widened.insert(pair.read);
+                            }
                             gathered_kernels.insert(
                                 t_res,
                                 super::lower_ktir_to_superdsc::GatheredKernel {
                                     bank_tid: g.value_tid,
+                                    format: pair.format,
                                     index: g.index,
                                     first_entry: g.first_entry,
                                 },
@@ -6883,6 +6939,18 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             head_major_skip.insert(t_res);
                             gather_carried[gi] = true;
                             continue;
+                        }
+                        // ⛔ FLOAT8 BLOCKS ARE READ WHERE THEY LIE OR NOT AT ALL: a landing of
+                        // kernel rows is the 16-bit identity copy, and the contraction of landed
+                        // blocks the 16-bit one.
+                        if pair.format != super::lower_ktir_to_superdsc::BankFormat::Fp16 {
+                            return err(format!(
+                                "{}: a gather of t{}'s float8 `[{bk}, {bn}]` kernel blocks is not \
+                                 read one row an entry by one batched contraction — float8 blocks \
+                                 are a contraction's kernel where they lie (`[b, 1, k]` against \
+                                 the gathered blocks, at most one entry a core), never landed",
+                                f.name, gathers[gi].value_tid
+                            ));
                         }
                         let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
                         let frame = crate::superdsc_opspec::LandingFrame::of(
@@ -11529,6 +11597,8 @@ fn emit_one<T: crate::collective::Tp>(
                 per_op,
                 sym_id_base,
                 layout,
+                quantized,
+                scratch,
             );
         }
         Lowering::BatchTranspose { batch, input } => {

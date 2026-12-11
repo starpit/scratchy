@@ -7048,13 +7048,26 @@ fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
     Ok(())
 }
 
-/// ⭐ A GATHERED KERNEL — the bank of `[k, n]` kernel blocks a gather reads rows of, the index it
-/// reads them through and where its run of entries starts: a batched contraction's kernel, read
-/// where it lies ([`gathered_matmul`]).
+/// The format a bank of kernel blocks is staged in ([`crate::placement::RowOrder::KernelBlock`]),
+/// which the contraction reading it runs at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankFormat {
+    /// 16-bit blocks: the contraction is the 16-bit one.
+    Fp16,
+    /// Packed float8 blocks, each element a code of its weight: the contraction is the W8A8 one
+    /// ([`super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors`]).
+    Fp8,
+}
+
+/// ⭐ A GATHERED KERNEL — the bank of `[k, n]` kernel blocks a gather reads rows of, its format,
+/// the index it reads them through and where its run of entries starts: a batched contraction's
+/// kernel, read where it lies ([`gathered_matmul`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GatheredKernel {
     /// The bank — rows of `[k, n]` kernel blocks ([`crate::placement::RowOrder::KernelBlock`]).
     pub bank_tid: u32,
+    /// The bank's format.
+    pub format: BankFormat,
     /// The index whose entry `i` names batch `i`'s block, [`Filled`](super::padded::Filled): the
     /// contraction computes its kernel's addresses from it.
     pub index: super::padded::Filled,
@@ -7070,18 +7083,57 @@ pub struct GatheredKernel {
 /// The bank holds each block stick-blocked on `n`, the device's own `[k, n]` kernel layout, and the
 /// form divides `mb` only, so one entry steps exactly one block (`skip_addr` = the op's per-core
 /// `k · n`): an entry is the plain block number the gather's index holds.
+///
+/// A float8 bank's contraction is the W8A8 one, over the activation quantized a row; `quantized`
+/// and `scratch` are that chain's ([`super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors`]).
 pub fn gathered_matmul<T: crate::collective::Tp>(
     name: &str,
     kernel: GatheredKernel,
     r: &[Region],
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
+    quantized: &mut super::ktir_matmul_fp8::QuantizedActivations,
+    scratch: super::whole_function::OpScratch<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     use crate::superdsc_opspec::{GatherIndex, KernelAxis, PageExtent};
     let (ins, out) = split_out(name, r, layout, 2)?;
     let a = ins[0];
     for (x, role) in [(&a, "activation"), (&out, "output")] {
         whole_view(name, role, x)?;
+    }
+    let bank = crate::place::act_name(kernel.bank_tid);
+    let index = GatherIndex {
+        name: crate::place::act_name(kernel.index.tid()),
+        entry_dim: KernelAxis::Batch,
+        page: PageExtent::single_position(),
+        per_position: None,
+        first_entry: kernel.first_entry,
+    };
+    match kernel.format {
+        BankFormat::Fp16 => {}
+        BankFormat::Fp8 => {
+            return super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors(
+                &super::ktir_matmul_fp8::Fp8Activation {
+                    a_tid: a.tid,
+                    a_name: a.name(),
+                    out_tid: out.tid,
+                    scratch,
+                },
+                &bank,
+                index,
+                super::ktir_matmul_fp8::Fp8Dims {
+                    m: a.v_rows,
+                    k: a.v_cols,
+                    n: out.v_cols,
+                },
+                sym_id_base,
+                layout,
+                quantized,
+            )
+            .map_err(|e| Error {
+                message: format!("{name}: {}", e.0),
+            });
+        }
     }
     let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
         Fp16,
@@ -7094,20 +7146,14 @@ pub fn gathered_matmul<T: crate::collective::Tp>(
             bmm_site::TapeLoweringSite::witness(),
         ),
         &a.name(),
-        &crate::place::act_name(kernel.bank_tid),
+        &bank,
         &out.name(),
         0,
         0,
         0,
         Fp16::DF,
         None,
-        Some(GatherIndex {
-            name: crate::place::act_name(kernel.index.tid()),
-            entry_dim: KernelAxis::Batch,
-            page: PageExtent::single_position(),
-            per_position: None,
-            first_entry: kernel.first_entry,
-        }),
+        Some(index),
     )
     .map_err(|message| Error {
         message: format!("{name}: {message}"),

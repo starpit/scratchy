@@ -16,7 +16,9 @@ use scratchy_subtile::subtile_ir::{
     RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, insert_sources,
 };
 use scratchy_subtile::tape_folding::ROUTE_TAIL_STAGES;
-use scratchy_triton_splice::{PickRenorm, Route, RoutedBlockGeometry, RoutedBlockTensors};
+use scratchy_triton_splice::{
+    ExpertBank, PickRenorm, Route, RoutedBlockGeometry, RoutedBlockTensors,
+};
 
 /// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
 /// the router logits in (the reference's boundary), so the two router ops ahead of it lower as
@@ -445,9 +447,29 @@ impl RoutedBlocks {
                  `kernels/moe.py` does not compute"
             ));
         }
-        let SubOp::ExpertMatmul { n: inter, .. } = *op(nodes.gate) else {
-            return Err("a routed block's gate is not an expert projection".to_string());
+        // Each projection's storage, as the tape states it: the block's three agree, at a kind
+        // `kernels/moe.py` reads.
+        let stored = |id: SubtileId| match *op(id) {
+            SubOp::ExpertMatmul { n, weight, .. } => match weight {
+                scratchy_subtile::lower::ExpertWeight::Dense => Ok((n, ExpertBank::Fp16)),
+                scratchy_subtile::lower::ExpertWeight::Fp8Dynamic => Ok((n, ExpertBank::Fp8)),
+                scratchy_subtile::lower::ExpertWeight::Affine(quant) => Err(format!(
+                    "a routed block's projection reads an affine bank ({quant:?}), which \
+                     `kernels/moe.py` does not compute"
+                )),
+            },
+            _ => Err("a routed block's projection is not an expert projection".to_string()),
         };
+        let (inter, bank) = stored(nodes.gate)?;
+        for proj in [nodes.up, nodes.down] {
+            let (_, other) = stored(proj)?;
+            if other != bank {
+                return Err(format!(
+                    "a routed block's gate bank is {bank:?} and another of its banks {other:?}: \
+                     `kernels/moe.py` reads one block's banks at one format"
+                ));
+            }
+        }
         let SubOp::ExpertSort { experts, k, .. } = *op(nodes.sort) else {
             return Err("a routed block's sort is not an expert sort".to_string());
         };
@@ -483,6 +505,7 @@ impl RoutedBlocks {
             top_k: k.get(),
             route,
             act,
+            bank,
             group: scratchy_triton_splice::ExpertGroup::ONE,
         })
     }
@@ -545,6 +568,7 @@ impl RoutedBlocks {
         ir: &'a SubtileIR<F>,
         driver: SubtileId,
         nodes: &RoutedBlockNodes,
+        bank: ExpertBank,
     ) -> Result<RoutedBlockTensors<'a>, String> {
         let input = |id: SubtileId, k: usize| {
             ir.nodes[id.index()].inputs.get(k).ok_or_else(|| {
@@ -572,6 +596,16 @@ impl RoutedBlocks {
                 (input(nodes.argsort, 0)?, input(expert_scale, 2)?)
             }
         };
+        // A projection states its rows, the routing and its bank, and a float8 one its bank's
+        // per-channel scales after them.
+        let scales = match bank {
+            ExpertBank::Fp16 => None,
+            ExpertBank::Fp8 => Some([
+                input(nodes.gate, 3)?,
+                input(nodes.up, 3)?,
+                input(nodes.down, 3)?,
+            ]),
+        };
         Ok(RoutedBlockTensors {
             x: input(nodes.sort, 0)?,
             logits,
@@ -579,6 +613,7 @@ impl RoutedBlocks {
             up: input(nodes.up, 2)?,
             down: input(nodes.down, 2)?,
             router_row,
+            scales,
             out: &ir.nodes[driver.index()].output,
         })
     }
@@ -595,32 +630,30 @@ impl RoutedBlocks {
             let node = scratchy_triton_splice::routed_block_kernel(g)
                 .and_then(|k| k.program())
                 .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
-            let tensors = Self::operands(ir, driver, &block.nodes)?;
+            let tensors = Self::operands(ir, driver, &block.nodes, g.bank)?;
             scratchy_triton_splice::allocate_routed_block_banks(
                 &node,
                 g,
-                |op| Ok(tensors.get(op).tensor.index() as u32),
+                |op| tensors.tid(op),
                 layout,
             )?;
         }
         Ok(())
     }
 
-    /// The tensors every routed block allocates as rows of kernel blocks
-    /// ([`Self::allocate_banks`]) — the same operands, read the same way — each with its rows as
-    /// the checkpoint states them and as the block's kernel binds them
-    /// ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]). A bank whose tensor is not
-    /// its stated rows is refused at the bake, naming both.
-    pub fn banks<F: RopeForm>(
-        &self,
-        ir: &SubtileIR<F>,
-    ) -> Result<BTreeMap<u32, scratchy_triton_splice::BankRows>, String> {
+    /// The tensors every routed block stages one expert's rows after another's
+    /// ([`Self::allocate_banks`]: its banks, and a float8 block's scales) — the same operands, read
+    /// the same way — each with its rows as the checkpoint states them and as the block's kernel
+    /// binds them ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]), at its format
+    /// ([`scratchy_triton_splice::RoutedBlockGeometry::operand_format`]). A bank whose tensor is
+    /// not its stated rows is refused at the bake, naming both.
+    pub fn banks<F: RopeForm>(&self, ir: &SubtileIR<F>) -> Result<BTreeMap<u32, Bank>, String> {
         let mut banks = BTreeMap::new();
         for (&driver, block) in &self.by_driver {
             let g = block.geometry;
-            let tensors = Self::operands(ir, driver, &block.nodes)?;
-            for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
-                let tid = tensors.get(op).tensor.index() as u32;
+            let tensors = Self::operands(ir, driver, &block.nodes, g.bank)?;
+            for op in g.staged_by_expert() {
+                let tid = tensors.tid(op)?;
                 let rows = g.bank_rows(op)?.ok_or_else(|| {
                     format!(
                         "the routed block at {g:?}: `{}` states no bank rows",
@@ -642,7 +675,8 @@ impl RoutedBlocks {
                         stated.1
                     ));
                 }
-                banks.insert(tid, rows);
+                let df = g.operand_format(op).df();
+                banks.insert(tid, Bank { rows, df });
             }
         }
         Ok(banks)
@@ -685,6 +719,31 @@ impl RoutedBlocks {
     }
 }
 
+/// A bank as its block stages it ([`RoutedBlocks::banks`]): its experts' rows, and the device
+/// format its buffer holds them at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bank {
+    pub rows: scratchy_triton_splice::BankRows,
+    pub df: ktir_superdsc::superdsc_opspec::Df,
+}
+
+impl Bank {
+    /// The bank's buffer in bytes: one expert's staged rows one row of a flat buffer
+    /// ([`ktir_superdsc::work::row_stick_bytes`], the paged cache's law), `experts` of them. A
+    /// scale bank's row is its expert's scales in order, a weight bank's its expert's kernel
+    /// block.
+    pub fn bytes(&self) -> Result<u64, String> {
+        let row = u32::try_from(self.rows.expert_elems()).map_err(|_| {
+            format!(
+                "a bank of {:?} rows an expert: more elements a row than a u32 counts",
+                self.rows.staged()
+            )
+        })?;
+        Ok(u64::from(self.rows.experts().get())
+            * ktir_superdsc::work::row_stick_bytes(row, self.df))
+    }
+}
+
 /// ⭐ A BLOCK'S COMPILER BUFFERS AS ITS CALLER STAGES THEM — each buffer the kernel at `g` appended to
 /// its parameters, in their order, as the graph's source shape and its load constant, at the frame
 /// the door reads that parameter at (the kernel's own region of it). [`RoutedBlocks::mint`] inserts
@@ -709,7 +768,7 @@ pub fn compiler_buffer_consts(
             .map(|r| (r.v_rows.get(), r.v_cols.get()))
             .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
     };
-    let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS;
+    let first = g.operands().len();
     scratchy_triton_splice::routed_block_compiler_buffers(g)?
         .iter()
         .enumerate()

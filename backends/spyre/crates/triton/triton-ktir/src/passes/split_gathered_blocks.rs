@@ -2,10 +2,11 @@
 //! ⭐ A GATHERED BLOCK IS ITS WHOLE-STICK COLUMN BLOCKS, GATHERED.
 //!
 //! A contraction of one row an entry against gathered `[n, k]` blocks —
-//! `tt.descriptor_gather` of `b` rows of a `[E, n·k]` table, reshaped `[b, n, k]`, transposed
-//! `[0, 2, 1]`, the kernel of a `tt.dot` over a `[b, 1, k]` activation — computes each output row
-//! `e` as row `e` against block `idx[e]`. Its columns are independent, so it is the same contraction
-//! over `s` column blocks of each block: row `e·s + q` against the `[n/s, k]` block `q` of block
+//! `tt.descriptor_gather` of `b` rows of a `[E, n·k]` table, reshaped `[b, n, k]` (and, where the
+//! table is float8, widened to f16), transposed `[0, 2, 1]`, the kernel of a `tt.dot` over a
+//! `[b, 1, k]` activation — computes each output row `e` as row `e` against block `idx[e]`. Its
+//! columns are independent, so it is the same contraction over `s` column blocks of each block:
+//! row `e·s + q` against the `[n/s, k]` block `q` of block
 //! `idx[e]`, which is row `idx[e]·s + q` of the same table read as `[E·s, (n/s)·k]` (block `q` of a
 //! `[n, k]` row is its `(n/s)·k` elements from `q·(n/s)·k`, contiguous). The `b·s` results, row-major,
 //! are the `b` rows of the original result.
@@ -259,14 +260,17 @@ pub fn run(module: &mut Module) -> Result<()> {
             continue;
         };
         let (a, t, c) = (*a, *t, *c);
-        // The kernel: trans [0,2,1] of a reshape [b, n, k] of a gather of b rows.
+        // The kernel: trans [0,2,1] of a reshape [b, n, k] of a gather of b rows — read as it
+        // lies, or through a float8 table's widen (`arith.extf`).
         let Some(tr) = def.get(&t).filter(|o| {
             o.kind == OpKind::TtTrans
                 && matches!(o.attr(&AttrKey::Order), Some(Attr::IntList(p)) if *p == [0, 2, 1])
         }) else {
             continue;
         };
-        let rs_v = tr.operands[0];
+        let read_v = tr.operands[0];
+        let widen = def.get(&read_v).filter(|o| o.kind == OpKind::ArithExtf);
+        let rs_v = widen.map_or(read_v, |w| w.operands[0]);
         let Some(rs) = def.get(&rs_v).filter(|o| o.kind == OpKind::TtReshape) else {
             continue;
         };
@@ -277,7 +281,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         else {
             continue;
         };
-        if !(sole(t) && sole(rs_v) && sole(g_v)) {
+        if !(sole(t) && sole(read_v) && sole(rs_v) && sole(g_v)) {
             continue;
         }
         let (Some(bnk), Some(ad), Some(rd), Some(gd)) = (dims(rs_v), dims(a), dims(res), dims(g_v))
@@ -315,14 +319,20 @@ pub fn run(module: &mut Module) -> Result<()> {
         if w != n * k {
             continue;
         }
-        // The device's gathered contraction reads fp16 blocks, and runs at the column blocks the
-        // door lowers it at.
-        let (Some(elem), Some(DType::F16)) = (
+        // The device's gathered contraction reads 16-bit blocks as they lie and float8 blocks
+        // through their widen, and runs at the column blocks the door lowers it at. A block of
+        // either format is blocked on the sticks of the contraction's 16-bit result (a float8
+        // kernel packs two `k` bytes a slot), so its column blocks are that format's.
+        let (Some(elem), Some(bank_elem)) = (
             ty.get(&res).and_then(IrType::elem),
             ty.get(&g_v).and_then(IrType::elem),
         ) else {
             continue;
         };
+        match (bank_elem, widen) {
+            (DType::F16, None) | (DType::Fp8E4m3, Some(_)) => {}
+            _ => continue,
+        }
         let word = ktir_core::dtypes::DType::F16.bytes_per_elem() as u64;
         let (Ok(entries), Ok(cols)) = (u32::try_from(b), u32::try_from(n)) else {
             continue;
@@ -406,24 +416,37 @@ pub fn run(module: &mut Module) -> Result<()> {
         nd.results = vec![d2];
         nd.result_types = vec![IrType::TensorDesc {
             dims: vec![1, ns * k].into(),
-            elem,
+            elem: bank_elem,
         }];
         run.push(nd);
         let g2 = module.fresh();
         let mut ng = g.clone();
         ng.operands = vec![d2, idx2, g.operands[2]];
         ng.results = vec![g2];
-        ng.result_types = vec![tensor(&[bs, ns * k], elem)];
+        ng.result_types = vec![tensor(&[bs, ns * k], bank_elem)];
         run.push(ng);
         let rs2 = module.fresh();
         run.push(
             Op::new(OpKind::TtReshape)
-                .with_result(rs2, tensor(&[bs, ns, k], elem))
+                .with_result(rs2, tensor(&[bs, ns, k], bank_elem))
                 .with_operands([g2]),
         );
+        // A float8 table's column blocks, widened as its blocks were.
+        let read2 = match widen {
+            Some(w) => {
+                let v = module.fresh();
+                let mut nw = w.clone();
+                nw.operands = vec![rs2];
+                nw.results = vec![v];
+                nw.result_types = vec![tensor(&[bs, ns, k], elem)];
+                run.push(nw);
+                v
+            }
+            None => rs2,
+        };
         let t2 = module.fresh();
         let mut nt = tr.clone();
-        nt.operands = vec![rs2];
+        nt.operands = vec![read2];
         nt.results = vec![t2];
         nt.result_types = vec![tensor(&[bs, k, ns], elem)];
         run.push(nt);
@@ -497,8 +520,17 @@ pub fn run(module: &mut Module) -> Result<()> {
         let (Some(pg), Some(pr), Some(pt)) = (at.get(&g_v), at.get(&rs_v), at.get(&t)) else {
             continue;
         };
+        // A float8 table's widen is replaced with its chain.
+        let pw = match widen {
+            Some(_) => match at.get(&read_v) {
+                Some(pw) => Some(pw),
+                None => continue,
+            },
+            None => None,
+        };
         edits.push((pg.clone(), Vec::new()));
         edits.push((pr.clone(), Vec::new()));
+        edits.extend(pw.map(|pw| (pw.clone(), Vec::new())));
         edits.push((pt.clone(), Vec::new()));
         edits.push((path.clone(), run));
         stated.entry(key).or_insert(idx2);

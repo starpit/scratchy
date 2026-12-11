@@ -4190,7 +4190,7 @@ mod routed_block_lockstep {
     };
     use scratchy_target_spyre::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_SPLIT_GRANULE};
     use scratchy_triton_splice::{
-        ExpertGroup, ROUTED_BLOCK_OPERANDS, Route, RoutedBlockGeometry, RoutedOperand,
+        ExpertBank, ExpertGroup, ROUTED_BLOCK_SCALES, Route, RoutedBlockGeometry, RoutedOperand,
     };
 
     /// A block's rows and shape; each case states its intermediate.
@@ -4298,6 +4298,7 @@ mod routed_block_lockstep {
             top_k: b.top_k,
             route: Route::ScaledSoftmax { scale: ROUTE_SCALE },
             act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
+            bank: ExpertBank::Fp16,
             group: ExpertGroup::ONE,
         }
         .grouped()
@@ -4321,19 +4322,7 @@ mod routed_block_lockstep {
     ) -> Vec<f32> {
         use scratchy_target_spyre::HostBytes;
         use scratchy_tensors::DType;
-        let node = scratchy_triton_splice::routed_block_kernel(g)
-            .and_then(|k| k.program())
-            .unwrap_or_else(|e| panic!("{e}"));
-        let tid = |op: RoutedOperand| -> u64 {
-            let at = g.route.position(op).expect("a stated operand of the block");
-            u64::from(node.bindings[at].get())
-        };
-        let f16 = |v: &[f32]| -> Vec<u8> {
-            v.iter()
-                .flat_map(|&a| half::f16::from_f32(a).to_le_bytes())
-                .collect()
-        };
-        let mut weights = Vec::new();
+        let mut banks = Vec::new();
         for (op, src, full) in [
             (RoutedOperand::Gate, GATE, &c.gate),
             (RoutedOperand::Up, UP, &c.up),
@@ -4348,13 +4337,48 @@ mod routed_block_lockstep {
                 .unwrap_or_else(|e| panic!("rank {}: `{}`: {e:?}", r.get(), op.name()));
             let (sr, sc) = rows.staged_shape();
             let extents = (sr as usize, sc.get() as usize);
-            weights.push((
-                tid(op) as usize,
+            banks.push((
+                op,
                 HostBytes::Owned(f16(&cut_box(full, staged, extents))),
                 DType::F16,
                 vec![extents.0, extents.1],
             ));
         }
+        run::<T>(g, banks, c)
+    }
+
+    /// 16-bit values as the emulator stages them.
+    fn f16(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|&a| half::f16::from_f32(a).to_le_bytes())
+            .collect()
+    }
+
+    /// One operand's staged bytes, their element and their `[rows, cols]`.
+    type Staged = (
+        RoutedOperand,
+        scratchy_target_spyre::HostBytes,
+        scratchy_tensors::DType,
+        Vec<usize>,
+    );
+
+    /// The block's kernel at `g` over `banks` as staged (its banks, and a float8 block's scales),
+    /// the checkpoint's router row and the kernel's own compiler buffers, through the production
+    /// session entry: its `[tokens, hidden]` result.
+    fn run<T: World>(g: RoutedBlockGeometry, banks: Vec<Staged>, c: &Checkpoint) -> Vec<f32> {
+        use scratchy_target_spyre::HostBytes;
+        use scratchy_tensors::DType;
+        let node = scratchy_triton_splice::routed_block_kernel(g)
+            .and_then(|k| k.program())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tid = |op: RoutedOperand| -> u64 {
+            let at = g.position(op).expect("a stated operand of the block");
+            u64::from(node.bindings[at].get())
+        };
+        let mut weights: Vec<_> = banks
+            .into_iter()
+            .map(|(op, bytes, dt, shape)| (tid(op) as usize, bytes, dt, shape))
+            .collect();
         weights.push((
             tid(RoutedOperand::PerExpertScale) as usize,
             HostBytes::Owned(f16(&c.scale)),
@@ -4363,7 +4387,7 @@ mod routed_block_lockstep {
         ));
         let consts = scratchy_target_spyre::routed_block::compiler_buffer_consts(g)
             .unwrap_or_else(|e| panic!("{e}"));
-        for ((_, k), b) in consts.iter().zip(&node.bindings[ROUTED_BLOCK_OPERANDS..]) {
+        for ((_, k), b) in consts.iter().zip(&node.bindings[g.operands().len()..]) {
             let (bytes, dt, [rows, cols]) = k.build::<T>(None);
             weights.push((
                 b.get() as usize,
@@ -4378,7 +4402,7 @@ mod routed_block_lockstep {
             &[(&[super::ktir_node_group(&node)], &[out])],
             weights,
         )
-        .unwrap_or_else(|e| panic!("rank {}: the block's session: {e}", r.get()));
+        .unwrap_or_else(|e| panic!("the block's session at {g:?}: {e}"));
         let got = session
             .run_step(
                 0,
@@ -4393,7 +4417,7 @@ mod routed_block_lockstep {
                 ],
                 &[(out, t * h)],
             )
-            .unwrap_or_else(|e| panic!("rank {}: the block's run: {e}", r.get()));
+            .unwrap_or_else(|e| panic!("the block's run at {g:?}: {e}"));
         got[&out].clone()
     }
 
@@ -4486,5 +4510,150 @@ mod routed_block_lockstep {
     #[test]
     fn persistent_704_over_two() {
         check::<TpWorld<2>>(PERSISTENT, 704, 18);
+    }
+
+    /// One bank as an fp8-dynamic checkpoint holds it: each `[n, k]` disk row's float8 codes at
+    /// the row's own scale (its largest magnitude over float8's), and the values those codes and
+    /// their 16-bit scale state.
+    struct Fp8Bank {
+        codes: Vec<u8>,
+        scales: Vec<f32>,
+        values: Vec<f32>,
+    }
+
+    fn fp8_bank(w: &[f32], k: usize) -> Fp8Bank {
+        use ktir_core::codec::{E4M3_FMAX, e4m3_to_f32, f32_to_e4m3};
+        let mut b = Fp8Bank {
+            codes: Vec::with_capacity(w.len()),
+            scales: Vec::with_capacity(w.len() / k),
+            values: Vec::with_capacity(w.len()),
+        };
+        for row in w.chunks_exact(k) {
+            let peak = row.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-6);
+            let scale = half::f16::from_f32(peak / E4M3_FMAX).to_f32();
+            b.scales.push(scale);
+            for &v in row {
+                let code = f32_to_e4m3(v / scale);
+                b.codes.push(code);
+                b.values.push(e4m3_to_f32(code) * scale);
+            }
+        }
+        b
+    }
+
+    /// The block at `tokens` rows over float8 banks (their codes and scales staged as an
+    /// fp8-dynamic checkpoint's are) against the same block over 16-bit banks holding the values
+    /// those codes and scales state; and the control, the float8 block with every scale 1, which a
+    /// block that applies its scales must miss by far.
+    fn check_fp8(tokens: u32, seed: u64) {
+        use scratchy_target_spyre::HostBytes;
+        use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
+        use scratchy_tensors::DType;
+        // The float8 kernel block's grain: `k` whole 128-code sticks, on the down bank too.
+        let b = Block {
+            tokens,
+            ..GATHERED_ONE
+        };
+        let inter = 128;
+        let c = draw(b, inter, seed);
+        let g16 = RoutedBlockGeometry {
+            tokens,
+            hidden: b.hidden,
+            inter,
+            experts: b.experts,
+            top_k: b.top_k,
+            route: Route::ScaledSoftmax { scale: ROUTE_SCALE },
+            act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
+            bank: ExpertBank::Fp16,
+            group: ExpertGroup::ONE,
+        };
+        let g8 = RoutedBlockGeometry {
+            bank: ExpertBank::Fp8,
+            ..g16
+        };
+        let stage = |g: RoutedBlockGeometry, op: RoutedOperand, bytes: &[u8], elem, dt| -> Staged {
+            let rows = g
+                .bank_rows(op)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .expect("a bank of the block");
+            let staged = scratchy_target_spyre::wiring::stage_bank_rows(&rows, bytes, elem)
+                .unwrap_or_else(|e| panic!("`{}`: {e:?}", op.name()));
+            let (sr, sc) = rows.staged_shape();
+            (
+                op,
+                HostBytes::Owned(staged),
+                dt,
+                vec![sr as usize, sc.get() as usize],
+            )
+        };
+        let f16_elem = SourceElement::Float(FloatSource::F16);
+        let (h, i) = (b.hidden as usize, inter as usize);
+        let banks = [
+            (RoutedOperand::Gate, fp8_bank(&c.gate, h)),
+            (RoutedOperand::Up, fp8_bank(&c.up, h)),
+            (RoutedOperand::Down, fp8_bank(&c.down, i)),
+        ];
+        let scale_of = |op: RoutedOperand| {
+            ROUTED_BLOCK_SCALES
+                .iter()
+                .find(|(bank, _)| *bank == op)
+                .map(|&(_, scale)| scale)
+                .expect("each bank's scale operand")
+        };
+        let mut dense = Vec::new();
+        let mut float8 = Vec::new();
+        let mut unscaled = Vec::new();
+        for (op, bank) in &banks {
+            dense.push(stage(g16, *op, &f16(&bank.values), f16_elem, DType::F16));
+            for (staged, scales) in [
+                (&mut float8, bank.scales.clone()),
+                (&mut unscaled, vec![1.0; bank.scales.len()]),
+            ] {
+                staged.push(stage(
+                    g8,
+                    *op,
+                    &bank.codes,
+                    SourceElement::Fp8,
+                    DType::Fp8E4m3,
+                ));
+                staged.push(stage(
+                    g8,
+                    scale_of(*op),
+                    &f16(&scales),
+                    f16_elem,
+                    DType::F16,
+                ));
+            }
+        }
+        let kernel =
+            scratchy_triton_splice::routed_block_kernel(g8).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            kernel.spec.kernel, "moe_gathered_fp8",
+            "the form {g8:?} takes"
+        );
+        let want = run::<TpWorld<1>>(g16, dense, &c);
+        let got = run::<TpWorld<1>>(g8, float8, &c);
+        let control = run::<TpWorld<1>>(g8, unscaled, &c);
+        let (err, off) = (worst(&got, &want), worst(&control, &want));
+        println!("moe_gathered_fp8 at {tokens} rows: worst {err:.3e}, control {off:.3e}");
+        assert!(
+            err < TOLERANCE,
+            "moe_gathered_fp8 at {tokens} rows differs from the block over the values its codes \
+             state by {err:.3e} of the output scale"
+        );
+        assert!(
+            off > 10.0 * TOLERANCE,
+            "moe_gathered_fp8 at {tokens} rows: the control is only {off:.3e} away"
+        );
+    }
+
+    #[test]
+    fn gathered_fp8_one_token() {
+        check_fp8(1, 19);
+    }
+
+    #[test]
+    fn gathered_fp8_two_tokens() {
+        check_fp8(2, 20);
     }
 }

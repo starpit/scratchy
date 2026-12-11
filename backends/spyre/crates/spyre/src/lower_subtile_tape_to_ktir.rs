@@ -1194,7 +1194,8 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         let minted = blocks
             .minted(node.id)
             .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
-        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, &block.nodes)?;
+        let tensors =
+            crate::routed_block::RoutedBlocks::operands(ir, node.id, &block.nodes, g.bank)?;
         let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
             ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
         };
@@ -2433,6 +2434,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .banks(ir)
             .map_err(SuperDscError)?
             .into_iter()
+            .map(|(tid, bank)| (tid, bank.rows))
             .filter(|(_, rows)| rows.stated() != rows.staged())
             .collect(),
     })
