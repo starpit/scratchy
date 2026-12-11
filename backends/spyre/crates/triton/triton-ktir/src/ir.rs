@@ -1216,12 +1216,33 @@ pub struct Module {
     /// by [`crate::passes::record_gathered_tables`], after every pass that reshapes a gather:
     /// whoever binds the kernel reads how its tables are gathered from here.
     pub gathered_tables: Vec<GatheredTable>,
-    /// ⭐ THE KERNEL'S GROUP-SCALED PARAMETERS, as the front end states them
-    /// ([`triton_frontend::ttir::GroupScaled`]): each parameter passed as its codes at its own
-    /// place, its scales after every parameter the kernel names, in this order — ahead of every
-    /// [`Module::compiler_buffers`] entry. Whoever binds the kernel binds each weight's codes and
-    /// scales from here.
-    pub scaled: Vec<triton_frontend::ttir::ScaledParam>,
+    /// ⭐ THE KERNEL'S OWN ARGUMENTS, as the front end states them
+    /// ([`triton_frontend::ttir::KernelArg`]), in order — ahead of every
+    /// [`Module::compiler_buffers`] entry. Whoever binds the kernel reads its parameters from
+    /// [`Module::parameters`].
+    pub args: Vec<triton_frontend::ttir::KernelArg>,
+}
+
+/// ⭐ ONE PARAMETER OF THE COMPILED KERNEL — what it binds ([`Module::parameters`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parameter {
+    /// One of the kernel's own arguments.
+    Kernel(triton_frontend::ttir::KernelArg),
+    /// A buffer the compiler appended.
+    Compiler(CompilerBuffer),
+}
+
+impl Module {
+    /// ⭐ EVERY PARAMETER OF THE COMPILED KERNEL, IN ORDER — the kernel's own arguments, then the
+    /// buffers the compiler appended after them: the one statement of what each parameter binds,
+    /// which every binder reads by position, never by counting a kind of parameter.
+    pub fn parameters(&self) -> impl Iterator<Item = Parameter> + '_ {
+        self.args
+            .iter()
+            .copied()
+            .map(Parameter::Kernel)
+            .chain(self.compiler_buffers.iter().copied().map(Parameter::Compiler))
+    }
 }
 
 /// One gather of a kernel parameter's rows ([`Module::gathered_tables`]).

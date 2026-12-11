@@ -181,6 +181,18 @@ pub enum ExpertWeight {
     Fp8Dynamic,
 }
 
+impl ExpertWeight {
+    /// ⭐ WHERE A [`SubOp::ExpertMatmul`]'S SCALES SIT AMONG ITS `inputs` — after its rows, routing
+    /// and bundle — or `None` for a bank that states no scales. The one statement the tape's writer
+    /// places them by and every reader takes them from.
+    pub const fn scale_operand(self) -> Option<usize> {
+        match self {
+            ExpertWeight::Dense => None,
+            ExpertWeight::Affine(_) | ExpertWeight::Fp8Dynamic => Some(3),
+        }
+    }
+}
+
 /// An op as the front end states it: THE op vocabulary [`SubOp`] at its [`Arch`] stage, before
 /// [`crate::subtile_ir::lower_region`] binds the KV-cache witnesses.
 pub type ArchOp = SubOp<NeoX, Arch>;

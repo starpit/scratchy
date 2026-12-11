@@ -376,11 +376,12 @@ impl<'a> Builder<'a> {
         let pairs_of = |me: &mut Self, w: Extent| me.product(w, e.top_k).dim();
         let (inter_pairs, hidden_pairs) = (pairs_of(self, inter), pairs_of(self, hidden));
         let pairs = self.push_own(sort, vec![x, InputRef::Op(indices)], hidden_pairs);
-        let rows = |r: usize, w: InputRef, s: InputRef| match weight {
-            ExpertWeight::Affine(_) | ExpertWeight::Fp8Dynamic => {
-                vec![InputRef::Op(r), InputRef::Op(pairs), w, s]
+        let rows = |r: usize, w: InputRef, s: InputRef| {
+            let mut inputs = vec![InputRef::Op(r), InputRef::Op(pairs), w];
+            if let Some(at) = weight.scale_operand() {
+                inputs.insert(at, s);
             }
-            ExpertWeight::Dense => vec![InputRef::Op(r), InputRef::Op(pairs), w],
+            inputs
         };
         let act = match e.body {
             ExpertBody::Gated(act) => {
