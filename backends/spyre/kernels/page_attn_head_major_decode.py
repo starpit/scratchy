@@ -125,21 +125,29 @@ def page_attn_head_major_decode_kernel(query, query_row_index, k_pages, v_pages,
 # THE DECODE KERNEL ABOVE OVER A LATENT CACHE (multi-head latent attention, absorbed): one kv head
 # every query head shares, its key `K_SIZE` lanes (the token's rotated rope key) and its value
 # `V_SIZE` lanes (the token's latent). A head's score over a cached token is its key query against
-# the key PLUS its value query against the value — `query_k` `[num_tokens, num_heads * K_SIZE]`,
-# `query_v` `[num_tokens, num_heads * V_SIZE]` — and its output is the softmax-weighted values,
+# the key PLUS its value query against the value, and its output is the softmax-weighted values,
 # `out` `[num_tokens, num_heads * V_SIZE]`. Every other operand, the walk and the online softmax
 # are the kernel above's at `num_kv_heads = 1`.
+#
+# A HEAD'S KEY QUERY IS `K_SIZE` OF ITS `Q_SIZE` LANES OF `query` `[num_tokens, num_heads * Q_SIZE]`
+# (the rotated part of the head's query, where the model's projection left it): `key_lanes`
+# `[Q_SIZE, K_SIZE]` holds a one where a head's lane is that key lane and a zero elsewhere, so one
+# `tl.dot` against it reads every head's key query. Its value query is its `V_SIZE` lanes of
+# `query_v` `[num_tokens, num_heads * V_SIZE]`.
 @triton.jit
-def page_attn_latent_decode_kernel(query_k, query_v, query_row_index, k_pages, v_pages,  #
-                                   page_index_table, kv_row_pool, mask_stack, out,  #
+def page_attn_latent_decode_kernel(query, key_lanes, query_v, query_row_index, k_pages,  #
+                                   v_pages, page_index_table, kv_row_pool, mask_stack, out,  #
                                    NUM_TOKENS: tl.constexpr, NUM_HEADS: tl.constexpr,  #
-                                   K_SIZE: tl.constexpr, V_SIZE: tl.constexpr,  #
+                                   Q_SIZE: tl.constexpr, K_SIZE: tl.constexpr,  #
+                                   V_SIZE: tl.constexpr,  #
                                    BLOCK_SIZE: tl.constexpr, NUM_PAGES: tl.constexpr,  #
                                    NUM_BLOCKS: tl.constexpr, SCALE: tl.constexpr):
     INT32_ELEMS_PER_STICK: tl.constexpr = 32
-    qk_rows = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS, NUM_HEADS * K_SIZE],
-                                        strides=[NUM_HEADS * K_SIZE, 1],
-                                        block_shape=[1, NUM_HEADS * K_SIZE])
+    q_rows = tl.make_tensor_descriptor(query, shape=[NUM_TOKENS, NUM_HEADS * Q_SIZE],
+                                       strides=[NUM_HEADS * Q_SIZE, 1],
+                                       block_shape=[1, NUM_HEADS * Q_SIZE])
+    lanes = tl.make_tensor_descriptor(key_lanes, shape=[Q_SIZE, K_SIZE], strides=[K_SIZE, 1],
+                                      block_shape=[Q_SIZE, K_SIZE])
     qv_rows = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
                                         strides=[NUM_HEADS * V_SIZE, 1],
                                         block_shape=[1, NUM_HEADS * V_SIZE])
@@ -159,7 +167,9 @@ def page_attn_latent_decode_kernel(query_k, query_v, query_row_index, k_pages, v
                                       strides=[BLOCK_SIZE, 1], block_shape=[1, BLOCK_SIZE])
 
     row = tl.load(query_row_index)
-    qk = tl.reshape(qk_rows.load([row, 0]), [1, NUM_HEADS, K_SIZE])
+    # each head's key query: the lanes of its query `key_lanes` picks
+    qk = tl.dot(tl.reshape(q_rows.load([row, 0]), [1, NUM_HEADS, Q_SIZE]),
+                tl.reshape(lanes.load([0, 0]), [1, Q_SIZE, K_SIZE]), out_dtype=tl.float16)
     qv = tl.reshape(qv_rows.load([row, 0]), [1, NUM_HEADS, V_SIZE])
 
     tile_max = tl.zeros([1, NUM_HEADS], dtype=tl.float16) - float("inf")
