@@ -735,6 +735,7 @@ fn a_head_matmul_off_whole_sticks_is_refused_by_name() {
 #[test]
 #[cfg(feature = "spyre-emu")]
 fn spliced_head_matmul_executes_the_real_program() {
+    let mut failed = Vec::new();
     for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
         let what = format!("m={m} heads={heads} lanes={lanes} k={k} n={n}");
         let ir = head_matmul_ir(m, heads, lanes, k, n);
@@ -786,12 +787,32 @@ fn spliced_head_matmul_executes_the_real_program() {
                 &[(2, 0)],
             )
             .unwrap_or_else(|e| panic!("run the spliced head matmul ({what}): {e:?}"));
-        let max_abs = max_abs_err(&out[&2], &want);
-        assert!(
-            max_abs < 0.05,
-            "the per-head matmul diverged from the host reference ({what}): max abs err {max_abs}"
-        );
+        let got = &out[&2];
+        let max_abs = max_abs_err(got, &want);
+        if max_abs >= 0.05 {
+            // Where it diverges: each head's worst lane, and the first lanes of head 0's row 0.
+            let per_head: Vec<String> = (0..heads)
+                .map(|h| {
+                    let worst = (0..m)
+                        .flat_map(|r| (0..n).map(move |j| (r * heads * n + h * n + j) as usize))
+                        .map(|at| (got[at] - want[at]).abs())
+                        .fold(0f32, f32::max);
+                    format!("{worst:.3}")
+                })
+                .collect();
+            failed.push(format!(
+                "{what}: max abs err {max_abs}; per head [{}]; head 0 row 0 got {:?} want {:?}",
+                per_head.join(", "),
+                &got[..8],
+                &want[..8]
+            ));
+        }
     }
+    assert!(
+        failed.is_empty(),
+        "the per-head matmul diverged from the host reference:\n{}",
+        failed.join("\n")
+    );
 }
 
 /// ⛔ THE GOLDEN IS NOT EXECUTION. The byte-identity gate pins the DESCRIPTOR emission
