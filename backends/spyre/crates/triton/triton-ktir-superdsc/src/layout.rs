@@ -155,7 +155,10 @@ pub fn allocate_param_row_outermost(
     ) -> Result<(), ktir_superdsc::superdsc_error::SuperDscError> {
         match rows {
             ParamRows::Elements => layout.allocate_row_outermost::<DF>(tid),
-            ParamRows::KernelBlocks { k, n } => layout.allocate_kernel_rows::<DF>(tid, k, n),
+            ParamRows::KernelBlocks { k, n } => layout.allocate_kernel_rows::<DF>(
+                tid,
+                ktir_superdsc::placement::GrainBlock::<DF>::new(k, n)?,
+            ),
         }
     }
     let ptr = node.func.arguments.get(param).map(|(p, _)| *p);

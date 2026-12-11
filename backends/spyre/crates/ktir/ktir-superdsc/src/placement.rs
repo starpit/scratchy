@@ -280,6 +280,67 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// ⭐ A `[k, n]` MATMUL KERNEL BLOCK OF `DF`, WHOLE AT ITS FORMAT'S GRAIN
+/// ([`StickLayout::kernel_grain`]) — a 16-bit block stick-blocked on `n`, at any `k`; a float8
+/// block its `k` in whole 128-code sticks and its `n` in whole 64-column slots. The one
+/// constructor holds the law and names the numbers, so a bank's rows are allocated as no other
+/// block ([`BundleLayout::allocate_kernel_rows`] takes this type): a width a kernel cannot be
+/// staged at — a float8 down block whose intermediate is off its sticks — has no value here.
+///
+/// ```compile_fail,E0451
+/// use ktir_superdsc::placement::GrainBlock;
+/// use ktir_superdsc::superdsc_opspec::Fp8;
+/// use std::num::NonZeroU32;
+/// // 704 codes are five and a half float8 sticks: `GrainBlock::new` is the only mint.
+/// let _ = GrainBlock::<Fp8> {
+///     k: NonZeroU32::new(704).unwrap(),
+///     n: NonZeroU32::new(2816).unwrap(),
+///     _df: std::marker::PhantomData,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct GrainBlock<DF: DataFormat> {
+    k: std::num::NonZeroU32,
+    n: std::num::NonZeroU32,
+    _df: std::marker::PhantomData<DF>,
+}
+
+impl<DF: DataFormat> GrainBlock<DF> {
+    /// The `[k, n]` kernel block of `DF` — refused, naming the extent and the grain it is not
+    /// whole at, or the format no kernel block is staged in.
+    pub fn new(k: std::num::NonZeroU32, n: std::num::NonZeroU32) -> Result<Self, SuperDscError> {
+        let format = DF::DF.dataformat();
+        let Some((k_grain, n_grain)) = StickLayout::kernel_grain(DF::DF) else {
+            return Err(SuperDscError(format!(
+                "a `[{k}, {n}]` kernel block of {format}: no kernel block is staged in that format"
+            )));
+        };
+        for (what, extent, grain) in [("k", k, k_grain), ("n", n, n_grain)] {
+            if !extent.get().is_multiple_of(grain) {
+                return Err(SuperDscError(format!(
+                    "a `[{k}, {n}]` kernel block of {format}: its {what} = {extent} is not whole \
+                     {grain}s, the grain a {format} kernel block holds its {what} at"
+                )));
+            }
+        }
+        Ok(GrainBlock {
+            k,
+            n,
+            _df: std::marker::PhantomData,
+        })
+    }
+
+    /// The block's elements.
+    pub fn elems(&self) -> u64 {
+        u64::from(self.k.get()) * u64::from(self.n.get())
+    }
+
+    /// The block as the kernel layout it is, stick-blocked on `n`.
+    pub fn layout(&self) -> StickLayout {
+        StickLayout::kernel_df(self.k.get() as usize, self.n.get() as usize, DF::DF)
+    }
+}
+
 /// The order of each row of a buffer allocated row-outermost — what a row's bytes are, which every
 /// reader of the row takes from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2101,31 +2162,25 @@ impl BundleLayout {
     /// copy), each row one `[k, n]` kernel block stick-blocked on `n` ([`StickLayout::kernel_df`]):
     /// the layout a dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s
     /// `["in", "out"]` tile), one block a row. A contraction reads a row where it lies, as its kernel,
-    /// and a gather of rows lands the blocks a batched contraction reads. The buffer's elements must
-    /// be whole blocks, and a block whole at its format's grain ([`StickLayout::kernel_grain`]).
+    /// and a gather of rows lands the blocks a batched contraction reads. The block is whole at its
+    /// format's grain by its type ([`GrainBlock`]); the buffer's elements must be whole blocks.
     pub fn allocate_kernel_rows<DF: DataFormat>(
         &self,
         tid: u32,
-        k: std::num::NonZeroU32,
-        n: std::num::NonZeroU32,
+        block: GrainBlock<DF>,
     ) -> Result<(), SuperDscError> {
-        let block = StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF);
         let held = self.row_outermost_layout(tid, DF::DF)?;
         let elems = (held.rows * held.cols) as u64;
-        let block_elems = u64::from(k.get()) * u64::from(n.get());
-        let grain = StickLayout::kernel_grain(DF::DF);
-        let whole = grain.is_some_and(|(k_grain, n_grain)| {
-            k.get().is_multiple_of(k_grain) && n.get().is_multiple_of(n_grain)
-        });
-        if !whole || !elems.is_multiple_of(block_elems) {
+        if !elems.is_multiple_of(block.elems()) {
             return Err(SuperDscError(format!(
-                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's \
-                 `[k, n]` must be whole at its format's kernel grain ({grain:?}) and the buffer \
-                 whole blocks",
-                DF::DF.dataformat()
+                "t{tid}: {elems} {} elements as rows of `[{}, {}]` kernel blocks — the buffer \
+                 must be whole blocks",
+                DF::DF.dataformat(),
+                block.k,
+                block.n
             )));
         }
-        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block))
+        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block.layout()))
     }
 
     /// The one statement of a row-outermost allocation: the arrangement, and the order of each row.
