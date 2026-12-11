@@ -2827,8 +2827,15 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .iter()
         .filter(|n| matches!(n.op, SubOp::Sample { .. }))
     {
-        let ops = match lower_one_node::<T, F>(node, ir, &folds, ActiveCap::FULL, false, query_rows)
-        {
+        let ops = match lower_one_node::<T, F>(
+            node,
+            ir,
+            &folds,
+            &crate::graph_mints::GraphMints::default(),
+            ActiveCap::FULL,
+            false,
+            query_rows,
+        ) {
             NodeLowering::Ops(v) => v,
             NodeLowering::HostRouted(_) => continue,
             NodeLowering::Unhandled(why) => return Err(SuperDscError(why)),
