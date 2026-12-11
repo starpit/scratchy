@@ -868,7 +868,7 @@ fn spliced_mla_rope_lowers_through_the_door() {
             [
                 ("add".to_string(), heads),
                 ("batchmatmul".to_string(), heads),
-                ("multiply".to_string(), 2 * heads),
+                ("mul".to_string(), 2 * heads),
             ]
             .into_iter()
             .collect(),
