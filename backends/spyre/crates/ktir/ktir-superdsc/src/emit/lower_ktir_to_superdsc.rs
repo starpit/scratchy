@@ -2598,10 +2598,13 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // stick at a known element of the stick-major source, which `In::mb_at` places exactly; AND A
     // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
     // places the row at each column.
+    // ⭐ AND ONE ROW OF A ROW-OUTERMOST BUFFER ([`row_major_row`]): its sticks lie one after
+    // another at a known element of the buffer, at any width.
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
         let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
             || mb_row_at(x, mode, df).is_some()
+            || row_major_row(x, mode, df, layout).is_some()
             || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
     };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
@@ -3485,12 +3488,12 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // law below addresses the source's whole view, and the column-wise spray addresses its window
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
+    // ⭐ A ROW OF A ROW-OUTERMOST BUFFER IS NO SUCH ROW: its sticks lie one after another, the row
+    // vector it is, read whole where it lies ([`row_major_row`]).
     let lanes = df.elems_per_stick();
-    if ins
-        .iter()
-        .zip(bcast)
-        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
-    {
+    if ins.iter().zip(bcast).any(|(x, b)| {
+        row_major_row(x, *b, df, layout).is_none() && mb_rows_by_column(x, *b, out, df)
+    }) {
         let as_rows: Vec<Option<BcastAxis>> = bcast
             .iter()
             .map(|b| match b {
@@ -3606,7 +3609,11 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         // view IS the row it reads — a walk's trip-0 row of a table (`rows.load([j, 0])`), which the
         // relaunch's step moves per trip. Every other mode holds its view.
         let held = match bcast[i] {
-            Some(BcastAxis::Mb) if x.r_start == 0 || mb_row_at(x, bcast[i], df).is_some() => {
+            Some(BcastAxis::Mb)
+                if x.r_start == 0
+                    || mb_row_at(x, bcast[i], df).is_some()
+                    || row_major_row(x, bcast[i], df, layout).is_some() =>
+            {
                 x.r_len.get()
             }
             _ => x.v_rows.get(),
@@ -3667,7 +3674,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         .iter()
         .zip(ins)
         .zip(bcast)
-        .map(|((n, x), b)| match b {
+        .map(|((n, x), b)| match (b, row_major_row(x, *b, df, layout)) {
             // ⭐ A `Col` OPERAND'S STORAGE IS STICK-WIDE, not `[rows, 1]`: the row reduction that
             // wrote it reserved `rows × elems_per_stick(df)` (`synth_footprint_bytes` rounds the
             // inner extent up to a whole stick AT THE INTERMEDIATE'S OWN DF — the `rinv` law this
@@ -3675,11 +3682,17 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             // mint checks that swept window against the handle's declaration, so the annotation
             // now states the footprint the storage always had — `rb(name, rows, stick)` at the
             // op's own `df`, the same handle `rmsnorm.rs` mints for `rinv`.
-            Some(BcastAxis::Col)
-            | Some(BcastAxis::Y(Spray {
-                of: SprayOf::RowScalars,
-                ..
-            })) => Ok(rb(n, x.v_rows.get(), df.elems_per_stick())),
+            (
+                Some(BcastAxis::Col)
+                | Some(BcastAxis::Y(Spray {
+                    of: SprayOf::RowScalars,
+                    ..
+                })),
+                _,
+            ) => Ok(rb(n, x.v_rows.get(), df.elems_per_stick())),
+            // ⭐ A ROW OF A ROW-OUTERMOST BUFFER IS READ OUT OF THE BUFFER'S OWN FRAME — its
+            // elements in order, the one row they are ([`row_major_row`]).
+            (_, Some(row)) => Ok(rb(n, 1, row.elems)),
             // ⭐⭐⭐ AND IN THE Y MODE EVERY OPERAND IS STICK-WIDE for the same reason: the op's
             // `out` dim IS the one stick the frame law allows, so the dense operand's storage is
             // `[v_rows, 64]` — the footprint its `(v_rows, c_len < 64)` mint already reserved —
@@ -3711,10 +3724,15 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         .map(|((h, x), b)| match b {
             None => In::full(h).ew(),
             Some(BcastAxis::Col) => In::col(h).ew(),
-            Some(BcastAxis::Mb) => match mb_row_at(x, *b, df) {
-                Some(at) => In::mb_at(h, at).ew(),
-                None => In::mb(h).ew(),
-            },
+            Some(BcastAxis::Mb) => {
+                match row_major_row(x, *b, df, layout)
+                    .map(|row| row.at)
+                    .or_else(|| mb_row_at(x, *b, df))
+                {
+                    Some(at) => In::mb_at(h, at).ew(),
+                    None => In::mb(h).ew(),
+                }
+            }
             Some(BcastAxis::Y(sp)) => In::y_broadcast(h, *sp).ew(),
         })
         .collect();
@@ -3789,6 +3807,44 @@ fn mb_row_at(x: &Region, mode: Option<BcastAxis>, df: Df) -> Option<crate::addr:
         && x.c_start == 0
         && x.v_cols.get() <= stick)
         .then(|| crate::addr::DevOff::from_view_step(x.r_start * stick))
+}
+
+/// ⭐ ONE ROW OF A ROW-OUTERMOST BUFFER, READ AS A ROW VECTOR — a buffer allocated row-outermost
+/// with its rows' elements in order ([`BundleLayout::allocate_row_outermost`],
+/// [`crate::placement::RowOrder::Elements`]) holds row `r` of the `[rows, cols]` view a program
+/// reads it in as one run of whole sticks, `r · cols` elements in: the row vector it is, where it
+/// lies, at any width. So a row-vector (`Mb`) operand placed there ([`In::mb_at`]) reads exactly
+/// the row the program loads — a table's row of an unrolled walk's trip — out of the buffer's own
+/// frame, its elements in order. `None` for any other operand, a view of one row or one stick
+/// among them: there the stick-major reading is the same bytes, and the arms above state it.
+fn row_major_row(
+    x: &Region,
+    mode: Option<BcastAxis>,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> Option<RowMajorRow> {
+    let stick = df.elems_per_stick();
+    let (rows, cols) = (x.v_rows.get(), x.v_cols.get());
+    (mode == Some(BcastAxis::Mb)
+        && x.r_len.get() == 1
+        && x.c_start == 0
+        && x.c_len.get() == cols
+        && rows > 1
+        && cols > stick
+        && cols.is_multiple_of(stick)
+        && layout.and_then(|l| l.row_order(x.tid)) == Some(crate::placement::RowOrder::Elements))
+    .then(|| RowMajorRow {
+        elems: rows * cols,
+        at: crate::addr::DevOff::from_view_step(x.r_start * cols),
+    })
+}
+
+/// A row of a row-outermost buffer ([`row_major_row`]).
+struct RowMajorRow {
+    /// The buffer's elements: its own frame is the one row of them, in order.
+    elems: u32,
+    /// The row's first element.
+    at: crate::addr::DevOff,
 }
 
 /// ⭐ THE OPERAND A ROW SPLIT SPRAYS — the `Y` operand, whose rows are one spray's (`mb`: its arm has
@@ -6988,6 +7044,82 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     Ok(ops)
 }
 
+/// ⭐ A CONTRACTION AGAINST ONE BLOCK OF A FLOAT8 BANK — `linalg.batch_matmul` `[1, m, k] × [1, k, n]
+/// → [1, m, n]` whose kernel is one block of a bank of float8 kernel blocks, read where it lies (a
+/// walk's trip over the bank, unrolled, one block a trip): the dense W8A8 chain
+/// ([`super::ktir_matmul_fp8::bank_matmul_fp8_descriptors`]) with its kernel the block's own
+/// codes, `first · k · n` of them into the bank ([`kernel_run`]). `quantized` and `scratch` are
+/// that chain's.
+///
+/// ⛔ ONE BLOCK A CONTRACTION. A run of several blocks is [`batch_matmul`]'s batched forms, which
+/// read 16-bit operands, and none of them is card-proven over float8 ones: a wider run is refused
+/// by name.
+pub fn block_matmul_fp8<T: crate::collective::Tp>(
+    name: &str,
+    batch_e: Extent,
+    r: &[Region],
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+    quantized: &mut super::ktir_matmul_fp8::QuantizedActivations,
+    scratch: super::whole_function::OpScratch<'_>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (ins, out) = split_regions(name, r, layout, 2, &[])?;
+    let (a, w) = (ins[0], ins[1]);
+    if batch_e.get() != 1 {
+        return err(format!(
+            "{name}: a {}-batch contraction against a run of blocks of the float8 bank t{} — a \
+             float8 bank's blocks are contracted one a contraction, the dense float8 form at the \
+             block's place; a run of several is the batched forms', which read 16-bit operands",
+            batch_e.get(),
+            w.tid
+        ));
+    }
+    for (x, role) in [(&a, "activation"), (&out, "output")] {
+        whole_view(name, role, x)?;
+    }
+    let (m, k, n) = (a.v_rows.get(), a.v_cols.get(), w.v_cols.get());
+    let run = kernel_run(name, &w, k)?;
+    if w.r_len.get() != k || (out.v_rows.get(), out.v_cols.get()) != (m, n) {
+        return err(format!(
+            "{name}: the contraction does not state `[m, k] × [k, n] → [m, n]` over one block: A \
+             t{} `[{m}, {k}]`, its `[{}, {n}]` run of t{}, O t{} `[{}, {}]`",
+            a.tid,
+            w.r_len.get(),
+            w.tid,
+            out.tid,
+            out.v_rows.get(),
+            out.v_cols.get()
+        ));
+    }
+    let Some(first_elem) = run.first.checked_mul(k).and_then(|e| e.checked_mul(n)) else {
+        return err(format!(
+            "{name}: block {} of `[{k}, {n}]` blocks lies past what an element offset states",
+            run.first
+        ));
+    };
+    super::ktir_matmul_fp8::bank_matmul_fp8_descriptors(
+        &super::ktir_matmul_fp8::Fp8Activation {
+            a_tid: a.tid,
+            a_name: a.name(),
+            out_tid: out.tid,
+            scratch,
+        },
+        &w.name(),
+        super::ktir_matmul_fp8::BankKernel::Block { first_elem },
+        super::ktir_matmul_fp8::Fp8Dims {
+            m: a.v_rows,
+            k: a.v_cols,
+            n: out.v_cols,
+        },
+        sym_id_base,
+        layout,
+        quantized,
+    )
+    .map_err(|e| Error {
+        message: format!("{name}: {}", e.0),
+    })
+}
+
 /// ⭐ THE RUN OF KERNEL BLOCKS A BATCHED CONTRACTION READS — whole `[k, n]` blocks of its kernel's
 /// one-stick-wide `[blocks·k, n]` view, one after another: every block of the view (a bank read
 /// whole), or the run a window of its rows names (a walk over the bank's blocks, unrolled, reading one
@@ -7055,7 +7187,7 @@ pub enum BankFormat {
     /// 16-bit blocks: the contraction is the 16-bit one.
     Fp16,
     /// Packed float8 blocks, each element a code of its weight: the contraction is the W8A8 one
-    /// ([`super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors`]).
+    /// ([`super::ktir_matmul_fp8::bank_matmul_fp8_descriptors`]).
     Fp8,
 }
 
@@ -7085,7 +7217,7 @@ pub struct GatheredKernel {
 /// `k · n`): an entry is the plain block number the gather's index holds.
 ///
 /// A float8 bank's contraction is the W8A8 one, over the activation quantized a row; `quantized`
-/// and `scratch` are that chain's ([`super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors`]).
+/// and `scratch` are that chain's ([`super::ktir_matmul_fp8::bank_matmul_fp8_descriptors`]).
 pub fn gathered_matmul<T: crate::collective::Tp>(
     name: &str,
     kernel: GatheredKernel,
@@ -7112,7 +7244,7 @@ pub fn gathered_matmul<T: crate::collective::Tp>(
     match kernel.format {
         BankFormat::Fp16 => {}
         BankFormat::Fp8 => {
-            return super::ktir_matmul_fp8::gathered_matmul_fp8_descriptors(
+            return super::ktir_matmul_fp8::bank_matmul_fp8_descriptors(
                 &super::ktir_matmul_fp8::Fp8Activation {
                     a_tid: a.tid,
                     a_name: a.name(),
@@ -7120,7 +7252,7 @@ pub fn gathered_matmul<T: crate::collective::Tp>(
                     scratch,
                 },
                 &bank,
-                index,
+                super::ktir_matmul_fp8::BankKernel::Gathered(index),
                 super::ktir_matmul_fp8::Fp8Dims {
                     m: a.v_rows,
                     k: a.v_cols,
@@ -8956,6 +9088,58 @@ mod elementwise_tests {
         .expect("a [1, n] row vector is the mb-broadcast operand mode");
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].op_name, "multiply_o7");
+    }
+
+    /// ⭐ A ROW OF A ROW-OUTERMOST TABLE IS ONE ROW VECTOR, WHERE IT LIES — a float8 expert bank's
+    /// scales, 16 experts of 128 channels, each expert's in order
+    /// ([`BundleLayout::allocate_row_outermost`]): expert 3's row over an `[8, 128]` tile is one
+    /// row-vector broadcast, the table bound `3 · 128` elements in ([`row_major_row`]).
+    #[test]
+    fn a_row_of_a_row_outermost_table_is_one_row_vector_where_it_lies() {
+        use crate::placement::{FlitOffset, SegRole, TensorPlacement};
+        let mut layout = BundleLayout::default();
+        layout.placements.insert(
+            6,
+            TensorPlacement {
+                tid: 6,
+                role: SegRole::Weight,
+                segment: SegRole::Weight.segment(),
+                bank: 0,
+                offset: FlitOffset::mint(0),
+                size: 16 * 128 * 2,
+            },
+        );
+        layout
+            .ids
+            .borrow_mut()
+            .insert(crate::place::act_name(6), crate::place::PlaceId::Act(6));
+        layout
+            .allocate_row_outermost::<Fp16>(6)
+            .unwrap_or_else(|e| panic!("{}", e.0));
+        layout.synth(crate::place::SynthId::Act(5), &[8, 128]);
+        layout.synth(crate::place::SynthId::Act(7), &[8, 128]);
+        let mut row = reg(6, 16, 128, false);
+        row.r_start = 3;
+        row.r_len = Extent::lit(1);
+        row.r_cover = (3, 4);
+        let r = node(reg(5, 8, 128, false), row, reg(7, 8, 128, true));
+        let mut sym = 0i64;
+        let ops = match elementwise::<crate::collective::TpWorld<1>>(
+            "mul_s3",
+            Elementwise::Mul,
+            &r,
+            &[None, Some(BcastAxis::Mb)],
+            &mut sym,
+            Some(&layout),
+        ) {
+            Ok(ops) => ops,
+            Err(e) => panic!("{}", e.message),
+        };
+        assert_eq!(ops.len(), 1, "one row-vector broadcast");
+        assert_eq!(bound_at(&ops[0], "t6"), 3 * 128, "the row's first element");
+        for buf in ["t5", "t7"] {
+            assert_eq!(bound_at(&ops[0], buf), 0, "{buf} read from its first byte");
+        }
     }
 
     /// The offset op `op` binds `buf` at.

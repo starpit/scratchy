@@ -441,16 +441,66 @@ fn a_float8_blocks_gathered_form_contracts_against_its_codes() {
     }
 }
 
-/// A float8 block past the gathered form's tokens is refused by name: the persistent form's
-/// contraction of a loaded run of blocks reads 16-bit blocks.
+/// A float8 block's persistent form walks its experts one a trip: each trip's three contractions
+/// are the dense float8 one (`_fq_mm`) against its expert's block of the bank, read where it lies,
+/// and no 16-bit contraction reads a code.
 #[test]
-fn a_float8_block_past_the_gathered_form_is_refused() {
+fn a_float8_blocks_persistent_form_contracts_one_expert_a_trip() {
+    for (g, what) in [
+        (small_fp8(64), "small"),
+        (
+            RoutedBlockGeometry {
+                bank: ExpertBank::Fp8,
+                ..gemma_4_26b(64)
+            },
+            "gemma-4-26b",
+        ),
+        (
+            RoutedBlockGeometry {
+                bank: ExpertBank::Fp8,
+                ..glm_4_7_flash(64)
+            },
+            "glm-4.7-flash",
+        ),
+    ] {
+        let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(k.spec.kernel, "moe_persistent_fp8", "{what}");
+        let ops = lowered(g).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let h = histogram(&ops);
+        eprintln!(
+            "moe_persistent_fp8 at {what}: {} descriptors {h:?}",
+            ops.len()
+        );
+        let fp8 = ops.iter().filter(|o| o.op_name.ends_with("_fq_mm")).count();
+        assert_eq!(
+            fp8,
+            3 * g.experts as usize,
+            "{what}: one float8 contraction a projection an expert: {h:?}"
+        );
+        assert_eq!(
+            h.get("batchmatmul"),
+            None,
+            "{what}: a 16-bit contraction in a float8 block: {h:?}"
+        );
+    }
+}
+
+/// A float8 block's trip is one expert wide: a wider trip's batched contraction reads 16-bit
+/// operands, so the door refuses it by name and it is no candidate of the block's group
+/// ([`RoutedBlockGeometry::grouped`]).
+#[test]
+fn a_float8_block_walks_one_expert_a_trip() {
     let g = small_fp8(64);
-    let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(k.spec.kernel, "moe_persistent_fp8");
-    let refusal = lowered(g).err().unwrap_or_default();
+    let grouped = g.grouped().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(grouped.group, ExpertGroup::ONE, "{grouped:?}");
+    let cores = ktir_superdsc::device_gen::BUILD_CORES;
+    let wide = RoutedBlockGeometry {
+        group: ExpertGroup::new(4, g.experts, cores).expect("four experts a trip"),
+        ..g
+    };
+    let refusal = lowered(wide).err().unwrap_or_default();
     assert!(
-        refusal.contains("float8 bank is a contraction's kernel through a gather"),
+        refusal.contains("blocks are contracted one a contraction"),
         "{refusal:?}"
     );
 }

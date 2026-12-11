@@ -4541,20 +4541,18 @@ mod routed_block_lockstep {
         b
     }
 
-    /// The block at `tokens` rows over float8 banks (their codes and scales staged as an
-    /// fp8-dynamic checkpoint's are) against the same block over 16-bit banks holding the values
-    /// those codes and scales state; and the control, the float8 block with every scale 1, which a
-    /// block that applies its scales must miss by far.
-    fn check_fp8(tokens: u32, seed: u64) {
+    /// The block `b` over float8 banks (their codes and scales staged as an fp8-dynamic
+    /// checkpoint's are) against the same block over 16-bit banks holding the values those codes
+    /// and scales state; and the control, the float8 block with every scale 1, which a block that
+    /// applies its scales must miss by far. The block takes `b`'s entry's float8 twin.
+    fn check_fp8(b: Block, seed: u64) {
         use scratchy_target_spyre::HostBytes;
         use scratchy_target_spyre::boot_walk::{FloatSource, SourceElement};
         use scratchy_tensors::DType;
         // The float8 kernel block's grain: `k` whole 128-code sticks, on the down bank too.
-        let b = Block {
-            tokens,
-            ..GATHERED_ONE
-        };
         let inter = 128;
+        let tokens = b.tokens;
+        let entry = format!("{}_fp8", b.entry);
         let c = draw(b, inter, seed);
         let g16 = RoutedBlockGeometry {
             tokens,
@@ -4627,33 +4625,36 @@ mod routed_block_lockstep {
         }
         let kernel =
             scratchy_triton_splice::routed_block_kernel(g8).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(
-            kernel.spec.kernel, "moe_gathered_fp8",
-            "the form {g8:?} takes"
-        );
+        assert_eq!(kernel.spec.kernel, entry, "the form {g8:?} takes");
         let want = run::<TpWorld<1>>(g16, dense, &c);
         let got = run::<TpWorld<1>>(g8, float8, &c);
         let control = run::<TpWorld<1>>(g8, unscaled, &c);
         let (err, off) = (worst(&got, &want), worst(&control, &want));
-        println!("moe_gathered_fp8 at {tokens} rows: worst {err:.3e}, control {off:.3e}");
+        println!("{entry} at {tokens} rows: worst {err:.3e}, control {off:.3e}");
         assert!(
             err < TOLERANCE,
-            "moe_gathered_fp8 at {tokens} rows differs from the block over the values its codes \
-             state by {err:.3e} of the output scale"
+            "{entry} at {tokens} rows differs from the block over the values its codes state by \
+             {err:.3e} of the output scale"
         );
         assert!(
             off > 10.0 * TOLERANCE,
-            "moe_gathered_fp8 at {tokens} rows: the control is only {off:.3e} away"
+            "{entry} at {tokens} rows: the control is only {off:.3e} away"
         );
     }
 
     #[test]
     fn gathered_fp8_one_token() {
-        check_fp8(1, 19);
+        check_fp8(GATHERED_ONE, 19);
     }
 
     #[test]
     fn gathered_fp8_two_tokens() {
-        check_fp8(2, 20);
+        check_fp8(GATHERED, 20);
+    }
+
+    /// The walk over the experts, one a trip: each trip's blocks and scales read where they lie.
+    #[test]
+    fn persistent_fp8() {
+        check_fp8(PERSISTENT, 21);
     }
 }

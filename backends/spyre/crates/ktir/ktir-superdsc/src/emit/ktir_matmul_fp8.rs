@@ -816,20 +816,30 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     Ok(ops)
 }
 
-/// ⭐ THE GATHERED fp8 W8A8 CONTRACTION — `[m, k] × gather(bank, index) → [m, n]` over a bank of
-/// float8 kernel blocks, one row an entry: the dense form's chain ([`matmul_fp8_descriptors`])
-/// around the device's token-plane gathered `batchmatmulfp8`. The activation is quantized a row
-/// ([`fp8_quantize_descriptors`], one chain however many contractions read it), its float8 rows
-/// are contracted against the blocks the index names, read where they lie in `bank`, and the
-/// product is multiplied by each row's activation scale. That product is `x · codes`: the
-/// weights' own scales are the program's multiply, which its walk lowers as the op it is.
+/// Where a contraction over a bank of float8 kernel blocks reads its kernel.
+pub(crate) enum BankKernel {
+    /// The blocks an index names, one row an entry: the device's token-plane gathered
+    /// `batchmatmulfp8`.
+    Gathered(crate::superdsc_opspec::GatherIndex),
+    /// One block where it lies, `first_elem` codes into the bank: the dense `matmulfp8`
+    /// ([`matmul_fp8_descriptors`]'s), its kernel at that offset.
+    Block { first_elem: u32 },
+}
+
+/// ⭐ THE fp8 W8A8 CONTRACTION OVER A BANK OF KERNEL BLOCKS — `[m, k] × block(s) → [m, n]`, the
+/// dense form's chain ([`matmul_fp8_descriptors`]) around the contraction `kernel` names. The
+/// activation is quantized a row ([`fp8_quantize_descriptors`], one chain however many
+/// contractions read it), its float8 rows are contracted against the blocks read where they lie
+/// in `bank`, and the product is multiplied by each row's activation scale. That product is
+/// `x · codes`: the weights' own scales are the program's multiply, which its walk lowers as the
+/// op it is.
 ///
-/// The contraction is the card-probed spelling: 16-bit stick geometry, every operand but the
-/// output and the index painted float8, the index left the device's own word.
-pub(crate) fn gathered_matmul_fp8_descriptors<T: crate::collective::Tp>(
+/// Either contraction is the card's spelling: 16-bit stick geometry, every operand but the
+/// output (and a gather's index, the device's own word) painted float8.
+pub(crate) fn bank_matmul_fp8_descriptors<T: crate::collective::Tp>(
     facts: &Fp8Activation<'_>,
     bank: &str,
-    index: crate::superdsc_opspec::GatherIndex,
+    kernel: BankKernel,
     dims: Fp8Dims,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -854,28 +864,56 @@ pub(crate) fn gathered_matmul_fp8_descriptors<T: crate::collective::Tp>(
         l.synth(raw_id, &[m, n]);
     }
     let raw = syn(layout, raw_id);
-    let mut spec =
-        crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
-            Fp16,
-        >(
-            crate::sdsc_abstract::MatM::of_declared_rows(m_e),
-            crate::sdsc_abstract::MatN::of_declared_features(n_e),
-            crate::sdsc_abstract::MatK::of_declared_features(k_e),
-            crate::sdsc_abstract::MatY::unbatched(),
-            crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
-                bmm_site::TapeLoweringSite::witness(),
+    let (m_d, n_d, k_d) = (
+        crate::sdsc_abstract::MatM::of_declared_rows(m_e),
+        crate::sdsc_abstract::MatN::of_declared_features(n_e),
+        crate::sdsc_abstract::MatK::of_declared_features(k_e),
+    );
+    let y = crate::sdsc_abstract::MatY::unbatched();
+    let form = crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
+        bmm_site::TapeLoweringSite::witness(),
+    );
+    let (spec, op) = match kernel {
+        BankKernel::Gathered(index) => (
+            crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
+                Fp16,
+            >(
+                m_d,
+                n_d,
+                k_d,
+                y,
+                form,
+                &afp8,
+                bank,
+                &raw,
+                0,
+                0,
+                0,
+                Df::Fp8,
+                None,
+                Some(index),
             ),
-            &afp8,
-            bank,
-            &raw,
-            0,
-            0,
-            0,
-            Df::Fp8,
-            None,
-            Some(index),
-        )
-        .map_err(SuperDscError)?;
+            "fq_gmm",
+        ),
+        BankKernel::Block { first_elem } => (
+            crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off_operands::<Fp16>(
+                m_d,
+                n_d,
+                k_d,
+                y,
+                form,
+                &afp8,
+                bank,
+                &raw,
+                0,
+                first_elem,
+                0,
+                Df::Fp8,
+            ),
+            "fq_mm",
+        ),
+    };
+    let mut spec = spec.map_err(SuperDscError)?;
     for arg in spec.args_mut() {
         if !matches!(arg.view().role, Role::Output | Role::Index) {
             arg.set_df(Df::Fp8)?;
@@ -888,7 +926,7 @@ pub(crate) fn gathered_matmul_fp8_descriptors<T: crate::collective::Tp>(
         crate::work::EwDivision::Writer,
     );
     ops.push(emit_sdsc_tiled(
-        &opn("fq_gmm"),
+        &opn(op),
         &spec,
         &folds,
         sym_id_base,

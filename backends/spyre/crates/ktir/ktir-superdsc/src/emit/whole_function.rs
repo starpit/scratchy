@@ -2254,11 +2254,15 @@ enum Lowering {
     ScalarBinary(Elementwise, f32),
     /// `linalg.batch_matmul` `[b, m, k] × [b, k, n] → [b, m, n]` — one 2-D contraction per batch,
     /// each over its batch's rows of the flat-frame A and output and its batch's own `[k, n]`
-    /// kernel block. See [`super::lower_ktir_to_superdsc::batch_matmul`].
+    /// kernel block. See [`super::lower_ktir_to_superdsc::batch_matmul`], and
+    /// [`super::lower_ktir_to_superdsc::block_matmul_fp8`] for a kernel of float8 blocks.
     BatchMatmul {
         /// The batch, with the dim the producer knows of it.
         batch: crate::extent::Extent,
         activation: super::lower_ktir_to_superdsc::BatchFrame,
+        /// The format of the kernel's blocks: a run of a float8 bank's
+        /// ([`kernel_block_pair`]), or 16-bit.
+        kernel: super::lower_ktir_to_superdsc::BankFormat,
     },
     /// `linalg.batch_matmul` `[b, 1, k] × gather(bank, idx) → [b, 1, n]` — one row an entry against
     /// the kernel block the entry names, read where it lies ([`one_row_an_entry`]). See
@@ -5698,6 +5702,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
     > = std::collections::HashMap::new();
     // A float8 page's widen ([`PageFormat::held`]), landed with its page by the page arm.
     let mut widened: std::collections::HashSet<Ssa> = std::collections::HashSet::new();
+    // The kernels that are runs of a float8 bank's blocks, read where they lie: each the
+    // transpose's result its contraction names ([`kernel_block_pair`]).
+    let mut fp8_runs: std::collections::HashSet<Ssa> = std::collections::HashSet::new();
     // Under the prompt trip's division ([`crate::placement::WalkDivision::HeadsInner`]), the rows a
     // head holds, once the query's head-major pair has laid its rows out query-row-major.
     let mut head_geom: Option<HeadGeometry> = None;
@@ -6094,21 +6101,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         block.rows
                     ));
                 };
-                // ⛔ A FLOAT8 BANK'S BLOCKS READ BY WHOLE ROWS HAVE NO CONTRACTION HERE: the batched
-                // contraction of a run of blocks is the 16-bit one, which would read the codes as
-                // 16-bit values.
-                let t_res = match pair.format {
-                    super::lower_ktir_to_superdsc::BankFormat::Fp16 => pair.transpose,
-                    super::lower_ktir_to_superdsc::BankFormat::Fp8 => {
-                        return err(format!(
-                            "{}: t{}'s float8 `[{}, {}]` kernel blocks are loaded by whole rows — \
-                             a float8 bank is a contraction's kernel through a gather of its rows, \
-                             one row an entry; the batched contraction of a loaded run reads \
-                             16-bit blocks",
-                            f.name, r.tid, block.rows, block.cols
-                        ));
-                    }
-                };
+                // ⭐ A FLOAT8 BANK'S RUN IS READ WHERE IT LIES TOO: its widen is its contraction's
+                // own float8 form ([`super::lower_ktir_to_superdsc::block_matmul_fp8`]), never an
+                // op, and the contraction is told its kernel is float8 blocks.
+                let t_res = pair.transpose;
+                if pair.format == super::lower_ktir_to_superdsc::BankFormat::Fp8 {
+                    widened.insert(pair.read);
+                    fp8_runs.insert(t_res);
+                }
                 let bank = reframed(
                     Region { is_out: false, ..r },
                     lit_frame([bank_rows, block.cols as u32]),
@@ -7735,6 +7735,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         None => Lowering::BatchMatmul {
                             batch: rank3_batch_extent(k, op, batch),
                             activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                            kernel: match op.operands.get(1) {
+                                Some(w) if fp8_runs.contains(w) => {
+                                    super::lower_ktir_to_superdsc::BankFormat::Fp8
+                                }
+                                _ => super::lower_ktir_to_superdsc::BankFormat::Fp16,
+                            },
                         },
                     },
                 )
@@ -8295,6 +8301,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             Lowering::BatchMatmul {
                 batch,
                 activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                kernel,
             } if bcast_axes.first().copied().flatten()
                 == Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::outer(
                     batch.get(),
@@ -8305,6 +8312,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Shared,
+                    kernel,
                 }
             }
             other => other,
@@ -9036,6 +9044,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                    kernel,
                 } if heads_inner => {
                     let (a, w) = (per_op[0], per_op[1]);
                     let Some(geom) = head_geom else {
@@ -9083,11 +9092,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     Lowering::BatchMatmul {
                         batch: heads_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner { fold },
+                        kernel,
                     }
                 }
                 Lowering::BatchMatmul {
                     batch: batch_e,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                    kernel,
                 } if batch_e.get() > 1
                     && !layout
                         .lx_division
@@ -9157,6 +9168,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     Lowering::BatchMatmul {
                         batch: batch_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::Blocks,
+                        kernel,
                     }
                 }
                 other => other,
@@ -11580,15 +11592,34 @@ fn emit_one<T: crate::collective::Tp>(
                 layout,
             );
         }
-        Lowering::BatchMatmul { batch, activation } => {
-            return super::lower_ktir_to_superdsc::batch_matmul(
-                name,
-                batch,
-                activation,
-                per_op,
-                sym_id_base,
-                layout,
-            );
+        Lowering::BatchMatmul {
+            batch,
+            activation,
+            kernel,
+        } => {
+            return match kernel {
+                super::lower_ktir_to_superdsc::BankFormat::Fp16 => {
+                    super::lower_ktir_to_superdsc::batch_matmul(
+                        name,
+                        batch,
+                        activation,
+                        per_op,
+                        sym_id_base,
+                        layout,
+                    )
+                }
+                super::lower_ktir_to_superdsc::BankFormat::Fp8 => {
+                    super::lower_ktir_to_superdsc::block_matmul_fp8(
+                        name,
+                        batch,
+                        per_op,
+                        sym_id_base,
+                        layout,
+                        quantized,
+                        scratch,
+                    )
+                }
+            };
         }
         Lowering::GatheredMatmul(kernel) => {
             return super::lower_ktir_to_superdsc::gathered_matmul(
