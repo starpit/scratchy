@@ -25,7 +25,7 @@
 //!   (`Restickify`).
 
 use ktir_superdsc::superdsc_opspec::{
-    Fp8, Fp16, FrameError, GatherEntries, LandingFrame, PagePlane, StickExtent,
+    BlockExtent, Fp8, Fp16, FrameError, GatherEntries, LandingFrame, PagePlane, StickExtent,
 };
 use std::num::NonZeroU32;
 
@@ -133,20 +133,17 @@ fn the_landing_frame_is_the_reshape_law_over_the_domain_grid() {
                         (
                             Expected::Blocks { blocks, rows },
                             Ok(LandingFrame::Blocks {
-                                blocks: b,
-                                rows: r,
-                                w: gw,
-                                ..
+                                blocks: b, block, ..
                             }),
                         ) => {
                             assert_eq!(b.get(), blocks, "{to:?} sticks {sticks} entries {entries}");
                             assert_eq!(
-                                r.get(),
+                                block.rows().get(),
                                 rows,
                                 "{to:?} sticks {stick_} entries {entries}",
                                 stick_ = sticks
                             );
-                            assert_eq!(gw.elems(), w as u32);
+                            assert_eq!(block.width().elems(), w as u32);
                         }
                         (
                             Expected::Flat { rows },
@@ -315,11 +312,18 @@ fn one_row_blocks_wider_than_a_stick_are_rows() {
     ));
     // two rows a block: blocks
     match LandingFrame::of(&[4, 2, 128], plane(4), nz(4)) {
-        Ok(LandingFrame::Blocks {
-            blocks, rows, w, ..
-        }) => assert_eq!((blocks.get(), rows.get(), w.elems()), (1, 2, 128)),
+        Ok(LandingFrame::Blocks { blocks, block, .. }) => assert_eq!(
+            (blocks.get(), block.rows().get(), block.width().elems()),
+            (1, 2, 128)
+        ),
         other => panic!("expected blocks, got {other:?}"),
     }
+    // ⭐ THE TYPE'S OWN LAW: a block is two rows or more, or one stick wide — the frame that
+    // registers blocks holds no other (`BlockExtent`'s fields are its own, and this is its mint).
+    let w = |elems: u32| StickExtent::<Fp16>::new(elems).expect("whole sticks");
+    assert!(BlockExtent::new(nz(1), w(128)).is_none());
+    assert!(BlockExtent::new(nz(1), w(64)).is_some());
+    assert!(BlockExtent::new(nz(2), w(128)).is_some());
 }
 
 /// ⭐ THE CHUNK ITERATOR'S OWN LAW — every total entry count from 1 to 200

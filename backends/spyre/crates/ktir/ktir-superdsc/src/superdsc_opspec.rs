@@ -4180,6 +4180,45 @@ impl PagePlane {
     }
 }
 
+/// ⭐ A LANDED BLOCK'S EXTENTS — `rows` stick-major rows of `w`: two rows or more, or one stick
+/// wide. ONE row wider than a stick is not a block: a stick-major `[1, w]` is a row, its sticks in
+/// order, so a run of them is the rows of a `[T, w]` one after another, which no batched reader
+/// takes a block of and every other reader reads in the flat frame. The one constructor refuses
+/// it, so a [`LandingFrame::Blocks`] of such rows — the frame whose landing registers blocks —
+/// cannot be written: the frame's own mint gives them the rows' frame.
+///
+/// ```compile_fail,E0451
+/// use ktir_superdsc::superdsc_opspec::{BlockExtent, Fp16, StickExtent};
+/// use std::num::NonZeroU32;
+/// // One row, two sticks wide: `BlockExtent::new` is the only mint, and it answers `None`.
+/// let _ = BlockExtent::<Fp16> {
+///     rows: NonZeroU32::MIN,
+///     w: StickExtent::<Fp16>::new(128).unwrap(),
+/// };
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct BlockExtent<DF: DataFormat = Fp16> {
+    rows: NonZeroU32,
+    w: StickExtent<DF>,
+}
+
+impl<DF: DataFormat> BlockExtent<DF> {
+    /// `rows` rows of `w` as a block — `None` for one row wider than a stick.
+    pub fn new(rows: NonZeroU32, w: StickExtent<DF>) -> Option<Self> {
+        (rows.get() >= 2 || w.stick_count() == 1).then_some(BlockExtent { rows, w })
+    }
+
+    /// The block's rows.
+    pub fn rows(self) -> NonZeroU32 {
+        self.rows
+    }
+
+    /// The block's width.
+    pub fn width(self) -> StickExtent<DF> {
+        self.w
+    }
+}
+
 /// ⭐ THE CONSUMER'S LANDING FRAME — the reshape's `to`, typed ONCE against the plane it
 /// re-frames. `index_select` keeps the entry axis whole (the reference reshapes the gathered
 /// `[entries, slab]` keeping dim 0), so the frame must tile each entry's plane into whole
@@ -4190,17 +4229,17 @@ impl PagePlane {
 /// a narrower page lands the same frame at its own format ([`Self::in_format`]).
 #[derive(Clone, Copy, Debug)]
 pub enum LandingFrame<DF: DataFormat = Fp16> {
-    /// Rank ≥ 3 `[..., blocks, rows, w]` of blocks two rows or more, or one stick wide — each
-    /// entry is `blocks` stick-major `[rows, w]` blocks, landed one after another
-    /// (`batch_blocks`: the only frame that registers them).
+    /// Rank ≥ 3 `[..., blocks, rows, w]` of blocks ([`BlockExtent`]: two rows or more, or one
+    /// stick wide) — each entry is `blocks` stick-major `[rows, w]` blocks, landed one after
+    /// another (`batch_blocks`: the only frame that registers them).
     Blocks {
         /// The gather's TOTAL entry count — stored here (minted once, at [`LandingFrame::of`])
         /// so every reader reads it off the frame and no other count can be passed in.
         entries: NonZeroU32,
         /// Blocks ONE ENTRY lands.
         blocks: NonZeroU32,
-        rows: NonZeroU32,
-        w: StickExtent<DF>,
+        /// One block's rows and width.
+        block: BlockExtent<DF>,
     },
     /// Rank-2 `[T, w]` with one entry or a one-stick width, a rank ≥ 3 frame one stick wide
     /// whose blocks span several entries, or a rank ≥ 3 frame that is ONE row in all — the
@@ -4354,43 +4393,46 @@ impl LandingFrame<Fp16> {
                 slab,
                 frame: to.to_vec(),
             })?;
-            // ⭐ ONE-ROW BLOCKS ARE ROWS. A stick-major `[1, w]` block is one row, its sticks in
-            // order, so a frame of one-row blocks states the rows of a `[T, w]` one after
-            // another — row-major — and no block a batched reader takes at its base: every
-            // reader of it reads the flat frame (a unit axis is no axis of the flat frame).
-            // Wider than one stick, that is the rank-2 frame's landing, one whole-stick permute
-            // from the frame's own column; ONE row in all is the same bytes in both. At one stick
-            // wide the blocks below ARE the flat frame's bytes, and register nothing.
-            if rows.get() == 1 && width > stick {
-                let t_rows = nz(blocks_per_entry * entries.get() as u64).ok_or_else(|| {
-                    FrameError::CrossesEntry {
-                        entries: entries.get(),
-                        slab,
-                        frame: to.to_vec(),
-                    }
-                })?;
-                return Ok(if t_rows.get() == 1 {
-                    LandingFrame::Flat { entries, rows, w }
-                } else {
-                    LandingFrame::Restickify {
-                        entries,
-                        t_rows,
-                        rows: blocks,
-                        w,
-                    }
-                });
-            }
-            Ok(LandingFrame::Blocks {
-                entries,
-                blocks,
-                rows,
-                w,
-            })
+            Self::of_blocks(entries, blocks, rows, w)
         }
     }
 }
 
 impl<DF: DataFormat> LandingFrame<DF> {
+    /// ⭐ THE FRAME OF `blocks` `[rows, w]` BLOCKS AN ENTRY — [`LandingFrame::Blocks`] where they
+    /// are blocks ([`BlockExtent`]), and where each is ONE row wider than a stick, the rows they
+    /// are: `blocks · entries` rows of a `[T, w]` landed one after another — the rank-2 frame's
+    /// landing, one whole-stick permute from the frame's own column
+    /// ([`LandingFrame::Restickify`]) — or, one row in all, the same bytes in both frames
+    /// ([`LandingFrame::Flat`]). The one mint of a frame of blocks, at any format.
+    fn of_blocks(
+        entries: NonZeroU32,
+        blocks: NonZeroU32,
+        rows: NonZeroU32,
+        w: StickExtent<DF>,
+    ) -> Result<Self, FrameError> {
+        if let Some(block) = BlockExtent::new(rows, w) {
+            return Ok(LandingFrame::Blocks {
+                entries,
+                blocks,
+                block,
+            });
+        }
+        let t_rows = blocks.checked_mul(entries).ok_or(FrameError::NotStatable {
+            dim: i64::from(blocks.get()),
+        })?;
+        Ok(if t_rows.get() == 1 {
+            LandingFrame::Flat { entries, rows, w }
+        } else {
+            LandingFrame::Restickify {
+                entries,
+                t_rows,
+                rows: blocks,
+                w,
+            }
+        })
+    }
+
     /// The gather's TOTAL entry count, read off the frame — minted once, at [`Self::of`], so
     /// no reader can pass any other count in.
     pub fn entries(self) -> NonZeroU32 {
@@ -4405,9 +4447,9 @@ impl<DF: DataFormat> LandingFrame<DF> {
     /// one-row blocks) — the unit the chunk legs step the landing offset by.
     pub fn elems_per_entry(self) -> u32 {
         match self {
-            LandingFrame::Blocks {
-                blocks, rows, w, ..
-            } => blocks.get() * rows.get() * w.elems(),
+            LandingFrame::Blocks { blocks, block, .. } => {
+                blocks.get() * block.rows().get() * block.width().elems()
+            }
             LandingFrame::Flat { rows, w, .. } => rows.get() * w.elems(),
             LandingFrame::Restickify { rows, w, .. } => rows.get() * w.elems(),
         }
@@ -4418,7 +4460,9 @@ impl<DF: DataFormat> LandingFrame<DF> {
     pub fn landing_rows(self) -> u32 {
         let entries = self.entries().get();
         match self {
-            LandingFrame::Blocks { blocks, rows, .. } => blocks.get() * rows.get() * entries,
+            LandingFrame::Blocks { blocks, block, .. } => {
+                blocks.get() * block.rows().get() * entries
+            }
             LandingFrame::Flat { rows, .. } => rows.get() * entries,
             LandingFrame::Restickify { t_rows, .. } => t_rows.get(),
         }
@@ -4427,9 +4471,8 @@ impl<DF: DataFormat> LandingFrame<DF> {
     /// The frame's width — the landing's column extent in elements.
     pub fn width(self) -> StickExtent<DF> {
         match self {
-            LandingFrame::Blocks { w, .. }
-            | LandingFrame::Flat { w, .. }
-            | LandingFrame::Restickify { w, .. } => w,
+            LandingFrame::Blocks { block, .. } => block.width(),
+            LandingFrame::Flat { w, .. } | LandingFrame::Restickify { w, .. } => w,
         }
     }
 
@@ -4454,18 +4497,17 @@ impl<DF: DataFormat> LandingFrame<DF> {
     pub fn block_extents(self) -> (NonZeroU32, NonZeroU32, StickExtent<DF>) {
         let one = NonZeroU32::MIN;
         match self {
-            LandingFrame::Blocks {
-                blocks, rows, w, ..
-            } => (blocks, rows, w),
+            LandingFrame::Blocks { blocks, block, .. } => (blocks, block.rows(), block.width()),
             LandingFrame::Flat { rows, w, .. } => (one, rows, w),
             LandingFrame::Restickify { rows, w, .. } => (rows, one, w),
         }
     }
 
-    /// ⭐ THE SAME FRAME AT ANOTHER FORMAT — the variant and every extent kept, the width re-typed: a
-    /// float8 page lands the table frame's own blocks at its own format, so the one law that can
-    /// refuse is the width's, `StickExtent::<F>::new` — a row that is not whole sticks of `F`
-    /// (spyre-inference's `head_size % 128`: "a float8 stick holds 128 elements").
+    /// ⭐ THE SAME FRAME AT ANOTHER FORMAT — every extent kept, the width re-typed: a float8 page
+    /// lands the table frame's own blocks at its own format, so the one law that can refuse is the
+    /// width's, `StickExtent::<F>::new` — a row that is not whole sticks of `F` (spyre-inference's
+    /// `head_size % 128`: "a float8 stick holds 128 elements"). A frame of blocks is re-minted at
+    /// `F`'s stick, by the mint [`Self::of`] takes its own from.
     pub fn in_format<F: DataFormat>(self) -> Result<LandingFrame<F>, FrameError> {
         let w = self.width();
         let wf = StickExtent::<F>::new(w.elems()).map_err(|_| FrameError::NotWholeSticks {
@@ -4473,17 +4515,13 @@ impl<DF: DataFormat> LandingFrame<DF> {
             stick: F::ELEMS_PER_STICK,
         })?;
         Ok(match self {
+            // The same blocks at `F`'s stick, by the one mint: a block that is one row wider
+            // than a stick of `F` is rows there.
             LandingFrame::Blocks {
                 entries,
                 blocks,
-                rows,
-                ..
-            } => LandingFrame::Blocks {
-                entries,
-                blocks,
-                rows,
-                w: wf,
-            },
+                block,
+            } => LandingFrame::of_blocks(entries, blocks, block.rows(), wf)?,
             LandingFrame::Flat { entries, rows, .. } => LandingFrame::Flat {
                 entries,
                 rows,
