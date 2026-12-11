@@ -3023,6 +3023,40 @@ pub struct RoutedBlockGeometry {
     pub top_k: u32,
     pub route_scale: f32,
     pub group: ExpertGroup,
+    /// How each bank is stored: its projection's own weight type, per weight.
+    pub banks: RoutedBanks,
+}
+
+/// ⭐ EACH BANK'S STORAGE — the `ExpertMatmul` step of each projection states its own weight's
+/// format ([`ExpertWeight`](scratchy_subtile::lower::ExpertWeight)), so a checkpoint whose
+/// projections differ binds each bank at its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedBanks {
+    pub gate: scratchy_subtile::lower::ExpertWeight,
+    pub up: scratchy_subtile::lower::ExpertWeight,
+    pub down: scratchy_subtile::lower::ExpertWeight,
+}
+
+impl RoutedBanks {
+    /// Every bank dense f16.
+    pub const DENSE: RoutedBanks = RoutedBanks {
+        gate: scratchy_subtile::lower::ExpertWeight::Dense,
+        up: scratchy_subtile::lower::ExpertWeight::Dense,
+        down: scratchy_subtile::lower::ExpertWeight::Dense,
+    };
+
+    /// The weight type of the bank at `op`; `None` for an operand that is no bank.
+    pub const fn at(&self, op: RoutedOperand) -> Option<scratchy_subtile::lower::ExpertWeight> {
+        match op {
+            RoutedOperand::Gate => Some(self.gate),
+            RoutedOperand::Up => Some(self.up),
+            RoutedOperand::Down => Some(self.down),
+            RoutedOperand::X
+            | RoutedOperand::RouterLogits
+            | RoutedOperand::PerExpertScale
+            | RoutedOperand::Out => None,
+        }
+    }
 }
 
 /// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `moe_persistent`'s `GROUP`, the
@@ -3158,7 +3192,9 @@ impl RoutedBlockGeometry {
         ))
     }
 
-    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a
+    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter` at whole sticks of the gate
+    /// bank's format ([`ktir_core::ddl_binds::stick_padded`]: a kernel row is stick-blocked on it;
+    /// columns past `inter` are zero weights), or the wider width a
     /// gathered contraction of the gate bank splits over the cores at
     /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered kernel bound there reads
     /// its gate in more entries than at `inter` (its column blocks: the split pass's own claim,
@@ -3187,8 +3223,12 @@ impl RoutedBlockGeometry {
                     self.inter
                 )
             })?;
-        if width == self.inter || gate_rows(width)?.0 <= entries {
-            return Ok(self.inter);
+        // The narrowest width the gate bank holds: the model's `inter` at whole sticks of the
+        // bank's own format, the storage its axis occupies — a kernel row is stick-blocked on it.
+        let whole = ktir_core::ddl_binds::stick_padded(self.inter, word)
+            .ok_or_else(|| format!("the block at {self:?} states an empty intermediate"))?;
+        if width == whole || gate_rows(width)?.0 <= entries {
+            return Ok(whole);
         }
         Ok(width)
     }
@@ -3329,6 +3369,7 @@ fn gathered_rows(module: &triton_ktir::ir::Module, at: usize) -> Result<(u32, u6
     for g in module.gathered_tables.iter().filter(|g| g.param == at) {
         let word = match g.elem {
             DType::F16 => ktir_core::dtypes::DType::F16.bytes_per_elem() as u64,
+            DType::Fp8E4m3 => ktir_core::dtypes::DType::Fp8E4m3.bytes_per_elem() as u64,
             other => {
                 return Err(format!(
                     "a gather of parameter {at} reads {other:?} rows, no device word"
@@ -3352,6 +3393,32 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
     routed_block_kernel_at(g, g.bound_inter()?)
 }
 
+/// ⭐ HOW THE BLOCK'S KERNEL TAKES `op` — at its storage type: an f16 operand as `*fp16`, an fp8
+/// bank ([`ExpertWeight::Fp8Dynamic`](scratchy_subtile::lower::ExpertWeight::Fp8Dynamic)) as its
+/// e4m3 codes with one scale per output channel, each channel one run of its projection's
+/// contraction width along the expert's row (`[n, k]` out-major: a run of `k`).
+fn routed_operand_spec(
+    g: RoutedBlockGeometry,
+    inter: u32,
+    op: RoutedOperand,
+) -> Result<ArgSpec, String> {
+    use scratchy_subtile::lower::ExpertWeight;
+    match (g.banks.at(op), g.block_at(op, inter)) {
+        (None | Some(ExpertWeight::Dense), _) => fixed("*fp16"),
+        (Some(ExpertWeight::Fp8Dynamic), Some((k, _))) => {
+            Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                codes: FloatKind::F8E4M3FN,
+                value: FloatKind::F16,
+                group: k,
+            }))
+        }
+        (Some(w), _) => Err(format!(
+            "the routed block's `{}` bank is stored {w:?}, a format moe.py's banks are not stated in",
+            op.name()
+        )),
+    }
+}
+
 /// [`routed_block_kernel`] with its intermediate bound at `inter`.
 fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
     let row = TritonKernelRow::Spliced {
@@ -3366,7 +3433,7 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     };
     let mut pointers = Vec::new();
     for p in ROUTED_BLOCK_OPERANDS {
-        pointers.push((p.name(), fixed("*fp16")?));
+        pointers.push((p.name(), routed_operand_spec(g, inter, p)?));
     }
     let mut constexprs = vec![
         ("TOKENS", int(g.tokens)),
@@ -5586,6 +5653,7 @@ enum ParamKey {
     Constexpr,
     Ptr(DtypeKey),
     Scalar(DtypeKey),
+    Scaled(triton_frontend::ttir::GroupScaled),
 }
 
 /// A signature's dtype (what [`triton_frontend::codegen::parse_dtype`] spells), as a
@@ -5663,6 +5731,7 @@ fn memo_key(src: &'static str, spec: &KernelSpec, grid: &[i64]) -> Option<Compil
             ArgSpec::Constexpr => ParamKey::Constexpr,
             ArgSpec::Ptr(t) => ParamKey::Ptr(DtypeKey::of(t)?),
             ArgSpec::Scalar(t) => ParamKey::Scalar(DtypeKey::of(t)?),
+            ArgSpec::Scaled(s) => ParamKey::Scaled(*s),
         };
         params.push((name.clone(), kind));
     }
@@ -5676,7 +5745,13 @@ fn memo_key(src: &'static str, spec: &KernelSpec, grid: &[i64]) -> Option<Compil
             Val::Bool(b) => ConstKey::Bool(*b),
             Val::Str(s) => ConstKey::Str(s.clone()),
             Val::None => ConstKey::None,
-            Val::Dtype(_) | Val::Seq(_) | Val::Ir(_) | Val::Desc { .. } | Val::Slice => {
+            Val::Dtype(_)
+            | Val::Seq(_)
+            | Val::Ir(_)
+            | Val::Desc { .. }
+            | Val::Scaled { .. }
+            | Val::ScaledDesc { .. }
+            | Val::Slice => {
                 return None;
             }
         };
@@ -5850,6 +5925,9 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
         .function(entry)
         .ok_or_else(|| format!("triton splice: {file} declares no function {entry}"))?;
     let mut dfs: Vec<Df> = Vec::new();
+    // A group-scaled parameter's scales follow every parameter the kernel names, in order
+    // ([`triton_frontend::ttir::GroupScaled`]).
+    let mut scales: Vec<Df> = Vec::new();
     for p in &f.params {
         if p.is_constexpr() {
             continue;
@@ -5865,9 +5943,15 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
             // A runtime scalar is still an operand (`scalarwmul.py`'s `w`): a `[1]`-element staged
             // buffer, carried at its stated dtype.
             ArgSpec::Scalar(t) => dfs.push(df_of_stated_type(&p.name, t)?),
+            ArgSpec::Scaled(s) => {
+                use triton_frontend::ttir::Type;
+                dfs.push(df_of_stated_type(&p.name, &Type::Float(s.codes))?);
+                scales.push(df_of_stated_type(&p.name, &Type::Float(s.value))?);
+            }
             ArgSpec::Constexpr => unreachable!("is_constexpr filtered the parameter above"),
         }
     }
+    dfs.extend(scales);
     let bindings = default_bindings(node);
     if bindings.len() != dfs.len() {
         return Err(format!(
@@ -6093,6 +6177,7 @@ mod production_ktir_dump {
             top_k: 8,
             route_scale: 0.25,
             group: ExpertGroup::ONE,
+            banks: RoutedBanks::DENSE,
         }
     }
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
