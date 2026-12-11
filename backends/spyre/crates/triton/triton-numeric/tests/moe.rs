@@ -9,6 +9,13 @@
 //! the tape's sources state them: the gate and up banks `[E·I, H]` (each expert's rows of
 //! `gate_up_proj`, the gate's then the up's), the down bank `[E·H, I]` and the `[1, E]` row. The
 //! f64 model reads the checkpoint arrays.
+//!
+//! A float8 bank ([`Bank::Fp8`]) is those arrays as a per-channel float8 checkpoint stores them:
+//! each output row's e4m3 codes and its 16-bit scale ([`Checkpoint::quantized`]). The f64 model
+//! reads the values the codes and scales state. The emulator runs what the kernel spells — the
+//! contraction against the codes, times the weight's scale — and not the activation quantizing
+//! the device adds (`kernels/matmul_fp8.py`'s note), so these cases prove the function, the
+//! banks' addressing and the scales' pairing, never the device's W8A8 rounding.
 
 use std::collections::HashMap;
 
@@ -71,45 +78,36 @@ enum Act {
     Silu,
 }
 
+/// How the expert banks are stored.
+#[derive(Clone, Copy, PartialEq)]
+enum Bank {
+    /// The checkpoint's 16-bit values.
+    Fp16,
+    /// e4m3 codes, each output row with its 16-bit scale.
+    Fp8,
+}
+
+/// One kernel entry's block: its route and activation, over banks of one storage.
+#[derive(Clone, Copy)]
+struct Kernel {
+    block: Block,
+    bank: Bank,
+}
+
 impl Block {
-    fn kernel(self, entry: Entry) -> &'static str {
-        match (self, entry) {
-            (Block::ScaledSoftmax, Entry::Gathered) => "moe_gathered",
-            (Block::ScaledSoftmax, Entry::Persistent { .. }) => "moe_persistent",
-            (Block::CorrectedSigmoid { .. }, Entry::Gathered) => "moe_gathered_corrected_sigmoid",
-            (Block::CorrectedSigmoid { .. }, Entry::Persistent { .. }) => {
-                "moe_persistent_corrected_sigmoid"
-            }
+    /// This block over 16-bit banks.
+    const fn fp16(self) -> Kernel {
+        Kernel {
+            block: self,
+            bank: Bank::Fp16,
         }
     }
 
-    /// The entry's pointer parameters, in its order: the sixth is the route's `[1, E]` row.
-    fn ptrs(self) -> [&'static str; 7] {
-        let row = match self {
-            Block::ScaledSoftmax => "per_expert_scale",
-            Block::CorrectedSigmoid { .. } => "correction_bias",
-        };
-        ["x", "router_logits", "gate", "up", "down", row, "out"]
-    }
-
-    /// The route's constexprs, as the splice binds them.
-    fn constexprs(self) -> Vec<(&'static str, Val)> {
-        match self {
-            Block::ScaledSoftmax => vec![("ROUTE_SCALE", Val::Float(ROUTE_SCALE))],
-            Block::CorrectedSigmoid { renorm, scale, act } => vec![
-                ("RENORM", Val::Int(i128::from(renorm == Renorm::BySum))),
-                ("ROUTE_SCALE", Val::Float(scale.unwrap_or(1.0))),
-                (
-                    "ACT",
-                    Val::Str(
-                        match act {
-                            Act::Silu => "silu",
-                            Act::Gelu => "gelu",
-                        }
-                        .to_string(),
-                    ),
-                ),
-            ],
+    /// This block over float8 banks.
+    const fn fp8(self) -> Kernel {
+        Kernel {
+            block: self,
+            bank: Bank::Fp8,
         }
     }
 
@@ -119,18 +117,102 @@ impl Block {
             Block::CorrectedSigmoid { act, .. } => act,
         }
     }
+
+    /// The route's steps and the activation as the entries that take them as constexprs name
+    /// them: `RENORM`, `ROUTE_SCALE`, `ACT`.
+    fn stated(self) -> (Renorm, f64, Act) {
+        match self {
+            Block::ScaledSoftmax => (Renorm::Unstated, ROUTE_SCALE, Act::Gelu),
+            Block::CorrectedSigmoid { renorm, scale, act } => (renorm, scale.unwrap_or(1.0), act),
+        }
+    }
+}
+
+impl Act {
+    /// The kernel's `ACT` spelling.
+    fn name(self) -> &'static str {
+        match self {
+            Act::Silu => "silu",
+            Act::Gelu => "gelu",
+        }
+    }
+}
+
+impl Kernel {
+    fn name(self, entry: Entry) -> &'static str {
+        match (self.bank, self.block, entry) {
+            (Bank::Fp16, Block::ScaledSoftmax, Entry::Gathered) => "moe_gathered",
+            (Bank::Fp16, Block::ScaledSoftmax, Entry::Persistent { .. }) => "moe_persistent",
+            (Bank::Fp16, Block::CorrectedSigmoid { .. }, Entry::Gathered) => {
+                "moe_gathered_corrected_sigmoid"
+            }
+            (Bank::Fp16, Block::CorrectedSigmoid { .. }, Entry::Persistent { .. }) => {
+                "moe_persistent_corrected_sigmoid"
+            }
+            (Bank::Fp8, _, Entry::Gathered) => "moe_gathered_fp8",
+            (Bank::Fp8, _, Entry::Persistent { .. }) => "moe_persistent_fp8",
+        }
+    }
+
+    /// The entry's pointer parameters and their types, in its order.
+    fn ptrs(self) -> Vec<(&'static str, &'static str)> {
+        match (self.bank, self.block) {
+            (Bank::Fp16, block) => {
+                let row = match block {
+                    Block::ScaledSoftmax => "per_expert_scale",
+                    Block::CorrectedSigmoid { .. } => "correction_bias",
+                };
+                ["x", "router_logits", "gate", "up", "down", row, "out"]
+                    .into_iter()
+                    .map(|p| (p, "*fp16"))
+                    .collect()
+            }
+            (Bank::Fp8, _) => vec![
+                ("x", "*fp16"),
+                ("router_logits", "*fp16"),
+                ("gate", "*fp8e4nv"),
+                ("up", "*fp8e4nv"),
+                ("down", "*fp8e4nv"),
+                ("router_row", "*fp16"),
+                ("gate_scale", "*fp16"),
+                ("up_scale", "*fp16"),
+                ("down_scale", "*fp16"),
+                ("out", "*fp16"),
+            ],
+        }
+    }
+
+    /// The route's and the activation's constexprs, as the splice binds them.
+    fn constexprs(self) -> Vec<(&'static str, Val)> {
+        let (renorm, scale, act) = self.block.stated();
+        let stated = [
+            ("RENORM", Val::Int(i128::from(renorm == Renorm::BySum))),
+            ("ROUTE_SCALE", Val::Float(scale)),
+            ("ACT", Val::Str(act.name().to_string())),
+        ];
+        match (self.bank, self.block) {
+            (Bank::Fp16, Block::ScaledSoftmax) => vec![("ROUTE_SCALE", Val::Float(ROUTE_SCALE))],
+            (Bank::Fp16, Block::CorrectedSigmoid { .. }) => stated.into(),
+            (Bank::Fp8, block) => {
+                let route = match block {
+                    Block::ScaledSoftmax => "scaled_softmax",
+                    Block::CorrectedSigmoid { .. } => "corrected_sigmoid",
+                };
+                let mut all = vec![("ROUTE", Val::Str(route.to_string()))];
+                all.extend(stated);
+                all
+            }
+        }
+    }
 }
 
 /// The scaled-softmax route's `RouteScale` constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
 
-fn spec(entry: Entry, block: Block, g: Geometry) -> KernelSpec {
+fn spec(entry: Entry, kernel: Kernel, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
-    for p in block.ptrs() {
-        signature.insert(
-            p.to_string(),
-            ArgSpec::parse("*fp16").expect("pointer spec"),
-        );
+    for (p, ty) in kernel.ptrs() {
+        signature.insert(p.to_string(), ArgSpec::parse(ty).expect("pointer spec"));
     }
     let mut constexprs = HashMap::new();
     for (k, v) in [
@@ -146,7 +228,7 @@ fn spec(entry: Entry, block: Block, g: Geometry) -> KernelSpec {
         );
         constexprs.insert(k.to_string(), Val::Int(v as i128));
     }
-    for (k, v) in block.constexprs() {
+    for (k, v) in kernel.constexprs() {
         signature.insert(
             k.to_string(),
             ArgSpec::parse("constexpr").expect("constexpr"),
@@ -170,7 +252,7 @@ fn spec(entry: Entry, block: Block, g: Geometry) -> KernelSpec {
         constexprs.insert("GROUP".to_string(), Val::Int(group as i128));
     }
     KernelSpec {
-        kernel: block.kernel(entry).to_string(),
+        kernel: kernel.name(entry).to_string(),
         signature,
         constexprs,
         file: "moe.py".to_string(),
@@ -180,10 +262,10 @@ fn spec(entry: Entry, block: Block, g: Geometry) -> KernelSpec {
 /// The lowered kernel and the buffers the compiler appended to its parameters.
 fn lowered(
     entry: Entry,
-    block: Block,
+    kernel: Kernel,
     g: Geometry,
 ) -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
-    let mut tt = codegen::compile(SRC, &spec(entry, block, g), Target::spyre())
+    let mut tt = codegen::compile(SRC, &spec(entry, kernel, g), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused: {e}"));
     let mut m =
@@ -244,6 +326,60 @@ impl Checkpoint {
         }
     }
 
+    /// The checkpoint a per-channel float8 quantizer writes of this one — each output row of each
+    /// projection as its e4m3 codes and one 16-bit scale, the row's largest magnitude over the
+    /// format's 448 — as the VALUES those codes and scales state (`gate_up_proj` and `down_proj`
+    /// each `code · scale`), beside the codes and the scales themselves, in the banks' order.
+    fn quantized(&self) -> (Checkpoint, Fp8Banks) {
+        let Geometry { h, i, e, .. } = self.g;
+        // One projection's rows of `k` weights: the values, the codes and the scales.
+        let rows = |w: &[f64], k: usize| {
+            let (mut values, mut codes, mut scales) = (Vec::new(), Vec::new(), Vec::new());
+            for row in w.chunks_exact(k) {
+                let amax = row.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                let scale = f16(amax / 448.0).max(f16(1.0 / 448.0 / 448.0));
+                for &v in row {
+                    let code = f64::from(ktir_core::codec::e4m3_to_f32(
+                        ktir_core::codec::f32_to_e4m3((v / scale) as f32),
+                    ));
+                    codes.push(code);
+                    values.push(code * scale);
+                }
+                scales.push(scale);
+            }
+            (values, codes, scales)
+        };
+        let (gate_up_proj, gate_up_codes, gate_up_scales) = rows(&self.gate_up_proj, h);
+        let (down_proj, down, down_scale) = rows(&self.down_proj, i);
+        // The gate's then the up's rows of each expert's `2I`, as [`Checkpoint::bank`] cuts them.
+        let half = |v: &[f64], per_row: usize, first: usize| -> Vec<f64> {
+            (0..e)
+                .flat_map(|ex| {
+                    let at = (ex * 2 * i + first) * per_row;
+                    v[at..at + i * per_row].iter().copied()
+                })
+                .collect()
+        };
+        let banks = Fp8Banks {
+            gate: half(&gate_up_codes, h, 0),
+            up: half(&gate_up_codes, h, i),
+            down,
+            gate_scale: half(&gate_up_scales, 1, 0),
+            up_scale: half(&gate_up_scales, 1, i),
+            down_scale,
+        };
+        let values = Checkpoint {
+            g: self.g,
+            x: self.x.clone(),
+            logits: self.logits.clone(),
+            gate_up_proj,
+            down_proj,
+            per_expert_scale: self.per_expert_scale.clone(),
+            correction_bias: self.correction_bias.clone(),
+        };
+        (values, banks)
+    }
+
     /// One `[E·I, H]` bank of `gate_up_proj`: each expert's `I` rows from row `first` of its
     /// `2I` (the gate's at 0, the up's at `I`), the rows the tape's gate or up source holds.
     fn bank(&self, first: usize) -> Vec<f64> {
@@ -255,6 +391,18 @@ impl Checkpoint {
             })
             .collect()
     }
+}
+
+/// A float8 checkpoint's banks as the kernel binds them: the `[E·I, H]` gate and up codes and the
+/// `[E·H, I]` down codes (each a code's value), and each projection's scales, one row an expert
+/// (`[E, I]`, `[E, I]`, `[E, H]`).
+struct Fp8Banks {
+    gate: Vec<f64>,
+    up: Vec<f64>,
+    down: Vec<f64>,
+    gate_scale: Vec<f64>,
+    up_scale: Vec<f64>,
+    down_scale: Vec<f64>,
 }
 
 fn gelu_tanh(x: f64) -> f64 {
@@ -402,35 +550,71 @@ fn padded(
 
 /// The kernel bound at the intermediate `inter` (at least the checkpoint's), over the checkpoint's
 /// banks with each expert's rows widened to it by zeros: the gate and up rows, the down columns.
-fn executed_at(entry: Entry, block: Block, c: &Checkpoint, inter: usize) -> Vec<f64> {
+fn executed_at(
+    entry: Entry,
+    kernel: Kernel,
+    c: &Checkpoint,
+    fp8: Option<&Fp8Banks>,
+    inter: usize,
+) -> Vec<f64> {
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
     let g = Geometry { i: inter, ..c.g };
-    let (f, compiler_buffers) = lowered(entry, block, g);
+    let (f, compiler_buffers) = lowered(entry, kernel, g);
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
     };
+    let fp8b = |v: &[f64]| -> Vec<u8> {
+        v.iter()
+            .map(|&a| ktir_core::codec::f32_to_e4m3(a as f32))
+            .collect()
+    };
     let i = c.g.i;
-    let gate_up = |first| padded(&c.bank(first), g.e, [i, g.h], [inter, g.h]);
-    let down = padded(&c.down_proj, g.e, [g.h, i], [g.h, inter]);
-    let router_row = match block {
+    let router_row = match kernel.block {
         Block::ScaledSoftmax => &c.per_expert_scale,
         Block::CorrectedSigmoid { .. } => &c.correction_bias,
     };
-    let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
-        (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
-        (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
-        (f16b(&gate_up(0)), vec![g.e, g.i * g.h], DType::F16),
-        (f16b(&gate_up(i)), vec![g.e, g.i * g.h], DType::F16),
-        (f16b(&down), vec![g.e, g.h * g.i], DType::F16),
-        (f16b(router_row), vec![1, g.e], DType::F16),
-        (
-            f16b(&vec![0.0; g.tokens * g.h]),
-            vec![g.tokens, g.h],
-            DType::F16,
-        ),
-    ];
+    let x = (f16b(&c.x), vec![g.tokens, g.h], DType::F16);
+    let logits = (f16b(&c.logits), vec![g.tokens, g.e], DType::F16);
+    let row = (f16b(router_row), vec![1, g.e], DType::F16);
+    let out = (
+        f16b(&vec![0.0; g.tokens * g.h]),
+        vec![g.tokens, g.h],
+        DType::F16,
+    );
+    let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = match fp8 {
+        None => {
+            let gate_up = |first| padded(&c.bank(first), g.e, [i, g.h], [inter, g.h]);
+            let down = padded(&c.down_proj, g.e, [g.h, i], [g.h, inter]);
+            vec![
+                x,
+                logits,
+                (f16b(&gate_up(0)), vec![g.e, g.i * g.h], DType::F16),
+                (f16b(&gate_up(i)), vec![g.e, g.i * g.h], DType::F16),
+                (f16b(&down), vec![g.e, g.h * g.i], DType::F16),
+                row,
+                out,
+            ]
+        }
+        Some(b) => {
+            assert_eq!(inter, i, "a float8 bank is bound at its own intermediate");
+            vec![
+                x,
+                logits,
+                (fp8b(&b.gate), vec![g.e, g.i * g.h], DType::Fp8E4m3),
+                (fp8b(&b.up), vec![g.e, g.i * g.h], DType::Fp8E4m3),
+                (fp8b(&b.down), vec![g.e, g.h * g.i], DType::Fp8E4m3),
+                row,
+                (f16b(&b.gate_scale), vec![g.e, g.i], DType::F16),
+                (f16b(&b.up_scale), vec![g.e, g.i], DType::F16),
+                (f16b(&b.down_scale), vec![g.e, g.h], DType::F16),
+                out,
+            ]
+        }
+    };
+    // `out` is the last parameter the kernel states; the compiler's buffers follow it.
+    let out_at = bound.len() - 1;
     // The compiler's own index buffers (`spill_gather_indices`), from its list.
     bound.extend(
         compiler_buffers
@@ -453,7 +637,7 @@ fn executed_at(entry: Entry, block: Block, c: &Checkpoint, inter: usize) -> Vec<
         HardwareConfig::default(),
     )
     .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
-    raw.get(&params[6])
+    raw.get(&params[out_at])
         .expect("`out` is written")
         .data
         .iter()
@@ -482,14 +666,23 @@ fn check(entry: Entry, g: Geometry, seed: u64) {
 /// [`check`] with the kernel bound at the intermediate `inter` over zero-widened banks
 /// ([`executed_at`]), against the reference at the checkpoint's own.
 fn check_at(entry: Entry, g: Geometry, inter: usize, seed: u64) {
-    check_block(entry, Block::ScaledSoftmax, g, inter, seed);
+    check_block(entry, Block::ScaledSoftmax.fp16(), g, inter, seed);
 }
 
-/// The entry `block` names, bound at the intermediate `inter`, against the reference and its
-/// controls: the neighbour experts and, for the corrected-sigmoid route, the bias left out.
-fn check_block(entry: Entry, block: Block, g: Geometry, inter: usize, seed: u64) {
-    let c = Checkpoint::draw(g, seed);
-    let got = executed_at(entry, block, &c, inter);
+/// The entry `kernel` names, bound at the intermediate `inter`, against the reference and its
+/// controls: the neighbour experts and, for the corrected-sigmoid route, the bias left out. Over
+/// float8 banks the checkpoint is the drawn one quantized ([`Checkpoint::quantized`]).
+fn check_block(entry: Entry, kernel: Kernel, g: Geometry, inter: usize, seed: u64) {
+    let block = kernel.block;
+    let drawn = Checkpoint::draw(g, seed);
+    let (c, banks) = match kernel.bank {
+        Bank::Fp16 => (drawn, None),
+        Bank::Fp8 => {
+            let (values, banks) = drawn.quantized();
+            (values, Some(banks))
+        }
+    };
+    let got = executed_at(entry, kernel, &c, banks.as_ref(), inter);
     let err = worst(&got, &reference(&c, block, Model::Block));
     let control = worst(&got, &reference(&c, block, Model::NeighbourExperts));
     let group = match entry {
@@ -498,7 +691,7 @@ fn check_block(entry: Entry, block: Block, g: Geometry, inter: usize, seed: u64)
     };
     println!(
         "{} T={} H={} I={} (bound {inter}) E={} K={}{group}: worst {err:.3e}, control {control:.3e}",
-        block.kernel(entry),
+        kernel.name(entry),
         g.tokens,
         g.h,
         g.i,
@@ -650,7 +843,7 @@ fn persistent_multi_stick() {
 
 /// The corrected-sigmoid route with both of its stated steps and silu experts: top-4 of 16, the
 /// picks' sigmoids divided by their sum, times 1.8.
-const RENORMED_SCALED_SILU: Block = Block::CorrectedSigmoid {
+const RENORMED_SCALED_SILU_ROUTE: Block = Block::CorrectedSigmoid {
     renorm: Renorm::BySum,
     scale: Some(1.8),
     act: Act::Silu,
@@ -658,7 +851,7 @@ const RENORMED_SCALED_SILU: Block = Block::CorrectedSigmoid {
 
 /// The corrected-sigmoid route with neither stated step, gelu experts: each pick weighs its own
 /// sigmoid.
-const BARE_GELU: Block = Block::CorrectedSigmoid {
+const BARE_GELU_ROUTE: Block = Block::CorrectedSigmoid {
     renorm: Renorm::Unstated,
     scale: None,
     act: Act::Gelu,
@@ -721,4 +914,88 @@ fn corrected_sigmoid_persistent_bare() {
         ..SMALL
     };
     check_block(PERSISTENT, BARE_GELU, g, g.i, 17);
+}
+
+const RENORMED_SCALED_SILU: Kernel = RENORMED_SCALED_SILU_ROUTE.fp16();
+const BARE_GELU: Kernel = BARE_GELU_ROUTE.fp16();
+
+/// The float8 entries: each form under each route, and both activations.
+#[test]
+fn fp8_gathered_scaled_softmax() {
+    check_block(
+        Entry::Gathered,
+        Block::ScaledSoftmax.fp8(),
+        SMALL,
+        SMALL.i,
+        18,
+    );
+}
+
+#[test]
+fn fp8_gathered_corrected_sigmoid_top4() {
+    let g = Geometry { k: 4, ..SMALL };
+    check_block(
+        Entry::Gathered,
+        RENORMED_SCALED_SILU_ROUTE.fp8(),
+        g,
+        g.i,
+        19,
+    );
+}
+
+/// Two tokens: each token's gathers read its own picks' codes and scales.
+#[test]
+fn fp8_gathered_two_tokens() {
+    let g = Geometry {
+        tokens: 2,
+        k: 4,
+        ..SMALL
+    };
+    check_block(Entry::Gathered, BARE_GELU_ROUTE.fp8(), g, g.i, 20);
+}
+
+#[test]
+fn fp8_persistent_scaled_softmax() {
+    let g = Geometry { tokens: 8, ..SMALL };
+    check_block(PERSISTENT, Block::ScaledSoftmax.fp8(), g, g.i, 21);
+}
+
+#[test]
+fn fp8_persistent_corrected_sigmoid() {
+    let g = Geometry {
+        tokens: 8,
+        k: 4,
+        ..SMALL
+    };
+    check_block(PERSISTENT, RENORMED_SCALED_SILU_ROUTE.fp8(), g, g.i, 22);
+}
+
+/// Four experts a trip: each trip's rows of codes and of scales are its own experts'.
+#[test]
+fn fp8_persistent_grouped() {
+    let g = Geometry {
+        tokens: 8,
+        k: 4,
+        ..SMALL
+    };
+    check_block(
+        Entry::Persistent { group: 4 },
+        RENORMED_SCALED_SILU_ROUTE.fp8(),
+        g,
+        g.i,
+        23,
+    );
+}
+
+/// Every axis several sticks, one expert a trip.
+#[test]
+fn fp8_persistent_multi_stick() {
+    let g = Geometry {
+        tokens: 8,
+        h: 192,
+        i: 128,
+        e: 16,
+        k: 8,
+    };
+    check_block(PERSISTENT, Block::ScaledSoftmax.fp8(), g, g.i, 24);
 }

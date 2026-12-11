@@ -53,6 +53,16 @@ and scaled where the tape states those steps — under the same two forms:
 `moe_gathered_corrected_sigmoid` and `moe_persistent_corrected_sigmoid` are `moe_gathered` and
 `moe_persistent` with that route: the same rounds over the keys, the same expert walk. Their
 `correction_bias [1, E]` stands where `per_expert_scale` does.
+
+FLOAT8 BANKS — `moe_gathered_fp8` and `moe_persistent_fp8`: the same two forms over banks stored
+as the checkpoint's own e4m3 codes, one byte a weight, each with its per-output-channel 16-bit
+scales (`gate_scale`, `up_scale` `[E, I]` and `down_scale` `[E, H]`: an expert's scales one row).
+Either route, as `ROUTE` names it; `router_row [1, E]` is that route's row. Each `ExpertMatmul` is
+spelled as `matmul_fp8.py` spells a float8 projection — the contraction against the codes, times
+the weight's scale — and that spelling is the W8A8 contract: the device also quantizes each
+activation row to float8 at its own scale and applies that scale back, which the lowering states,
+never this file. An activation row is a token's for the gate and up projections and a (token,
+expert) pair's for the down, the grain a per-token float8 linear has.
 """
 
 import triton
@@ -450,5 +460,249 @@ def moe_persistent_corrected_sigmoid(x, router_logits, gate, up, down, correctio
             up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
             activated = _gated_act(gate_out, ACT) * up_out
             expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
+            acc = acc + tl.reshape(expert_out, [TOKENS, H]) * route_e
+        o_desc.store([0, 0], acc)
+
+
+@triton.jit
+def _route_values(logits, ROUTE: tl.constexpr, E: tl.constexpr, ROWS: tl.constexpr):
+    # The values `RouteGatherScores` reads at the picks. Scaled softmax: the logits. Corrected
+    # sigmoid: 1 / (1 + exp(-logits)), without the bias.
+    if ROUTE == "corrected_sigmoid":
+        e = tl.exp((-logits).to(tl.float32)).to(tl.float16)
+        vals = tl.fdiv(tl.full([ROWS, E], 1.0, tl.float16), 1.0 + e)
+    else:
+        tl.static_assert(ROUTE == "scaled_softmax", "a route this kernel computes")
+        vals = logits
+    return vals
+
+
+@triton.jit
+def moe_gathered_fp8(x, router_logits, gate, up, down, router_row,  #
+                     gate_scale, up_scale, down_scale, out,  #
+                     TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
+                     E: tl.constexpr, TOP_K: tl.constexpr,  #
+                     ROUTE: tl.constexpr, RENORM: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
+                     ACT: tl.constexpr, STICK: tl.constexpr):
+    x_rows = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
+    l_rows = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
+                                       block_shape=[1, E])
+    o_rows = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
+    r_desc = tl.make_tensor_descriptor(router_row, shape=[1, E], strides=[E, 1],
+                                       block_shape=[1, E])
+    # One row per expert, as `moe_gathered`'s: its codes, and its scales.
+    g_rows = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    u_rows = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    d_rows = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                       block_shape=[1, H * I])
+    gs_rows = tl.make_tensor_descriptor(gate_scale, shape=[E, I], strides=[I, 1],
+                                        block_shape=[1, I])
+    us_rows = tl.make_tensor_descriptor(up_scale, shape=[E, I], strides=[I, 1],
+                                        block_shape=[1, I])
+    ds_rows = tl.make_tensor_descriptor(down_scale, shape=[E, H], strides=[H, 1],
+                                        block_shape=[1, H])
+    tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
+    # The gather's whole groups of 8 rows, as `moe_gathered`'s: a pad slot's weight is 0.
+    SLOTS: tl.constexpr = ((TOP_K + 7) // 8) * 8
+    lanes = tl.arange(0, E)[None, :].to(tl.float16)
+    slots = tl.arange(0, SLOTS)[None, :].to(tl.float16)
+    row = r_desc.load([0, 0])
+    for t in tl.static_range(TOKENS):
+        x_row = x_rows.load([t, 0])
+        logits = l_rows.load([t, 0])
+        vals = _route_values(logits, ROUTE, E, 1)
+        # The keys the picks are ordered by: the sigmoid plus its expert's bias
+        # (`RouteSigmoidBias`), or the logits themselves.
+        if ROUTE == "corrected_sigmoid":
+            keys = vals + row
+        else:
+            keys = vals
+        # `RouteArgsort` + `RouteTopK`, `moe_gathered`'s rounds over the keys, and
+        # `RouteGatherScores`: the pick's own value, taken in the round that picks it — the
+        # largest key itself where the keys are the values.
+        taken = tl.zeros([1, E], dtype=tl.float16)
+        indices = tl.zeros([1, SLOTS], dtype=tl.float16)
+        picked = tl.zeros([1, SLOTS], dtype=tl.float16)
+        for s in tl.static_range(SLOTS):
+            free = taken == 0.0
+            m = tl.max(tl.where(free, keys, float("-inf")), 1).to(keys.dtype)
+            i = tl.min(tl.where(free, tl.where(keys == m[:, None], lanes, E), E), 1).to(keys.dtype)
+            if ROUTE == "corrected_sigmoid":
+                v = tl.sum(tl.where(lanes == i[:, None], vals, 0.0), 1).to(keys.dtype)
+            else:
+                v = m
+            indices = tl.where(slots == s, i[:, None], indices)
+            picked = tl.where(slots == s, v[:, None], picked)
+            taken = tl.where(lanes == i[:, None], 1.0, taken)
+        if ROUTE == "corrected_sigmoid":
+            # `RouteRenorm` and `RouteScale`, where the tape states each; a pad slot's score is 0.
+            scores = tl.where(slots < TOP_K, picked, 0.0).to(tl.float32)
+            if RENORM:
+                scores = scores / tl.sum(scores, 1)[:, None]
+            if ROUTE_SCALE != 1.0:
+                scores = scores * ROUTE_SCALE
+            weights = tl.reshape(scores.to(x_row.dtype), [SLOTS, 1])
+        else:
+            # `RouteScale`, `RouteSoftmax` over the `TOP_K` picks, `RouteExpertScale`:
+            # `moe_gathered`'s, statement for statement.
+            scores = tl.where(slots < TOP_K, picked.to(tl.float16) * ROUTE_SCALE, float("-inf"))
+            scores = scores.to(tl.float32)
+            ex = tl.exp(scores - tl.max(scores, 1)[:, None])
+            probs = ex / tl.sum(ex, 1)[:, None]
+            scale = tl.sum(tl.where(tl.reshape(indices, [SLOTS, 1]) == lanes, row, 0.0), 1)
+            weights = tl.reshape(probs.to(x_row.dtype), [SLOTS, 1]) * scale.to(x_row.dtype)[:, None]
+        expert_fp32 = tl.broadcast_to(tl.reshape(indices, [SLOTS, 1]), [SLOTS, STICK]).to(tl.float32)
+        experts = tl.max(expert_fp32, 1).to(tl.int32)
+        # The selected experts' codes, read as the values they are, and their scales.
+        g = tl.reshape(g_rows.gather(experts, 0), [SLOTS, I, H]).to(tl.float16)
+        u = tl.reshape(u_rows.gather(experts, 0), [SLOTS, I, H]).to(tl.float16)
+        dn = tl.reshape(d_rows.gather(experts, 0), [SLOTS, H, I]).to(tl.float16)
+        gs = gs_rows.gather(experts, 0)
+        us = us_rows.gather(experts, 0)
+        ds = ds_rows.gather(experts, 0)
+        inputs = tl.broadcast_to(tl.reshape(x_row, [1, 1, H]), [SLOTS, 4, H])
+        # `ExpertMatmul` gate / up / down: each contraction against the codes, times its scale.
+        gate_out = tl.dot(inputs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16) * gs[:, None, :]
+        up_out = tl.dot(inputs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16) * us[:, None, :]
+        activated = _gated_act(gate_out, ACT) * up_out
+        parts = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16) * ds[:, None, :]
+        weighted = parts * weights[:, :, None]
+        rows = tl.sum(weighted, 0).to(parts.dtype)
+        out_row = tl.max(rows, 0).to(x_row.dtype)
+        o_rows.store([t, 0], tl.reshape(out_row, [1, H]))
+
+
+@triton.jit
+def moe_persistent_fp8(x, router_logits, gate, up, down, router_row,  #
+                       gate_scale, up_scale, down_scale, out,  #
+                       TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
+                       E: tl.constexpr, TOP_K: tl.constexpr,  #
+                       ROUTE: tl.constexpr, RENORM: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
+                       ACT: tl.constexpr, STICK: tl.constexpr,  #
+                       GROUP: tl.constexpr):
+    x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
+                                       block_shape=[TOKENS, H])
+    l_desc = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
+                                       block_shape=[TOKENS, E])
+    o_desc = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
+                                       block_shape=[TOKENS, H])
+    r_desc = tl.make_tensor_descriptor(router_row, shape=[1, E], strides=[E, 1],
+                                       block_shape=[1, E])
+    # One expert's whole block a row of its bank, and its scales a row of theirs, as
+    # `moe_persistent`'s.
+    g_rows = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    u_rows = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    d_rows = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                       block_shape=[1, H * I])
+    gs_rows = tl.make_tensor_descriptor(gate_scale, shape=[E, I], strides=[I, 1],
+                                        block_shape=[1, I])
+    us_rows = tl.make_tensor_descriptor(up_scale, shape=[E, I], strides=[I, 1],
+                                        block_shape=[1, I])
+    ds_rows = tl.make_tensor_descriptor(down_scale, shape=[E, H], strides=[H, 1],
+                                        block_shape=[1, H])
+    tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
+    lanes = tl.arange(0, E)[None, :].to(tl.float16)
+    slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
+    xv = x_desc.load([0, 0])
+    logits = l_desc.load([0, 0])
+    row = r_desc.load([0, 0])
+    vals = _route_values(logits, ROUTE, E, TOKENS)
+    # The keys the picks are ordered by: the sigmoid plus its expert's bias (`RouteSigmoidBias`),
+    # or the logits themselves.
+    if ROUTE == "corrected_sigmoid":
+        keys = vals + row
+    else:
+        keys = vals
+    # `RouteArgsort` + `RouteTopK`, `moe_persistent`'s rounds over the keys; `RouteGatherScores`,
+    # each pick's own value, and `RouteExpertScale`'s scale of each pick's expert, each taken in
+    # the round that picks it.
+    taken = tl.zeros([TOKENS, E], dtype=tl.float16)
+    indices = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
+    picked = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
+    pick_scale = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
+    for s in tl.static_range(TOP_K):
+        free = taken == 0.0
+        m = tl.max(tl.where(free, keys, float("-inf")), 1).to(keys.dtype)
+        i = tl.min(tl.where(free, tl.where(keys == m[:, None], lanes, E), E), 1).to(keys.dtype)
+        if ROUTE == "corrected_sigmoid":
+            v = tl.sum(tl.where(lanes == i[:, None], vals, 0.0), 1).to(keys.dtype)
+        else:
+            v = m
+            pick_scale = tl.where(slots == s,
+                                  tl.sum(tl.where(lanes == i[:, None], row, 0.0), 1)[:, None],
+                                  pick_scale)
+        indices = tl.where(slots == s, i[:, None], indices)
+        picked = tl.where(slots == s, v[:, None], picked)
+        taken = tl.where(lanes == i[:, None], 1.0, taken)
+    if ROUTE == "corrected_sigmoid":
+        # `RouteRenorm` and `RouteScale`, where the tape states each.
+        scores = picked.to(tl.float32)
+        if RENORM:
+            scores = scores / tl.sum(scores, 1)[:, None]
+        if ROUTE_SCALE != 1.0:
+            scores = scores * ROUTE_SCALE
+        weights = scores.to(xv.dtype)
+    else:
+        # `RouteScale`, `RouteSoftmax` over the picks, `RouteExpertScale`: `moe_persistent`'s,
+        # statement for statement.
+        scores = (picked.to(tl.float16) * ROUTE_SCALE).to(tl.float32)
+        ex = tl.exp(scores - tl.max(scores, 1)[:, None])
+        probs = ex / tl.sum(ex, 1)[:, None]
+        weights = probs.to(xv.dtype) * pick_scale.to(xv.dtype)
+    # From here `moe_persistent`'s two walks, each contraction against the codes read as the
+    # values they are, times its scale.
+    if GROUP > 1:
+        tl.static_assert(E % GROUP == 0, "the walk's trips cover every expert")
+        g_grp = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                          block_shape=[GROUP, I * H])
+        u_grp = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                          block_shape=[GROUP, I * H])
+        d_grp = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                          block_shape=[GROUP, H * I])
+        gs_grp = tl.make_tensor_descriptor(gate_scale, shape=[E, I], strides=[I, 1],
+                                           block_shape=[GROUP, I])
+        us_grp = tl.make_tensor_descriptor(up_scale, shape=[E, I], strides=[I, 1],
+                                           block_shape=[GROUP, I])
+        ds_grp = tl.make_tensor_descriptor(down_scale, shape=[E, H], strides=[H, 1],
+                                           block_shape=[GROUP, H])
+        lane3 = tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)[:, :, None]
+        xg = tl.broadcast_to(tl.reshape(xv, [1, TOKENS, H]), [GROUP, TOKENS, H])
+        acc_g = tl.zeros([GROUP, TOKENS, H], dtype=xv.dtype)
+        for t in tl.static_range(E // GROUP):
+            shifted = indices - t * GROUP
+            route_gt = tl.sum(tl.where(shifted[None, :, :] == lane3, weights[None, :, :], 0.0), 2)
+            g = tl.reshape(g_grp.load([t * GROUP, 0]), [GROUP, I, H]).to(tl.float16)
+            u = tl.reshape(u_grp.load([t * GROUP, 0]), [GROUP, I, H]).to(tl.float16)
+            dn = tl.reshape(d_grp.load([t * GROUP, 0]), [GROUP, H, I]).to(tl.float16)
+            gs = gs_grp.load([t * GROUP, 0])
+            us = us_grp.load([t * GROUP, 0])
+            ds = ds_grp.load([t * GROUP, 0])
+            gate_out = tl.dot(xg, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16) * gs[:, None, :]
+            up_out = tl.dot(xg, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16) * us[:, None, :]
+            activated = _gated_act(gate_out, ACT) * up_out
+            expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)),
+                                out_dtype=tl.float16) * ds[:, None, :]
+            acc_g = acc_g + expert_out * route_gt[:, :, None]
+        o_desc.store([0, 0], tl.sum(acc_g, 0))
+    else:
+        xs = tl.reshape(xv, [1, TOKENS, H])
+        acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
+        for e_at in tl.static_range(E):
+            route_e = tl.sum(tl.where(indices == e_at, weights, 0.0), 1)[:, None]
+            g = tl.reshape(g_rows.load([e_at, 0]), [1, I, H]).to(tl.float16)
+            u = tl.reshape(u_rows.load([e_at, 0]), [1, I, H]).to(tl.float16)
+            dn = tl.reshape(d_rows.load([e_at, 0]), [1, H, I]).to(tl.float16)
+            gs = gs_rows.load([e_at, 0])
+            us = us_rows.load([e_at, 0])
+            ds = ds_rows.load([e_at, 0])
+            gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16) * gs[:, None, :]
+            up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16) * us[:, None, :]
+            activated = _gated_act(gate_out, ACT) * up_out
+            expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)),
+                                out_dtype=tl.float16) * ds[:, None, :]
             acc = acc + tl.reshape(expert_out, [TOKENS, H]) * route_e
         o_desc.store([0, 0], acc)
