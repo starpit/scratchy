@@ -1212,11 +1212,12 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     folds: &WeightFolds,
-    blocks: &crate::routed_block::RoutedBlocks,
+    mints: &crate::graph_mints::GraphMints,
     active_cap: ActiveCap,
     rows_are_requests: bool,
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> NodeLowering<T> {
+    let blocks = &mints.blocks;
     if blocks.absorbs(node.id) {
         return NodeLowering::Ops(Vec::new());
     }
@@ -1677,7 +1678,7 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let bundle_layout = compute_bundle_layout::<T, F>(
         ir,
         // The unrolled lowering walks node by node: it folds nothing.
-        &crate::routed_block::RoutedBlocks::default(),
+        &crate::graph_mints::GraphMints::default(),
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &[],
@@ -1902,6 +1903,11 @@ pub struct BundleWiring {
     /// ([`crate::routed_block::RoutedBlocks::banks`], the placement's reading): the worker stages
     /// each expert's stated rows inside its staged ones, the rest zero.
     pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
+    /// ⭐ THE LATENT ATTENTIONS' ROTATION — its cos and sin tables are rope sources no binding
+    /// names (minted below the binding layer, [`crate::latent_rotary::LatentRotary::mint`]): the
+    /// bake lists them in the wiring's `cos_srcs` / `sin_srcs` off this fact. `None` for a graph
+    /// with no latent attention.
+    pub latent_rotary: Option<crate::latent_rotary::LatentRotary>,
 }
 
 /// One program's parameter order: `args[i]` is the tensor the i-th parameter addresses.
@@ -2173,9 +2179,9 @@ pub fn paged_step_of_ir<F: RopeForm>(
 /// wiring pass that threads `None` does not get placement-independent answers, it gets no answers.
 pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
-    // The routed blocks: their minted buffers are load constants the
-    // wiring lists ([`load_consts_of_ir`]).
-    blocks: &crate::routed_block::RoutedBlocks,
+    // The graph's mints: the sources that are load constants the wiring lists
+    // ([`load_consts_of_ir`]), and the latent rotation's tables.
+    mints: &crate::graph_mints::GraphMints,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     paged_rows: scratchy_triton_splice::PagedRows,
@@ -2198,7 +2204,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let classes = crate::lower_subtile_tape_to_superdsc::KernelTableClasses::of(ir);
     let registries = WiringRegistries {
         scalarmul_scales: crate::lower_subtile_tape_to_superdsc::bundle_registry::<T, F>(
-            ir, blocks, paged_rows, query_rows,
+            ir, mints, paged_rows, query_rows,
         )?,
         // Same rule as the placement pass's own field: the fold list the worker applies to
         // staged bytes at load, keyed by weight tid (the `SubtileId` half is a placement-pass
@@ -2249,7 +2255,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     node,
                     ir,
                     &folds,
-                    blocks,
+                    mints,
                     ActiveCap::FULL,
                     paged_rows == scratchy_triton_splice::PagedRows::Batch,
                     query_rows,
@@ -2419,7 +2425,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE LOAD-CONST LIST AND THE SEAT, derived with the merged arrangement facts in hand —
     // the one derivations, so the wiring's ids, arrangements and the layout's placements cannot
     // disagree (the `weight_copies` one-mint law).
-    let load_consts = load_consts_of_ir(ir, &staggered, blocks)?;
+    let load_consts = load_consts_of_ir(ir, &staggered, mints)?;
     let sample_seat = sample_seat_of_ir(ir)?;
     // ⭐ THE CHAIN FACT, off the same minted nodes — after `load_consts` so
     // the one-node law's error propagates before the first-wins read.
@@ -2471,13 +2477,15 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
         // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
-        bank_pads: blocks
+        bank_pads: mints
+            .blocks
             .banks(ir)
             .map_err(SuperDscError)?
             .into_iter()
             .map(|(tid, bank)| (tid, bank.rows))
             .filter(|(_, rows)| rows.stated() != rows.staged())
             .collect(),
+        latent_rotary: mints.latent_rotary,
     })
 }
 
@@ -2503,9 +2511,9 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
-    // The routed blocks, whose kernels' buffers were minted as sources
-    // ([`crate::routed_block::RoutedBlocks::mint`]).
-    blocks: &crate::routed_block::RoutedBlocks,
+    // The graph's mints, whose load-staged sources join the list
+    // ([`crate::graph_mints::GraphMints::load_consts`]).
+    mints: &crate::graph_mints::GraphMints,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
     // ⭐ THE SAMPLER'S MINT — its operand tables (built by the shared
     // `sample_staged_table` derivation the kind names; the UNIFORM tables
@@ -2633,7 +2641,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     };
     let mut consts = sample;
     consts.extend(chain);
-    consts.extend(blocks.load_consts().iter().copied());
+    consts.extend(mints.load_consts());
     Ok(consts)
 }
 
@@ -3056,8 +3064,8 @@ fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result
 /// weights) for the executor's per-iteration address advance.
 pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    // The graph, and the routed-experts blocks found in it.
-    graph: crate::routed_block::FoldedGraph<'_, F>,
+    // The graph, and what was minted into it.
+    graph: crate::graph_mints::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     // Swept KV extent for the decode attention (paged-attn ladder rung); FULL ⇒ full cap (byte-identical).
     // The driver calls this once per rung with a different `active_cap`; every rung shares the SAME
@@ -3070,7 +3078,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // The model the graph is of: whose dims table its programs' declared dims are numbered by.
     model: ModelName<'_>,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
-    let crate::routed_block::FoldedGraph { ir, blocks } = graph;
+    let crate::graph_mints::FoldedGraph { ir, mints } = graph;
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
     let folds = WeightFolds::launched_by(ir, tape);
@@ -3109,7 +3117,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // boundaries to know which (class, iteration) launches must stay in one bank.
     let mut bundle_layout = compute_bundle_layout::<T, F>(
         ir,
-        blocks,
+        mints,
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &per_layer_ext,
@@ -3544,7 +3552,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     n,
                     ir,
                     &folds,
-                    blocks,
+                    mints,
                     active_cap,
                     rows_are_requests,
                     query_rows,

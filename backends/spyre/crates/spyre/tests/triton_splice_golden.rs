@@ -88,7 +88,7 @@ fn spliced_rmsnorm_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -147,7 +147,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         // wiring, not an assertion here: the door refuses below).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -221,7 +221,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         let scale_ir = rmsnorm_ir(m, c, GainConvention::Scale);
         let scale_layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &scale_ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -287,7 +287,7 @@ fn spliced_silumul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -383,7 +383,7 @@ fn a_column_chunked_silumul_splices_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &chunked,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::graph_mints::GraphMints::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -486,7 +486,7 @@ fn spliced_elementwise_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::graph_mints::GraphMints::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -600,7 +600,7 @@ fn spliced_dense_matmul_lowers_through_the_door() {
         // true` is the decode/batched shape).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -660,7 +660,7 @@ fn spliced_head_matmul_lowers_through_the_door() {
         let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -836,7 +836,7 @@ fn spliced_mla_rope_lowers_through_the_door() {
         let weight_ids: HashSet<u32> = [1u32, 2u32, 3u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1527,7 +1527,7 @@ fn spliced_scalarmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1585,7 +1585,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
     let weight_ids: HashSet<u32> = [0u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::graph_mints::GraphMints::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1882,7 +1882,7 @@ fn batched_decode_odd_vocab_lm_head_splices() {
 
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::graph_mints::GraphMints::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1939,7 +1939,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
         let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -2018,7 +2018,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::graph_mints::GraphMints::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -2338,7 +2338,7 @@ fn mla_rope_ir(m: u32, heads: u32, nope: u32, rope: u32) -> SubtileIR {
         region: tensors[t].whole(),
     };
     // The op's facts: the rotation reads its geometry from the splice's own statement, so the
-    // un-rotated width here only has to be a head dim (the shared key's plane has none).
+    // un-rotated width here only has to be a head dim (a plane that is all rope has none).
     let mla = mf::Mla::new(
         mf::QueryHeads::new(heads),
         mf::LatentRank::new(512),
@@ -2430,7 +2430,7 @@ fn spliced_rope_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::graph_mints::GraphMints::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -3232,7 +3232,7 @@ fn the_pools_page_count_moves_no_synthetic() {
             }
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::graph_mints::GraphMints::default(),
                 &HashSet::new(),
                 PagedRows::Sequence,
                 &[],
@@ -4551,7 +4551,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::graph_mints::GraphMints::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],

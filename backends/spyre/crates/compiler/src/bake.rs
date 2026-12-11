@@ -734,7 +734,19 @@ fn emit_superdsc_wiring(
             .collect()
     };
     let (cos_v, sin_v) = (rot_srcs(true), rot_srcs(false));
-    if cos_v.is_empty() || sin_v.is_empty() {
+    // ⭐ A LATENT ATTENTION'S TABLES ARE ROPE SOURCES NO BINDING NAMES — minted below the binding
+    // layer (`LatentRotary::mint`), so the wiring's own fact lists them: one cos and one sin
+    // source, one rope part wide, of the rotation's class. Their sin is the plain table: the
+    // rotation's kernel contracts against the class's permutation, which carries the sign.
+    let latent_rot = gk.latent_rotary.map(|l| {
+        (
+            l.cos().index() as u32,
+            l.sin().index() as u32,
+            l.kind().head_dim(),
+            rotary_kind_tokens(l.kind()),
+        )
+    });
+    if (cos_v.is_empty() || sin_v.is_empty()) && latent_rot.is_none() {
         panic!(
             "[superdsc-wiring] {}: no cos/sin source — refusing to bake a wiring with no rotary",
             model.source_stem
@@ -771,20 +783,27 @@ fn emit_superdsc_wiring(
             }
         }
     };
-    let cos_toks: Vec<proc_macro2::TokenStream> = cos_v
+    let mut cos_toks: Vec<proc_macro2::TokenStream> = cos_v
         .iter()
         .map(|&(i, w, local)| {
             let (i, w, k) = (u32l(i), u32l(w), rot_kind(local));
             quote! { (#i, #w, #k) }
         })
         .collect();
-    let sin_toks: Vec<proc_macro2::TokenStream> = sin_v
+    let mut sin_toks: Vec<proc_macro2::TokenStream> = sin_v
         .iter()
         .map(|&(i, w, local)| {
             let (i, w, k, s) = (u32l(i), u32l(w), rot_kind(local), sin_table(local));
             quote! { (#i, #w, #k, #s) }
         })
         .collect();
+    if let Some((cos, sin, w, k)) = &latent_rot {
+        let (cos, sin, w) = (u32l(*cos), u32l(*sin), u32l(*w));
+        cos_toks.push(quote! { (#cos, #w, #k) });
+        sin_toks.push(quote! {
+            (#sin, #w, #k, ::scratchy_target_spyre::wiring::SinTable::Plain)
+        });
+    }
     let embed_src_lit = u32l(embed_src);
 
     let shapes = gk.tensor_shapes.iter().map(|(r, c)| {
@@ -1033,6 +1052,14 @@ fn emit_superdsc_wiring(
                 // and not a refusal.
                 if let Some((s_src, l_src)) = chain_sticks
                     && (s_src == id || l_src == id)
+                {
+                    continue;
+                }
+                // ⭐ A LATENT ATTENTION'S TABLES — covered by class: both are in `cos_srcs` /
+                // `sin_srcs` (above, off this same fact), which the tape's rotary kernels fill
+                // every step as they fill a bound rope source.
+                if let Some(l) = &gk.latent_rotary
+                    && (l.cos().index() as u32 == id || l.sin().index() as u32 == id)
                 {
                     continue;
                 }
@@ -3790,10 +3817,9 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
-    /// The routed blocks found in `krg`, their buffers minted, which the emulator's
-    /// numeric gate stages as the bake does.
+    /// What was minted into `krg`, which the emulator's numeric gate stages as the bake does.
     #[cfg(feature = "spyre-emu")]
-    blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
+    mints: scratchy_target_spyre::graph_mints::GraphMints,
     weight_ids: std::collections::HashSet<u32>,
     gk: scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     /// The pages the ceiling body walks.
@@ -4740,6 +4766,14 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
+                // ⭐ THE LATENT ATTENTIONS' ROTATION — the cos and sin tables and the pairing's
+                // permutation its kernel reads, minted as sources at the model's rope base. The
+                // forward's rotating steps name no table.
+                let latent_rotary = scratchy_target_spyre::latent_rotary::LatentRotary::mint(
+                    &mut krg,
+                    model.text.rope_theta.get() as f32,
+                )
+                .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 // ⭐ THE ROUTED BLOCKS — each found from its combine in the forward `krg` was
                 // lowered from, and each block kernel's buffers minted as sources. LAST of the
                 // mints: a later source insert would move the minted ids.
@@ -4764,6 +4798,10 @@ pub(crate) fn dump_wavefront_mega(
                     blocks.absorbed_count(),
                     groups.join("; "),
                 );
+                let mints = scratchy_target_spyre::graph_mints::GraphMints {
+                    blocks,
+                    latent_rotary,
+                };
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
                     return None;
@@ -4820,7 +4858,7 @@ pub(crate) fn dump_wavefront_mega(
                 .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let gk = match scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<$W, _>(
                     &krg,
-                    &blocks,
+                    &mints,
                     &weight_ids,
                     active_cap,
                     scratchy_target_spyre::paged_step::PagedRows::of_requests(rows_are_requests),
@@ -4864,9 +4902,9 @@ pub(crate) fn dump_wavefront_mega(
                     active_cap,
                     None,
                 );
-                let folded = scratchy_target_spyre::routed_block::FoldedGraph {
+                let folded = scratchy_target_spyre::graph_mints::FoldedGraph {
                     ir: &krg,
-                    blocks: &blocks,
+                    mints: &mints,
                 };
                 let walked = superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                     &tape_rolled,
@@ -4954,7 +4992,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    mints,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 })
             },
@@ -4966,7 +5004,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    mints,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 } = declared;
                 let is_prefill = prefill_mq.is_some();
@@ -5742,7 +5780,7 @@ pub(crate) fn dump_wavefront_mega(
                                                         active_cap,
                                                         query_rows,
                                                         shards: shards.as_deref(),
-                                                        blocks: &blocks,
+                                                        mints: &mints,
                                                     };
                                                     // The shipped bundle's own pin window, read
                                                     // from its layout, so the twin's programs carry

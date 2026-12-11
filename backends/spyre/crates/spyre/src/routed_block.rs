@@ -348,14 +348,6 @@ pub struct RoutedBlocks {
     load_consts: Vec<(u32, crate::wiring::LoadConst)>,
 }
 
-/// A graph and the routed blocks found in it — one fact, since the blocks are verdicts
-/// about this graph's own nodes and minted sources: a lowering takes both or neither.
-#[derive(Clone, Copy, Debug)]
-pub struct FoldedGraph<'a, F: RopeForm> {
-    pub ir: &'a SubtileIR<F>,
-    pub blocks: &'a RoutedBlocks,
-}
-
 /// A block's kernel buffers the graph holds as sources: its compiler's buffers in the kernel's
 /// parameter order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

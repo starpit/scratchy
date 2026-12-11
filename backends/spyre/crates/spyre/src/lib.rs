@@ -79,10 +79,15 @@ pub mod const_image;
 /// body: which host kernels run, what each fills, and where the single device
 /// launch sits. The LAUNCHER is the worker's (it owns the session).
 pub mod forward_tape;
+/// What Spyre minted into a graph beyond what its forward states: one value every lowering of
+/// the graph reads.
+pub mod graph_mints;
 /// ⭐ THE ONE HOST MAPPING TYPE — page-aligned, born zero, its pages returned at
 /// drop. The card's staging shadows and the load's boot-wave weight carriers are
 /// the same law: bytes whose scope is their use, leaving with the value.
 pub mod host_buf;
+/// A latent attention's rotation tables and permutation, minted as sources.
+pub mod latent_rotary;
 pub mod manifest;
 pub mod paged_step;
 pub mod routed_block;
