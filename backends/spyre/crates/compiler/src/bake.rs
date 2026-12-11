@@ -392,6 +392,48 @@ fn ladder_lits(
     (prompt, decode)
 }
 
+/// A rotary class as a `const` expression — the one spelling, for a wiring's cos/sin sources and
+/// for the load-time constant a class keys ([`load_const_kind_tokens`]).
+fn rotary_kind_tokens(kind: scratchy_target_spyre::wiring::RotaryKind) -> proc_macro2::TokenStream {
+    let u32l = proc_macro2::Literal::u32_unsuffixed;
+    match kind {
+        scratchy_target_spyre::wiring::RotaryKind::Default {
+            head_dim,
+            theta_bits,
+        } => {
+            let (head_dim, theta_bits) = (u32l(head_dim), u32l(theta_bits));
+            quote! {
+                ::scratchy_target_spyre::wiring::RotaryKind::Default {
+                    head_dim: #head_dim, theta_bits: #theta_bits,
+                }
+            }
+        }
+        scratchy_target_spyre::wiring::RotaryKind::Proportional {
+            head_dim,
+            theta_bits,
+            rotated,
+        } => {
+            let (head_dim, theta_bits, rotated) = (u32l(head_dim), u32l(theta_bits), u32l(rotated));
+            quote! {
+                ::scratchy_target_spyre::wiring::RotaryKind::Proportional {
+                    head_dim: #head_dim, theta_bits: #theta_bits, rotated: #rotated,
+                }
+            }
+        }
+        scratchy_target_spyre::wiring::RotaryKind::Interleaved {
+            head_dim,
+            theta_bits,
+        } => {
+            let (head_dim, theta_bits) = (u32l(head_dim), u32l(theta_bits));
+            quote! {
+                ::scratchy_target_spyre::wiring::RotaryKind::Interleaved {
+                    head_dim: #head_dim, theta_bits: #theta_bits,
+                }
+            }
+        }
+    }
+}
+
 /// One load-const KIND as a token stream — the ONE renderer, used (through
 /// [`crate::consts::ConstEmitter::load_const`]) by every wiring static
 /// (`emit_superdsc_wiring`), each decode batch rung's own included.
@@ -467,6 +509,12 @@ pub(crate) fn load_const_kind_tokens(
                     rows: #rows,
                     cols: #cols,
                 }
+            }
+        }
+        scratchy_target_spyre::wiring::LoadConst::RotaryPartner { kind } => {
+            let kind = rotary_kind_tokens(kind);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::RotaryPartner { kind: #kind }
             }
         }
     }
@@ -665,46 +713,7 @@ fn emit_superdsc_wiring(
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
     let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
-            scratchy_target_spyre::wiring::RotaryKind::Default {
-                head_dim,
-                theta_bits,
-            } => {
-                let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
-                quote! {
-                    ::scratchy_target_spyre::wiring::RotaryKind::Default {
-                        head_dim: #hd_lit, theta_bits: #tb,
-                    }
-                }
-            }
-            scratchy_target_spyre::wiring::RotaryKind::Proportional {
-                head_dim,
-                theta_bits,
-                rotated,
-            } => {
-                let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
-                let r = u32l(rotated);
-                quote! {
-                    ::scratchy_target_spyre::wiring::RotaryKind::Proportional {
-                        head_dim: #hd_lit, theta_bits: #tb, rotated: #r,
-                    }
-                }
-            }
-            scratchy_target_spyre::wiring::RotaryKind::Interleaved {
-                head_dim,
-                theta_bits,
-            } => {
-                let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
-                quote! {
-                    ::scratchy_target_spyre::wiring::RotaryKind::Interleaved {
-                        head_dim: #hd_lit, theta_bits: #tb,
-                    }
-                }
-            }
-        }
+        rotary_kind_tokens(superdsc_rotary_kind(model, hd, f64::from(theta), local))
     };
     let rot_srcs = |want_cos: bool| -> Vec<(u32, u32, bool)> {
         lwd.bindings()

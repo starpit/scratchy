@@ -637,6 +637,35 @@ impl RotaryKind {
             | Self::Interleaved { theta_bits, .. } => f32::from_bits(theta_bits),
         }
     }
+
+    /// ⭐ THE TWO LANES PAIR `i` OF A HEAD IS (`i < head_dim / 2`) — the lanes its one angle
+    /// rotates together, in the rotation's order: the pair `[a, b]` turns to `(x[a]·cos −
+    /// x[b]·sin, x[b]·cos + x[a]·sin)`. The one statement of a class's pairing: its tables lay
+    /// each pair's angle at these two lanes ([`crate::manifest::RopeFreqs::lay_pairs`]), and its
+    /// permutation swaps them ([`Self::partner`]).
+    pub const fn pair_lanes(self, i: u32) -> [u32; 2] {
+        match self {
+            Self::Default { head_dim, .. } | Self::Proportional { head_dim, .. } => {
+                [i, i + head_dim / 2]
+            }
+            Self::Interleaved { .. } => [2 * i, 2 * i + 1],
+        }
+    }
+
+    /// The class's signed lane permutation `P`, presented `[out, in]` as every kernel is,
+    /// row-major: `x @ P` is every lane's pair partner under the rotation's sign — for the pair
+    /// `[a, b]` ([`Self::pair_lanes`]), `(x @ P)[a] = −x[b]` and `(x @ P)[b] = x[a]` — so the
+    /// rotation is `x · cos + (x @ P) · sin`.
+    pub fn partner(self) -> Vec<f32> {
+        let hd = self.head_dim() as usize;
+        let mut p = vec![0.0f32; hd * hd];
+        for i in 0..self.head_dim() / 2 {
+            let [a, b] = self.pair_lanes(i).map(|lane| lane as usize);
+            p[a * hd + b] = -1.0;
+            p[b * hd + a] = 1.0;
+        }
+        p
+    }
 }
 
 /// The sin table a rope source of class `kind` is staged as, read off the class head dim's rotate
@@ -1557,6 +1586,11 @@ pub enum LoadConst {
         rows: u32,
         cols: u32,
     },
+    /// A rotary class's signed lane permutation ([`RotaryKind::partner`]) — the kernel a latent
+    /// attention's rotation contracts each rope part against (`kernels/mlarope.py`'s `desc_p`).
+    /// The dense form is the presented `[out, in]` one; the card's is the `[in, out]` kernel the
+    /// contraction reads ([`Self::card_bytes`]).
+    RotaryPartner { kind: RotaryKind },
 }
 
 /// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
@@ -1580,6 +1614,14 @@ fn card_frame(bytes: &[u8], dt: scratchy_tensors::DType, rows: u32, cols: u32) -
         }
     }
     out
+}
+
+/// Values as IEEE half-precision bytes, in order.
+fn f16_bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+        .collect()
 }
 
 /// A compiler buffer's values as its dtype's bytes, row-major.
@@ -1680,6 +1722,14 @@ impl LoadConst {
                 let (bytes, dt) = compiler_buffer_values(contents);
                 (bytes, dt, [rows as usize, cols as usize])
             }
+            LoadConst::RotaryPartner { kind } => {
+                let hd = kind.head_dim() as usize;
+                (
+                    f16_bytes(&kind.partner()),
+                    scratchy_tensors::DType::F16,
+                    [hd, hd],
+                )
+            }
         }
     }
 
@@ -1698,6 +1748,8 @@ impl LoadConst {
             // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
             // seeds' spread.
             LoadConst::CompilerBuffer { .. } => false,
+            // A whole kernel.
+            LoadConst::RotaryPartner { .. } => false,
         }
     }
 
@@ -1736,6 +1788,15 @@ impl LoadConst {
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
             LoadConst::CompilerBuffer { rows, cols, .. } => {
                 return (card_frame(&bytes, dt, rows, cols), dt, shape);
+            }
+            // The kernel a contraction reads is `[in, out]`, the presented form's transpose, laid
+            // by the kernel layout every reserved kernel table is staged through.
+            LoadConst::RotaryPartner { kind } => {
+                let hd = kind.head_dim() as usize;
+                let p = kind.partner();
+                let kernel =
+                    ktir_superdsc::sdsc_abstract::stage_kernel_table(hd, |inn, o| p[o * hd + inn]);
+                return (f16_bytes(&kernel), dt, shape);
             }
         };
         if self.is_uniform_col() {
@@ -3147,6 +3208,114 @@ mod constant_tests {
                 "vocab {vocab}: the sentinel is past the vocab"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod rotary_partner_tests {
+    use super::*;
+
+    const CLASSES: [RotaryKind; 4] = [
+        RotaryKind::Default {
+            head_dim: 64,
+            theta_bits: 1e4f32.to_bits(),
+        },
+        RotaryKind::Default {
+            head_dim: 128,
+            theta_bits: 1e4f32.to_bits(),
+        },
+        RotaryKind::Proportional {
+            head_dim: 128,
+            theta_bits: 1e6f32.to_bits(),
+            rotated: 64,
+        },
+        RotaryKind::Interleaved {
+            head_dim: 64,
+            theta_bits: 1e6f32.to_bits(),
+        },
+    ];
+
+    /// A class's pairs are every lane of a head once, and `x · cos + (x @ P) · sin` over its
+    /// own table is each pair's rotation `(x[a]·cos − x[b]·sin, x[b]·cos + x[a]·sin)`.
+    #[test]
+    fn a_class_permutation_rotates_each_of_its_pairs() {
+        for kind in CLASSES {
+            let hd = kind.head_dim() as usize;
+            let p = kind.partner();
+            let (cos, sin) = crate::manifest::rope_cos_sin_kind(7, kind);
+            let x: Vec<f32> = (0..hd).map(|i| (i as f32 * 0.37).sin()).collect();
+            // `(x @ P)[out] = Σ x[in] · P[out][in]`: the presented form's rows are the out lanes.
+            let partner: Vec<f32> = (0..hd)
+                .map(|o| (0..hd).map(|i| x[i] * p[o * hd + i]).sum())
+                .collect();
+            let mut paired = vec![0u32; hd];
+            for i in 0..kind.head_dim() / 2 {
+                let [a, b] = kind.pair_lanes(i).map(|lane| lane as usize);
+                paired[a] += 1;
+                paired[b] += 1;
+                assert_eq!((cos[a], sin[a]), (cos[b], sin[b]), "{kind:?} pair {i}");
+                let (c, s) = (cos[a], sin[a]);
+                assert_eq!(
+                    [x[a] * c + partner[a] * s, x[b] * c + partner[b] * s],
+                    [x[a] * c - x[b] * s, x[b] * c + x[a] * s],
+                    "{kind:?} pair {i}"
+                );
+            }
+            assert!(paired.iter().all(|&n| n == 1), "{kind:?}: {paired:?}");
+        }
+    }
+
+    /// A class that pairs a head's halves has the device's rotate-half as its permutation: the
+    /// entry law the rope door's factors and the reserved rope tables are built from.
+    #[test]
+    fn a_halves_class_permutation_is_the_rotate_half() {
+        for kind in CLASSES {
+            if let RotaryKind::Interleaved { .. } = kind {
+                continue;
+            }
+            let hd = kind.head_dim() as usize;
+            let p = kind.partner();
+            for o in 0..hd {
+                for inn in 0..hd {
+                    assert_eq!(
+                        p[o * hd + inn],
+                        f32::from(ktir_superdsc::sdsc_abstract::rope_p_entry(hd, inn, o)),
+                        "{kind:?} in {inn} out {o}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The card holds the permutation as the `[in, out]` kernel a contraction reads: entry
+    /// `(in, out)` at the kernel layout's offset, the dense form's `[out, in]` transposed.
+    #[test]
+    fn the_card_form_is_the_kernel_of_the_dense_form() {
+        let kind = CLASSES[3];
+        let hd = kind.head_dim() as usize;
+        let konst = LoadConst::RotaryPartner { kind };
+        type Alone = crate::bundle_code::collective::TpWorld<1>;
+        let (dense, dt, shape) = konst.build::<Alone>(None);
+        assert_eq!((dt, shape), (scratchy_tensors::DType::F16, [hd, hd]));
+        let (card, card_dt, card_shape) = konst.card_bytes::<Alone>(None);
+        assert_eq!((card_dt, card_shape), (dt, shape));
+        let layout = ktir_superdsc::sdsc_abstract::StickLayout::kernel(hd, hd);
+        let word = |bytes: &[u8], at: usize| [bytes[2 * at], bytes[2 * at + 1]];
+        for inn in 0..hd {
+            for o in 0..hd {
+                assert_eq!(
+                    word(&card, layout.dev_off(inn, o)),
+                    word(&dense, o * hd + inn),
+                    "in {inn} out {o}"
+                );
+            }
+        }
+        // Adjacent pairs: the partner of lane 0 is lane 1 under the minus sign.
+        assert_eq!(
+            word(&dense, 1),
+            half::f16::from_f32(-1.0).to_le_bytes(),
+            "P[out 0][in 1]"
+        );
     }
 }
 

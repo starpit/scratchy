@@ -489,19 +489,9 @@ pub fn rope_cos_sin_kind(pos: u32, kind: crate::wiring::RotaryKind) -> (Vec<f32>
 /// a host kernel laying a chunk's hundreds of rows pays the class's `powf`s once, then a `sin_cos`
 /// a pair a row — the same operations in the same order, so the same bits.
 pub struct RopeFreqs {
-    hd: usize,
     /// One per ROTATED pair, ascending; pairs past it pass through.
     inv_freq: Vec<f32>,
-    pairs: PairLanes,
-}
-
-/// Which two lanes of a head pair `i` is.
-#[derive(Clone, Copy)]
-enum PairLanes {
-    /// `(i, i + half)`: the head's halves.
-    Halves,
-    /// `(2i, 2i + 1)`: adjacent lanes.
-    Adjacent,
+    kind: crate::wiring::RotaryKind,
 }
 
 impl RopeFreqs {
@@ -514,12 +504,10 @@ impl RopeFreqs {
     pub fn of_in(kind: crate::wiring::RotaryKind, mut inv_freq: Vec<f32>) -> RopeFreqs {
         let (hd, theta) = (kind.head_dim() as usize, kind.theta());
         let half = hd / 2;
-        let (rotated_pairs, pairs) = match kind {
-            crate::wiring::RotaryKind::Default { .. } => (half, PairLanes::Halves),
-            crate::wiring::RotaryKind::Proportional { rotated, .. } => {
-                ((rotated / 2) as usize, PairLanes::Halves)
-            }
-            crate::wiring::RotaryKind::Interleaved { .. } => (half, PairLanes::Adjacent),
+        let rotated_pairs = match kind {
+            crate::wiring::RotaryKind::Default { .. }
+            | crate::wiring::RotaryKind::Interleaved { .. } => half,
+            crate::wiring::RotaryKind::Proportional { rotated, .. } => (rotated / 2) as usize,
         };
         // The exponent's denominator is the FULL hd — the Default class's own law at rotated ==
         // hd, and ProportionalRoPE's defining difference from ordinary partial rope.
@@ -527,11 +515,7 @@ impl RopeFreqs {
         inv_freq.extend(
             (0..rotated_pairs.min(half)).map(|i| theta.powf(-(2.0 * i as f32) / hd as f32)),
         );
-        RopeFreqs {
-            hd,
-            inv_freq,
-            pairs,
-        }
+        RopeFreqs { inv_freq, kind }
     }
 
     /// The frequency row's allocation, for the next [`Self::of_in`].
@@ -542,8 +526,9 @@ impl RopeFreqs {
     /// The class's `(cos, sin)` rows at `pos` — each pair's two lanes holding its one angle's.
     pub fn cos_sin(&self, pos: u32) -> (Vec<f32>, Vec<f32>) {
         let half = self.half();
-        let mut cos = vec![0.0f32; self.hd];
-        let mut sin = vec![0.0f32; self.hd];
+        let hd = self.kind.head_dim() as usize;
+        let mut cos = vec![0.0f32; hd];
+        let mut sin = vec![0.0f32; hd];
         for i in 0..half {
             (cos[i], sin[i]) = self.pair(pos, i);
         }
@@ -554,25 +539,19 @@ impl RopeFreqs {
 
     /// The pairs of a head — pair `i`'s two lanes share its angle.
     pub fn half(&self) -> usize {
-        self.hd / 2
+        self.kind.head_dim() as usize / 2
     }
 
     /// A head holding pair `i`'s value at lane `i` (`i < `[`Self::half`]), laid as the class
-    /// pairs its lanes: each pair's value at both of its lanes — `(i, i + half)` for the classes
-    /// that pair the head's halves, `(2i, 2i + 1)` for the one that pairs adjacent lanes. The one
-    /// statement of which lanes a pair is, for every stager of a class's table.
+    /// pairs its lanes ([`crate::wiring::RotaryKind::pair_lanes`]): each pair's value at both of
+    /// its lanes, for every stager of a class's table.
     pub fn lay_pairs<T: Copy>(&self, head: &mut [T]) {
-        let half = self.half();
-        match self.pairs {
-            PairLanes::Halves => head.copy_within(..half, half),
-            // From the last pair down: pair `i` reads lane `i`, which no later pair's lanes
-            // (`2j`, `2j + 1` with `j > i`) have written.
-            PairLanes::Adjacent => {
-                for i in (0..half).rev() {
-                    let v = head[i];
-                    head[2 * i] = v;
-                    head[2 * i + 1] = v;
-                }
+        // From the last pair down: pair `i` reads lane `i`, and neither lane of a later pair `j`
+        // is below `j`, so none has written it.
+        for i in (0..self.half()).rev() {
+            let v = head[i];
+            for lane in self.kind.pair_lanes(i as u32) {
+                head[lane as usize] = v;
             }
         }
     }
