@@ -3,9 +3,9 @@
 //! together.
 //!
 //! A block is found from its combine, back along the forward's own operand edges (`BlockOps::at`):
-//! the routing `kernels/moe.py` computes, the gated experts, the combine. Its steps are carried
-//! onto this crate's graph by [`SubtileIR::op_output`]'s provenance. A step a block holds lowers
-//! nothing; the combine that drives it lowers the block.
+//! a routing `kernels/moe.py` computes (`RouteStages`), the gated experts, the combine. Its steps
+//! are carried onto this crate's graph by [`SubtileIR::op_output`]'s provenance. A step a block
+//! holds lowers nothing; the combine that drives it lowers the block.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,7 +17,8 @@ use scratchy_subtile::subtile_ir::{
 };
 use scratchy_subtile::tape_folding::ROUTE_TAIL_STAGES;
 use scratchy_triton_splice::{
-    RoutedBankTensors, RoutedBlockGeometry, RoutedBlockTensors, RoutedParameter, RoutedParameters,
+    PickRenorm, Route, RoutedBankTensors, RoutedBlockGeometry, RoutedBlockTensors, RoutedParameter,
+    RoutedParameters,
 };
 
 /// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
@@ -128,8 +129,64 @@ impl<'a, F: RopeForm> ForwardOps<'a, F> {
     }
 }
 
+/// ⭐ THE SCORE STAGES OF ONE ROUTE `kernels/moe.py` COMPUTES — the step ahead of the picks, when
+/// the route has one, and what stands at each of the tape's stages between the gather and the
+/// combine ([`ROUTE_TAIL_STAGES`], in the tape's order).
+struct RouteStages {
+    /// The step that makes the picks' keys of the router logits; `None` where the logits are the
+    /// keys.
+    pre: Option<SubOpKind>,
+    tail: [Stage; ROUTE_TAIL_STAGES],
+}
+
+/// What a route states at one stage of its tail.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// No step.
+    Absent,
+    /// This step, in every block of the route.
+    Always(SubOpKind),
+    /// This step, where the model's config states it.
+    Stated(SubOpKind),
+}
+
+impl RouteStages {
+    /// `RouteScale`, a softmax over the picks, `RouteExpertScale` (`moe_gathered`,
+    /// `moe_persistent`).
+    const SCALED_SOFTMAX: RouteStages = RouteStages {
+        pre: None,
+        tail: [
+            Stage::Always(SubOpKind::RouteScale),
+            Stage::Always(SubOpKind::RouteSoftmax),
+            Stage::Always(SubOpKind::RouteExpertScale),
+            Stage::Absent,
+        ],
+    };
+
+    /// `RouteSigmoidBias` ahead of the picks; then `RouteRenorm` and `RouteScale`, each where the
+    /// config states it (`moe_gathered_corrected_sigmoid`, `moe_persistent_corrected_sigmoid`).
+    const CORRECTED_SIGMOID: RouteStages = RouteStages {
+        pre: Some(SubOpKind::RouteSigmoidBias),
+        tail: [
+            Stage::Absent,
+            Stage::Stated(SubOpKind::RouteRenorm),
+            Stage::Absent,
+            Stage::Stated(SubOpKind::RouteScale),
+        ],
+    };
+
+    /// The route whose picks read keys made by a step of kind `pre`.
+    fn keyed_by(pre: Option<SubOpKind>) -> Option<&'static RouteStages> {
+        [&Self::SCALED_SOFTMAX, &Self::CORRECTED_SIGMOID]
+            .into_iter()
+            .find(|r| r.pre == pre)
+    }
+}
+
 /// One block's steps as ops of the forward, by role (the driver is the combine).
 struct BlockOps {
+    /// The step that makes the picks' keys, in a route that has one ([`RouteStages::pre`]).
+    pre: Option<usize>,
     argsort: usize,
     top_k: usize,
     gather: usize,
@@ -143,18 +200,11 @@ struct BlockOps {
 }
 
 impl BlockOps {
-    /// The score stages `kernels/moe.py` computes between the gather and the combine, in order:
-    /// `RouteScale`, a softmax over the picks, `RouteExpertScale`.
-    const SCORES: [SubOpKind; 3] = [
-        SubOpKind::RouteScale,
-        SubOpKind::RouteSoftmax,
-        SubOpKind::RouteExpertScale,
-    ];
-
-    /// The block the combine `combine` drives — the block `kernels/moe.py` computes: top-k of the
-    /// router logits (argsort, the last `k`), their gather, the score stages; the gated experts;
-    /// the combine — each role at the operand that states it, of the kind it is, and every reader
-    /// of every step a step of the block. `None` when `combine` drives no such block.
+    /// The block the combine `combine` drives — a block `kernels/moe.py` computes: the picks' keys
+    /// (the router logits, or the route's step over them), their top-k (argsort, the last `k`),
+    /// the scores' gather, the route's score stages ([`RouteStages`]); the gated experts; the
+    /// combine — each role at the operand that states it, of the kind it is, and every reader of
+    /// every step a step of the block. `None` when `combine` drives no such block.
     fn at<F: RopeForm>(ops: &ForwardOps<'_, F>, combine: usize) -> Option<Self> {
         use SubOpKind as K;
         let unsort = ops.at(combine, 0, K::ExpertUnsort)?;
@@ -176,12 +226,29 @@ impl BlockOps {
         }
         let top_k = ops.at(sort, 1, K::RouteTopK)?;
         let argsort = ops.at(top_k, 0, K::RouteArgsort)?;
-        let logits = ops.in_op(argsort, 0);
-        // The scores: back from the combine's operand 1 through the stages, last first.
+        // The picks' keys, and the route they tell: a route's own step over the router logits,
+        // or the logits themselves.
+        let keys = ops.in_op(argsort, 0);
+        let pre = keys.filter(|&p| {
+            ops.kind(p)
+                .is_some_and(|k| RouteStages::keyed_by(Some(k)).is_some())
+        });
+        let route = RouteStages::keyed_by(pre.and_then(|p| ops.kind(p)))?;
+        // The scores: back from the combine's operand 1 through the route's stages, last first.
         let mut scores = [None; ROUTE_TAIL_STAGES];
         let mut cur = ops.in_op(combine, 1);
-        for (n, &kind) in Self::SCORES.iter().enumerate().rev() {
-            let c = cur.filter(|&c| ops.kind(c) == Some(kind))?;
+        for (n, &stage) in route.tail.iter().enumerate().rev() {
+            let (kind, always) = match stage {
+                Stage::Absent => continue,
+                Stage::Always(kind) => (kind, true),
+                Stage::Stated(kind) => (kind, false),
+            };
+            let Some(c) = cur.filter(|&c| ops.kind(c) == Some(kind)) else {
+                match always {
+                    true => return None,
+                    false => continue,
+                }
+            };
             // Each stage's operands past its 0th: the picks, or a weight.
             if ops.forward.ops[c]
                 .inputs
@@ -195,10 +262,11 @@ impl BlockOps {
             cur = ops.in_op(c, 0);
         }
         let gather = cur.filter(|&c| ops.kind(c) == Some(K::RouteGatherScores))?;
-        if ops.in_op(gather, 0) != logits || ops.in_op(gather, 1) != Some(top_k) {
+        if ops.in_op(gather, 0) != keys || ops.in_op(gather, 1) != Some(top_k) {
             return None;
         }
         let block = Self {
+            pre,
             argsort,
             top_k,
             gather,
@@ -239,6 +307,7 @@ impl BlockOps {
             self.down,
             self.unsort,
         ];
+        inner.extend(self.pre);
         inner.extend(self.scores.iter().flatten());
         inner
     }
@@ -247,6 +316,8 @@ impl BlockOps {
 /// One routed block's steps in this crate's graph, by role (the driver is the combine).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutedBlockNodes {
+    /// The step that makes the picks' keys of the router logits, in a route that has one.
+    pub pre: Option<SubtileId>,
     pub argsort: SubtileId,
     pub top_k: SubtileId,
     pub gather: SubtileId,
@@ -314,6 +385,7 @@ impl RoutedBlocks {
                 score_nodes[n] = s.map(|op| ops.node(op)).transpose()?;
             }
             let nodes = RoutedBlockNodes {
+                pre: block.pre.map(|op| ops.node(op)).transpose()?,
                 argsort: ops.node(block.argsort)?,
                 top_k: ops.node(block.top_k)?,
                 gather: ops.node(block.gather)?,
@@ -336,6 +408,7 @@ impl RoutedBlocks {
                 nodes.down,
                 nodes.unsort,
             ];
+            inner.extend(nodes.pre);
             inner.extend(nodes.scores.iter().flatten());
             blocks.absorbed.extend(inner);
             let driver = ops.node(combine)?;
@@ -357,7 +430,8 @@ impl RoutedBlocks {
 
     /// The geometry of the block `nodes` drives at `driver`: each constexpr off the step that states
     /// it — the combine's rows and width, the gate projection's width, the sort's experts and top-k,
-    /// `RouteScale`'s constant — at one expert a trip, before [`RoutedBlocks::of`] chooses its group.
+    /// the route's score steps, the gate's activation — at one expert a trip, before
+    /// [`RoutedBlocks::of`] chooses its group.
     fn geometry<F: RopeForm>(
         ir: &SubtileIR<F>,
         driver: SubtileId,
@@ -365,9 +439,15 @@ impl RoutedBlocks {
     ) -> Result<RoutedBlockGeometry, String> {
         let op = |id: SubtileId| &ir.nodes[id.index()].op;
         let combine = &ir.nodes[driver.index()];
-        let SubOp::ExpertCombine { hidden, .. } = combine.op else {
+        let SubOp::ExpertCombine { hidden, shared } = combine.op else {
             return Err("a routed block's driver is not its combine".to_string());
         };
+        if let Some(inter) = shared.0 {
+            return Err(format!(
+                "a routed block's combine adds a shared expert {inter} wide, which \
+                 `kernels/moe.py` does not compute"
+            ));
+        }
         let SubOp::ExpertMatmul { n: inter, .. } = *op(nodes.gate) else {
             return Err("a routed block's gate is not an expert projection".to_string());
         };
@@ -385,22 +465,38 @@ impl RoutedBlocks {
         let SubOp::ExpertSort { experts, k, .. } = *op(nodes.sort) else {
             return Err("a routed block's sort is not an expert sort".to_string());
         };
-        let route_scale = nodes
-            .scores
-            .iter()
-            .flatten()
-            .find_map(|&s| match *op(s) {
+        let SubOp::ExpertGatedAct { act } = *op(nodes.act) else {
+            return Err("a routed block's activation is not a gated one".to_string());
+        };
+        // Each stage's step, at the stage the tape states it at ([`RouteStages`]).
+        let [first, norm, _, last] = nodes.scores;
+        let scale_at = |stage: Option<SubtileId>| {
+            stage.and_then(|s| match *op(s) {
                 SubOp::RouteScale { scale } => Some(scale),
                 _ => None,
             })
-            .ok_or_else(|| "a routed block's scores state no RouteScale".to_string())?;
+        };
+        let route = match nodes.pre {
+            None => Route::ScaledSoftmax {
+                scale: scale_at(first)
+                    .ok_or_else(|| "a routed block's scores state no RouteScale".to_string())?,
+            },
+            Some(_) => Route::CorrectedSigmoid {
+                renorm: match norm {
+                    Some(_) => PickRenorm::BySum,
+                    None => PickRenorm::Unstated,
+                },
+                scale: scale_at(last),
+            },
+        };
         Ok(RoutedBlockGeometry {
             tokens: combine.output.region.rows.len(),
             hidden,
             inter,
             experts: experts.get(),
             top_k: k.get(),
-            route_scale,
+            route,
+            act,
             group: scratchy_triton_splice::ExpertGroup::ONE,
             banks,
         })
@@ -473,13 +569,24 @@ impl RoutedBlocks {
                 )
             })
         };
-        let expert_scale = nodes
-            .scores
-            .iter()
-            .flatten()
-            .copied()
-            .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
-            .ok_or_else(|| "a routed block's scores state no RouteExpertScale".to_string())?;
+        // The router logits and the route's row: a route whose own step makes the picks' keys
+        // states both on that step (`RouteSigmoidBias`: the logits, then the bias); otherwise the
+        // picks read the logits and `RouteExpertScale` states the row.
+        let (logits, router_row) = match nodes.pre {
+            Some(pre) => (input(pre, 0)?, input(pre, 1)?),
+            None => {
+                let expert_scale = nodes
+                    .scores
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
+                    .ok_or_else(|| {
+                        "a routed block's scores state no RouteExpertScale".to_string()
+                    })?;
+                (input(nodes.argsort, 0)?, input(expert_scale, 2)?)
+            }
+        };
         // A bank's bundle and the scales its weight type places
         // (`scratchy_subtile::lower::ExpertWeight::scale_operand`).
         let bank = |id: SubtileId| {
@@ -496,11 +603,11 @@ impl RoutedBlocks {
         };
         Ok(RoutedBlockTensors {
             x: input(nodes.sort, 0)?,
-            logits: input(nodes.argsort, 0)?,
+            logits,
             gate: bank(nodes.gate)?,
             up: bank(nodes.up)?,
             down: bank(nodes.down)?,
-            per_expert_scale: input(expert_scale, 2)?,
+            router_row,
             out: &ir.nodes[driver.index()].output,
         })
     }
@@ -546,7 +653,7 @@ impl RoutedBlocks {
         for (&driver, block) in &self.by_driver {
             let g = block.geometry;
             let tensors = Self::operands(ir, driver, &block.nodes)?;
-            for op in scratchy_triton_splice::ROUTED_BLOCK_OPERANDS {
+            for op in g.route.operands() {
                 let scale = tensors.scales(op).map(|_| RoutedParameter::Scale(op));
                 for p in std::iter::once(RoutedParameter::Operand(op)).chain(scale) {
                     let tid = tensors.parameter(p)?.tensor.index() as u32;

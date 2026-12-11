@@ -1325,12 +1325,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // fixed list the registry's `@expansion` section states — a new expansion op
         // is E0004 here until it gets its own routing or refusal, exactly as before.
         //
-        // The remaining router rows are the biased routers — the rest of the
-        // Phase-2b worklist, refused BY NAME rather than silently substituted
-        // with a nearest-primitive guess.
+        // The biased routers. A routed block of the corrected-sigmoid route absorbs its
+        // `RouteSigmoidBias` (`routed_block::RouteStages`), so one that reaches here stands in
+        // no block `kernels/moe.py` computes; no entry computes `RouteBias`. Each is refused BY
+        // NAME rather than silently substituted with a nearest-primitive guess.
         SubOp::RouteSigmoidBias { .. } | SubOp::RouteBias { .. } => Unhandled(format!(
-            "{:?} t{} needs the Phase-2b router rows — substituting a nearest primitive \
-             would run a different function and report success",
+            "{:?} t{} stands in no routed block `kernels/moe.py` computes — substituting a \
+             nearest primitive would run a different function and report success",
             node.op,
             node.output.tensor.index() as u32,
         )),
