@@ -666,6 +666,40 @@ fn whole_block(
     }
 }
 
+/// ⭐ A COLUMN WINDOW IS ONE BLOCK COPY — `SliceCols`' `[offset, offset + cols)` of each row of its
+/// operand, placed as the output: `blockcopy.py`'s one identity over the window's run of stick
+/// columns, which stick-major storage holds contiguous. The window and both widths are whole
+/// sticks by the copy's own law ([`scratchy_triton_splice::lower_block_copy`]), which names the
+/// one that is not.
+fn slice_cols<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    offset: u32,
+    cols: u32,
+) -> NodeLowering<T> {
+    use scratchy_subtile::subtile_ir::{Range, Region, TensorRegion};
+    let x = node.inputs[0];
+    let window = TensorRegion {
+        tensor: x.tensor,
+        region: Region {
+            rows: x.region.rows,
+            cols: Range::new(x.region.cols.start + offset, Extent::lit(cols)),
+        },
+    };
+    let stored = |t: TensorId| ir.tensors[t.index()].cols.len();
+    match scratchy_triton_splice::lower_block_copy(
+        node,
+        window,
+        stored(x.tensor),
+        node.output,
+        stored(node.output.tensor),
+        &format!("slicecols_s{}", node.id.index()),
+    ) {
+        Ok(e) => NodeLowering::Ops(vec![e]),
+        Err(reason) => NodeLowering::Unhandled(reason),
+    }
+}
+
 /// ⭐ WHAT AN EXCHANGE SENDS — a collective's first exchange its node's own operand; every later
 /// one (an all-reduce's round past 0) the running sum entering it, the node's output, which the
 /// round before wrote. The emitter's consumes and the bake's emulator gate both read it here.
@@ -1297,11 +1331,18 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         | SubOp::Mamba2 { .. }
         | SubOp::ExpertAct { .. }
         | SubOp::Mean
-        | SubOp::SliceCols { .. }
         | SubOp::MlaRopeQ { .. }
         | SubOp::MlaAppend { .. }
-        | SubOp::HeadMatmul { .. }
         | SubOp::MlaAttend { .. } => Unhandled(format!("{:?} has no SuperDSC kernel", node.op)),
+        SubOp::SliceCols { offset, cols } => slice_cols(node, ir, *offset, *cols),
+        // ⭐ A MATMUL PER HEAD — `kernels/headmatmul.py`: one windowed contraction a head, over
+        // its lanes of the activation, its block of the one kernel and its lanes of the output.
+        SubOp::HeadMatmul { .. } => {
+            match scratchy_triton_splice::lower(node, ir, rows_are_requests) {
+                Ok(e) => Ops(vec![e]),
+                Err(reason) => Unhandled(reason),
+            }
+        }
         // ⭐ THE ALL-REDUCE'S CONSUMES. The exchange itself is not a program — the bundle's CB
         // pipeline sends this rank's running sum into its round's partner's window and waits for
         // the partner's before the round's consume launches (`bundle::collective::cb_pipeline`).
@@ -3372,6 +3413,26 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // `out` = output cols). fp8 W8A8 weights are collected too (the fp8 payload, its
                 // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
                 // the KSPLIT branch (out > 16384) never fires for them.
+                // ⛔ A HEAD KERNEL HAS NO STAGING ARM. `HeadMatmul`'s weight is ONE `[k, heads·n]`
+                // kernel, each head's contraction reading its block of it
+                // (`kernels/headmatmul.py`), presented `[heads·n, k]`. No row of this manifest
+                // re-tiles it and no loader presents it, so its checkpoint bytes would be staged
+                // VERBATIM, in the tape's `[heads·k, n]` order, into the slot that kernel
+                // addresses: the router-defect class above, refused at bake the same way.
+                if let SubOp::HeadMatmul {
+                    heads, k, n: out, ..
+                } = n.op
+                {
+                    let msg = format!(
+                        "reroll-superdsc: op {} (t{}) reads t{} as the `[{k}, {out}]` kernel of                          its {} heads, and the kernel-weight manifest has no row for a head                          kernel — its weight would be staged VERBATIM into a stick-tiled slot",
+                        n.op.name(),
+                        n.output.tensor.index(),
+                        n.inputs[1].tensor.index(),
+                        heads.get()
+                    );
+                    eprintln!("[spyre-gemm-weights] REFUSING TO BAKE: {msg}");
+                    return Err(SuperDscError(msg));
+                }
                 match n.op.gemm_weight_input() {
                     Some(1)
                         if matches!(n.op, SubOp::MatmulTile { .. })
