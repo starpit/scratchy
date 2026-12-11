@@ -5154,6 +5154,23 @@ fn rebind(
 /// descriptor per operand plus the output), the constexprs (the node's facts as
 /// `tl.constexpr`s, the monomorphisation key), all in the case-table's own shape
 /// (`cases::spec`).
+/// The rotation unit a rope node of head dim `hd` states ([`RotUnit::of`]): whole sticks, or a
+/// divisor of one. Any other width has no factored rotate, and the node is refused by name.
+///
+/// [`RotUnit::of`]: ktir_superdsc::sdsc_abstract::RotUnit::of
+fn rope_unit<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    hd: u32,
+) -> Result<ktir_superdsc::sdsc_abstract::RotUnit, String> {
+    ktir_superdsc::sdsc_abstract::RotUnit::of(hd).ok_or_else(|| {
+        format!(
+            "triton splice: rope t{}: head_dim {hd} is neither whole sticks nor a divisor of one, \
+             so its rotate-half has no factored device form",
+            node.output.tensor.index()
+        )
+    })
+}
+
 /// The `rope_fwd` door's contract, stated from the node's own facts — the one body both rope
 /// ops' arms in `kernel_spec` run, each reading its head dim off its own fields: the rotate's
 /// own, the append's rope class off its attention.
@@ -5163,23 +5180,27 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     signature: &mut HashMap<String, ArgSpec>,
     constexprs: &mut HashMap<String, Val>,
     ints: &mut Vec<(&'static str, ktir_superdsc::extent::Extent)>,
-    hd: HeadWidth,
+    unit: ktir_superdsc::sdsc_abstract::RotUnit,
 ) -> Result<(), String> {
+    // ⭐ `hd` IS THE ROTATION UNIT the kernel's `HEAD_DIM` states — the lanes one rotate-half spans:
+    // a NeoX rope's head dim, and two for a rope that pairs adjacent lanes, whose "heads" are then
+    // its pairs (`rope_p_entry`).
+    //
     // total = the output's declared width (`heads * hd`), heads = total / hd, mq = the
     // output's rows — the same derivation `KtirFunc::rope`'s views state. The builder's own
     // refusal (`total` not a whole number of `hd`-wide heads) is mirrored here as an
     // `Err`: the node is malformed, and no kernel can state it.
     let out = &node.output;
     let total = out.region.cols.len();
-    if !total.is_multiple_of(hd.get()) {
+    if !total.is_multiple_of(unit.get()) {
         return Err(format!(
             "triton splice: rope t{}: {total} cols is not a whole number of \
              {hd}-wide heads",
             out.tensor.index(),
-            hd = hd.get()
+            hd = unit.get()
         ));
     }
-    let heads = total / hd.get();
+    let heads = total / unit.get();
     for p in ["desc_x", "desc_cos", "desc_sin", "desc_o"] {
         signature.insert(
             p.to_string(),
@@ -5240,8 +5261,8 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // holds: `total / hd`.
     let hd_e = ir
         .dims
-        .fact(scratchy_subtile::extent::DimFact::HeadDim, hd.get())
-        .map_or(lit(hd.get()), declared_extent);
+        .fact(scratchy_subtile::extent::DimFact::HeadDim, unit.get())
+        .map_or(lit(unit.get()), declared_extent);
     let heads_e = declared_extent(out.region.cols.extent()).per(hd_e);
     let r_start = window.0 * heads;
     let y_total = declared_extent(ir.tensors[x.tensor.index()].rows).times(heads_e);
@@ -5254,21 +5275,19 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // ⭐ WHICH SIN TABLE THE ROPE READS — where its rotate keeps the sign, the one derivation
     // (`RotateHalf::sin_table`, over `rope_p_entry`) the worker stages by: a rotate of stick moves
     // reads the SIGNED table, a lane factor's (its P carries the sign) the plain one.
-    let rotate = ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        hd,
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    )
-    .ok_or_else(|| {
-        format!(
-            "triton splice: rope t{}: head_dim {} has no factored rotate-half form (its half \
-             straddles a stick)",
-            out.tensor.index(),
-            hd.get()
-        )
-    })?;
+    let sin_table = unit
+        .sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16)
+        .ok_or_else(|| {
+            format!(
+                "triton splice: rope t{}: head_dim {} has no factored rotate-half form (its half \
+                 straddles a stick)",
+                out.tensor.index(),
+                unit.get()
+            )
+        })?;
     ce(
         "SIN_SIGNED",
-        Bound::Int(lit(u32::from(rotate.sin_table().is_signed()))),
+        Bound::Int(lit(u32::from(sin_table.is_signed()))),
     )?;
     Ok(())
 }
@@ -5717,7 +5736,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 &mut signature,
                 &mut constexprs,
                 &mut ints,
-                HeadWidth::of_whole_sticks(head_dim.get()),
+                rope_unit(node, head_dim.get())?,
             )?;
         }
         (
@@ -5732,7 +5751,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 &mut signature,
                 &mut constexprs,
                 &mut ints,
-                HeadWidth::of_whole_sticks(rope.head_dim(*attention).get()),
+                rope_unit(node, rope.head_dim(*attention).get())?,
             )?;
         }
         // The float8 cache's quantize: the spec is its ONE builder's ([`kv_quantize_kernel`]).

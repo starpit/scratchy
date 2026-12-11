@@ -2468,7 +2468,24 @@ impl Stk<KernelTag> {
 /// assert_eq!(rope_p_entry(4, 0, 2), 1);  // P[in=0][o=2] = +1  ⇒ rot[2] gets +x[0]
 /// assert_eq!(rope_p_entry(4, 0, 0), 0);  // no self term
 /// ```
+///
+/// ⭐ `hd` IS THE ROTATION UNIT — the lanes one rotate-half spans — AND THE PLANE IS UNIT AFTER UNIT.
+/// A NeoX head is one unit, so its unit is its head dim. A rope that pairs ADJACENT lanes
+/// `(2i, 2i + 1)` is the same rotate-half at a unit of two lanes: `rot[2i] = -x[2i+1]`,
+/// `rot[2i+1] = +x[2i]`. Columns of different units pair nothing, so the plane's P is this block
+/// once per unit, and a unit that divides a stick repeats inside every stick ([`StickUnit`]).
+/// ```
+/// use ktir_superdsc::sdsc_abstract::rope_p_entry;
+/// // A unit of two lanes: lanes 6 and 7 are one pair, lanes 5 and 6 are not.
+/// assert_eq!(rope_p_entry(2, 7, 6), -1); // rot[6] = -x[7]
+/// assert_eq!(rope_p_entry(2, 6, 7), 1);  // rot[7] = +x[6]
+/// assert_eq!(rope_p_entry(2, 5, 6), 0);  // another unit's lane
+/// ```
 pub fn rope_p_entry(hd: usize, inn: usize, o: usize) -> i8 {
+    if hd == 0 || inn / hd != o / hd {
+        return 0; // no unit, or two units: nothing pairs
+    }
+    let (inn, o) = (inn % hd, o % hd);
     let half = hd / 2;
     if o < half && inn == o + half {
         -1 // rot[o] = -x[o+half]   (o < half)
@@ -2477,6 +2494,99 @@ pub fn rope_p_entry(hd: usize, inn: usize, o: usize) -> i8 {
     } else {
         0
     }
+}
+
+/// ⭐ A ROTATION UNIT NARROWER THAN A STICK — the lanes one rotate-half spans ([`rope_p_entry`]'s
+/// `hd`) when they are a divisor of the stick and not a head of whole sticks: two for a rope that
+/// pairs adjacent lanes. Such a unit never crosses a stick, and every stick holds the same whole
+/// number of them, so its rotate permutes lanes inside each stick the same way: the lane factor,
+/// and nothing else ([`LaneSwap::of_stick_unit`]).
+///
+/// The one constructor is the law: even (a rotate-half pairs lanes), narrower than the stick, and
+/// a divisor of it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct StickUnit(NonZeroU32);
+
+impl StickUnit {
+    /// The unit `unit` lanes wide, or `None` where it is odd, zero, a stick or more, or does not
+    /// divide the fp16 stick.
+    pub const fn try_in_stick(unit: u32) -> Option<Self> {
+        match NonZeroU32::new(unit) {
+            Some(nz)
+                if unit < POOL_STICK
+                    && unit.is_multiple_of(2)
+                    && POOL_STICK.is_multiple_of(unit) =>
+            {
+                Some(Self(nz))
+            }
+            _ => None,
+        }
+    }
+
+    /// The unit, in lanes.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// ⭐ THE ROTATION UNIT A ROPE PROGRAM STATES — the width of its view of one unit (`rope.py`'s
+/// `HEAD_DIM`), read once into the form its rotate factors by: a head of whole sticks
+/// ([`RotateHalf::of`]), or a unit inside a stick ([`LaneSwap::of_stick_unit`]). A width that is
+/// neither has no factored rotate, and no rope of it lowers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum RotUnit {
+    /// A head of whole sticks — every NeoX rope.
+    Head(HeadWidth),
+    /// A unit inside a stick — a rope that pairs adjacent lanes.
+    InStick(StickUnit),
+}
+
+impl RotUnit {
+    /// The unit `unit` lanes wide, or `None` where it is neither form.
+    pub const fn of(unit: u32) -> Option<Self> {
+        match (
+            HeadWidth::try_whole_sticks(unit),
+            StickUnit::try_in_stick(unit),
+        ) {
+            (Some(w), _) => Some(Self::Head(w)),
+            (None, Some(u)) => Some(Self::InStick(u)),
+            (None, None) => None,
+        }
+    }
+
+    /// The unit, in lanes.
+    pub const fn get(self) -> u32 {
+        match self {
+            Self::Head(w) => w.get(),
+            Self::InStick(u) => u.get(),
+        }
+    }
+
+    /// The sin table a rope of this unit reads ([`RotateHalf::sin_table`]); a unit inside a stick
+    /// rotates by the lane factor, whose P carries the sign, so it reads the plain table. `None`
+    /// where the unit has no factored rotate.
+    pub fn sin_table(self, lanes: Lanes) -> Option<SinTable<Vec<RotSign>>> {
+        match self {
+            Self::Head(w) => RotateHalf::of(w, lanes).map(|r| r.sin_table()),
+            Self::InStick(u) => LaneSwap::of_stick_unit(u, lanes).map(|_| SinTable::Plain),
+        }
+    }
+}
+
+/// The side of the square P table a rope class of rotation unit `unit` stages: the unit rounded up
+/// to whole sticks — the unit itself for a head of whole sticks, one stick for a unit inside one.
+pub const fn rope_p_side(unit: u32) -> u32 {
+    unit.div_ceil(POOL_STICK) * POOL_STICK
+}
+
+/// ⭐ THE STAGED P TABLE OF A ROPE CLASS — [`rope_p_entry`] at the class's rotation unit, over the
+/// `[side, side]` kernel ([`rope_p_side`]) and through the kernel layout ([`stage_kernel_table`]).
+/// A head of whole sticks stages its own `[hd, hd]`; a unit inside a stick stages the one stick
+/// every stick of its plane repeats.
+pub fn stage_rope_p(unit: u32) -> Vec<f32> {
+    stage_kernel_table(rope_p_side(unit) as usize, |inn, o| {
+        f32::from(rope_p_entry(unit as usize, inn, o))
+    })
 }
 
 /// Rotate-half factored over the device's sticks, derived from [`rope_p_entry`] by
@@ -2491,7 +2601,8 @@ pub fn rope_p_entry(hd: usize, inn: usize, o: usize) -> i8 {
 ///
 /// At fp16 the stick factor is the whole rotate when `hd/2` is whole sticks (128, 256, 512) and the
 /// lane factor when the head is one stick (64). A half that straddles a stick has neither, and the
-/// bake refuses it.
+/// bake refuses it. A unit inside a stick ([`StickUnit`]) has the lane factor alone, at any plane
+/// width, and is read by [`LaneSwap::of_stick_unit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotateHalf {
     /// The head width the factors are of — the one statement of how many sticks the stick factor
@@ -2561,6 +2672,34 @@ impl LaneSwap {
     pub const fn width(self) -> BlockCols {
         BlockCols::of_one_stick(self.lanes)
     }
+
+    /// The lane factor of a rotate whose unit lies inside a stick, read off [`rope_p_entry`] over
+    /// one stick — every stick of such a plane is that stick again. `None` for the identity.
+    pub fn of_stick_unit(unit: StickUnit, lanes: Lanes) -> Option<LaneSwap> {
+        Self::read(unit.get(), 1, lanes)
+    }
+
+    /// The lane factor of a rotate of unit `unit` over `sticks` sticks: every output column reads
+    /// its own stick, at the lane and under the sign stick 0 states for its lane. `None` where a
+    /// column reads another stick or two sticks disagree, and for the identity.
+    fn read(unit: u32, sticks: u32, lanes: Lanes) -> Option<LaneSwap> {
+        let l = lanes.n();
+        let entry = |inn: u32, o: u32| {
+            RotSign::of_entry(rope_p_entry(unit as usize, inn as usize, o as usize))
+        };
+        let lane_of = |o: u32| (0..l).find_map(|j| entry((o / l) * l + j, o).map(|sg| (j, sg)));
+        let mut moves_lanes = false;
+        for j in 0..l {
+            let first = lane_of(j)?;
+            for s in 1..sticks {
+                if lane_of(s * l + j)? != first {
+                    return None;
+                }
+            }
+            moves_lanes |= first != (j, RotSign::Plus);
+        }
+        moves_lanes.then_some(LaneSwap { lanes })
+    }
 }
 
 impl RotateHalf {
@@ -2610,28 +2749,12 @@ impl RotateHalf {
                 lane: None,
             });
         }
-        // The lane factor: every output column reads its own stick, at the lane and under the sign
-        // stick 0 states for its lane.
-        let lane_of = |o: u32| (0..l).find_map(|j| entry((o / l) * l + j, o).map(|sg| (j, sg)));
-        let mut moves_lanes = false;
-        for j in 0..l {
-            let first = lane_of(j)?;
-            for s in 1..n {
-                if lane_of(s * l + j)? != first {
-                    return None;
-                }
-            }
-            moves_lanes |= first != (j, RotSign::Plus);
-        }
-        if moves_lanes {
-            Some(RotateHalf {
-                width: hd,
-                moves: Vec::new(),
-                lane: Some(LaneSwap { lanes }),
-            })
-        } else {
-            None
-        }
+        // The lane factor: every output column reads its own stick, the same way in every stick.
+        LaneSwap::read(hd.get(), n, lanes).map(|lane| RotateHalf {
+            width: hd,
+            moves: Vec::new(),
+            lane: Some(lane),
+        })
     }
 
     /// The stick factor's moves — empty when the stick factor is the identity.
@@ -2644,15 +2767,18 @@ impl RotateHalf {
         self.lane
     }
 
-    /// ⭐ DOES A ROPE OF HEAD DIM `hd` READ A STAGED P TABLE? — its rotate's lane factor moves lanes
-    /// ([`Self::lane`]), at the rope's fp16 lanes. THE predicate the rope-P class registry is built
-    /// on ([`crate::reserved_tids::rope_p_table_class_hds`]), so a class exists exactly for the
-    /// ropes whose lowering names a table. A head dim that is not whole sticks, or has no factored
-    /// form, reads none: its rope refuses at its own bake.
+    /// ⭐ DOES A ROPE OF ROTATION UNIT `hd` READ A STAGED P TABLE? — its rotate's lane factor moves
+    /// lanes ([`Self::lane`], or [`LaneSwap::of_stick_unit`] for a unit inside a stick), at the
+    /// rope's fp16 lanes. THE predicate the rope-P class registry is built on
+    /// ([`crate::reserved_tids::rope_p_table_class_hds`]), so a class exists exactly for the ropes
+    /// whose lowering names a table. A unit that is neither whole sticks nor a divisor of one
+    /// ([`RotUnit::of`]), or has no factored form, reads none: its rope refuses at its own bake.
     pub fn reads_lane_table(hd: u32) -> bool {
-        HeadWidth::try_whole_sticks(hd)
-            .and_then(|w| Self::of(w, Lanes::FP16))
-            .is_some_and(|r| r.lane.is_some())
+        match RotUnit::of(hd) {
+            Some(RotUnit::Head(w)) => Self::of(w, Lanes::FP16).is_some_and(|r| r.lane.is_some()),
+            Some(RotUnit::InStick(u)) => LaneSwap::of_stick_unit(u, Lanes::FP16).is_some(),
+            None => false,
+        }
     }
 
     /// The sin table this rotate reads: [`SinTable::Signed`] with each output stick's sign for

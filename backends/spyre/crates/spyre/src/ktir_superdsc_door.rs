@@ -378,24 +378,32 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
     if hd == 0 {
         return err(format!("{name}: the `x` view states a zero head dim"));
     }
+    let at = lk::RopeAt {
+        name,
+        x: ins[0].name(),
+        cos: ins[1].name(),
+        sin: ins[2].name(),
+        out: out.name(),
+        t: out.tid,
+        mq,
+        total,
+        head,
+        sym_id_base,
+        layout,
+    };
+    // ⭐ A ROTATION UNIT INSIDE A STICK IS NOT A HEAD. The width the program states for one unit is
+    // a model's head dim for a NeoX rope, and the const door below is every head dim the configs
+    // declare. A rope that pairs adjacent lanes states a unit of two: a divisor of the stick, whose
+    // rotate is the lane factor alone at any plane width (`lk::rope_in_stick`), so no head dim
+    // parameterises its layout and it crosses no const door.
+    if let Some(ktir_superdsc::sdsc_abstract::RotUnit::InStick(unit)) =
+        ktir_superdsc::sdsc_abstract::RotUnit::of(hd)
+    {
+        return lk::rope_in_stick(at, unit);
+    }
     scratchy_subtile::model_geometry::with_config_head_dim(
         scratchy_ir::model_facts::HeadDim::new(hd),
-        RopeAt(
-            lk::RopeAt {
-                name,
-                x: ins[0].name(),
-                cos: ins[1].name(),
-                sin: ins[2].name(),
-                out: out.name(),
-                t: out.tid,
-                mq,
-                total,
-                head,
-                sym_id_base,
-                layout,
-            },
-            core::marker::PhantomData::<T>,
-        ),
+        RopeAt(at, core::marker::PhantomData::<T>),
     )
     .ok_or_else(|| Error {
         message: format!(

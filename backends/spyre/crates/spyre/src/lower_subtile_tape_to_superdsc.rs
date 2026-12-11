@@ -1231,7 +1231,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         let tid = ktir_superdsc::reserved_tids::rope_p_class_tid(class);
         let seg = SegRole::Activation.segment();
         let off = seg_bytes[seg];
-        let sz = hd as u64 * hd as u64 * 2; // [hd,hd] fp16
+        // `[side, side]` fp16: the class's unit in whole sticks (`rope_p_side`).
+        let side = u64::from(ktir_superdsc::sdsc_abstract::rope_p_side(hd));
+        let sz = side * side * 2;
         placements.insert(
             tid,
             TensorPlacement {
@@ -2889,14 +2891,13 @@ pub fn rope_table_periods<F: RopeForm>(ir: &SubtileIR<F>) -> std::collections::H
 pub fn rope_sin_tables<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<std::collections::HashMap<u32, RopeSinTable>, String> {
-    use ktir_superdsc::sdsc_abstract::{HeadWidth, Lanes, RotateHalf};
+    use ktir_superdsc::sdsc_abstract::{Lanes, RotUnit};
     ir.nodes
         .iter()
         .filter_map(|n| n.op.rope_head_dim().map(|d| (n, d.get())))
         .map(|(n, hd)| {
-            let table = HeadWidth::try_whole_sticks(hd)
-                .and_then(|w| RotateHalf::of(w, Lanes::FP16))
-                .map(|r| r.sin_table())
+            let table = RotUnit::of(hd)
+                .and_then(|u| u.sin_table(Lanes::FP16))
                 .ok_or_else(|| {
                     format!(
                         "numeric gate: a rope at head_dim {hd} has no factored rotate-half form, \

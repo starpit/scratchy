@@ -2840,7 +2840,7 @@ impl ConstValues {
 /// built for a buffer that does not exist.
 pub fn synthetic_constants(env: &ConstantEnv<'_>) -> Vec<(u32, ConstValues)> {
     use crate::lower_subtile_tape_to_superdsc as sd;
-    use ktir_superdsc::sdsc_abstract::{rope_p_entry, stage_kernel_table};
+    use ktir_superdsc::sdsc_abstract::{stage_kernel_table, stage_rope_p};
     let mut out: Vec<(u32, ConstValues)> = Vec::new();
     // `values` reads the bytes the bundle placed the constant at.
     let mut push = |tid: u32, values: &dyn Fn(u64) -> ConstValues| {
@@ -2896,19 +2896,15 @@ pub fn synthetic_constants(env: &ConstantEnv<'_>) -> Vec<(u32, ConstValues)> {
     });
 
     // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
-    // through the kernel layout. Only a one-stick head's rope reads a table; one table per
-    // class, never a composite.
+    // through the kernel layout (`stage_rope_p`). Only a rope whose rotate moves lanes inside a
+    // stick reads a table — a one-stick head, or a unit inside a stick; one table per class,
+    // never a composite.
     for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
         if hd_c < 2 {
             continue;
         }
         push(sd::rope_p_class_tid(class), &|_| {
-            ConstValues::Owned(
-                stage_kernel_table(hd_c as usize, |inn, o| {
-                    rope_p_entry(hd_c as usize, inn, o) as f32
-                })
-                .into(),
-            )
+            ConstValues::Owned(stage_rope_p(hd_c).into())
         });
     }
 
