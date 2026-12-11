@@ -42,7 +42,9 @@ A SECOND ROUTE, the tape's own ops again — `RouteSigmoidBias`, then the picks'
 and scaled where the tape states those steps — under the same two forms:
 
 * `RouteSigmoidBias`: each row's sigmoids, and the keys its picks are ordered by — each sigmoid
-  plus its expert's `correction_bias`. The op keeps the sigmoids, so:
+  plus its expert's `correction_bias`. The sigmoid is spelled `1 / (1 + exp(-logits))` with a
+  splatted 1 as the numerator: the longhand the lowering reads as the device's one `sigmoid`
+  (`tl.sigmoid` refuses a 16-bit tensor, as `silumul.py` notes). The op keeps the sigmoids, so:
 * `RouteGatherScores`: the sigmoids (no bias) at the chosen indices.
 * `RouteRenorm` (`RENORM`): the picks' scores divided by their sum.
 * `RouteScale` (`ROUTE_SCALE`, 1.0 where the tape states none): times the constant.
@@ -308,7 +310,7 @@ def moe_gathered_corrected_sigmoid(x, router_logits, gate, up, down, correction_
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
     slots = tl.arange(0, SLOTS)[None, :].to(tl.float16)
     bias = b_desc.load([0, 0])
-    ones = tl.zeros([1, E], dtype=tl.float16) + 1.0
+    ones = tl.full([1, E], 1.0, tl.float16)
     for t in tl.static_range(TOKENS):
         x_row = x_rows.load([t, 0])
         logits = l_rows.load([t, 0])
@@ -387,7 +389,7 @@ def moe_persistent_corrected_sigmoid(x, router_logits, gate, up, down, correctio
     bias = b_desc.load([0, 0])
     # `RouteSigmoidBias`: 1 / (1 + exp(-logits)), and the keys — each sigmoid plus its expert's
     # bias — every token's row at once.
-    ones = tl.zeros([TOKENS, E], dtype=tl.float16) + 1.0
+    ones = tl.full([TOKENS, E], 1.0, tl.float16)
     e = tl.exp((-logits).to(tl.float32)).to(tl.float16)
     sig = tl.fdiv(ones, 1.0 + e)
     keys = sig + bias
