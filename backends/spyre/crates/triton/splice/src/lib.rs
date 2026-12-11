@@ -3230,6 +3230,45 @@ pub const ROUTED_BLOCK_SCALES: [(RoutedOperand, RoutedOperand); 3] = [
     (RoutedOperand::Down, RoutedOperand::DownScale),
 ];
 
+/// ⭐ A BLOCK LOWERED AT ONE TRIP WIDTH, WITH WHAT THE DEVICE TAKES TO RUN IT — what the group
+/// picker weighs ([`RoutedBlockGeometry::grouped`]). Its two mints are the two kinds of width, and
+/// what each returns where the ladder does not lower the block says whose failure that is: one
+/// expert a trip is the block itself, so [`PricedTrip::one`] returns the block's refusal; a wider
+/// trip is one way of several to walk it, so [`PricedTrip::wider`] has no refusal to return — a
+/// width the ladder does not lower is no trip, and the picker cannot hand one up as the block's.
+struct PricedTrip {
+    at: RoutedBlockGeometry,
+    time: ktir_core::ddl_binds::DeviceTime,
+}
+
+impl PricedTrip {
+    /// The block at one expert a trip.
+    fn one(g: RoutedBlockGeometry) -> Result<PricedTrip, String> {
+        let at = RoutedBlockGeometry {
+            group: ExpertGroup::ONE,
+            ..g
+        };
+        Ok(PricedTrip {
+            at,
+            time: at.device_time()?,
+        })
+    }
+
+    /// The block at `group` experts a trip — `None` where the ladder does not lower it there (a
+    /// trip's rows, the tokens times the group, past what a core's scratchpad holds; a float8
+    /// block's batched contraction).
+    fn wider(g: RoutedBlockGeometry, group: ExpertGroup) -> Option<PricedTrip> {
+        let at = RoutedBlockGeometry { group, ..g };
+        let time = at.device_time().ok()?;
+        Some(PricedTrip { at, time })
+    }
+
+    /// What the picker orders by: the sooner block, then the fewer trips.
+    fn score(&self) -> (ktir_core::ddl_binds::DeviceTime, u32) {
+        (self.time, self.at.experts / self.at.group.get())
+    }
+}
+
 impl RoutedBlockGeometry {
     /// ⭐ THE FORM BY THE EXPERT BYTES IT MOVES — the block streams its experts' weights, and
     /// nothing else it moves comes near them. The persistent form (`moe_persistent`) contracts
@@ -3249,31 +3288,26 @@ impl RoutedBlockGeometry {
     /// runs soonest ([`Self::device_time`]); on a tie, the fewest trips. A cost that is the same at
     /// every group drops out of the comparison by itself. The gathered form walks no experts: one.
     ///
-    /// The reference's fit says nothing of the scratchpad: a group wider than one whose block the
-    /// ladder does not lower at this geometry (a trip's rows — the tokens times the group — past
-    /// what a core's scratchpad holds) is no candidate. One expert a trip is the block itself, so
-    /// its refusal is the block's.
+    /// The reference's fit says nothing of what the ladder lowers: the picker weighs the widths the
+    /// block lowers at ([`PricedTrip`]).
     pub fn grouped(self) -> Result<RoutedBlockGeometry, String> {
-        let one = RoutedBlockGeometry {
-            group: ExpertGroup::ONE,
-            ..self
-        };
         if self.gathered() {
-            return Ok(one);
+            return Ok(RoutedBlockGeometry {
+                group: ExpertGroup::ONE,
+                ..self
+            });
         }
         let cores = ktir_superdsc::device_gen::BUILD_CORES;
-        let mut best = ((one.device_time()?, self.experts), one);
-        for group in (2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)) {
-            let at = RoutedBlockGeometry { group, ..self };
-            let Ok(time) = at.device_time() else {
-                continue;
-            };
-            let score = (time, self.experts / group.get());
-            if score < best.0 {
-                best = (score, at);
+        let mut best = PricedTrip::one(self)?;
+        for trip in (2..=cores)
+            .filter_map(|w| ExpertGroup::new(w, self.experts, cores))
+            .filter_map(|group| PricedTrip::wider(self, group))
+        {
+            if trip.score() < best.score() {
+                best = trip;
             }
         }
-        Ok(best.1)
+        Ok(best.at)
     }
 
     /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
