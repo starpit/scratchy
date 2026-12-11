@@ -2602,9 +2602,9 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
-    // The graph's mints, whose load-staged sources join the list
+    // What was minted into the graph, whose load-staged sources join the list
     // ([`crate::graph_mints::GraphMints::load_consts`]).
-    mints: &crate::graph_mints::GraphMints,
+    minted: &crate::graph_mints::GraphMints,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
     // ⭐ THE SAMPLER'S MINT — its operand tables (built by the shared
     // `sample_staged_table` derivation the kind names; the UNIFORM tables
@@ -2732,7 +2732,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     };
     let mut consts = sample;
     consts.extend(chain);
-    consts.extend(mints.load_consts());
+    consts.extend(minted.load_consts());
     Ok(consts)
 }
 
