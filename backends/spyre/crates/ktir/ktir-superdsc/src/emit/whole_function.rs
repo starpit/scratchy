@@ -1006,6 +1006,34 @@ pub fn program_unary_chains(f: &IRFunction<'static>) -> Result<Vec<UnaryChain>, 
     Ok(out)
 }
 
+/// ⭐ A NODE OF THE GELU CUBIC'S MULTIPLY TREE, READ AGAINST THE CHAIN'S BASE — what the walk of
+/// `c·x·x·x` meets at each value. The base is asked first, so it is a leaf whatever defines it: a
+/// function argument, a contraction's result, or a product of its own (a float8 contraction times
+/// its scale), which is the base's definition and no part of the cubic. [`CubicNode::Product`]
+/// therefore holds no base: the walk has no way to descend through one, or to mark one consumed.
+enum CubicNode<'a> {
+    /// The chain's base, `x`.
+    Base,
+    /// A multiply that is not the base: an interior of the tree, which the fold destroys.
+    Product(&'a ktir_core::ir::Operation<'static>),
+    /// Any other value — the cubic's splatted coefficient is one (a `tensor.splat`, no multiply).
+    Leaf,
+}
+
+impl<'a> CubicNode<'a> {
+    /// The node `cur` is, over the base `x`, where `def` is the op that defines `cur` in this
+    /// function (none for an argument).
+    fn of(cur: Ssa, x: Ssa, def: Option<&'a ktir_core::ir::Operation<'static>>) -> Self {
+        if cur == x {
+            return CubicNode::Base;
+        }
+        match def {
+            Some(op) if op.op_type == OpKind::ArithMulf => CubicNode::Product(op),
+            _ => CubicNode::Leaf,
+        }
+    }
+}
+
 /// Prove (or disclaim) ONE gelu or sigmoid longhand from its head negate. `Ok(None)` is every
 /// different-function shape — the chain is left unclaimed and lowers op by op. `Err` is a
 /// closed gelu structure whose pinned constant is off, refused by name with both values.
@@ -1144,29 +1172,29 @@ fn unary_chain_from(
     // The cubic: a multiply tree whose leaves are exactly {one splat, x, x, x} — any
     // association, because the leaves are the function and the association is not. Each
     // interior multiply must have exactly ONE reader (the parent the walk arrived from), since
-    // the fold destroys it.
-    let mut leaves: Vec<Ssa> = Vec::new();
+    // the fold destroys it. A base that is itself a constant is no activation's input.
+    if splat_value(x).is_some() {
+        return Ok(None);
+    }
+    let mut bases = 0usize;
+    let mut others: Vec<Ssa> = Vec::new();
     let mut interiors: Vec<Ssa> = Vec::new();
     let mut stack = vec![cubic];
     while let Some(cur) = stack.pop() {
-        // A leaf needs no defining op — the splat is a `tensor.splat`, not a multiply — and `x`
-        // is a leaf whatever defines it: a function argument, a contraction's result, or a
-        // product of its own (a float8 contraction times its scale), which is the base's
-        // definition and no part of the cubic. Only a MULTIPLY that is not `x` continues the
-        // tree.
-        match def_of(cur) {
-            Some(op) if cur != x && op.op_type == OpKind::ArithMulf => {
+        match CubicNode::of(cur, x, def_of(cur)) {
+            CubicNode::Base => bases += 1,
+            CubicNode::Product(op) => {
                 if readers(cur).count() != 1 {
                     return Ok(None);
                 }
                 interiors.push(cur);
                 stack.extend(op.operands.iter().copied());
             }
-            _ => leaves.push(cur),
+            CubicNode::Leaf => others.push(cur),
         }
     }
-    let splats: Vec<f64> = leaves.iter().filter_map(|&l| splat_value(l)).collect();
-    if leaves.len() != 4 || splats.len() != 1 || leaves.iter().filter(|&&l| l == x).count() != 3 {
+    let splats: Vec<f64> = others.iter().filter_map(|&l| splat_value(l)).collect();
+    if bases != 3 || others.len() != 1 || splats.len() != 1 {
         return Ok(None);
     }
     let c_val = splats[0];
