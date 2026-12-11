@@ -2273,7 +2273,6 @@ pub fn batched_decode_row() -> TritonKernelRow {
     }
 }
 
-/// The paged KV write's row — `reshape_and_cache_head_major.py`, spyre-inference's
 /// THE ATTENTION FAMILY's decode kernel over a latent cache — `page_attn_head_major_decode.py`'s
 /// `page_attn_latent_decode_kernel`: the decode kernel at one kv head whose key and value differ in
 /// width and whose score reads both (a multi-head latent attention, absorbed).
@@ -2286,6 +2285,18 @@ pub fn latent_attn_decode_row() -> TritonKernelRow {
     }
 }
 
+/// THE ATTENTION FAMILY's prefill kernel over a latent cache — `page_attn_head_major_prefill.py`'s
+/// `page_attn_latent_prefill_kernel`: [`latent_attn_decode_row`]'s attention past one query row.
+pub fn latent_attn_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/page_attn_head_major_prefill.py"),
+        file: "page_attn_head_major_prefill.py",
+        entry: "page_attn_latent_prefill_kernel",
+        program: Program::PagedAttn,
+    }
+}
+
+/// The paged KV write's row — `reshape_and_cache_head_major.py`, spyre-inference's
 /// `reshape_and_cache_head_major_kernel`: the scatter half of a KV writer (`RopeAppend`), its own
 /// program.
 pub fn kv_write_row() -> TritonKernelRow {
@@ -2293,6 +2304,17 @@ pub fn kv_write_row() -> TritonKernelRow {
         src: include_str!("../../../../kernels/reshape_and_cache_head_major.py"),
         file: "reshape_and_cache_head_major.py",
         entry: "reshape_and_cache_head_major_kernel",
+        program: Program::PagedKvWrite,
+    }
+}
+
+/// The paged write into a latent cache — `reshape_and_cache_head_major.py`'s `latent_cache_kernel`:
+/// [`kv_write_row`]'s scatter at one kv head whose key and value differ in width.
+pub fn latent_cache_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/reshape_and_cache_head_major.py"),
+        file: "reshape_and_cache_head_major.py",
+        entry: "latent_cache_kernel",
         program: Program::PagedKvWrite,
     }
 }
@@ -4635,12 +4657,14 @@ pub fn paged_attn_program<P: DataFormat>(g: PagedAttnGeometry) -> Result<KtirNod
     paged_attn_kernel::<P>(g)?.program()
 }
 
-/// ⭐ A LATENT CACHE'S DECODE ATTENTION GEOMETRY — what `page_attn_latent_decode_kernel` is compiled
-/// at: the query's rows, the latent attention's own facts (its heads, its key's lanes — the rope
-/// part — its value's lanes — the latent — and its scale), the scheduler's block, the pages its
-/// view of the pools covers and the pages its walk reads.
+/// ⭐ A LATENT CACHE'S ATTENTION GEOMETRY — what `page_attn_latent_decode_kernel` /
+/// `_prefill_kernel` is compiled at: which of the two, the query's rows, the latent attention's own
+/// facts (its heads, its key's lanes — the rope part — its value's lanes — the latent — and its
+/// scale), the scheduler's block, the pages its view of the pools covers and the pages its walk
+/// reads.
 #[derive(Clone, Copy, Debug)]
 pub struct LatentAttnGeometry {
+    pub seq: PagedSequence,
     /// `NUM_TOKENS` — the query's rows.
     pub rows: TokenRows,
     /// `NUM_HEADS`, `K_SIZE` (its rope part), `V_SIZE` (its latent) and `SCALE`.
@@ -4653,53 +4677,129 @@ pub struct LatentAttnGeometry {
     pub blocks: WalkBlocks,
 }
 
-/// ⭐ A LATENT CACHE'S DECODE ATTENTION KERNEL — `page_attn_latent_decode_kernel` at `g`
-/// (`[query_k, query_v, query_row_index, k_pages, v_pages, page_index_table, kv_row_pool,
-/// mask_stack, out]`), its pools 16-bit. The key and the value are each whole sticks — a cached
-/// page's key rows and value rows are then whole stick planes — refused, naming the width, where
-/// one is not.
-pub fn latent_attn_decode_kernel(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
-    use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+/// ⭐ A LATENT CACHE'S LANES — its key's (the latent attention's rope part) and its value's (its
+/// latent), each whole sticks: a cached page's key rows and value rows are then whole stick planes.
+/// Refused, naming the width, where one is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentLanes {
+    key: u32,
+    value: u32,
+}
+
+impl LatentLanes {
+    pub fn of(latent: Mla) -> Result<Self, String> {
+        use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+        let whole = |what: &str, v: u32| {
+            StickExtent::<Fp16>::new(v)
+                .map(|s| s.elems())
+                .map_err(|e| format!("triton splice: a latent cache's {what}: {e}"))
+        };
+        Ok(Self {
+            key: whole("key (its rope part)", latent.rope().get())?,
+            value: whole("value (its latent)", latent.latent().get())?,
+        })
+    }
+
+    /// The key's lanes: the kernels' `K_SIZE`.
+    pub const fn key(self) -> u32 {
+        self.key
+    }
+
+    /// The value's lanes: the kernels' `V_SIZE`.
+    pub const fn value(self) -> u32 {
+        self.value
+    }
+}
+
+/// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent kernel for `g.seq` at `g` with its pools held
+/// at format `P` (`[query_k, query_v, query_row_index, k_pages, v_pages, page_index_table,
+/// (kv_row_pool,) mask_stack, out]`): [`paged_attn_kernel`]'s operands with the query in its two
+/// parts.
+pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
     let LatentAttnGeometry {
+        seq,
         rows,
         latent,
         block,
         pages,
         blocks,
     } = g;
-    let whole = |what: &str, v: u32| {
-        StickExtent::<Fp16>::new(v)
-            .map(|s| s.elems())
-            .map_err(|e| format!("triton splice: a latent cache's {what}: {e}"))
+    let lanes = LatentLanes::of(latent)?;
+    let mut pointers = vec![
+        ("query_k", fixed("*fp16")?),
+        ("query_v", fixed("*fp16")?),
+        ("query_row_index", fixed("*i32")?),
+        ("k_pages", pool_ptr::<P>()),
+        ("v_pages", pool_ptr::<P>()),
+        ("page_index_table", fixed("*i32")?),
+    ];
+    if seq == PagedSequence::Decode {
+        pointers.push(("kv_row_pool", fixed("*i32")?));
+    }
+    pointers.extend([("mask_stack", fixed("*fp16")?), ("out", fixed("*fp16")?)]);
+    let mut constexprs = vec![
+        ("NUM_TOKENS", int(rows.get())),
+        ("NUM_HEADS", int(latent.heads().get())),
+        ("K_SIZE", int(lanes.key())),
+        ("V_SIZE", int(lanes.value())),
+        ("BLOCK_SIZE", int(block.get())),
+        ("NUM_PAGES", int(pages.get())),
+        ("NUM_BLOCKS", int(blocks.get())),
+        ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+    ];
+    let row = match seq {
+        PagedSequence::Decode => latent_attn_decode_row(),
+        PagedSequence::Prefill { padded_query_len } => {
+            constexprs.push(("PADDED_QUERY_LEN", int(padded_query_len.get())));
+            // The trip's tiles grow with the WIDER of the two: the value.
+            let trip = TripWalk::of(
+                padded_query_len.get(),
+                blocks,
+                KvHeads::new(1),
+                HeadDim::new(lanes.value()),
+            );
+            constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
+            latent_attn_row()
+        }
     };
+    paged_kernel(row, pointers, constexprs)
+}
+
+/// ⭐ A LATENT CACHE WRITE'S GEOMETRY — what `latent_cache_kernel` is compiled at: the token rows,
+/// the latent attention's own facts (its key's and its value's lanes), the scheduler's block, and
+/// the pages its view of the pools covers.
+#[derive(Clone, Copy, Debug)]
+pub struct LatentCacheGeometry {
+    pub rows: TokenRows,
+    pub latent: Mla,
+    pub block: SchedulerBlockTokens,
+    pub pages: ContextPages,
+}
+
+/// ⭐ A LATENT CACHE'S WRITE KERNEL — `latent_cache_kernel` at `g` with its pools held at format `P`
+/// (`[key, value, k_rows, v_rows, row_index]`): [`kv_write_kernel`]'s operands at one kv head.
+pub fn latent_cache_kernel<P: DataFormat>(g: LatentCacheGeometry) -> Result<PagedKernel, String> {
+    let LatentCacheGeometry {
+        rows,
+        latent,
+        block,
+        pages,
+    } = g;
+    let lanes = LatentLanes::of(latent)?;
     paged_kernel(
-        latent_attn_decode_row(),
+        latent_cache_row(),
         vec![
-            ("query_k", fixed("*fp16")?),
-            ("query_v", fixed("*fp16")?),
-            ("query_row_index", fixed("*i32")?),
-            ("k_pages", pool_ptr::<Fp16>()),
-            ("v_pages", pool_ptr::<Fp16>()),
-            ("page_index_table", fixed("*i32")?),
-            ("kv_row_pool", fixed("*i32")?),
-            ("mask_stack", fixed("*fp16")?),
-            ("out", fixed("*fp16")?),
+            ("key", pool_ptr::<P>()),
+            ("value", pool_ptr::<P>()),
+            ("k_rows", pool_ptr::<P>()),
+            ("v_rows", pool_ptr::<P>()),
+            ("row_index", fixed("*i32")?),
         ],
         vec![
-            ("NUM_TOKENS", int(rows.get())),
-            ("NUM_HEADS", int(latent.heads().get())),
-            (
-                "K_SIZE",
-                int(whole("key (its rope part)", latent.rope().get())?),
-            ),
-            (
-                "V_SIZE",
-                int(whole("value (its latent)", latent.latent().get())?),
-            ),
-            ("BLOCK_SIZE", int(block.get())),
-            ("NUM_PAGES", int(pages.get())),
-            ("NUM_BLOCKS", int(blocks.get())),
-            ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+            ("T", int(rows.get())),
+            ("K_SIZE", int(lanes.key())),
+            ("V_SIZE", int(lanes.value())),
+            ("NUM_ROWS", int(pages.get() * block.get())),
         ],
     )
 }

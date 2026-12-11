@@ -21,10 +21,10 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::superdsc_opspec::Fp16;
 use scratchy_triton_splice::{
     AttnScale, BatchChunking, BatchedDecodeGeometry, BlockSize, ContextPages, HeadDim,
-    HeadGeometry, HeadWidth, KvHeads, KvWriteGeometry, LatentAttnGeometry, LatentRank, Mla,
-    PagedAttnGeometry, PagedKernel, PagedSequence, QueryHeads, RotDim, SchedulerBlockTokens,
-    TokenRows, WalkBlocks, batched_decode_kernel, kv_write_kernel, latent_attn_decode_kernel,
-    paged_attn_kernel,
+    HeadGeometry, HeadWidth, KvHeads, KvWriteGeometry, LatentAttnGeometry, LatentCacheGeometry,
+    LatentRank, Mla, PagedAttnGeometry, PagedKernel, PagedSequence, QueryHeads, RotDim,
+    SchedulerBlockTokens, TokenRows, TripWalk, WalkBlocks, batched_decode_kernel, kv_write_kernel,
+    latent_attn_kernel, latent_cache_kernel, paged_attn_kernel,
 };
 use triton_frontend::codegen::{self, KernelSpec};
 use triton_frontend::opt;
@@ -860,7 +860,7 @@ fn a_trip_of_four_pages_matches_the_page_walk() {
     );
 }
 
-// ── A LATENT CACHE'S DECODE, EXECUTED against the attention's own arithmetic ────────────────────
+// ── A LATENT CACHE'S KERNELS, EXECUTED against the attention's own arithmetic ───────────────────
 
 /// `n` lanes, each a multiple of 1/64 in [-1, 1] (exact at 16 bits), from `seed`.
 fn lanes(seed: u64, n: usize) -> Vec<f64> {
@@ -875,14 +875,18 @@ fn lanes(seed: u64, n: usize) -> Vec<f64> {
         .collect()
 }
 
-/// One decode step over a latent cache: `HEADS` query heads over one kv head whose key is `K`
-/// lanes and whose value `V`, walking `WALK`'s pages of a `PAGES`-page pool.
+/// One request's step over a latent cache: `rows` query rows (the context's last tokens) of
+/// `HEADS` query heads over one kv head whose key is `K` lanes and whose value `V`, walking
+/// `walk`'s pages of a `pages`-page pool.
 struct LatentStep {
+    rows: usize,
+    pages: usize,
+    /// The pages the walk reads, in the order its table names them.
+    walk: Vec<usize>,
     qk: Vec<f64>,
     qv: Vec<f64>,
     keys: Vec<f64>,
     values: Vec<f64>,
-    mask: Vec<f64>,
 }
 
 impl LatentStep {
@@ -890,83 +894,14 @@ impl LatentStep {
     const K: usize = 64;
     const V: usize = 128;
     const BLOCK: usize = 64;
-    const PAGES: usize = 4;
-    /// The pages the walk reads, in the order its table names them.
-    const WALK: [usize; 2] = [2, 0];
     /// The live slots of the last walked page: the context ends inside it.
     const LIVE_TAIL: usize = 37;
     const SCALE: f64 = 0.0625;
     /// A dead slot's mask: far below every score.
     const DEAD: f64 = -30000.0;
 
-    /// Slot `slot` of page `page`'s `width` lanes of a folded pool.
-    fn slot(pool: &[f64], width: usize, page: usize, slot: usize) -> &[f64] {
-        &pool[(page * Self::BLOCK + slot) * width..][..width]
-    }
-
-    /// Head `h`'s key query points at one cached token's key and its value query at ANOTHER
-    /// token's value, so each part alone would pick a different token and the answer needs both.
-    fn new() -> Self {
-        let keys = lanes(11, Self::PAGES * Self::BLOCK * Self::K);
-        let values = lanes(12, Self::PAGES * Self::BLOCK * Self::V);
-        let (mut qk, mut qv) = (Vec::new(), Vec::new());
-        for h in 0..Self::HEADS {
-            let by_key = Self::slot(&keys, Self::K, 2, 5 + 7 * h);
-            let by_value = Self::slot(&values, Self::V, 0, 3 + 4 * h);
-            qk.extend(by_key.iter().map(|k| 4.5 * k));
-            qv.extend(by_value.iter().map(|v| 1.875 * v));
-        }
-        let mask = (0..Self::WALK.len() * Self::BLOCK)
-            .map(|i| {
-                let last = i / Self::BLOCK == Self::WALK.len() - 1;
-                if last && i % Self::BLOCK >= Self::LIVE_TAIL {
-                    Self::DEAD
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        Self {
-            qk,
-            qv,
-            keys,
-            values,
-            mask,
-        }
-    }
-
-    /// The attention's own arithmetic: each head's softmax over the walked slots of its key
-    /// query against the key plus its value query against the value, the weighted values out.
-    fn reference(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
-        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let mut out = Vec::with_capacity(Self::HEADS * Self::V);
-        for h in 0..Self::HEADS {
-            let (qk, qv) = (&qk[h * Self::K..][..Self::K], &qv[h * Self::V..][..Self::V]);
-            let slots: Vec<(f64, &[f64])> = (0..Self::WALK.len() * Self::BLOCK)
-                .map(|i| {
-                    let (page, slot) = (Self::WALK[i / Self::BLOCK], i % Self::BLOCK);
-                    let value = Self::slot(&self.values, Self::V, page, slot);
-                    let key = Self::slot(&self.keys, Self::K, page, slot);
-                    let score = Self::SCALE * (dot(qk, key) + dot(qv, value)) + self.mask[i];
-                    (score, value)
-                })
-                .collect();
-            let max = slots.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
-            let sum: f64 = slots.iter().map(|s| (s.0 - max).exp()).sum();
-            out.extend((0..Self::V).map(|l| {
-                slots
-                    .iter()
-                    .map(|(score, value)| (score - max).exp() * value[l])
-                    .sum::<f64>()
-                    / sum
-            }));
-        }
-        out
-    }
-
-    /// The step on the emulator, at key queries `qk` and value queries `qv`.
-    fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
-        let latent = Mla::new(
+    fn latent() -> Mla {
+        Mla::new(
             QueryHeads::new(Self::HEADS as u32),
             LatentRank::new(Self::V as u32),
             HeadDim::new(192),
@@ -974,78 +909,294 @@ impl LatentStep {
             HeadDim::new(256),
             AttnScale::new(Self::SCALE as f32),
         )
-        .expect("a latent attention");
-        let k = latent_attn_decode_kernel(LatentAttnGeometry {
-            rows: TokenRows::new(nz(1)),
-            latent,
+        .expect("a latent attention")
+    }
+
+    /// Slot `slot` of page `page`'s `width` lanes of a folded pool.
+    fn slot(pool: &[f64], width: usize, page: usize, slot: usize) -> &[f64] {
+        &pool[(page * Self::BLOCK + slot) * width..][..width]
+    }
+
+    /// Row `r`'s head `h`'s key query points at one cached token's key and its value query at
+    /// ANOTHER token's value, so each part alone would pick a different token and the answer needs
+    /// both.
+    fn new(rows: usize, pages: usize, walk: &[usize]) -> Self {
+        let keys = lanes(11, pages * Self::BLOCK * Self::K);
+        let values = lanes(12, pages * Self::BLOCK * Self::V);
+        let (first, last) = (walk[0], walk[walk.len() - 1]);
+        let (mut qk, mut qv) = (Vec::new(), Vec::new());
+        for r in 0..rows {
+            for h in 0..Self::HEADS {
+                let by_key = Self::slot(&keys, Self::K, first, 5 + 7 * h + 3 * r);
+                // A slot the row itself reads: under the first row's last live one.
+                let by_value = Self::slot(&values, Self::V, last, 3 + 4 * h + r);
+                qk.extend(by_key.iter().map(|k| 4.5 * k));
+                qv.extend(by_value.iter().map(|v| 1.875 * v));
+            }
+        }
+        Self {
+            rows,
+            pages,
+            walk: walk.to_vec(),
+            qk,
+            qv,
+            keys,
+            values,
+        }
+    }
+
+    /// Whether row `r` may not read slot `slot` of the walk's block `block`: the rows are the
+    /// context's last `rows` tokens, each reading up to itself.
+    fn dead(&self, block: usize, r: usize, slot: usize) -> bool {
+        let context = (self.walk.len() - 1) * Self::BLOCK + Self::LIVE_TAIL;
+        block * Self::BLOCK + slot > context - self.rows + r
+    }
+
+    /// The attention's own arithmetic: each row's each head's softmax over the walked slots of its
+    /// key query against the key plus its value query against the value, the weighted values out.
+    fn reference(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let mut out = Vec::with_capacity(self.rows * Self::HEADS * Self::V);
+        for r in 0..self.rows {
+            for h in 0..Self::HEADS {
+                let at = r * Self::HEADS + h;
+                let (qk, qv) = (
+                    &qk[at * Self::K..][..Self::K],
+                    &qv[at * Self::V..][..Self::V],
+                );
+                let slots: Vec<(f64, &[f64])> = (0..self.walk.len() * Self::BLOCK)
+                    .map(|i| {
+                        let (block, slot) = (i / Self::BLOCK, i % Self::BLOCK);
+                        let value = Self::slot(&self.values, Self::V, self.walk[block], slot);
+                        let key = Self::slot(&self.keys, Self::K, self.walk[block], slot);
+                        let mask = if self.dead(block, r, slot) {
+                            Self::DEAD
+                        } else {
+                            0.0
+                        };
+                        (Self::SCALE * (dot(qk, key) + dot(qv, value)) + mask, value)
+                    })
+                    .collect();
+                let max = slots.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+                let sum: f64 = slots.iter().map(|s| (s.0 - max).exp()).sum();
+                out.extend((0..Self::V).map(|l| {
+                    slots
+                        .iter()
+                        .map(|(score, value)| (score - max).exp() * value[l])
+                        .sum::<f64>()
+                        / sum
+                }));
+            }
+        }
+        out
+    }
+
+    /// The blocks one trip of this step's walk reads: one at one query row (the decode kernel).
+    fn trip(&self) -> usize {
+        TripWalk::of(
+            self.rows as u32,
+            WalkBlocks::new(nz(self.walk.len() as u32)),
+            KvHeads::new(1),
+            HeadDim::new(Self::V as u32),
+        )
+        .blocks() as usize
+    }
+
+    /// The step on the emulator, at key queries `qk` and value queries `qv`: the decode kernel at
+    /// one query row, the prefill kernel past it.
+    fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
+        let rows = TokenRows::new(nz(self.rows as u32));
+        let k = latent_attn_kernel::<Fp16>(LatentAttnGeometry {
+            seq: if self.rows == 1 {
+                PagedSequence::Decode
+            } else {
+                PagedSequence::Prefill {
+                    padded_query_len: rows,
+                }
+            },
+            rows,
+            latent: Self::latent(),
             block: scheduler_block(Self::BLOCK as i128),
-            pages: ContextPages::new(nz(Self::PAGES as u32)),
-            blocks: WalkBlocks::new(nz(Self::WALK.len() as u32)),
+            pages: ContextPages::new(nz(self.pages as u32)),
+            blocks: WalkBlocks::new(nz(self.walk.len() as u32)),
         })
         .expect("the latent attention's spec");
         let f = lower(k.src, &k.spec);
-        // `page_index_table` `[num_blocks, 32]`: row i's column 0 names the i-th walked page.
-        let mut table = vec![0i32; Self::WALK.len() * 32];
-        for (i, &page) in Self::WALK.iter().enumerate() {
-            table[i * 32] = page as i32;
+        let (nb, j) = (self.walk.len(), self.trip());
+        let table = if j == 1 {
+            // `[num_blocks, 32]`: row i's column 0 names the i-th walked page.
+            let mut table = vec![0i32; nb * 32];
+            for (i, &page) in self.walk.iter().enumerate() {
+                table[i * 32] = page as i32;
+            }
+            i32_arg(&table, vec![nb, 32])
+        } else {
+            // `[trips, J]`: trip i's entry j names page `walk[i · J + j]`.
+            let ids: Vec<i32> = self.walk.iter().map(|&page| page as i32).collect();
+            i32_arg(&ids, vec![nb])
+        };
+        // `[trips · rows, J · block]`: trip i's line r holds its J pages' tiles side by side.
+        let w = j * Self::BLOCK;
+        let mask: Vec<f64> = (0..nb / j * self.rows)
+            .flat_map(|line| {
+                let (i, r) = (line / self.rows, line % self.rows);
+                (0..w).map(move |c| {
+                    if self.dead(i * j + c / Self::BLOCK, r, c % Self::BLOCK) {
+                        Self::DEAD
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let row_index: Vec<i32> = (0..self.rows as i32).collect();
+        let out_shape = vec![self.rows, Self::HEADS * Self::V];
+        let mut bound = vec![
+            f16_arg(qk, vec![self.rows, Self::HEADS * Self::K]),
+            f16_arg(qv, out_shape.clone()),
+            i32_arg(&row_index, vec![self.rows]),
+            f16_arg(&self.keys, vec![self.pages, Self::BLOCK * Self::K]),
+            f16_arg(&self.values, vec![self.pages, Self::BLOCK * Self::V]),
+            table,
+        ];
+        if self.rows == 1 {
+            let pool: Vec<i32> = (0..self.pages as i32).collect();
+            bound.push(i32_arg(&pool, vec![self.pages, 1]));
         }
-        let pool: Vec<i32> = (0..Self::PAGES as i32).collect();
-        let out_shape = vec![1, Self::HEADS * Self::V];
-        let out = run(
-            &f,
-            vec![
-                f16_arg(qk, vec![1, Self::HEADS * Self::K]),
-                f16_arg(qv, out_shape.clone()),
-                i32_arg(&[0], vec![1]),
-                f16_arg(&self.keys, vec![Self::PAGES, Self::BLOCK * Self::K]),
-                f16_arg(&self.values, vec![Self::PAGES, Self::BLOCK * Self::V]),
-                i32_arg(&table, vec![Self::WALK.len(), 32]),
-                i32_arg(&pool, vec![Self::PAGES, 1]),
-                f16_arg(&self.mask, vec![Self::WALK.len(), Self::BLOCK]),
-                f16_arg(&vec![0.0; Self::HEADS * Self::V], out_shape),
-            ],
+        bound.push(f16_arg(&mask, vec![nb / j * self.rows, w]));
+        bound.push(f16_arg(
+            &vec![0.0; self.rows * Self::HEADS * Self::V],
+            out_shape,
+        ));
+        run(&f, bound).last().expect("the out operand").clone()
+    }
+
+    /// ⭐ THE STEP IS THE ATTENTION IT STATES — its answer is the reference's with BOTH score
+    /// parts, and neither part alone: the reference with the value query zeroed (a kernel that
+    /// scored the key only) and with the key query zeroed (the value only) each miss the kernel's
+    /// answer by at least `CONTROL_MARGIN` gates. `trip` is the blocks a trip the case is for.
+    fn is_the_attention(&self, what: &str, trip: usize) {
+        assert_eq!(
+            self.trip(),
+            trip,
+            "{what}: the blocks its walk reads a trip"
         );
-        out.last().expect("the out operand").clone()
+        let got = self.run(&self.qk, &self.qv);
+        let err = max_abs(&got, &self.reference(&self.qk, &self.qv));
+        // The 16-bit run's distance from exact arithmetic at these magnitudes (scores near 6).
+        let gate = 1e-2;
+        let zero_k = vec![0.0; self.qk.len()];
+        let zero_v = vec![0.0; self.qv.len()];
+        let key_only = max_abs(&got, &self.reference(&self.qk, &zero_v));
+        let value_only = max_abs(&got, &self.reference(&zero_k, &self.qv));
+        println!(
+            "{what}: max|ours - exact| {err:.3e}, gate {gate:.3e}; a key-only score misses ours \
+             by {key_only:.3e}, a value-only score by {value_only:.3e}"
+        );
+        assert!(
+            err < gate,
+            "{what}: {err:.3e} from the attention's answer, gate {gate:.3e}"
+        );
+        for (part, miss) in [("key-only", key_only), ("value-only", value_only)] {
+            assert!(
+                miss > CONTROL_MARGIN * gate,
+                "{what}: a {part} score lands {miss:.3e} from the kernel's answer — inside \
+                 {CONTROL_MARGIN} gates, so this step cannot tell the two-part score from it"
+            );
+        }
+        // The kernel itself, its value query zeroed, IS the key-only attention: the control's
+        // reference is one the kernel can reach.
+        let err = max_abs(
+            &self.run(&self.qk, &zero_v),
+            &self.reference(&self.qk, &zero_v),
+        );
+        assert!(
+            err < gate,
+            "{what}: with no value query the kernel is {err:.3e} from the key-only attention, \
+             gate {gate:.3e}"
+        );
     }
 }
 
-/// ⭐ THE LATENT DECODE IS THE ATTENTION IT STATES — its answer is the reference's with BOTH
-/// score parts, and neither part alone: the reference with the value query zeroed (a kernel
-/// that scored the key only) and with the key query zeroed (the value only) each miss the
-/// kernel's answer by at least `CONTROL_MARGIN` gates.
 #[test]
 fn the_latent_decode_scores_the_key_and_the_value_and_mixes_the_value() {
-    let s = LatentStep::new();
-    let got = s.run(&s.qk, &s.qv);
-    let want = s.reference(&s.qk, &s.qv);
-    let err = max_abs(&got, &want);
-    // The 16-bit run's distance from exact arithmetic at these magnitudes (scores near 6).
-    let gate = 1e-2;
-    let zero_k = vec![0.0; s.qk.len()];
-    let zero_v = vec![0.0; s.qv.len()];
-    let key_only = max_abs(&got, &s.reference(&s.qk, &zero_v));
-    let value_only = max_abs(&got, &s.reference(&zero_k, &s.qv));
-    println!(
-        "latent decode: max|ours - exact| {err:.3e}, gate {gate:.3e}; a key-only score misses \
-         ours by {key_only:.3e}, a value-only score by {value_only:.3e}"
+    LatentStep::new(1, 4, &[2, 0]).is_the_attention("latent decode", 1);
+}
+
+/// Eight query rows — the gather floor, so the rows are gathered and scattered — a page a trip.
+#[test]
+fn a_latent_prompt_chunk_scores_the_key_and_the_value_and_mixes_the_value() {
+    LatentStep::new(8, 4, &[2, 0]).is_the_attention("latent prompt chunk", 1);
+}
+
+/// Two query rows: under the gather floor, read and written as one tile.
+#[test]
+fn a_latent_prompt_chunk_under_the_gather_floor_is_the_same_attention() {
+    LatentStep::new(2, 4, &[2, 0]).is_the_attention("latent prompt chunk of two rows", 1);
+}
+
+/// A walk that divides into trips of the gather floor's eight pages (a value of two sticks, the
+/// widest a trip gathers): the trip's pages side by side.
+#[test]
+fn a_latent_prompt_chunk_over_a_trip_of_eight_pages_is_the_same_attention() {
+    LatentStep::new(8, 9, &[3, 1, 7, 2, 8, 5, 4, 6])
+        .is_the_attention("latent prompt chunk, eight pages a trip", 8);
+}
+
+/// ⭐ THE LATENT CACHE'S WRITE LANDS EACH TOKEN'S KEY AND VALUE AT THE ROW ITS INDEX NAMES, in
+/// both pools, and touches no other row — at the scatter (eight tokens) and under its floor.
+fn the_latent_write_lands_its_rows(tokens: usize) {
+    let (k, v, block, pages) = (LatentStep::K, LatentStep::V, LatentStep::BLOCK, 2usize);
+    let kernel = latent_cache_kernel::<Fp16>(LatentCacheGeometry {
+        rows: TokenRows::new(nz(tokens as u32)),
+        latent: LatentStep::latent(),
+        block: scheduler_block(block as i128),
+        pages: ContextPages::new(nz(pages as u32)),
+    })
+    .expect("the latent cache write's spec");
+    let f = lower(kernel.src, &kernel.spec);
+    let rows = pages * block;
+    let (key, value) = (lanes(21, tokens * k), lanes(22, tokens * v));
+    let (k_before, v_before) = (lanes(23, rows * k), lanes(24, rows * v));
+    // Rows out of order and across both pages.
+    let index: Vec<usize> = (0..tokens).map(|t| (t * 37 + 60) % rows).collect();
+    let words: Vec<i32> = index.iter().map(|&r| r as i32).collect();
+    let out = run(
+        &f,
+        vec![
+            f16_arg(&key, vec![tokens, k]),
+            f16_arg(&value, vec![tokens, v]),
+            f16_arg(&k_before, vec![rows, k]),
+            f16_arg(&v_before, vec![rows, v]),
+            i32_arg(&words, vec![tokens]),
+        ],
     );
-    assert!(
-        err < gate,
-        "{err:.3e} from the attention's answer, gate {gate:.3e}"
-    );
-    for (what, miss) in [("key-only", key_only), ("value-only", value_only)] {
+    for (what, width, src, before, after) in [
+        ("key", k, &key, &k_before, &out[2]),
+        ("value", v, &value, &v_before, &out[3]),
+    ] {
+        let mut want = before.clone();
+        for (t, &row) in index.iter().enumerate() {
+            want[row * width..][..width].copy_from_slice(&src[t * width..][..width]);
+        }
         assert!(
-            miss > CONTROL_MARGIN * gate,
-            "a {what} score lands {miss:.3e} from the kernel's answer — inside {CONTROL_MARGIN} \
-             gates, so this step cannot tell the two-part score from it"
+            max_abs(before, &want) > 0.5,
+            "the {what} pool's written rows must differ from what they held"
+        );
+        assert_eq!(
+            max_abs(after, &want),
+            0.0,
+            "{tokens} token(s): the {what} pool is not its rows written at their index"
         );
     }
-    // The kernel itself, its value query zeroed, IS the key-only attention: the control's
-    // reference is one the kernel can reach.
-    let got_key_only = s.run(&s.qk, &zero_v);
-    let err = max_abs(&got_key_only, &s.reference(&s.qk, &zero_v));
-    assert!(
-        err < gate,
-        "with no value query the kernel is {err:.3e} from the key-only attention, gate {gate:.3e}"
-    );
+}
+
+#[test]
+fn the_latent_write_scatters_a_chunk_of_tokens() {
+    the_latent_write_lands_its_rows(8);
+}
+
+#[test]
+fn the_latent_write_stores_one_token() {
+    the_latent_write_lands_its_rows(1);
 }

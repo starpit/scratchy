@@ -177,3 +177,126 @@ def page_attn_head_major_prefill_kernel(query, query_row_index, k_pages, v_pages
         out_rows.scatter(attn, rows, 0)
     else:
         out_tile.store([first, 0], attn)
+
+
+# THE PREFILL KERNEL ABOVE OVER A LATENT CACHE (multi-head latent attention, absorbed): one kv head
+# every query head shares, its key `K_SIZE` lanes (the token's rotated rope key) and its value
+# `V_SIZE` lanes (the token's latent). A head's score over a cached token is its key query against
+# the key PLUS its value query against the value — `query_k` `[num_tokens, num_heads * K_SIZE]`,
+# `query_v` `[num_tokens, num_heads * V_SIZE]` — and its output is the softmax-weighted values,
+# `out` `[num_tokens, num_heads * V_SIZE]`. Every other operand, the walk in trips and the online
+# softmax are the kernel above's at `num_kv_heads = 1`.
+@triton.jit
+def page_attn_latent_prefill_kernel(query_k, query_v, query_row_index, k_pages, v_pages,  #
+                                    page_index_table, mask_stack, out,  #
+                                    NUM_TOKENS: tl.constexpr, NUM_HEADS: tl.constexpr,  #
+                                    K_SIZE: tl.constexpr, V_SIZE: tl.constexpr,  #
+                                    BLOCK_SIZE: tl.constexpr, NUM_PAGES: tl.constexpr,  #
+                                    NUM_BLOCKS: tl.constexpr, TRIP_BLOCKS: tl.constexpr,
+                                    PADDED_QUERY_LEN: tl.constexpr,  #
+                                    SCALE: tl.constexpr):
+    INT32_ELEMS_PER_STICK: tl.constexpr = 32
+    P: tl.constexpr = PADDED_QUERY_LEN
+    G: tl.constexpr = NUM_HEADS
+    if P >= 8:
+        qk_desc = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS, NUM_HEADS * K_SIZE],
+                                            strides=[NUM_HEADS * K_SIZE, 1],
+                                            block_shape=[1, NUM_HEADS * K_SIZE])
+        qv_desc = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
+                                            strides=[NUM_HEADS * V_SIZE, 1],
+                                            block_shape=[1, NUM_HEADS * V_SIZE])
+        out_rows = tl.make_tensor_descriptor(out, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
+                                             strides=[NUM_HEADS * V_SIZE, 1],
+                                             block_shape=[1, NUM_HEADS * V_SIZE])
+        rows_desc = tl.make_tensor_descriptor(query_row_index, shape=[P], strides=[1],
+                                              block_shape=[P])
+        rows = rows_desc.load([0])
+        qk_rows = qk_desc.gather(rows, 0)
+        qv_rows = qv_desc.gather(rows, 0)
+    else:
+        qk_tile = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS, NUM_HEADS * K_SIZE],
+                                            strides=[NUM_HEADS * K_SIZE, 1],
+                                            block_shape=[P, NUM_HEADS * K_SIZE])
+        qv_tile = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
+                                            strides=[NUM_HEADS * V_SIZE, 1],
+                                            block_shape=[P, NUM_HEADS * V_SIZE])
+        out_tile = tl.make_tensor_descriptor(out, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
+                                             strides=[NUM_HEADS * V_SIZE, 1],
+                                             block_shape=[P, NUM_HEADS * V_SIZE])
+        first = tl.load(query_row_index)
+        qk_rows = qk_tile.load([first, 0])
+        qv_rows = qv_tile.load([first, 0])
+    qk = tl.reshape(tl.trans(tl.reshape(qk_rows, [P, NUM_HEADS, K_SIZE]), (1, 0, 2)),
+                    [1, G * P, K_SIZE])
+    qv = tl.reshape(tl.trans(tl.reshape(qv_rows, [P, NUM_HEADS, V_SIZE]), (1, 0, 2)),
+                    [1, G * P, V_SIZE])
+    # the `* scale` of `scores` below, taken into the queries once
+    qk = qk * SCALE
+    qv = qv * SCALE
+
+    J: tl.constexpr = TRIP_BLOCKS
+    TRIPS: tl.constexpr = NUM_BLOCKS // TRIP_BLOCKS
+    W: tl.constexpr = TRIP_BLOCKS * BLOCK_SIZE
+    # One kv head: page p is row p of each cache.
+    k_rows = tl.make_tensor_descriptor(k_pages, shape=[NUM_PAGES, BLOCK_SIZE * K_SIZE],
+                                       strides=[BLOCK_SIZE * K_SIZE, 1],
+                                       block_shape=[1, BLOCK_SIZE * K_SIZE])
+    v_rows = tl.make_tensor_descriptor(v_pages, shape=[NUM_PAGES, BLOCK_SIZE * V_SIZE],
+                                       strides=[BLOCK_SIZE * V_SIZE, 1],
+                                       block_shape=[1, BLOCK_SIZE * V_SIZE])
+    if J > 1:
+        # page_index_table `[TRIPS, J]`: trip i's entry j holds page_{i*J+j}
+        ids_desc = tl.make_tensor_descriptor(page_index_table, shape=[TRIPS * J], strides=[1],
+                                             block_shape=[J])
+    masks = tl.make_tensor_descriptor(mask_stack, shape=[TRIPS * P, W], strides=[W, 1],
+                                      block_shape=[P, W])
+
+    tile_max = tl.zeros([1, G, P], dtype=tl.float16) - float("inf")
+    tile_sum = tl.zeros([1, G, P], dtype=tl.float16)
+    tile_output = tl.zeros([1, G, P, V_SIZE], dtype=tl.float16)
+    for i in tl.range(0, TRIPS, 1):
+        if J > 1:
+            ids = ids_desc.load([i * J])
+            k_blocks = tl.reshape(k_rows.gather(ids, 0), [J, BLOCK_SIZE, K_SIZE])
+            v_blocks = tl.reshape(v_rows.gather(ids, 0), [J, BLOCK_SIZE, V_SIZE])
+            if k_blocks.dtype != qk.dtype:
+                k_blocks = k_blocks.to(qk.dtype)
+                v_blocks = v_blocks.to(qk.dtype)
+            # each page's transpose, then the J pages side by side: `[1, D, W]`
+            k_t = tl.reshape(tl.trans(tl.reshape(tl.trans(k_blocks, (0, 2, 1)),
+                                                 [1, J, K_SIZE, BLOCK_SIZE]),
+                                      (0, 2, 1, 3)), [1, K_SIZE, W])
+            v_t = tl.reshape(tl.trans(tl.reshape(tl.trans(v_blocks, (0, 2, 1)),
+                                                 [1, J, V_SIZE, BLOCK_SIZE]),
+                                      (0, 2, 1, 3)), [1, V_SIZE, W])
+            # the J pages one after another: `[1, W, V]`
+            v_page = tl.reshape(v_blocks, [1, W, V_SIZE])
+        else:
+            page = tl.load(page_index_table + i * INT32_ELEMS_PER_STICK)
+            k_page = tl.reshape(k_rows.load([page, 0]), [1, BLOCK_SIZE, K_SIZE])
+            v_page = tl.reshape(v_rows.load([page, 0]), [1, BLOCK_SIZE, V_SIZE])
+            if k_page.dtype != qk.dtype:
+                k_page = k_page.to(qk.dtype)
+                v_page = v_page.to(qk.dtype)
+            k_t = tl.trans(k_page, (0, 2, 1))
+            v_t = tl.trans(v_page, (0, 2, 1))
+        # scores = (q_k @ k_pageᵀ + q_v @ v_pageᵀ) * scale
+        scores = tl.reshape(tl.dot(qk, k_t, out_dtype=tl.float16)
+                            + tl.dot(qv, v_t, out_dtype=tl.float16), [1, G, P, W])
+        scores = scores + masks.load([i * P, 0])[None, None, :, :]
+        scores_max = tl.max(scores, 3)
+        rescale = tl.exp((-tl.maximum(scores_max - tile_max, 0.0)).to(tl.float32)).to(tl.float16)
+        new_max = tl.maximum(tile_max, scores_max)
+        tile_probs = tl.exp((scores - new_max[:, :, :, None]).to(tl.float32)).to(tl.float16)
+        tile_sum = tile_sum * rescale + tl.sum(tile_probs, 3).to(tl.float16)
+        pv = tl.dot(tl.reshape(tile_probs, [1, G * P, W]), v_page, out_dtype=tl.float16)
+        tile_output = tile_output * rescale[:, :, :, None] + tl.reshape(
+            pv, [1, G, P, V_SIZE])
+        tile_max = new_max
+    attn = tile_output / tile_sum[:, :, :, None]
+    attn = tl.reshape(tl.trans(tl.reshape(attn, [NUM_HEADS, P, V_SIZE]), (1, 0, 2)),
+                      [P, NUM_HEADS * V_SIZE])
+    if P >= 8:
+        out_rows.scatter(attn, rows, 0)
+    else:
+        out_tile.store([first, 0], attn)
