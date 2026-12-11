@@ -2295,6 +2295,18 @@ pub fn latent_attn_row() -> TritonKernelRow {
     }
 }
 
+/// THE ATTENTION FAMILY's batched decode kernel over a latent cache —
+/// `batched_decode_head_major.py`'s `batched_decode_latent_kernel`: [`latent_attn_decode_row`]'s
+/// attention for a decode rung whose rows are separate sequences.
+pub fn latent_batched_decode_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/batched_decode_head_major.py"),
+        file: "batched_decode_head_major.py",
+        entry: "batched_decode_latent_kernel",
+        program: Program::PagedAttn,
+    }
+}
+
 /// The paged KV write's row — `reshape_and_cache_head_major.py`, spyre-inference's
 /// `reshape_and_cache_head_major_kernel`: the scatter half of a KV writer (`RopeAppend`), its own
 /// program.
@@ -4846,6 +4858,26 @@ impl LatentLanes {
     pub const fn value(self) -> u32 {
         self.value
     }
+
+    /// ⭐ A DECODE BATCH'S CHUNKING OVER THIS CACHE — [`BatchChunking::of`] at one kv head. A page's
+    /// rows cut its keys and its values alike, and a query row's cut its key part and its value
+    /// part, so the law reads the WIDER of the two as the head (a finer cut needs every head one
+    /// stick) and the NARROWER query row as the query's (the share that stops being whole sticks
+    /// first).
+    pub const fn chunking(self, seqs: u32, blocks: WalkBlocks, heads: QueryHeads) -> BatchChunking {
+        let (narrow, wide) = if self.key < self.value {
+            (self.key, self.value)
+        } else {
+            (self.value, self.key)
+        };
+        BatchChunking::of(
+            seqs,
+            blocks.get(),
+            KvHeads::new(1),
+            heads.get() * narrow,
+            HeadDim::new(wide),
+        )
+    }
 }
 
 /// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent kernel for `g.seq` at `g` with its pools held
@@ -4900,6 +4932,61 @@ pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedK
         }
     };
     paged_kernel(row, pointers, constexprs)
+}
+
+/// ⭐ A LATENT CACHE'S BATCHED DECODE GEOMETRY — what `batched_decode_latent_kernel` is compiled
+/// at: one query row a sequence, the latent attention's own facts, the scheduler's block, the
+/// pages its view of the pools covers, and the chunking ([`LatentLanes::chunking`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LatentBatchedDecodeGeometry {
+    /// `NUM_TOKENS` — one query row a sequence.
+    pub rows: TokenRows,
+    pub latent: Mla,
+    pub block: SchedulerBlockTokens,
+    pub pages: ContextPages,
+    pub chunking: BatchChunking,
+}
+
+/// ⭐ A LATENT CACHE'S BATCHED DECODE KERNEL — `batched_decode_latent_kernel` at `g` with its pools
+/// held at format `P` (`[query_k, query_v, rep_row_ids, k_pages, v_pages, chunk_page_ids,
+/// mask_by_chunk, out]`): [`batched_decode_kernel`]'s operands with the query in its two parts.
+pub fn latent_batched_decode_kernel<P: DataFormat>(
+    g: LatentBatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
+    let LatentBatchedDecodeGeometry {
+        rows,
+        latent,
+        block,
+        pages,
+        chunking,
+    } = g;
+    let lanes = LatentLanes::of(latent)?;
+    paged_kernel(
+        latent_batched_decode_row(),
+        vec![
+            ("query_k", fixed("*fp16")?),
+            ("query_v", fixed("*fp16")?),
+            ("rep_row_ids", fixed("*i32")?),
+            ("k_pages", pool_ptr::<P>()),
+            ("v_pages", pool_ptr::<P>()),
+            ("chunk_page_ids", fixed("*i32")?),
+            ("mask_by_chunk", fixed("*fp16")?),
+            ("out", fixed("*fp16")?),
+        ],
+        vec![
+            ("NUM_TOKENS", int(rows.get())),
+            ("NUM_SEQS", int(chunking.seqs)),
+            ("BLOCKS_PER_CHUNK", int(chunking.blocks_per_chunk)),
+            ("NUM_CHUNKS", int(chunking.num_chunks)),
+            ("NUM_HEADS", int(latent.heads().get())),
+            ("BLOCK_SIZE", int(block.get())),
+            ("K_SIZE", int(lanes.key())),
+            ("V_SIZE", int(lanes.value())),
+            ("NUM_PAGES", int(pages.get())),
+            ("ROWS_PER_PAGE", int(chunking.rows_per_page)),
+            ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+        ],
+    )
 }
 
 /// ⭐ A LATENT CACHE WRITE'S GEOMETRY — what `latent_cache_kernel` is compiled at: the token rows,

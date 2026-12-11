@@ -21,10 +21,11 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::superdsc_opspec::Fp16;
 use scratchy_triton_splice::{
     AttnScale, BatchChunking, BatchedDecodeGeometry, BlockSize, ContextPages, HeadDim,
-    HeadGeometry, HeadWidth, KvHeads, KvWriteGeometry, LatentAttnGeometry, LatentCacheGeometry,
-    LatentRank, Mla, PagedAttnGeometry, PagedKernel, PagedSequence, QueryHeads, RotDim,
-    SchedulerBlockTokens, TokenRows, TripWalk, WalkBlocks, batched_decode_kernel, kv_write_kernel,
-    latent_attn_kernel, latent_cache_kernel, paged_attn_kernel,
+    HeadGeometry, HeadWidth, KvHeads, KvWriteGeometry, LatentAttnGeometry,
+    LatentBatchedDecodeGeometry, LatentCacheGeometry, LatentLanes, LatentRank, Mla,
+    PagedAttnGeometry, PagedKernel, PagedSequence, QueryHeads, RotDim, SchedulerBlockTokens,
+    TokenRows, TripWalk, WalkBlocks, batched_decode_kernel, kv_write_kernel, latent_attn_kernel,
+    latent_batched_decode_kernel, latent_cache_kernel, paged_attn_kernel,
 };
 use triton_frontend::codegen::{self, KernelSpec};
 use triton_frontend::opt;
@@ -1141,6 +1142,220 @@ fn a_latent_prompt_chunk_under_the_gather_floor_is_the_same_attention() {
 fn a_latent_prompt_chunk_over_a_trip_of_eight_pages_is_the_same_attention() {
     LatentStep::new(8, 9, &[3, 1, 7, 2, 8, 5, 4, 6])
         .is_the_attention("latent prompt chunk, eight pages a trip", 8);
+}
+
+/// A decode batch over a latent cache: `seqs` sequences of one query row each, every sequence
+/// walking its own `blocks` pages of the pool, its context ending inside its last one.
+struct LatentBatch {
+    seqs: usize,
+    blocks: usize,
+    qk: Vec<f64>,
+    qv: Vec<f64>,
+    keys: Vec<f64>,
+    values: Vec<f64>,
+}
+
+impl LatentBatch {
+    const K: usize = LatentStep::K;
+    const V: usize = LatentStep::V;
+    const HEADS: usize = LatentStep::HEADS;
+    const BLOCK: usize = LatentStep::BLOCK;
+
+    fn pages(&self) -> usize {
+        self.seqs * self.blocks
+    }
+
+    /// The page sequence `s` holds its block `b` in: every page once, out of order.
+    fn page(&self, s: usize, b: usize) -> usize {
+        (5 * (s * self.blocks + b) + 3) % self.pages()
+    }
+
+    /// Whether sequence `s` may not read slot `slot` of its block `b`: a block past its walk (a
+    /// chunk's padding slot) is dead whole, and its last block past its context's end.
+    fn dead(&self, s: usize, b: usize, slot: usize) -> bool {
+        b >= self.blocks || (b == self.blocks - 1 && slot >= LatentStep::LIVE_TAIL - s)
+    }
+
+    fn new(seqs: usize, blocks: usize) -> Self {
+        let mut batch = Self {
+            seqs,
+            blocks,
+            qk: Vec::new(),
+            qv: Vec::new(),
+            keys: lanes(31, seqs * blocks * Self::BLOCK * Self::K),
+            values: lanes(32, seqs * blocks * Self::BLOCK * Self::V),
+        };
+        for s in 0..seqs {
+            for h in 0..Self::HEADS {
+                let first = batch.page(s, 0);
+                let last = batch.page(s, blocks - 1);
+                let by_key = LatentStep::slot(&batch.keys, Self::K, first, 5 + 7 * h + 3 * s);
+                let by_value = LatentStep::slot(&batch.values, Self::V, last, 3 + 4 * h + s);
+                let (by_key, by_value) = (by_key.to_vec(), by_value.to_vec());
+                batch.qk.extend(by_key.iter().map(|k| 4.5 * k));
+                batch.qv.extend(by_value.iter().map(|v| 1.875 * v));
+            }
+        }
+        batch
+    }
+
+    /// The attention's own arithmetic, a sequence at a time over its own blocks.
+    fn reference(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let mut out = Vec::with_capacity(self.seqs * Self::HEADS * Self::V);
+        for s in 0..self.seqs {
+            for h in 0..Self::HEADS {
+                let at = s * Self::HEADS + h;
+                let (qk, qv) = (
+                    &qk[at * Self::K..][..Self::K],
+                    &qv[at * Self::V..][..Self::V],
+                );
+                let slots: Vec<(f64, &[f64])> = (0..self.blocks * Self::BLOCK)
+                    .filter(|i| !self.dead(s, i / Self::BLOCK, i % Self::BLOCK))
+                    .map(|i| {
+                        let (page, slot) = (self.page(s, i / Self::BLOCK), i % Self::BLOCK);
+                        let value = LatentStep::slot(&self.values, Self::V, page, slot);
+                        let key = LatentStep::slot(&self.keys, Self::K, page, slot);
+                        (LatentStep::SCALE * (dot(qk, key) + dot(qv, value)), value)
+                    })
+                    .collect();
+                let max = slots.iter().map(|s| s.0).fold(f64::NEG_INFINITY, f64::max);
+                let sum: f64 = slots.iter().map(|s| (s.0 - max).exp()).sum();
+                out.extend((0..Self::V).map(|l| {
+                    slots
+                        .iter()
+                        .map(|(score, value)| (score - max).exp() * value[l])
+                        .sum::<f64>()
+                        / sum
+                }));
+            }
+        }
+        out
+    }
+
+    fn chunking(&self) -> BatchChunking {
+        LatentLanes::of(LatentStep::latent())
+            .expect("the latent cache's lanes")
+            .chunking(
+                self.seqs as u32,
+                WalkBlocks::new(nz(self.blocks as u32)),
+                QueryHeads::new(Self::HEADS as u32),
+            )
+    }
+
+    /// The batch on the emulator, at key queries `qk` and value queries `qv`.
+    fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
+        let c = self.chunking();
+        assert_eq!(
+            c.rows_per_page, 1,
+            "a value wider than a stick is gathered a page a row"
+        );
+        let k = latent_batched_decode_kernel::<Fp16>(LatentBatchedDecodeGeometry {
+            rows: TokenRows::new(nz(self.seqs as u32)),
+            latent: LatentStep::latent(),
+            block: scheduler_block(Self::BLOCK as i128),
+            pages: ContextPages::new(nz(self.pages() as u32)),
+            chunking: c,
+        })
+        .expect("the latent batched decode's spec");
+        let f = lower(k.src, &k.spec);
+        let (j, chunks, e) = (
+            c.blocks_per_chunk as usize,
+            c.num_chunks as usize,
+            c.entries() as usize,
+        );
+        // Entry `j · seqs + s` of chunk `c` is sequence `s`'s block `c · J + j`: its query row,
+        // its page (page 0 past its walk) and its mask row.
+        let entries = || (0..chunks * e).map(|i| (i / e * j + i % e / self.seqs, i % self.seqs));
+        let rep: Vec<i32> = (0..e).map(|i| (i % self.seqs) as i32).collect();
+        let ids: Vec<i32> = entries()
+            .map(|(b, s)| {
+                if b < self.blocks {
+                    self.page(s, b) as i32
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mask: Vec<f64> = entries()
+            .flat_map(|(b, s)| {
+                (0..Self::BLOCK).map(move |slot| {
+                    if self.dead(s, b, slot) {
+                        LatentStep::DEAD
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let out_shape = vec![self.seqs, Self::HEADS * Self::V];
+        let out = run(
+            &f,
+            vec![
+                f16_arg(qk, vec![self.seqs, Self::HEADS * Self::K]),
+                f16_arg(qv, out_shape.clone()),
+                i32_arg(&rep, vec![e]),
+                f16_arg(&self.keys, vec![self.pages(), Self::BLOCK * Self::K]),
+                f16_arg(&self.values, vec![self.pages(), Self::BLOCK * Self::V]),
+                i32_arg(&ids, vec![chunks * e]),
+                f16_arg(&mask, vec![chunks * e, Self::BLOCK]),
+                f16_arg(&vec![0.0; self.seqs * Self::HEADS * Self::V], out_shape),
+            ],
+        );
+        out.last().expect("the out operand").clone()
+    }
+
+    /// ⭐ THE BATCH IS EVERY SEQUENCE'S OWN ATTENTION, both score parts in it: the two controls of
+    /// [`LatentStep::is_the_attention`], over a chunking of `chunks` chunks of `blocks_per_chunk`.
+    fn is_the_attention(&self, what: &str, blocks_per_chunk: u32, chunks: u32) {
+        let c = self.chunking();
+        assert_eq!(
+            (c.blocks_per_chunk, c.num_chunks),
+            (blocks_per_chunk, chunks),
+            "{what}: its chunking"
+        );
+        let got = self.run(&self.qk, &self.qv);
+        let err = max_abs(&got, &self.reference(&self.qk, &self.qv));
+        let gate = 1e-2;
+        let zero_k = vec![0.0; self.qk.len()];
+        let zero_v = vec![0.0; self.qv.len()];
+        let key_only = max_abs(&got, &self.reference(&self.qk, &zero_v));
+        let value_only = max_abs(&got, &self.reference(&zero_k, &self.qv));
+        println!(
+            "{what}: max|ours - exact| {err:.3e}, gate {gate:.3e}; a key-only score misses ours \
+             by {key_only:.3e}, a value-only score by {value_only:.3e}"
+        );
+        assert!(
+            err < gate,
+            "{what}: {err:.3e} from the attention's answer, gate {gate:.3e}"
+        );
+        for (part, miss) in [("key-only", key_only), ("value-only", value_only)] {
+            assert!(
+                miss > CONTROL_MARGIN * gate,
+                "{what}: a {part} score lands {miss:.3e} from the kernel's answer — inside \
+                 {CONTROL_MARGIN} gates, so this batch cannot tell the two-part score from it"
+            );
+        }
+    }
+}
+
+/// Four sequences of two blocks: one chunk of eight pages, the gather floor.
+#[test]
+fn a_latent_decode_batch_is_every_sequences_attention() {
+    LatentBatch::new(4, 2).is_the_attention("latent decode batch", 2, 1);
+}
+
+/// Eight sequences of eight blocks: two chunks, each sequence's blocks merged across them.
+#[test]
+fn a_latent_decode_batch_over_two_chunks_is_every_sequences_attention() {
+    LatentBatch::new(8, 8).is_the_attention("latent decode batch, two chunks", 4, 2);
+}
+
+/// Two sequences of two blocks: under the gather floor, so each sequence takes two more block
+/// slots, gathering page 0 under a dead mask.
+#[test]
+fn a_latent_decode_batch_under_the_gather_floor_pads_its_block_slots() {
+    LatentBatch::new(2, 2).is_the_attention("latent decode batch under the floor", 4, 1);
 }
 
 /// ⭐ THE LATENT CACHE'S WRITE LANDS EACH TOKEN'S KEY AND VALUE AT THE ROW ITS INDEX NAMES, in
