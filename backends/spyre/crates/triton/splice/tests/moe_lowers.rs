@@ -135,6 +135,36 @@ fn both_entry_points_lower_with_fp8_banks() {
     }
 }
 
+/// The persistent form with fp8 banks at gemma-4-26b's geometry, at every experts-a-trip the
+/// reference's fit admits ([`ExpertGroup::new`]) — the groups the bake prices
+/// ([`RoutedBlockGeometry::grouped`]): a trip reads `GROUP` experts' codes and their scales as one
+/// window of each bank.
+#[test]
+fn the_persistent_form_lowers_fp8_banks_at_every_group() {
+    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
+    let at = RoutedBlockGeometry {
+        banks: RoutedBanks {
+            gate: Fp8Dynamic,
+            up: Fp8Dynamic,
+            down: Fp8Dynamic,
+        },
+        ..gemma_4_26b(64)
+    };
+    let cores = ktir_superdsc::device_gen::BUILD_CORES;
+    let failed: Vec<String> = std::iter::once(ExpertGroup::ONE)
+        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, at.experts, cores)))
+        .filter_map(|group| {
+            let g = RoutedBlockGeometry { group, ..at };
+            match lowered(g) {
+                Ok(ops) if !ops.is_empty() => None,
+                Ok(_) => Some(format!("{} a trip: no ops", group.get())),
+                Err(e) => Some(format!("{} a trip: {e}", group.get())),
+            }
+        })
+        .collect();
+    assert!(failed.is_empty(), "fp8 routed block:\n{}", failed.join("\n"));
+}
+
 #[test]
 fn the_persistent_entry_point_lowers_to_superdsc() {
     // The persistent form runs past the gathered form's tokens (R:1155), at a whole stick of them:
