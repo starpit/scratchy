@@ -4037,7 +4037,9 @@ fn elementwise_by_row_major_spray<T: crate::collective::Tp>(
     let (mb, cols) = (table.rows, table.cols);
     if y == 0 || rows != mb * y {
         return err(format!(
-            "{what} {name}: {mb} row(s) of the row-outermost t{} repeated {y} time(s) each under              the {rows}-row output t{} — each source row's copies are one band of the output, so              the output's rows are the source's times the spray",
+            "{what} {name}: {mb} row(s) of the row-outermost t{} repeated {y} time(s) each under \
+             the {rows}-row output t{} — each source row's copies are one band of the output, so \
+             the output's rows are the source's times the spray",
             ins[src].tid, out.tid
         ));
     }
@@ -4053,7 +4055,9 @@ fn elementwise_by_row_major_spray<T: crate::collective::Tp>(
         };
         if !stated {
             return err(format!(
-                "{what} {name}: input {i} t{} is a {mode:?} operand of an op that sprays rows of                  the row-outermost t{} — that op states one inner spray of the table's rows and                  dense operands beside it, each source row one row-vector broadcast over its band",
+                "{what} {name}: input {i} t{} is a {mode:?} operand of an op that sprays rows of \
+                 the row-outermost t{} — that op states one inner spray of the table's rows and \
+                 dense operands beside it, each source row one row-vector broadcast over its band",
                 x.tid, ins[src].tid
             ));
         }
@@ -4070,7 +4074,9 @@ fn elementwise_by_row_major_spray<T: crate::collective::Tp>(
         .find(|x| !banded(x))
     {
         return err(format!(
-            "{what} {name}: t{} takes `[{}, {}]` at column {} of its `[{}, {}]` view beside              {mb} row(s) of the row-outermost t{} sprayed {y} time(s) each — every dense operand              and the output hold the op's `[{rows}, {cols}]` at every column of their view",
+            "{what} {name}: t{} takes `[{}, {}]` at column {} of its `[{}, {}]` view beside \
+             {mb} row(s) of the row-outermost t{} sprayed {y} time(s) each — every dense operand \
+             and the output hold the op's `[{rows}, {cols}]` at every column of their view",
             x.tid,
             x.r_len.get(),
             x.c_len.get(),
