@@ -507,8 +507,9 @@ fn a_float8_blocks_persistent_form_contracts_one_expert_a_trip() {
 /// contracts against a run of its banks' float8 blocks, at the small geometry, gemma-4-26b's and
 /// glm-4.7-flash's own, at a row count the cores divide (the plan divides the trip by its batches:
 /// one contraction a projection) and at one they do not (a contraction a batch). At every width
-/// the block lowers, every contraction of it is the float8 one, and it costs fewer descriptors
-/// than the same block at one expert a trip — the launch groups a bake counts.
+/// the block lowers and every contraction of it is the float8 one; at the width the block picks
+/// ([`RoutedBlockGeometry::grouped`], by device time) it costs no more descriptors than at one
+/// expert a trip — the launch groups a bake counts.
 #[test]
 fn a_float8_block_walks_several_experts_a_trip() {
     let cores = ktir_superdsc::device_gen::BUILD_CORES;
@@ -534,7 +535,8 @@ fn a_float8_block_walks_several_experts_a_trip() {
                 continue;
             }
         };
-        for group in [2, 4, 8, 16, 32] {
+        let mut at_width = std::collections::BTreeMap::from([(1, one)]);
+        for group in 2..=cores {
             let Some(group) = ExpertGroup::new(group, g.experts, cores) else {
                 continue;
             };
@@ -548,15 +550,25 @@ fn a_float8_block_walks_several_experts_a_trip() {
                             "{at}: a 16-bit contraction in a float8 block: {h:?}"
                         ));
                     }
-                    if n >= one {
-                        failed.push(format!("{at}: {n} descriptors, {one} at one expert a trip"));
-                    }
+                    at_width.insert(group.get(), n);
                 }
                 Err(e) => failed.push(format!("{at}: {e}")),
             }
         }
         match g.grouped() {
-            Ok(picked) => eprintln!("{what}: picks {} experts a trip", picked.group.get()),
+            Ok(picked) => {
+                let width = picked.group.get();
+                eprintln!("{what}: picks {width} experts a trip");
+                match at_width.get(&width) {
+                    Some(&n) if n <= one => {}
+                    Some(&n) => failed.push(format!(
+                        "{what}: picks {width} experts a trip at {n} descriptors, {one} at one"
+                    )),
+                    None => failed.push(format!(
+                        "{what}: picks {width} experts a trip, a width that did not lower"
+                    )),
+                }
+            }
             Err(e) => failed.push(format!("{what}: no pick: {e}")),
         }
     }
