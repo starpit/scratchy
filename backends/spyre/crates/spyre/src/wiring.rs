@@ -39,7 +39,7 @@ pub use scratchy_subtile::subtile_ir::SampleTable;
 // and `PagedStep` carries the pair ([`PagedStep::extent`]) — so its literal needs the types in
 // reach through the same prefix every other wiring type uses.
 pub use ktir_superdsc::sdsc_abstract::{
-    ContextPages, HeadWidth, QueryExtent, RotSign, RungCap, RungWidth, SignedSin, SinTable,
+    ContextPages, HeadWidth, QueryExtent, RotSign, RotUnit, RungCap, RungWidth, SignedSin, SinTable,
 };
 // The step's head facts, as the model facts state them — `PagedStep`'s literal names them through
 // this same prefix.
@@ -589,6 +589,9 @@ impl Geometry {
 ///   `2i < rotated`, INFINITE past it (the pass-through lanes — identity, the
 ///   tail stays unrotated). The exponent's denominator is the FULL hd, not
 ///   `rotated`: that is the class's defining difference.
+/// - `Window` — a rope over a window of each head ([`RopeWindow`]): `freq_i =
+///   θ^(-2i/rotated)` for the window's pairs, every lane outside it passing
+///   through.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RotaryKind {
     /// The base class: full rotary at the class's own head dim and θ.
@@ -608,6 +611,9 @@ pub enum RotaryKind {
         /// pass-through (freq = ∞ ⇒ cos 1, sin 0).
         rotated: u32,
     },
+    /// A rope over a window of each head — multi-head latent attention's: a query head's rope
+    /// part lies after its un-rotated lanes, and the shared key is all window.
+    Window { theta_bits: u32, window: RopeWindow },
 }
 
 impl RotaryKind {
@@ -615,33 +621,131 @@ impl RotaryKind {
     pub const fn head_dim(self) -> u32 {
         match self {
             Self::Default { head_dim, .. } | Self::Proportional { head_dim, .. } => head_dim,
+            Self::Window { window, .. } => window.head(),
         }
     }
 
     /// The class's rope base θ, as bits (see [`Geometry::rope_theta_bits`]).
     pub const fn theta(self) -> f32 {
         match self {
-            Self::Default { theta_bits, .. } | Self::Proportional { theta_bits, .. } => {
-                f32::from_bits(theta_bits)
-            }
+            Self::Default { theta_bits, .. }
+            | Self::Proportional { theta_bits, .. }
+            | Self::Window { theta_bits, .. } => f32::from_bits(theta_bits),
         }
     }
 }
 
-/// The sin table a rope source of class `kind` is staged as, read off the class head dim's rotate
-/// ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`]) by the bake and baked beside the
-/// source ([`Wiring::sin_srcs`]). A head dim with no factored rotate is a build error naming the
-/// model.
+/// ⭐ A ROPE'S WINDOW OF A HEAD — of the `head` lanes one head spans in the table's consumers, the
+/// `rotated` from lane `first` rotate, a `unit` of them at a time: lane `j` of a unit's first half
+/// pairs with lane `j + unit / 2` of it. The window's pairs, its units' in order, are pair `0, 1,
+/// …`, pair `i` at `freq_i = θ^(-2i/rotated)`. A unit of two pairs adjacent lanes `(2i, 2i + 1)`;
+/// a unit of `rotated` lanes is the halves pairing of the window. Every lane outside the window
+/// passes through (cos 1, sin 0).
+///
+/// The one constructor is the law: the window is whole units, lies inside the head, and starts on
+/// the unit grid of a head that is itself whole units — a rope rotates a plane of heads a unit at
+/// a time from its lane 0, so only then are the window's units the rope's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RopeWindow {
+    head: u32,
+    first: u32,
+    rotated: u32,
+    unit: RotUnit,
+}
+
+impl RopeWindow {
+    /// The window of `rotated` lanes from lane `first` of a `head`-lane head, rotating `unit` lanes
+    /// at a time; `None` where the window is not whole units, does not lie inside the head, or is
+    /// off the head's unit grid.
+    pub const fn of(head: u32, first: u32, rotated: RotDim, unit: RotUnit) -> Option<Self> {
+        let (rotated, lanes) = (rotated.get(), unit.get());
+        match first.checked_add(rotated) {
+            Some(end)
+                if end <= head
+                    && rotated.is_multiple_of(lanes)
+                    && first.is_multiple_of(lanes)
+                    && head.is_multiple_of(lanes) =>
+            {
+                Some(Self {
+                    head,
+                    first,
+                    rotated,
+                    unit,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::of`] for a wiring's own literal, its law const-evaluated in the wiring static: a
+    /// window the law refuses fails the build of the model that states it.
+    pub const fn baked(head: u32, first: u32, rotated: u32, unit: u32) -> Self {
+        let Some(unit) = RotUnit::of(unit) else {
+            panic!(
+                "a rope window's rotation unit is neither a head of whole sticks nor a divisor \
+                 of a stick"
+            )
+        };
+        match Self::of(head, first, RotDim::new(rotated), unit) {
+            Some(window) => window,
+            None => panic!(
+                "a rope window is whole rotation units inside its head, on the unit grid of a \
+                 head of whole units"
+            ),
+        }
+    }
+
+    /// The lanes one head spans.
+    pub const fn head(self) -> u32 {
+        self.head
+    }
+
+    /// The head's first rotated lane.
+    pub const fn first(self) -> u32 {
+        self.first
+    }
+
+    /// The rotated lanes, from [`Self::first`].
+    pub const fn rotated(self) -> u32 {
+        self.rotated
+    }
+
+    /// The lanes one rotate-half spans.
+    pub const fn unit(self) -> RotUnit {
+        self.unit
+    }
+
+    /// The window's pairs.
+    pub const fn pairs(self) -> u32 {
+        self.rotated / 2
+    }
+
+    /// The two lanes of a head that hold pair `pair`'s angle (`pair < `[`Self::pairs`]).
+    pub const fn lanes_of(self, pair: u32) -> (u32, u32) {
+        let half = self.unit.get() / 2;
+        let lane = self.first + pair / half * self.unit.get() + pair % half;
+        (lane, lane + half)
+    }
+}
+
+/// The sin table a rope source of class `kind` is staged as, read off the rotate of the class's
+/// rotation unit ([`RotUnit::sin_table`]: the head dim's for a class whose pairs span the head, a
+/// window's own unit) by the bake and baked beside the source ([`Wiring::sin_srcs`]). A unit with
+/// no factored rotate is a build error naming the model.
 pub fn sin_table_of(kind: RotaryKind, model: &str) -> SinTable<Vec<RotSign>> {
-    let hd = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
-        u64::from(kind.head_dim()),
-        model,
-    );
-    match ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        hd,
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    ) {
-        Some(rotate) => rotate.sin_table(),
+    let unit = match kind {
+        RotaryKind::Default { head_dim, .. } | RotaryKind::Proportional { head_dim, .. } => {
+            RotUnit::Head(
+                ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
+                    u64::from(head_dim),
+                    model,
+                ),
+            )
+        }
+        RotaryKind::Window { window, .. } => window.unit(),
+    };
+    match unit.sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16) {
+        Some(table) => table,
         None => panic!(
             "{model}: rotary class head_dim {} has no factored rotate-half form — its half \
              straddles a stick, so no rope can read its table",

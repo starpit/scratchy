@@ -476,7 +476,12 @@ pub fn attn_causal_mask_fill(mq: usize) -> Vec<f32> {
 ///   `rotated/2` are IDENTITY (freq ∞ ⇒ cos 1, sin 0 — the pass-through lanes
 ///   `mx.fast.rope` leaves unrotated).
 ///
-/// ⛔ THE PAIRING IS THE FULL-HEAD PAIRING IN BOTH CLASSES. This emitter's rope
+/// - [`RotaryKind::Window`] — the head's window alone rotates, its pairs where
+///   the window's rotation unit puts them
+///   ([`RopeWindow::lanes_of`](crate::wiring::RopeWindow::lanes_of)), freq
+///   `θ^(-2i/rotated)`; every lane outside the window is IDENTITY.
+///
+/// ⛔ THE PAIRING IS THE FULL-HEAD PAIRING IN THE FIRST TWO CLASSES. This emitter's rope
 /// body (`KtirFunc::rope`) pairs `(d, d+half)` at `half = hd/2`, which is the
 /// form both classes take here; a proportional class whose rotated lanes paired
 /// at `rotated/2` would disagree with the body and rotate wrong lanes.
@@ -485,13 +490,16 @@ pub fn rope_cos_sin_kind(pos: u32, kind: crate::wiring::RotaryKind) -> (Vec<f32>
 }
 
 /// ⭐ A ROTARY CLASS'S FREQUENCIES, COMPUTED ONCE — `inv_freq[i] = θ^(-2i / head_dim)` for each of
-/// the class's rotated pairs ([`rope_cos_sin_kind`]'s law, which is `RopeFreqs::of(kind).cos_sin`):
-/// a host kernel laying a chunk's hundreds of rows pays the class's `powf`s once, then a `sin_cos`
-/// a pair a row — the same operations in the same order, so the same bits.
+/// the class's rotated pairs, `θ^(-2i / rotated)` for a window's ([`rope_cos_sin_kind`]'s law,
+/// which is `RopeFreqs::of(kind).cos_sin`): a host kernel laying a chunk's hundreds of rows pays
+/// the class's `powf`s once, then a `sin_cos` a pair a row — the same operations in the same
+/// order, so the same bits.
 pub struct RopeFreqs {
     hd: usize,
     /// One per ROTATED pair, ascending; pairs past it pass through.
     inv_freq: Vec<f32>,
+    /// The class's window, when its pairs lie in one ([`Self::window`]).
+    window: Option<crate::wiring::RopeWindow>,
 }
 
 impl RopeFreqs {
@@ -504,17 +512,30 @@ impl RopeFreqs {
     pub fn of_in(kind: crate::wiring::RotaryKind, mut inv_freq: Vec<f32>) -> RopeFreqs {
         let (hd, theta) = (kind.head_dim() as usize, kind.theta());
         let half = hd / 2;
-        let rotated_pairs = match kind {
-            crate::wiring::RotaryKind::Default { .. } => half,
-            crate::wiring::RotaryKind::Proportional { rotated, .. } => (rotated / 2) as usize,
+        // The pairs that rotate, and the exponent's denominator: the FULL hd for the classes whose
+        // pairs span the head — the Default class's own law at rotated == hd, and
+        // ProportionalRoPE's defining difference from ordinary partial rope — and a window's own
+        // rotated lanes.
+        let (rotated_pairs, over, window) = match kind {
+            crate::wiring::RotaryKind::Default { .. } => (half, hd, None),
+            crate::wiring::RotaryKind::Proportional { rotated, .. } => {
+                ((rotated / 2) as usize, hd, None)
+            }
+            crate::wiring::RotaryKind::Window { window, .. } => (
+                window.pairs() as usize,
+                window.rotated() as usize,
+                Some(window),
+            ),
         };
-        // The exponent's denominator is the FULL hd — the Default class's own law at rotated ==
-        // hd, and ProportionalRoPE's defining difference from ordinary partial rope.
         inv_freq.clear();
         inv_freq.extend(
-            (0..rotated_pairs.min(half)).map(|i| theta.powf(-(2.0 * i as f32) / hd as f32)),
+            (0..rotated_pairs.min(half)).map(|i| theta.powf(-(2.0 * i as f32) / over as f32)),
         );
-        RopeFreqs { hd, inv_freq }
+        RopeFreqs {
+            hd,
+            inv_freq,
+            window,
+        }
     }
 
     /// The frequency row's allocation, for the next [`Self::of_in`].
@@ -522,8 +543,29 @@ impl RopeFreqs {
         self.inv_freq
     }
 
-    /// The class's `(cos, sin)` rows at `pos` — each pair `(i, i + half)` holding one angle's.
+    /// The class's window, when its pairs lie in one: pair `i`'s two lanes are then the window's
+    /// ([`RopeWindow::lanes_of`](crate::wiring::RopeWindow::lanes_of)) and every other lane of the
+    /// head passes through. `None`: pair `i` at columns `i` and `i + `[`Self::half`].
+    pub fn window(&self) -> Option<crate::wiring::RopeWindow> {
+        self.window
+    }
+
+    /// The class's `(cos, sin)` rows at `pos` — each pair `(i, i + half)` holding one angle's, or
+    /// a window's pairs each at its two lanes and every lane outside the window the identity's.
     pub fn cos_sin(&self, pos: u32) -> (Vec<f32>, Vec<f32>) {
+        if let Some(window) = self.window {
+            let mut cos = vec![1.0f32; self.hd];
+            let mut sin = vec![0.0f32; self.hd];
+            for i in 0..window.pairs() {
+                let (c, s) = self.pair(pos, i as usize);
+                let (a, b) = window.lanes_of(i);
+                for lane in [a as usize, b as usize] {
+                    cos[lane] = c;
+                    sin[lane] = s;
+                }
+            }
+            return (cos, sin);
+        }
         let half = self.half();
         let mut cos = vec![0.0f32; self.hd];
         let mut sin = vec![0.0f32; self.hd];
@@ -566,6 +608,98 @@ impl RopeFreqs {
 #[cfg(test)]
 mod rope_tests {
     use super::rope_cos_sin;
+    use crate::wiring::{RopeWindow, RotDim, RotUnit, RotaryKind};
+
+    /// f32::to_bits(1e6), spelled as bits.
+    const THETA_BITS: u32 = 1_232_348_160;
+
+    fn window(head: u32, first: u32, rotated: u32, unit: u32) -> Option<RopeWindow> {
+        RopeWindow::of(head, first, RotDim::new(rotated), RotUnit::of(unit)?)
+    }
+
+    /// A window's row, lane by lane against the law as the model states it: lane `first + d` of a
+    /// head rotates with its partner (`d ^ 1` adjacent, `d ± rotated / 2` by halves) at frequency
+    /// `θ^(-2f/rotated)`, `f` the pair's index (`d / 2` adjacent, `d % (rotated / 2)` by halves),
+    /// and every other lane is the identity's.
+    #[test]
+    fn a_windows_row_rotates_the_window_alone_at_the_windows_own_frequencies() {
+        let theta = f32::from_bits(THETA_BITS);
+        for (head, first, rotated, unit) in [
+            (256u32, 192u32, 64u32, 2u32),
+            (64, 0, 64, 2),
+            (256, 192, 64, 64),
+            (128, 64, 32, 2),
+        ] {
+            let kind = RotaryKind::Window {
+                theta_bits: THETA_BITS,
+                window: window(head, first, rotated, unit).expect("a window"),
+            };
+            for pos in [0u32, 1, 7, 300] {
+                let (cos, sin) = super::rope_cos_sin_kind(pos, kind);
+                assert_eq!((cos.len(), sin.len()), (head as usize, head as usize));
+                for lane in 0..head {
+                    let inside = lane >= first && lane < first + rotated;
+                    let (c, s) = if inside {
+                        let d = lane - first;
+                        let f = if unit == 2 { d / 2 } else { d % (rotated / 2) };
+                        let angle = pos as f32 * theta.powf(-(2.0 * f as f32) / rotated as f32);
+                        (angle.cos(), angle.sin())
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let (got_c, got_s) = (cos[lane as usize], sin[lane as usize]);
+                    assert!(
+                        (got_c - c).abs() < 1e-6 && (got_s - s).abs() < 1e-6,
+                        "head {head} window {first}+{rotated} unit {unit} pos {pos} lane {lane}: \
+                         ({got_c}, {got_s}), the law's ({c}, {s})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The control: at a position that turns its pairs, a window's row is neither the whole
+    /// head's own rope row nor the same window paired the other way.
+    #[test]
+    fn a_windows_row_is_its_own() {
+        let far = |a: &[f32], b: &[f32]| a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-2);
+        let of = |unit| {
+            super::rope_cos_sin_kind(
+                7,
+                RotaryKind::Window {
+                    theta_bits: THETA_BITS,
+                    window: window(256, 192, 64, unit).expect("a window"),
+                },
+            )
+        };
+        let (adjacent, halves) = (of(2), of(64));
+        let whole = super::rope_cos_sin_kind(
+            7,
+            RotaryKind::Default {
+                head_dim: 256,
+                theta_bits: THETA_BITS,
+            },
+        );
+        assert!(far(&adjacent.0, &whole.0) && far(&adjacent.1, &whole.1));
+        assert!(far(&adjacent.0, &halves.0) && far(&adjacent.1, &halves.1));
+    }
+
+    /// The window's law: whole units, inside the head, on the unit grid of a head of whole units.
+    #[test]
+    fn a_window_off_its_law_is_refused() {
+        assert!(window(256, 192, 64, 2).is_some());
+        assert!(window(256, 192, 64, 64).is_some());
+        // Past the head's end.
+        assert!(window(256, 224, 64, 2).is_none());
+        // Not whole units.
+        assert!(window(256, 128, 96, 64).is_none());
+        // Off the unit grid.
+        assert!(window(256, 96, 64, 64).is_none());
+        // A head that is not whole units.
+        assert!(window(96, 0, 64, 64).is_none());
+        // No rotation unit at all: odd, or neither whole sticks nor a divisor of one.
+        assert!(RotUnit::of(3).is_none() && RotUnit::of(48).is_none());
+    }
 
     /// The RoPE cos/sin table MUST repeat the half-frequencies (cos[i]==cos[i+half], sin likewise) so each
     /// rotation pair (d, d+half) shares one angle — the property the Kani `rope_forms_2d_rotation_per_pair`

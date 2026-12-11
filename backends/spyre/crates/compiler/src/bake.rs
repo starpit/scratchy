@@ -692,6 +692,25 @@ fn emit_superdsc_wiring(
                     }
                 }
             }
+            // A window is spelled through its own law (`RopeWindow::baked`), const-evaluated in
+            // the wiring static.
+            scratchy_target_spyre::wiring::RotaryKind::Window { theta_bits, window } => {
+                let tb = u32l(theta_bits);
+                let (head, first, rotated, unit) = (
+                    u32l(window.head()),
+                    u32l(window.first()),
+                    u32l(window.rotated()),
+                    u32l(window.unit().get()),
+                );
+                quote! {
+                    ::scratchy_target_spyre::wiring::RotaryKind::Window {
+                        theta_bits: #tb,
+                        window: ::scratchy_target_spyre::wiring::RopeWindow::baked(
+                            #head, #first, #rotated, #unit,
+                        ),
+                    }
+                }
+            }
         }
     };
     let rot_srcs = |want_cos: bool| -> Vec<(u32, u32, bool)> {
