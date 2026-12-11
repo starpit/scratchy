@@ -3078,16 +3078,6 @@ impl Route {
 }
 
 impl RoutedBlockGeometry {
-    /// The kernel parameter that binds `op`: the operand's own name, but for the one row the
-    /// route's router states where the banks are float8 — the float8 entries compute either
-    /// route, and name that row `router_row`.
-    fn parameter(&self, op: RoutedOperand) -> &'static str {
-        match self.bank {
-            ExpertBank::Fp8 if op == self.route.router_row() => "router_row",
-            ExpertBank::Fp8 | ExpertBank::Fp16 => op.name(),
-        }
-    }
-
     /// The block's kernel parameters the graph states, in the kernel's order; the compiler's
     /// buffers follow them. The routes differ in the one `[1, experts]` row their router states,
     /// and a float8 block states each bank's scales after it.
@@ -3196,8 +3186,8 @@ pub enum RoutedOperand {
 }
 
 impl RoutedOperand {
-    /// The operand's name: its parameter in `kernels/moe.py`'s 16-bit entries
-    /// ([`RoutedBlockGeometry::parameter`] names a float8 entry's).
+    /// The operand's name in a message. The kernel parameter that binds it is its entry's to name
+    /// ([`RoutedEntry::parameter`]).
     pub const fn name(self) -> &'static str {
         match self {
             RoutedOperand::X => "x",
@@ -3229,6 +3219,74 @@ pub const ROUTED_BLOCK_SCALES: [(RoutedOperand, RoutedOperand); 3] = [
     (RoutedOperand::Up, RoutedOperand::UpScale),
     (RoutedOperand::Down, RoutedOperand::DownScale),
 ];
+
+/// ⭐ THE ENTRY OF `kernels/moe.py` A BLOCK TAKES — one variant a `def`. The entry names the
+/// kernel and each of its parameters, so a parameter has no name apart from its entry: the 16-bit
+/// entries are one per route and name the route's one row for what it is, and the float8 entries
+/// compute either route and name it `router_row`. An entry added here binds nothing until
+/// [`RoutedEntry::parameter`] names its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutedEntry {
+    Gathered,
+    Persistent,
+    GatheredCorrectedSigmoid,
+    PersistentCorrectedSigmoid,
+    GatheredFp8,
+    PersistentFp8,
+}
+
+impl RoutedEntry {
+    /// The entry that computes `g`'s block: its banks' format and its route pick the pair, its
+    /// form the one of the pair.
+    fn of(g: RoutedBlockGeometry) -> RoutedEntry {
+        use RoutedEntry as E;
+        let (gathered, persistent) = match (g.bank, g.route) {
+            (ExpertBank::Fp16, Route::ScaledSoftmax { .. }) => (E::Gathered, E::Persistent),
+            (ExpertBank::Fp16, Route::CorrectedSigmoid { .. }) => {
+                (E::GatheredCorrectedSigmoid, E::PersistentCorrectedSigmoid)
+            }
+            (ExpertBank::Fp8, _) => (E::GatheredFp8, E::PersistentFp8),
+        };
+        match g.gathered() {
+            true => gathered,
+            false => persistent,
+        }
+    }
+
+    /// The entry's `def`.
+    const fn def(self) -> &'static str {
+        match self {
+            RoutedEntry::Gathered => "moe_gathered",
+            RoutedEntry::Persistent => "moe_persistent",
+            RoutedEntry::GatheredCorrectedSigmoid => "moe_gathered_corrected_sigmoid",
+            RoutedEntry::PersistentCorrectedSigmoid => "moe_persistent_corrected_sigmoid",
+            RoutedEntry::GatheredFp8 => "moe_gathered_fp8",
+            RoutedEntry::PersistentFp8 => "moe_persistent_fp8",
+        }
+    }
+
+    /// The entry's parameter that binds `op`.
+    const fn parameter(self, op: RoutedOperand) -> &'static str {
+        use RoutedEntry as E;
+        match op {
+            RoutedOperand::X => "x",
+            RoutedOperand::RouterLogits => "router_logits",
+            RoutedOperand::Gate => "gate",
+            RoutedOperand::Up => "up",
+            RoutedOperand::Down => "down",
+            // The route's one `[1, experts]` row ([`Route::router_row`]).
+            RoutedOperand::PerExpertScale | RoutedOperand::CorrectionBias => match self {
+                E::Gathered | E::Persistent => "per_expert_scale",
+                E::GatheredCorrectedSigmoid | E::PersistentCorrectedSigmoid => "correction_bias",
+                E::GatheredFp8 | E::PersistentFp8 => "router_row",
+            },
+            RoutedOperand::GateScale => "gate_scale",
+            RoutedOperand::UpScale => "up_scale",
+            RoutedOperand::DownScale => "down_scale",
+            RoutedOperand::Out => "out",
+        }
+    }
+}
 
 /// ⭐ A BLOCK LOWERED AT ONE TRIP WIDTH, WITH WHAT THE DEVICE TAKES TO RUN IT — what the group
 /// picker weighs ([`RoutedBlockGeometry::grouped`]). Its two mints are the two kinds of width, and
@@ -3551,10 +3609,6 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     use scratchy_subtile::subtile_ir::GatedAct;
     // Each route's entries, and the constexprs its score steps and its activation state. The
     // scaled-softmax entries compute the one activation the reference's block has.
-    let form = |gathered: &'static str, persistent: &'static str| match g.gathered() {
-        true => gathered,
-        false => persistent,
-    };
     let act_name = |act: GatedAct| match act {
         GatedAct::Silu => Some("silu"),
         GatedAct::Gelu => Some("gelu"),
@@ -3567,23 +3621,17 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
             g.route, g.act, g.bank
         )
     };
-    let (entry, route) = match (g.bank, g.route, g.act) {
-        (ExpertBank::Fp16, Route::ScaledSoftmax { scale }, GatedAct::Gelu) => (
-            form("moe_gathered", "moe_persistent"),
-            vec![("ROUTE_SCALE", Bound::Float(f64::from(scale)))],
-        ),
-        (ExpertBank::Fp16, Route::CorrectedSigmoid { renorm, scale }, act) => (
-            form(
-                "moe_gathered_corrected_sigmoid",
-                "moe_persistent_corrected_sigmoid",
-            ),
-            vec![
-                ("RENORM", int(u32::from(renorm == PickRenorm::BySum))),
-                // A route stating no `RouteScale` scales by 1, which the kernel leaves out.
-                ("ROUTE_SCALE", Bound::Float(f64::from(scale.unwrap_or(1.0)))),
-                ("ACT", Bound::Str(act_name(act).ok_or_else(unbound)?)),
-            ],
-        ),
+    let entry = RoutedEntry::of(g);
+    let route = match (g.bank, g.route, g.act) {
+        (ExpertBank::Fp16, Route::ScaledSoftmax { scale }, GatedAct::Gelu) => {
+            vec![("ROUTE_SCALE", Bound::Float(f64::from(scale)))]
+        }
+        (ExpertBank::Fp16, Route::CorrectedSigmoid { renorm, scale }, act) => vec![
+            ("RENORM", int(u32::from(renorm == PickRenorm::BySum))),
+            // A route stating no `RouteScale` scales by 1, which the kernel leaves out.
+            ("ROUTE_SCALE", Bound::Float(f64::from(scale.unwrap_or(1.0)))),
+            ("ACT", Bound::Str(act_name(act).ok_or_else(unbound)?)),
+        ],
         // The float8 entries compute either route and either activation, each a constexpr.
         (ExpertBank::Fp8, route, act) => {
             let (name, renorm, scale) = match route {
@@ -3593,15 +3641,12 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
                     ("corrected_sigmoid", renorm, scale.unwrap_or(1.0))
                 }
             };
-            (
-                form("moe_gathered_fp8", "moe_persistent_fp8"),
-                vec![
-                    ("ROUTE", Bound::Str(name)),
-                    ("RENORM", int(u32::from(renorm == PickRenorm::BySum))),
-                    ("ROUTE_SCALE", Bound::Float(f64::from(scale))),
-                    ("ACT", Bound::Str(act_name(act).ok_or_else(unbound)?)),
-                ],
-            )
+            vec![
+                ("ROUTE", Bound::Str(name)),
+                ("RENORM", int(u32::from(renorm == PickRenorm::BySum))),
+                ("ROUTE_SCALE", Bound::Float(f64::from(scale))),
+                ("ACT", Bound::Str(act_name(act).ok_or_else(unbound)?)),
+            ]
         }
         (ExpertBank::Fp16, Route::ScaledSoftmax { .. }, GatedAct::Silu | GatedAct::SwigluOai) => {
             return Err(unbound());
@@ -3610,13 +3655,13 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     let row = TritonKernelRow::Spliced {
         src: include_str!("../../../../kernels/moe.py"),
         file: "moe.py",
-        entry,
+        entry: entry.def(),
         program: Program::Walk,
     };
     // Each parameter at its format ([`RoutedBlockGeometry::operand_format`]).
     let mut pointers = Vec::new();
     for p in g.operands() {
-        pointers.push((g.parameter(p), fixed(g.operand_format(p).pointer())?));
+        pointers.push((entry.parameter(p), fixed(g.operand_format(p).pointer())?));
     }
     let mut constexprs = vec![
         ("TOKENS", int(g.tokens)),
