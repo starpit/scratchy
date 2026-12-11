@@ -820,14 +820,14 @@ fn rmsnorm_chain_from(
 /// The mis-shaped-silu report keeps its full force INSIDE the chain: once the head
 /// test passes, every link must close or the function is refused.
 pub fn program_silu_mul_chains(f: &IRFunction<'static>) -> Result<Vec<SiluMulChain>, Error> {
-    // ⭐ A CHAIN THE GELU RECOGNISER CLOSED IS NOT A MIS-SHAPEN SILU. The two longhands share
-    // their head — `negf`, read by `exp`, read by an `addf` over a splat — so the gelu chain's
-    // negate reaches this loop too, and the silu proof would refuse it at the divide's numerator
-    // (`x/(1+e^-2u)`'s numerator is the cubic's base, not the negated value). That refusal
-    // describes a SILU attempt with a wrong link; a closed gelu is a different function the gelu
-    // recogniser already owns, so its interiors are skipped here and lowered by nothing but the
-    // one `OpFunc::Gelu` they fold into.
-    let gelus = program_gelu_chains(f)?;
+    // ⭐ A CHAIN THE UNARY RECOGNISER CLOSED IS NOT A MIS-SHAPEN SILU. The longhands share
+    // their head — `negf`, read by `exp`, read by an `addf` over a splat — so a gelu's or a
+    // sigmoid's negate reaches this loop too, and the silu proof would refuse it at the divide's
+    // numerator (`x/(1+e^-2u)`'s is the cubic's base and `1/(1+e^-x)`'s the constant 1, neither
+    // the negated value). That refusal describes a SILU attempt with a wrong link; a closed gelu
+    // or sigmoid is a different function the unary recogniser already owns, so its interiors are
+    // skipped here and lowered by nothing but the one device op they fold into.
+    let unaries = program_unary_chains(f)?;
     let mut out = Vec::new();
     for neg in f
         .operations
@@ -838,7 +838,7 @@ pub fn program_silu_mul_chains(f: &IRFunction<'static>) -> Result<Vec<SiluMulCha
         // no reader, several readers, or one reader of any other kind — is not this
         // fusion's negf, and `silu_mul_chain_from` below is never entered for it.
         let Some(neg_v) = neg.result else { continue };
-        if gelus.iter().any(|c| c.consumed.contains(&neg_v)) {
+        if unaries.iter().any(|c| c.consumed.contains(&neg_v)) {
             continue;
         }
         let deep = f.ops_deep();
@@ -907,19 +907,53 @@ pub fn program_silu_mul_chains(f: &IRFunction<'static>) -> Result<Vec<SiluMulCha
 /// `1+e^-x`, a cubic whose leaves are not `{const, x, x, x}`, or any interior with a second
 /// reader (the fold destroys the interiors, exactly as the silu fusion does — see
 /// [`silu_mul_chain_from`]'s `ops_deep` note).
+///
+/// # THE SIGMOID ITSELF IS THE SAME LAW'S THIRD INSTANCE
+///
+/// `1 / (1 + e^-x)` is the island every longhand here shares, with the constant 1 as the
+/// divide's numerator — and the AIU has that function as a primitive too (`OpFunc::Sigmoid`,
+/// dxp `"sigmoid"`, bound at fp16), while KTIR's `math.*` set has no op for it and the
+/// frontend's `tl.sigmoid` refuses an f16 tensor. Lowered op by op it would need the door's
+/// `exp`, which is fp32 only. So a head whose island closes on a numerator that is a splatted
+/// 1 IS the sigmoid ([`UnaryFunc::Sigmoid`]): one input (the negated value), one device op.
+/// The numerator is what keeps the three apart on their shared head — the constant 1 here, the
+/// cubic's base for gelu, the negated value for silu — and a splat of any other constant is
+/// none of them.
 #[derive(Clone, Debug)]
-pub struct GeluChain {
-    /// The value the cubic's base and the divide's numerator both are — the fused op's ONE
-    /// tensor input.
+pub struct UnaryChain {
+    /// The device function the chain is.
+    pub func: UnaryFunc,
+    /// The fused op's ONE tensor input: a gelu's `x` — the value the cubic's base and the
+    /// divide's numerator both are — or the value a sigmoid's negate consumed.
     pub x: Ssa,
-    /// The terminal divide's result — the value the one `OpFunc::Gelu` produces and the rest
-    /// of the program consumes.
+    /// The terminal divide's result — the value the one device op produces and the rest of the
+    /// program consumes.
     pub out: Ssa,
-    /// The cubic's multiplies, the `x + c·x³` add, the scale multiply, the negate, the exp and
-    /// the `1 + e` add — every intermediate the fused op never materialises, so the walk must
-    /// lower NOTHING for them. The terminal divide is deliberately not in here: it is the op
-    /// that BECOMES the fused program, the same convention [`SiluMulChain`] keeps.
+    /// Every intermediate the fused op never materialises, so the walk must lower NOTHING for
+    /// them: the negate, the exp and the `1 + e` add, and for a gelu the cubic's multiplies,
+    /// the `x + c·x³` add and the scale multiply. The terminal divide is deliberately not in
+    /// here: it is the op that BECOMES the fused program, the same convention
+    /// [`SiluMulChain`] keeps.
     pub consumed: Vec<Ssa>,
+}
+
+/// The unary device function a [`UnaryChain`] is the longhand of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnaryFunc {
+    /// The tanh-form gelu, `OpFunc::Gelu`.
+    Gelu,
+    /// `1 / (1 + e^-x)`, `OpFunc::Sigmoid`.
+    Sigmoid,
+}
+
+impl UnaryFunc {
+    /// The elementwise program the chain's terminal lowers as.
+    fn elementwise(self) -> Elementwise {
+        match self {
+            UnaryFunc::Gelu => Elementwise::Gelu,
+            UnaryFunc::Sigmoid => Elementwise::Sigmoid,
+        }
+    }
 }
 
 /// `0.044715` — the tanh-form gelu's cubic coefficient, the value `OpFunc::Gelu`'s polynomial
@@ -929,14 +963,15 @@ const GELU_CUBIC: f64 = 0.044_715;
 /// the same law.
 const GELU_SCALE: f64 = 1.595_769_121_605_730_8;
 
-/// Read EVERY tanh-form gelu longhand off the program, or say why one of them is broken.
+/// Read EVERY tanh-form gelu longhand and every sigmoid longhand off the program, or say why
+/// one of them is broken.
 ///
 /// The head test is the silu recogniser's own: a `negf` claimed only where its ONE reader is
-/// `math.exp` and the exp feeds an `addf`. An empty `Vec` means no negf is a gelu head —
+/// `math.exp` and the exp feeds an `addf`. An empty `Vec` means no negf heads either function —
 /// nothing here claims to be one, and every negf keeps its own meaning. `Err` means a chain
 /// whose structure closed but whose pinned constant is off: a recognisable gelu attempt that
 /// must not be lowered as `"gelu"` with a different polynomial inside.
-pub fn program_gelu_chains(f: &IRFunction<'static>) -> Result<Vec<GeluChain>, Error> {
+pub fn program_unary_chains(f: &IRFunction<'static>) -> Result<Vec<UnaryChain>, Error> {
     let mut out = Vec::new();
     for neg in f
         .operations
@@ -964,20 +999,20 @@ pub fn program_gelu_chains(f: &IRFunction<'static>) -> Result<Vec<GeluChain>, Er
         {
             continue;
         }
-        if let Some(c) = gelu_chain_from(f, neg)? {
+        if let Some(c) = unary_chain_from(f, neg)? {
             out.push(c);
         }
     }
     Ok(out)
 }
 
-/// Prove (or disclaim) ONE gelu longhand from its head negate. `Ok(None)` is every
+/// Prove (or disclaim) ONE gelu or sigmoid longhand from its head negate. `Ok(None)` is every
 /// different-function shape — the chain is left unclaimed and lowers op by op. `Err` is a
-/// closed structure whose pinned constant is off, refused by name with both values.
-fn gelu_chain_from(
+/// closed gelu structure whose pinned constant is off, refused by name with both values.
+fn unary_chain_from(
     f: &IRFunction<'static>,
     neg: &ktir_core::ir::Operation<'static>,
-) -> Result<Option<GeluChain>, Error> {
+) -> Result<Option<UnaryChain>, Error> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
     let splat_value = |s: Ssa| -> Option<f64> {
         let sp = def_of(s)?;
@@ -1060,6 +1095,19 @@ fn gelu_chain_from(
     let Some(out) = div.result else {
         return err(format!("{}: `arith.divf` with no result", f.name));
     };
+
+    // ── THE SIGMOID ITSELF: the numerator is the constant 1 ─────────────────────────────────
+    // `1/(1+e^-v)`, every link above proven and each interior read by its one next op (the
+    // head test and the links). Its one input is the value the negate consumed; the divide's
+    // result is materialised, so any number of ops may read it.
+    if splat_value(x) == Some(1.0) {
+        return Ok(Some(UnaryChain {
+            func: UnaryFunc::Sigmoid,
+            x: v,
+            out,
+            consumed: vec![neg_v, e, d],
+        }));
+    }
 
     // ── BACKWARD: v = scale · (x + cubic) ────────────────────────────────────────────────────
     // The scale multiply: one splatted operand (the constant, checked once the structure
@@ -1168,7 +1216,8 @@ fn gelu_chain_from(
     interiors.push(neg_v);
     interiors.push(e);
     interiors.push(d);
-    Ok(Some(GeluChain {
+    Ok(Some(UnaryChain {
+        func: UnaryFunc::Gelu,
         x,
         out,
         consumed: interiors,
@@ -4408,11 +4457,11 @@ enum RowFoldKind {
     /// separate kind from [`RowFoldKind::SiluMul`] because the two differ in ARITY even where a
     /// terminal's op kind does not: one folded descriptor stands for one, never a mix.
     BareSilu,
-    /// A recognised gelu chain's terminal divide — the tanh-form longhand's one `"gelu"`, one
-    /// input. A kind of its own for the same law: the 1:1 map would call the divide a
-    /// `RealDiv` and fold it as one, addressing the chain-interior `1 + e^-2u` as a second
-    /// input the fold destroyed.
-    Gelu,
+    /// A recognised gelu or sigmoid chain's terminal divide — the longhand's one `"gelu"` or
+    /// `"sigmoid"`, one input. A kind of its own for the same law: the 1:1 map would call the
+    /// divide a `RealDiv` and fold it as one, addressing the chain-interior `1 + e` as a
+    /// second input the fold destroyed.
+    Unary(UnaryFunc),
     /// A bare pointwise op, discriminated by its own `OpKind` (an `arith.addf` is not an
     /// `arith.mulf`, and a mulf the splat/bound readers claim is not bare — see [`classify_row_fold`]).
     Elementwise(OpKind),
@@ -4429,7 +4478,7 @@ enum RowFoldKind {
 struct FoldAnalyses<'a> {
     silus: &'a [SiluMulChain],
     rmsnorms: &'a [RmsNormChain],
-    gelus: &'a [GeluChain],
+    unaries: &'a [UnaryChain],
     gathered_loads: &'a std::collections::HashMap<Ssa, usize>,
     layout: Option<&'a BundleLayout>,
 }
@@ -4447,7 +4496,7 @@ fn classify_row_fold(
     let FoldAnalyses {
         silus,
         rmsnorms,
-        gelus,
+        unaries,
         ..
     } = analyses;
     // The loop's own precedence, in the loop's own order: chain terminals first (silu, then rms —
@@ -4477,11 +4526,11 @@ fn classify_row_fold(
     {
         return Some(RowFoldKind::BareSilu);
     }
-    // A gelu chain's terminal divide — the same law the bare silu's states: the chain reader
-    // proved the longhand, so the family kind is the chain's `"gelu"`, never the divide's own
-    // `RealDiv`.
-    if gelus.iter().any(|c| Some(c.out) == op.result) {
-        return Some(RowFoldKind::Gelu);
+    // A gelu or sigmoid chain's terminal divide — the same law the bare silu's states: the chain
+    // reader proved the longhand, so the family kind is the chain's own function, never the
+    // divide's own `RealDiv`.
+    if let Some(c) = unaries.iter().find(|c| Some(c.out) == op.result) {
+        return Some(RowFoldKind::Unary(c.func));
     }
     match program_of(op.op_type) {
         Some(Program::Elementwise(_)) => Some(RowFoldKind::Elementwise(op.op_type)),
@@ -4554,7 +4603,7 @@ fn row_tiled_family(
     let FoldAnalyses {
         silus,
         rmsnorms: _,
-        gelus,
+        unaries,
         gathered_loads,
         layout,
     } = analyses;
@@ -4689,10 +4738,11 @@ fn row_tiled_family(
                     }
                 }
             }
-            RowFoldKind::Gelu => {
-                let Some(c) = gelus.iter().find(|c| Some(c.out) == term.result) else {
+            RowFoldKind::Unary(_) => {
+                let Some(c) = unaries.iter().find(|c| Some(c.out) == term.result) else {
                     return err(format!(
-                        "{}: a gelu family member whose terminal is not a recognised chain",
+                        "{}: a gelu or sigmoid family member whose terminal is not a recognised \
+                         chain",
                         f.name
                     ));
                 };
@@ -5059,7 +5109,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
     // disagree about which op is which — the classification below is the walk's own, verbatim.
     let silus = program_silu_mul_chains(f)?;
     let rmsnorms = program_rmsnorm_chains(f)?;
-    let gelus = program_gelu_chains(f)?;
+    let unaries = program_unary_chains(f)?;
     let (bcasts, bcast_consumed) = program_broadcast_chains(f)?;
     let equal_masks = program_equal_masks(f)?;
     // The ONE frame assignment, read here and nowhere re-derived: the classification's
@@ -5126,14 +5176,14 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         if op.result.is_some_and(|r| {
             silus.iter().any(|c| c.consumed.contains(&r))
                 || rmsnorms.iter().any(|c| c.consumed.contains(&r))
-                || gelus.iter().any(|c| c.consumed.contains(&r))
+                || unaries.iter().any(|c| c.consumed.contains(&r))
                 || bcast_consumed.contains(&r)
                 || equal_masks.consumed.contains(&r)
         }) {
             continue;
         }
         let terminal = silus.iter().find(|c| op.result == Some(c.mul));
-        let gelu = gelus.iter().find(|c| op.result == Some(c.out));
+        let unary = unaries.iter().find(|c| op.result == Some(c.out));
         let reduce = (op.op_type == OpKind::LinalgReduce)
             .then(|| reduce_kind_of(op))
             .flatten();
@@ -5162,10 +5212,10 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 }
                 GainLeg::Identity => Lowering::RmsNormUnit(c.eps),
             }))
-            // The gelu longhand's terminal divide — the one `OpFunc::Gelu` the chain IS, over
-            // the chain's own `x` rather than the divide's operands (the denominator is the
-            // chain-interior `1 + e^-2u` the fused op never materialises).
-            .or(gelu.map(|_| Lowering::Node(Program::Elementwise(Elementwise::Gelu))))
+            // A gelu or sigmoid longhand's terminal divide — the one device op the chain IS,
+            // over the chain's own `x` rather than the divide's operands (the denominator is
+            // the chain-interior `1 + e` the fused op never materialises).
+            .or(unary.map(|c| Lowering::Node(Program::Elementwise(c.func.elementwise()))))
             .or(reduce.map(Lowering::Reduce))
             .or(scalar.map(|(v, _)| Lowering::ScalarMul(v)))
             .or(bound_scale.map(Lowering::BoundScalarMul))
@@ -5206,7 +5256,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         };
         // The recognised chains ride the scrutinee so their arms BIND them — a guard plus an
         // `expect` below would re-state the match's own fact as a runtime check.
-        let raw_in: Vec<Ssa> = match (rms, equal, gelu, terminal, scalar, bound_scale) {
+        let raw_in: Vec<Ssa> = match (rms, equal, unary, terminal, scalar, bound_scale) {
             (Some(c), ..) => match c.gain {
                 // The two tensors the recogniser proved, walked back through the rank
                 // plumbing to values a `Region` exists for.
@@ -5215,8 +5265,8 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 GainLeg::Identity => vec![c.x],
             },
             (None, Some((a, b)), ..) => vec![a, b],
-            // The gelu's one input is the chain's own `x` — the value the cubic's base and the
-            // divide's numerator both are — never the divide's own operands.
+            // The chain's one input is its own `x` — a gelu's cubic base, the value a sigmoid's
+            // negate consumed — never the divide's own operands.
             (None, None, Some(g), ..) => vec![g.x],
             (None, None, None, Some(c), ..) => match c.up {
                 Some(up) => vec![c.gate, up],
@@ -5595,10 +5645,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
     // device tid and a spurious slot moves every later constant's address. Recognising the chain makes
     // that multiply chain-interior, so the divisor never reaches the registry at all.
     let rmsnorms = program_rmsnorm_chains(f)?;
-    // THE GELU CHAINS, read before the walk for the same reason the silus are: the device has
-    // `OpFunc::Gelu` and KTIR has no op for it, so the tanh-form longhand is the only spelling a
-    // producer HAS — and the one `"gelu"` descriptor is the chain, not a decomposition of it.
-    let gelus = program_gelu_chains(f)?;
+    // THE GELU AND SIGMOID CHAINS, read before the walk for the same reason the silus are: the
+    // device has `OpFunc::Gelu` and `OpFunc::Sigmoid` and KTIR has no op for either, so the
+    // longhand is the only spelling a producer HAS — and the one `"gelu"` or `"sigmoid"`
+    // descriptor is the chain, not a decomposition of it.
+    let unaries = program_unary_chains(f)?;
     // THE BROADCAST PLUMBING, read before the walk for the same reason: these ops lower to NOTHING and
     // the consumer carries the broadcast as an operand mode. See [`program_broadcast_chains`].
     let (bcasts, bcast_consumed) = program_broadcast_chains(f)?;
@@ -5677,7 +5728,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
     let analyses = FoldAnalyses {
         silus: &silus,
         rmsnorms: &rmsnorms,
-        gelus: &gelus,
+        unaries: &unaries,
         gathered_loads: &gathered_loads,
         layout,
     };
@@ -5896,7 +5947,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 // A gelu chain's interior — the cubic, the sum, the scale, the negate, the exp,
                 // the `1+e` — lowered by nothing: the one `Elementwise(Gelu)` the terminal
                 // divide below stands for IS the chain.
-                || gelus.iter().any(|c| c.consumed.contains(&r))
+                || unaries.iter().any(|c| c.consumed.contains(&r))
                 // The expand/collapse/broadcast chain itself: no descriptor, the consumer states it.
                 // A shape op of the chain that an op outside it also reads lowers as the shape op
                 // it is (below), so that reader finds the value's buffer.
@@ -7321,9 +7372,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // operands (which are `silu(gate)` and up). Everything else keeps the 1:1 map exactly as
         // before.
         let terminal = silus.iter().find(|c| op.result == Some(c.mul));
-        // A gelu chain's terminal divide — `Some` where THIS op is the one `"gelu"` the chain
-        // folds into, exactly as a silu chain's terminal is the one `silumul`/`silu`.
-        let gelu = gelus.iter().find(|c| op.result == Some(c.out));
+        // A gelu or sigmoid chain's terminal divide — `Some` where THIS op is the one `"gelu"`
+        // or `"sigmoid"` the chain folds into, exactly as a silu chain's terminal is the one
+        // `silumul`/`silu`.
+        let unary = unaries.iter().find(|c| op.result == Some(c.out));
         // A `linalg.reduce`'s combiner is an ATTRIBUTE, not its op kind, so the kind is read off the op
         // beside the 1:1 map rather than from it — and it is carried HERE rather than as a `Program`
         // variant, because `Program` is matched exhaustively by consumers outside this crate and a bare
@@ -7742,12 +7794,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 }
                 GainLeg::Identity => Lowering::RmsNormUnit(c.eps),
             }))
-            // The gelu longhand's terminal divide — the one `OpFunc::Gelu` the chain IS, over
-            // the chain's own `x` rather than the divide's operands (the denominator is the
-            // chain-interior `1 + e^-2u` the fused op never materialises). Without this arm the
+            // A gelu or sigmoid longhand's terminal divide — the one device op the chain IS,
+            // over the chain's own `x` rather than the divide's operands (the denominator is
+            // the chain-interior `1 + e` the fused op never materialises). Without this arm the
             // 1:1 map would call the divide `Elementwise(RealDiv)` and address the destroyed
-            // `1 + e^-2u` as its second input.
-            .or(gelu.map(|_| Lowering::Node(Program::Elementwise(Elementwise::Gelu))))
+            // `1 + e` as its second input.
+            .or(unary.map(|c| Lowering::Node(Program::Elementwise(c.func.elementwise()))))
             .or(reduce.map(Lowering::Reduce))
             .or(scalar.map(|(v, _)| Lowering::ScalarMul(v)))
             .or(bound_scale.map(Lowering::BoundScalarMul))
@@ -7844,7 +7896,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
         let in_values: Vec<Ssa> = match (
             rms,
             equal,
-            gelu,
+            unary,
             terminal,
             scalar,
             bound_scale,
@@ -7863,8 +7915,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // (the retype reads the i1 the fold destroys). The broadcast resolution below then
             // applies to them exactly as it would to a spelled two-tensor op's.
             (None, Some((a, b)), ..) => vec![a, b],
-            // The gelu's one input is the chain's own `x` — the value the cubic's base and the
-            // divide's numerator both are — never the divide's own operands.
+            // The chain's one input is its own `x` — a gelu's cubic base, the value a sigmoid's
+            // negate consumed — never the divide's own operands.
             (None, None, Some(g), ..) => vec![g.x],
             (None, None, None, Some(c), ..) => match c.up {
                 Some(up) => vec![c.gate, up],
@@ -14348,7 +14400,11 @@ mod gelu_chain_tests {
     #[test]
     fn the_matching_chain_is_recognised_as_one_gelu() {
         let f = matching();
-        let cs = program_gelu_chains(&f).expect("the matching chain must be recognised");
+        let cs = program_unary_chains(&f).expect("the matching chain must be recognised");
+        assert!(
+            cs.iter().all(|c| c.func == UnaryFunc::Gelu),
+            "the cubic's base as the numerator is gelu, never the sigmoid"
+        );
         assert_eq!(cs.len(), 1, "one `arith.negf` heads one chain");
         let c = &cs[0];
         assert_eq!(
@@ -14393,7 +14449,7 @@ mod gelu_chain_tests {
     /// `gelu` would substitute a different polynomial and report success.
     #[test]
     fn a_cubic_constant_off_at_f16_precision_is_refused_and_both_values_named() {
-        let e = program_gelu_chains(&chain(0.045, 1.595_703_125, 1.0, Num::X, Deg::Cubic, false))
+        let e = program_unary_chains(&chain(0.045, 1.595_703_125, 1.0, Num::X, Deg::Cubic, false))
             .expect_err("a closed chain with an off cubic constant must refuse");
         assert!(
             e.message.contains("cubic coefficient"),
@@ -14411,7 +14467,7 @@ mod gelu_chain_tests {
     /// polynomial's.
     #[test]
     fn a_scale_off_at_f16_precision_is_refused_and_both_values_named() {
-        let e = program_gelu_chains(&chain(
+        let e = program_unary_chains(&chain(
             0.044_708_251_953_125,
             1.6,
             1.0,
@@ -14431,7 +14487,7 @@ mod gelu_chain_tests {
     /// kinds — it lowers op by op, never as `gelu`.
     #[test]
     fn a_numerator_that_is_not_the_cubic_base_is_left_unclaimed() {
-        let cs = program_gelu_chains(&chain(
+        let cs = program_unary_chains(&chain(
             0.044_708_251_953_125,
             1.595_703_125,
             1.0,
@@ -14447,7 +14503,7 @@ mod gelu_chain_tests {
     /// form at all.
     #[test]
     fn an_added_constant_other_than_one_is_left_unclaimed() {
-        let cs = program_gelu_chains(&chain(
+        let cs = program_unary_chains(&chain(
             0.044_708_251_953_125,
             1.595_703_125,
             2.0,
@@ -14463,7 +14519,7 @@ mod gelu_chain_tests {
     /// `{const, x, x, x}` is what makes it gelu's cubic.
     #[test]
     fn a_squared_inner_term_is_left_unclaimed() {
-        let cs = program_gelu_chains(&chain(
+        let cs = program_unary_chains(&chain(
             0.044_708_251_953_125,
             1.595_703_125,
             1.0,
@@ -14479,7 +14535,7 @@ mod gelu_chain_tests {
     /// materialises, so the chain does not close — the fold law's `ops_deep` exclusivity.
     #[test]
     fn an_interior_with_a_second_reader_is_left_unclaimed() {
-        let cs = program_gelu_chains(&chain(
+        let cs = program_unary_chains(&chain(
             0.044_708_251_953_125,
             1.595_703_125,
             1.0,
@@ -14518,10 +14574,83 @@ mod gelu_chain_tests {
             grid: (1, 1, 1),
             return_type: None,
         };
-        let gelus = program_gelu_chains(&f).expect("a silu is not a gelu error");
+        let gelus = program_unary_chains(&f).expect("a silu is not a gelu error");
         assert!(gelus.is_empty(), "the gelu recogniser claims no silu");
         let silus = program_silu_mul_chains(&f).expect("the silu still recognises its own");
         assert_eq!(silus.len(), 1, "the silu chain is still recognised");
+    }
+
+    /// `numerator / (1 + e^-x)` with a splatted constant as the numerator, its result read by
+    /// two ops — a route's sigmoids feed both the keys and the picked scores. `x` is `%0`.
+    fn sigmoid_island(numerator: f64) -> IRFunction<'static> {
+        let a: &'static Arena = Arena::global();
+        let (x, y) = (Ssa(0), Ssa(1));
+        let (c1, sp1, cn, spn) = (Ssa(2), Ssa(3), Ssa(4), Ssa(5));
+        let (n, e, d, sig, keys) = (Ssa(6), Ssa(7), Ssa(8), Ssa(9), Ssa(10));
+        let konst = |res: Ssa, val: f64| {
+            Operation::new(a, Some(res), OpKind::ArithConstant, &[]).with_attr(
+                a,
+                AttrKey::Value,
+                Attr::Float(val),
+            )
+        };
+        let ops = vec![
+            konst(c1, 1.0),
+            Operation::new(a, Some(sp1), OpKind::TensorSplat, &[c1]),
+            konst(cn, numerator),
+            Operation::new(a, Some(spn), OpKind::TensorSplat, &[cn]),
+            Operation::new(a, Some(n), OpKind::ArithNegf, &[x]),
+            Operation::new(a, Some(e), OpKind::MathExp, &[n]),
+            Operation::new(a, Some(d), OpKind::ArithAddf, &[sp1, e]),
+            Operation::new(a, Some(sig), OpKind::ArithDivf, &[spn, d]),
+            Operation::new(a, Some(keys), OpKind::ArithAddf, &[sig, y]),
+            Operation::new(a, None, OpKind::KtdpStore, &[keys]),
+            Operation::new(a, None, OpKind::KtdpStore, &[sig]),
+        ];
+        IRFunction {
+            name: "sigmoid_probe",
+            arguments: a.args(vec![(x, IrType::Index), (y, IrType::Index)]),
+            operations: a.ops(ops),
+            grid: (1, 1, 1),
+            return_type: None,
+        }
+    }
+
+    /// `1/(1+e^-x)` is the device's `sigmoid`: one chain, its input the negated value, its
+    /// interiors the negate, the exp and the sum — and the silu recogniser, which shares the
+    /// head, neither claims nor refuses it.
+    #[test]
+    fn one_over_one_plus_exp_is_recognised_as_one_sigmoid() {
+        let f = sigmoid_island(1.0);
+        let cs = program_unary_chains(&f).expect("a sigmoid is not an error");
+        let [c] = cs.as_slice() else {
+            panic!("one sigmoid chain, got {}", cs.len());
+        };
+        assert_eq!(c.func, UnaryFunc::Sigmoid);
+        assert_eq!(c.x, Ssa(0), "the input is the value the negate consumed");
+        assert_eq!(c.out, Ssa(9), "the terminal is the divide");
+        assert_eq!(c.consumed, vec![Ssa(6), Ssa(7), Ssa(8)]);
+        let silus = program_silu_mul_chains(&f).expect("a sigmoid is not a mis-shaped silu");
+        assert!(
+            silus.is_empty(),
+            "the silu recogniser leaves the sigmoid alone"
+        );
+    }
+
+    /// NEIGHBOUR CONTROL: `2/(1+e^-x)` is not the sigmoid. The unary recogniser leaves it
+    /// unclaimed, and the silu recogniser — whose head it still is — refuses it by name rather
+    /// than lowering a different function.
+    #[test]
+    fn a_numerator_constant_other_than_one_is_no_sigmoid() {
+        let f = sigmoid_island(2.0);
+        let cs = program_unary_chains(&f).expect("a different function is not an error");
+        assert!(cs.is_empty(), "no chain claims `2/(1+e^-x)`");
+        let e = program_silu_mul_chains(&f).expect_err("and it is no silu either");
+        assert!(
+            e.message.contains("NUMERATOR"),
+            "the refusal names the link: {}",
+            e.message
+        );
     }
 
     /// NEIGHBOUR CONTROL, THE OTHER DIRECTION: a closed gelu chain reaches the SILU recogniser's
@@ -14536,7 +14665,7 @@ mod gelu_chain_tests {
             silus.is_empty(),
             "the silu recogniser neither claims nor refuses the gelu chain"
         );
-        let gelus = program_gelu_chains(&f).expect("the gelu is still recognised");
+        let gelus = program_unary_chains(&f).expect("the gelu is still recognised");
         assert_eq!(gelus.len(), 1, "and the gelu recogniser owns it");
     }
 }
