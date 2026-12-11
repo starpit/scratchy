@@ -93,6 +93,13 @@ struct Untiled {
     out_view: Ssa,
     /// The activation's row corner — an `scf`-free `index`, carried through unchanged.
     a_row: Ssa,
+    /// The corners the nest states its own block offsets at ([`Origin`]): the activation's
+    /// columns and the weight's (the `k` blocks), the weight's rows and the output's columns (the
+    /// `n` blocks).
+    a_cols: Origin,
+    w_rows: Origin,
+    w_cols: Origin,
+    out_cols: Origin,
     /// The untiled contraction's `outs` seed — a `tensor.splat` of the zero scalar. ⛔ THE SCALAR
     /// IS REUSED, NOT THE SPLAT: the loop body's seeds must be shaped `[1, bw]` (one output row
     /// of one N-block), while the untiled splat spans the whole `[m, n]` product. Reusing the
@@ -131,6 +138,40 @@ struct Untiled {
     matmul_res: Ssa,
 }
 
+/// ⭐ A TILE CORNER THE NEST MAY STATE ITS OWN BLOCK OFFSET AT — an access tile's index operand
+/// proven the constant 0. The nest reads each operand in blocks from its view's first element: a
+/// `k` block at column `kv` of the activation and of the weight, an `n` block at row `n_off` of
+/// the weight and column `n_off` of the output. Those are the untiled tiles' own elements only
+/// when the tiles start there. A contraction over a WINDOW — one head's lanes of the activation,
+/// its `[n, k]` block of a bank of kernels, its lanes of the output (`headmatmul.py`) — states a
+/// corner the block offsets would replace, and tiled anyway every head read head 0's lanes
+/// through head 0's kernel into head 0's columns. So a block offset is spelled only through an
+/// `Origin` ([`Origin::block`]), [`Origin::of`] is the one way to hold one, and a contraction
+/// with any other corner is not recognized: it stays untiled, as every unrecognized one does.
+mod origin {
+    use ktir_core::attrkey::AttrKey;
+    use ktir_core::ir::{Attr, Operation, Ssa};
+    use ktir_core::opkind::OpKind;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Origin(());
+
+    impl Origin {
+        /// `corner`, the op defining an access tile's index operand, when it is the constant 0.
+        pub(super) fn of(corner: &Operation<'_>) -> Option<Origin> {
+            (corner.op_type == OpKind::ArithConstant
+                && matches!(corner.attr(AttrKey::Value), Some(Attr::Int(0))))
+            .then_some(Origin(()))
+        }
+
+        /// The nest's block `offset`, at the corner this proves nothing else was stated at.
+        pub(super) fn block(self, offset: Ssa) -> Ssa {
+            offset
+        }
+    }
+}
+use origin::Origin;
+
 fn shape_of(op: &Operation<'_>) -> Option<Vec<i64>> {
     op.attributes
         .iter()
@@ -152,8 +193,9 @@ fn recognize(func: &IRFunction<'_>) -> Vec<Untiled> {
         .enumerate()
         .filter_map(|(i, op)| op.result.map(|r| (r, (i, op))))
         .collect();
-    // `ktdp.load` → the access tile it reads → the view that tile windows.
-    let through_load = |v: Ssa| -> Option<(Ssa, Ssa, Vec<i64>)> {
+    // `ktdp.load` → the access tile it reads → the view that tile windows, and the tile's
+    // `[row, column]` corner.
+    let through_load = |v: Ssa| -> Option<(Ssa, [Ssa; 2], Vec<i64>)> {
         let (_, ld) = def.get(&v)?;
         if ld.op_type != OpKind::KtdpLoad {
             return None;
@@ -163,9 +205,10 @@ fn recognize(func: &IRFunction<'_>) -> Vec<Untiled> {
             return None;
         }
         let view = *acc.operands.first()?;
-        let corner = *acc.operands.get(1)?;
+        let corner = [*acc.operands.get(1)?, *acc.operands.get(2)?];
         Some((view, corner, shape_of(acc)?))
     };
+    let origin = |corner: Ssa| def.get(&corner).and_then(|(_, op)| Origin::of(op));
     // ⭐ THE WSCALE READ, AS THE REAL PROGRAMS SPELL IT: the loaded `[1, n]` row
     // flows through `TensorCollapseShape` (`[1, n] → [n]`, the fusion's
     // canonical 1-D form) and `LinalgBroadcast` (the mulf's own broadcast to the
@@ -214,8 +257,15 @@ fn recognize(func: &IRFunction<'_>) -> Vec<Untiled> {
         if def.get(&init).map(|(_, o)| o.op_type) != Some(OpKind::TensorSplat) {
             continue;
         }
-        let (Some((a_view, a_row, a_dims)), Some((w_view, _, w_dims))) =
+        let (Some((a_view, [a_row, a_col], a_dims)), Some((w_view, [w_row, w_col], w_dims))) =
             (through_load(av), through_load(wv))
+        else {
+            continue;
+        };
+        // A contraction over a window of its activation's columns or of its weight keeps its
+        // own tiles ([`Origin`]).
+        let (Some(a_cols), Some(w_rows), Some(w_cols)) =
+            (origin(a_col), origin(w_row), origin(w_col))
         else {
             continue;
         };
@@ -288,6 +338,10 @@ fn recognize(func: &IRFunction<'_>) -> Vec<Untiled> {
         let Some(&out_view) = out_acc.operands.first() else {
             continue;
         };
+        // And one that writes a window of its output's columns.
+        let Some(out_cols) = out_acc.operands.get(2).and_then(|&c| origin(c)) else {
+            continue;
+        };
         let (Some(&m), Some(&k)) = (a_dims.first(), a_dims.get(1)) else {
             continue;
         };
@@ -333,6 +387,10 @@ fn recognize(func: &IRFunction<'_>) -> Vec<Untiled> {
             w_view,
             out_view,
             a_row,
+            a_cols,
+            w_rows,
+            w_cols,
+            out_cols,
             init_scalar,
             m,
             n,
@@ -456,7 +514,7 @@ fn tile_func<'a>(a: &'a Arena, func: &mut IRFunction<'a>) -> usize {
                 a,
                 Some(a_acc),
                 OpKind::KtdpConstructAccessTile,
-                &[p.a_view, row_idx, kv],
+                &[p.a_view, row_idx, p.a_cols.block(kv)],
             )
             .with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![1, kb])));
             ta.result_type = Some(IrType::AccessTile {
@@ -475,7 +533,8 @@ fn tile_func<'a>(a: &'a Arena, func: &mut IRFunction<'a>) -> usize {
             // orientation every producer states (`[n, k]` view): `[n_off ..+bw, kv ..+kb]`,
             // tile `[bw, kb]`.
             let (w_acc, w_val) = (g.mint(), g.mint());
-            let (wt_dims, wt_corner) = (vec![bw, kb], vec![noff, kv]);
+            let (wt_dims, wt_corner) =
+                (vec![bw, kb], vec![p.w_rows.block(noff), p.w_cols.block(kv)]);
             let mut tw = Operation::new(
                 a,
                 Some(w_acc),
@@ -546,7 +605,7 @@ fn tile_func<'a>(a: &'a Arena, func: &mut IRFunction<'a>) -> usize {
                     a,
                     Some(st_acc),
                     OpKind::KtdpConstructAccessTile,
-                    &[p.out_view, row_idx, noff],
+                    &[p.out_view, row_idx, p.out_cols.block(noff)],
                 )
                 .with_attr(
                     a,
@@ -608,7 +667,7 @@ fn tile_func<'a>(a: &'a Arena, func: &mut IRFunction<'a>) -> usize {
                 a,
                 Some(st_acc),
                 OpKind::KtdpConstructAccessTile,
-                &[p.out_view, row_idx, zero],
+                &[p.out_view, row_idx, p.out_cols.block(zero)],
             )
             .with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(row_dims.clone())));
             ts.result_type = Some(IrType::AccessTile {
@@ -743,10 +802,41 @@ mod tests {
     /// `[1, scale_cols]` scale row between the matmul and the store (`scale_cols` lets a test ship
     /// a row of the WRONG width, which the recognizer must refuse).
     fn contraction(m: i64, n: i64, k: i64, dequant: bool, scale_cols: i64) -> IRFunction<'static> {
+        contraction_at(m, n, k, dequant.then_some(scale_cols), None)
+    }
+
+    /// A corner of one of the contraction's three tiles.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Corner {
+        ActivationCols,
+        WeightRows,
+        WeightCols,
+        OutputCols,
+    }
+
+    /// [`contraction`] (dequantized by a `[1, scale_cols]` row when `dequant` states one), with
+    /// the corner `windowed` names 64 elements in — a window of that tile's view — and every
+    /// other corner at its view's first element.
+    fn contraction_at(
+        m: i64,
+        n: i64,
+        k: i64,
+        dequant: Option<i64>,
+        windowed: Option<Corner>,
+    ) -> IRFunction<'static> {
+        let (dequant, scale_cols) = (dequant.is_some(), dequant.unwrap_or(n));
+        let index = |c: Corner| -> &'static str {
+            match windowed == Some(c) {
+                true => "%c64",
+                false => "%c0",
+            }
+        };
         let mut ops = Ops::new();
         let a = ops.arena();
         let c0 = ops.op(Some("%c0"), OpKind::ArithConstant, &[]);
         let c0 = ops.attr(c0, AttrKey::Value, Attr::Int(0));
+        let c64 = ops.op(Some("%c64"), OpKind::ArithConstant, &[]);
+        let c64 = ops.attr(c64, AttrKey::Value, Attr::Int(64));
         let mk_view =
             |ops: &mut Ops, res: &'static str, arg: &'static str, dims: Vec<i64>, elem: DType| {
                 let o = ops.op(Some(res), OpKind::KtdpConstructMemoryView, &[arg]);
@@ -755,11 +845,15 @@ mod tests {
                 let o = ops.attr(o, AttrKey::MemorySpace, Attr::Str("HBM"));
                 ops.attr(o, AttrKey::Dtype, Attr::Dtype(elem))
             };
-        let mk_tile = |ops: &mut Ops, res: &'static str, view: &'static str, dims: Vec<i64>| {
+        let mk_tile = |ops: &mut Ops,
+                       res: &'static str,
+                       view: &'static str,
+                       [row, col]: [&'static str; 2],
+                       dims: Vec<i64>| {
             let o = ops.op(
                 Some(res),
                 OpKind::KtdpConstructAccessTile,
-                &[view, "%c0", "%c0"],
+                &[view, row, col],
             );
             ops.attr(o, AttrKey::Shape, ops.int_list(dims))
         };
@@ -768,7 +862,7 @@ mod tests {
             elem: DType::F16,
         };
 
-        let mut body = vec![c0];
+        let mut body = vec![c0, c64];
         body.push(mk_view(&mut ops, "%va", "%a_ptr", vec![m, k], DType::F16));
         body.push(mk_view(
             &mut ops,
@@ -791,11 +885,23 @@ mod tests {
             vec![m, n],
             DType::F16,
         ));
-        body.push(mk_tile(&mut ops, "%ta", "%va", vec![m, k]));
+        body.push(mk_tile(
+            &mut ops,
+            "%ta",
+            "%va",
+            ["%c0", index(Corner::ActivationCols)],
+            vec![m, k],
+        ));
         let la = ops.op(Some("%a_val"), OpKind::KtdpLoad, &["%ta"]);
         let la = ops.attr(la, AttrKey::Shape, ops.int_list(vec![m, k]));
         body.push(ops.ty(la, f16_tensor(vec![m, k])));
-        body.push(mk_tile(&mut ops, "%tw", "%vw", vec![n, k]));
+        body.push(mk_tile(
+            &mut ops,
+            "%tw",
+            "%vw",
+            [index(Corner::WeightRows), index(Corner::WeightCols)],
+            vec![n, k],
+        ));
         let lw = ops.op(Some("%w_val"), OpKind::KtdpLoad, &["%tw"]);
         let lw = ops.attr(lw, AttrKey::Shape, ops.int_list(vec![n, k]));
         body.push(ops.ty(lw, f16_tensor(vec![n, k])));
@@ -814,7 +920,13 @@ mod tests {
         let mm = ops.attr(mm, AttrKey::Shape, ops.int_list(vec![m, n]));
         body.push(ops.ty(mm, f16_tensor(vec![m, n])));
         let stored: &'static str = if dequant {
-            body.push(mk_tile(&mut ops, "%ts", "%vs", vec![1, scale_cols]));
+            body.push(mk_tile(
+                &mut ops,
+                "%ts",
+                "%vs",
+                ["%c0", "%c0"],
+                vec![1, scale_cols],
+            ));
             let ls = ops.op(Some("%s_val"), OpKind::KtdpLoad, &["%ts"]);
             let ls = ops.attr(ls, AttrKey::Shape, ops.int_list(vec![1, scale_cols]));
             body.push(ops.ty(ls, f16_tensor(vec![1, scale_cols])));
@@ -825,7 +937,13 @@ mod tests {
         } else {
             "%part"
         };
-        body.push(mk_tile(&mut ops, "%tout", "%vout", vec![m, n]));
+        body.push(mk_tile(
+            &mut ops,
+            "%tout",
+            "%vout",
+            ["%c0", index(Corner::OutputCols)],
+            vec![m, n],
+        ));
         body.push(ops.op(None, OpKind::KtdpStore, &[stored, "%tout"]));
         ops.func(
             "contraction",
@@ -867,6 +985,40 @@ mod tests {
         let found = recognize(&f);
         assert_eq!(found.len(), 1);
         assert!(found[0].scale.is_none());
+    }
+
+    /// ⭐ A CONTRACTION OVER A WINDOW KEEPS ITS OWN TILES — one head of a per-head matmul: its
+    /// lanes of the activation, its block of the kernel bank, its lanes of the output. The nest
+    /// states each operand in blocks from its view's first element, so tiling any of the four
+    /// would read or write head 0's. Each is left untiled, in both forms and at one row as at
+    /// several, and the pass rewrites nothing.
+    #[test]
+    fn a_contraction_over_a_window_is_left_untiled() {
+        for windowed in [
+            Corner::ActivationCols,
+            Corner::WeightRows,
+            Corner::WeightCols,
+            Corner::OutputCols,
+        ] {
+            for (m, dequant) in [(1, None), (31, None), (1, Some(96)), (31, Some(96))] {
+                let mut f = contraction_at(m, 96, 128, dequant, Some(windowed));
+                assert!(
+                    recognize(&f).is_empty(),
+                    "{windowed:?} at m={m}, dequant {dequant:?}: a windowed tile is not the nest's"
+                );
+                let before = f.operations.len();
+                assert_eq!(
+                    tile_func(Arena::global(), &mut f),
+                    0,
+                    "{windowed:?}: nothing tiled"
+                );
+                assert_eq!(
+                    f.operations.len(),
+                    before,
+                    "{windowed:?}: the program is kept"
+                );
+            }
+        }
     }
 
     /// A scale row of the WRONG width is not this contraction's dequant — the recognizer must
