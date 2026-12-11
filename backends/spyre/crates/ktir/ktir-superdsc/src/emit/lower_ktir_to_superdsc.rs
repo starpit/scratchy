@@ -2963,6 +2963,13 @@ pub fn elementwise_df<T: crate::collective::Tp>(
 ///
 /// A whole-tensor node (every corner 0) passes without looking, so nothing that is not windowed
 /// pays for it.
+///
+/// ⭐ THE LAW IS OF A PARAMETER THE PROGRAM WINDOWS AT ONE COLUMN CORNER. A [`Region`]'s corner is
+/// its parameter's FIRST access tile's ([`regions`]), which is the program's window of that tensor
+/// only when every tile over it takes the same columns ([`Region::c_cover`] is then the first
+/// tile's own). A program that tiles one parameter at several column windows (a walk a head: each
+/// head's lanes of one plane) states no one corner for it: each of its ops is addressed at its own
+/// tile's, by the walk that lowered that op from that tile, and this law says nothing of it.
 pub fn column_windows_are_honoured<T: crate::collective::Tp>(
     name: &str,
     r: &[Region],
@@ -2971,6 +2978,7 @@ pub fn column_windows_are_honoured<T: crate::collective::Tp>(
     let windowed: Vec<&Region> = r
         .iter()
         .filter(|x| x.c_start != 0 || x.r_start != 0)
+        .filter(|x| x.c_cover == (x.c_start, x.c_start + x.c_len.get()))
         .collect();
     if windowed.is_empty() {
         return Ok(());
@@ -10997,6 +11005,47 @@ mod elementwise_tests {
             "names the tensor and its window: {}",
             e.message
         );
+    }
+
+    /// A parameter the program tiles at several column windows states no one corner: its first
+    /// tile's is not held against the ops that read its other windows. The same bindings against
+    /// a parameter windowed once are refused.
+    #[test]
+    fn a_parameter_tiled_at_several_column_windows_states_no_one_corner() {
+        let mut sym = 0i64;
+        let logits = vec![
+            chunked(5, 1, 8192, 8192, 49155, false),
+            chunked(7, 1, 8192, 8192, 49155, true),
+        ];
+        let mut ops = scalarmul_scaled::<crate::collective::TpWorld<1>>(
+            "scalarmul_s1",
+            &ScaleSource::Bound { tid: 99 },
+            None,
+            &logits,
+            &mut sym,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        // The op of another window of the input: its binding sits at that window's corner.
+        let input = ops[0]
+            .arg_bindings
+            .iter_mut()
+            .find(|b| b.buffer == logits[0].name())
+            .expect("the input's binding");
+        input.offset_elems += 8192;
+        assert!(
+            column_windows_are_honoured("scalarmul_s1", &logits, &ops).is_err(),
+            "a parameter windowed once is held to its corner"
+        );
+        let several = vec![
+            Region {
+                c_cover: (8192, 24576),
+                ..logits[0]
+            },
+            logits[1],
+        ];
+        column_windows_are_honoured("scalarmul_s1", &several, &ops)
+            .expect("a parameter tiled at several column windows states no one corner");
     }
 
     // ── THE SCALARMUL'S OWN TWO FORMS — the #1112 row-split view leak, restated at the

@@ -4950,8 +4950,8 @@ const MLA_ROPE_FILE: &str = "mlarope.py";
 const MLA_ROPE_ENTRY: &str = "mla_rope_fwd";
 
 /// ⭐ A LATENT ATTENTION'S ROTATED PLANE — `heads` heads side by side, each `nope` un-rotated lanes
-/// then the `rope` lanes its rotation turns (`mlarope.py`'s constexprs). The query plane is the
-/// model's heads; the shared key is one head with no un-rotated lanes.
+/// then the `rope` lanes its rotation turns (`mlarope.py`'s constexprs): the query plane, the
+/// model's heads.
 ///
 /// The one constructor holds the laws the kernel's tiles and the walk's windows rest on: a head
 /// has a rope part, and both parts are whole sticks — head `h`'s rope part then starts on stick
@@ -4975,7 +4975,7 @@ impl MlaRopeGeometry {
         };
         Ok(Self {
             heads: heads.get(),
-            // No un-rotated lanes is the shared key's own shape, and has no stick law to hold.
+            // A head with no un-rotated lanes has no stick law to hold for them.
             nope: match nope {
                 0 => 0,
                 n => whole("un-rotated lanes", n)?,
@@ -5024,9 +5024,9 @@ pub struct MlaRopeOperands {
 
 /// THE LATENT ATTENTION'S ROTATION — `kernels/mlarope.py` over `at`'s tensors at geometry `g`:
 /// one spliced program named `name`, writing each head's rope part of `at.out` and nothing else
-/// of it. `node` is the tape op the rotation realizes (`MlaRopeQ`, or `MlaAppend` for the shared
-/// key) — its id and op key the program like every other; its tables and `P` are the lowering's
-/// own tensors, which the tape's node does not state.
+/// of it. `node` is the tape op the rotation realizes (`MlaRopeQ`) — its id and op key the program
+/// like every other; its tables and `P` are the lowering's own tensors, which the tape's node does
+/// not state.
 pub fn lower_mla_rope<
     T: ktir_superdsc::collective::Tp,
     F: scratchy_subtile::subtile_ir::RopeForm,

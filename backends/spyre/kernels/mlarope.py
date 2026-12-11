@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-head latent attention's rotation — `SubOp::MlaRopeQ`'s query heads and `SubOp::MlaAppend`'s
-shared key: each head's rope part rotated at its row's position.
+"""Multi-head latent attention's query rotation — `SubOp::MlaRopeQ`: each head's rope part rotated
+at its row's position.
 
 A head is `LANES` lanes of `x`: `NOPE` un-rotated lanes, then the `ROPE` lanes this kernel rotates
-(`NOPE + ROPE == LANES`; the shared key is one head with `NOPE == 0`). Head `h`'s rope part is
+(`NOPE + ROPE == LANES`). Head `h`'s rope part is
 
     x_r = x[:, h * LANES + NOPE : (h + 1) * LANES]
     out[:, h * LANES + NOPE : (h + 1) * LANES] = x_r * cos + (x_r @ P) * sin
@@ -13,6 +13,11 @@ pair's lanes, the one table every head reads. `P` is the pairing's signed lane p
 P` the pair partner of every lane under its sign: for adjacent pairs `(2i, 2i + 1)`,
 `(x_r @ P)[2i] = -x_r[2i + 1]` and `(x_r @ P)[2i + 1] = x_r[2i]`. The kernel states no pairing of its
 own: `P` is an operand, presented `[out, in]` as every kernel is (`matmul.py`'s transposed form).
+
+SEVERAL HEADS. The kernel is one `tl.dot` a head beside the products and the sum, which the walk
+lowers op by op. At one head it would be a single dot beside other compute, which the front end's
+matmul contract (`spyre-dot-to-linalg`) refuses: a one-head rotation states its `x @ P` as the
+matmul it is.
 
 THE UN-ROTATED LANES ARE NOT THIS KERNEL'S. It writes each head's rope part and nothing else; a
 head's `NOPE` lanes reach the output as a block copy (`blockcopy.py`), the lowering's own.

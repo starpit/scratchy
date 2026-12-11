@@ -815,14 +815,13 @@ fn spliced_head_matmul_executes_the_real_program() {
     );
 }
 
-/// The latent attention's rotations: glm-4.7-flash's query plane (20 heads, each 192 un-rotated
-/// lanes then a 64-lane rope part) and its shared key (one head, all rope), at decode and a
-/// prefill rung; and a small plane whose rope part is two sticks. (M, HEADS, NOPE, ROPE).
+/// The latent attention's query rotations: glm-4.7-flash's plane (20 heads, each 192 un-rotated
+/// lanes then a 64-lane rope part) at decode and a prefill rung; a plane of two heads that are
+/// all rope; and a small plane whose rope part is two sticks. (M, HEADS, NOPE, ROPE).
 const MLA_ROPE_SHAPES: &[(u32, u32, u32, u32)] = &[
     (1, 20, 192, 64),
     (31, 20, 192, 64),
-    (1, 1, 0, 64),
-    (31, 1, 0, 64),
+    (31, 2, 0, 64),
     (1, 4, 64, 128),
 ];
 
