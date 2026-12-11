@@ -322,7 +322,8 @@ def moe_gathered_corrected_sigmoid(x, router_logits, gate, up, down, correction_
         # `RouteArgsort` + `RouteTopK`, `moe_gathered`'s rounds over the keys: round `s` takes the
         # largest key among the experts not yet taken, and the lowest expert holding it, into
         # slot `s`. `RouteGatherScores`: the pick's own sigmoid, taken in the round that picks it
-        # — the one lane the pick names holds it; every other lane adds an exact 0.
+        # — the one lane the pick names holds it; every other lane adds an exact 0. A pad slot's
+        # round names an expert for the gather and takes no score: its score stays 0.
         taken = tl.zeros([1, E], dtype=tl.float16)
         indices = tl.zeros([1, SLOTS], dtype=tl.float16)
         picked = tl.zeros([1, SLOTS], dtype=tl.float16)
@@ -331,12 +332,13 @@ def moe_gathered_corrected_sigmoid(x, router_logits, gate, up, down, correction_
             m = tl.max(tl.where(free, keys, float("-inf")), 1).to(keys.dtype)
             i = tl.min(tl.where(free, tl.where(keys == m[:, None], lanes, E), E), 1).to(keys.dtype)
             indices = tl.where(slots == s, i[:, None], indices)
-            picked = tl.where(slots == s, tl.sum(tl.where(lanes == i[:, None], sig, 0.0), 1)[:, None],
-                              picked)
+            if s < TOP_K:
+                picked = tl.where(slots == s,
+                                  tl.sum(tl.where(lanes == i[:, None], sig, 0.0), 1)[:, None], picked)
             taken = tl.where(lanes == i[:, None], 1.0, taken)
-        # The `TOP_K` picks' scores; a pad slot's is 0. `RouteRenorm` divides them by their sum
-        # and `RouteScale` scales them, where the tape states each.
-        scores = tl.where(slots < TOP_K, picked, 0.0).to(tl.float32)
+        # The `TOP_K` picks' scores. `RouteRenorm` divides them by their sum and `RouteScale`
+        # scales them, where the tape states each.
+        scores = picked.to(tl.float32)
         if RENORM:
             scores = scores / tl.sum(scores, 1)[:, None]
         if ROUTE_SCALE != 1.0:
