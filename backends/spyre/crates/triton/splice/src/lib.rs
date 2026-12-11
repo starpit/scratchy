@@ -221,6 +221,28 @@ pub fn matmul_row(weight: &GemmWeight) -> TritonKernelRow {
     }
 }
 
+/// `SubOp::HeadMatmul`'s weight schemes: a contraction a head, each against its own block of the
+/// one kernel the heads' blocks are (`headmatmul.py`). A whole-function body: the walk lowers each
+/// head's `linalg.matmul` through the matmul door's windowed form.
+pub fn head_matmul_row(weight: &GemmWeight) -> TritonKernelRow {
+    match weight {
+        GemmWeight::Dense => TritonKernelRow::Spliced {
+            src: include_str!("../../../../kernels/headmatmul.py"),
+            file: "headmatmul.py",
+            entry: "head_matmul_fwd",
+            program: Program::Walk,
+        },
+        GemmWeight::Fp8Dynamic => TritonKernelRow::Refused(
+            "a float8 per-head kernel: `headmatmul.py` contracts 16-bit blocks, and a W8A8 \
+             per-head form is a kernel of its own",
+        ),
+        GemmWeight::Affine { .. } => TritonKernelRow::Refused(
+            "the affine weight scheme: the wavefront lowering skips affine presets before a \
+             tape is lowered, so no node of this shape is constructed on the spyre path",
+        ),
+    }
+}
+
 /// `SubOp::Elementwise`'s kinds. The kinds the DDL has no primitive for are enumerated
 /// with the same names the consumer's own refusal uses, so wiring one in fails at E0004
 /// until a producer-side decomposition lands.
@@ -305,9 +327,9 @@ pub fn lmlast_row() -> TritonKernelRow {
     }
 }
 
-/// THE BLOCK COPY — an all-gather consume's leg (`blockcopy.py`), placed by
-/// [`lower_block_copy`], which the spyre emitter's collective arm calls; no `SubOp` reaches it
-/// through [`row`].
+/// THE BLOCK COPY — an all-gather consume's leg and a `SliceCols`' column window
+/// (`blockcopy.py`), placed by [`lower_block_copy`], which the spyre emitter's own arms call; no
+/// `SubOp` reaches it through [`row`].
 pub fn blockcopy_row() -> TritonKernelRow {
     // The row's `entry` is the whole-block copy; a copy whose rows leave a tail is
     // `BLOCKCOPY_TAIL_ENTRY`, the same file's other entry (`blockcopy.py` says why there are two).
@@ -330,6 +352,7 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
     match op {
         SubOp::RmsNorm { gain, .. } => rmsnorm_row(*gain),
         SubOp::MatmulTile { weight, .. } => matmul_row(weight),
+        SubOp::HeadMatmul { weight, .. } => head_matmul_row(weight),
         SubOp::Elementwise(kind) => elementwise_row(*kind),
         SubOp::SiluMul => TritonKernelRow::Spliced {
             src: include_str!("../../../../kernels/silumul.py"),
@@ -456,7 +479,6 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
         | SubOp::SliceCols { .. }
         | SubOp::MlaRopeQ { .. }
         | SubOp::MlaAppend { .. }
-        | SubOp::HeadMatmul { .. }
         | SubOp::MlaAttend { .. }
         // ⛔ AND THE 2b EXPANSION KINDS, named here instead of `expansion_ops!()`: the
         // 2a routing above made the macro's patterns for THOSE kinds unreachable
@@ -1454,6 +1476,8 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             GemmWeight::Fp8Dynamic => 3,
             GemmWeight::Affine { .. } => 2,
         },
+        // `[x, W]`: the per-head kernel is one operand, its blocks the heads'.
+        SubOp::HeadMatmul { .. } => 2,
         SubOp::Elementwise(EwKind::Silu | EwKind::Gelu) => 1,
         SubOp::Elementwise(_) => 2,
         SubOp::ScalarMul { .. } => 1,
@@ -5004,6 +5028,54 @@ pub const fn fp8_epilogue_peak_bytes(m: u32, n: u64) -> u128 {
     FP8_EPILOGUE_LIVE_TILES * m as u128 * n as u128 * 2 + n as u128 * 2
 }
 
+/// ⭐ A PER-HEAD MATMUL'S GEOMETRY — `heads` heads, each reading the first `k` of its `lanes` lanes
+/// of the activation and writing its `n` lanes of the output (`headmatmul.py`'s constexprs).
+///
+/// The one constructor holds the laws the kernel's tiles and the door's windows rest on: the heads
+/// divide both widths, a head reads no more lanes than it has, and `lanes`, `k` and `n` are whole
+/// sticks — head `h`'s tiles then start on stick columns `h · lanes / 64` and `h · n / 64`, which
+/// is the only corner a stick-major tensor has an address for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadKernelGeometry {
+    heads: u32,
+    lanes: u32,
+    k: u32,
+    n: u32,
+}
+
+impl HeadKernelGeometry {
+    /// The geometry of `heads` heads over an `x_cols`-wide activation and an `n_total`-wide
+    /// output, each head's kernel `k` deep — refused, naming the numbers, where a law breaks.
+    pub fn of(heads: QueryHeads, x_cols: u32, k: u32, n_total: u32) -> Result<Self, String> {
+        use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+        let heads = heads.get();
+        if !x_cols.is_multiple_of(heads) || !n_total.is_multiple_of(heads) {
+            return Err(format!(
+                "{heads} heads divide neither its {x_cols}-wide activation nor its \
+                 {n_total}-wide output into whole heads"
+            ));
+        }
+        let (lanes, n) = (x_cols / heads, n_total / heads);
+        if k > lanes {
+            return Err(format!(
+                "a head's kernel reads {k} lanes of the {lanes} its head has ({x_cols} over \
+                 {heads} heads)"
+            ));
+        }
+        let whole = |what: &str, v: u32| {
+            StickExtent::<Fp16>::new(v)
+                .map(|s| s.elems())
+                .map_err(|e| format!("a head's {what}: {e}"))
+        };
+        Ok(Self {
+            heads,
+            lanes: whole("lanes of the activation", lanes)?,
+            k: whole("kernel depth", k)?,
+            n: whole("lanes of the output", n)?,
+        })
+    }
+}
+
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
@@ -5197,6 +5269,33 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("M_TOTAL", Bound::Int(m_total))?;
             ce("N_TOTAL", Bound::Int(n_total))?;
             ce("C_START", Bound::Int(lit(c_start)))?;
+        }
+        (
+            SubOp::HeadMatmul {
+                heads,
+                k,
+                n,
+                weight: GemmWeight::Dense,
+            },
+            "head_matmul_fwd",
+        ) => {
+            for p in ["desc_a", "desc_w", "desc_o"] {
+                signature.insert(
+                    p.to_string(),
+                    ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
+                );
+            }
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
+                Ok(())
+            };
+            let g = HeadKernelGeometry::of(*heads, node.inputs[0].region.cols.len(), *k, *n)
+                .map_err(|e| format!("triton splice: headmatmul t{}: {e}", out.tensor.index()))?;
+            ce("M", Bound::Int(m_e))?;
+            ce("HEADS", Bound::Int(lit(g.heads)))?;
+            ce("LANES", Bound::Int(lit(g.lanes)))?;
+            ce("K", Bound::Int(lit(g.k)))?;
+            ce("N", Bound::Int(lit(g.n)))?;
         }
         (SubOp::SiluMul, "silumul_fwd") => {
             // The kernel's own parameter spellings: desc_g, desc_u, desc_o, then the
@@ -5752,6 +5851,8 @@ fn reader_states_logical_width<F: scratchy_subtile::subtile_ir::RopeForm>(op: &S
             | SubOp::Reshape { .. }
             | SubOp::KvQuantize { .. }
             | SubOp::TanhSoftCap { .. }
+            | SubOp::SliceCols { .. }
+            | SubOp::HeadMatmul { .. }
             | SubOp::AllReduce
             | SubOp::AllGather { .. }
             | SubOp::ReduceScatter { .. }
@@ -5899,6 +6000,8 @@ fn grid<F: scratchy_subtile::subtile_ir::RopeForm>(
         SubOp::RmsNorm { .. } => Ok(vec![1]),
         SubOp::SiluMul => Ok(vec![1]),
         SubOp::MatmulTile { .. } => Ok(vec![1]),
+        // One work item: the heads are a `tl.static_range` inside the kernel.
+        SubOp::HeadMatmul { .. } => Ok(vec![1]),
         SubOp::Elementwise(_) => Ok(vec![1]),
         SubOp::ScalarMul { .. } => Ok(vec![1]),
         // ONE WORK ITEM: the position loop is a constant-trip `tl.range` inside the
@@ -6483,6 +6586,10 @@ fn program_stem<F: scratchy_subtile::subtile_ir::RopeForm>(
             // arity match holds.
             other => unreachable!("elementwise kind {other:?} has no program stem"),
         };
+    }
+    // A whole-function body named for the op it is, as the sampler's is.
+    if let SubOp::HeadMatmul { .. } = &node.op {
+        return "headmatmul";
     }
     // ⭐ THE 2a KINDS THAT SHARE ANOTHER FAMILY'S PROGRAM but keep their OWN builder
     // names — read off the NODE, like the elementwise stems above, because the
