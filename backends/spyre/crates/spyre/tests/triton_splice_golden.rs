@@ -637,6 +637,163 @@ fn spliced_dense_matmul_lowers_through_the_door() {
     }
 }
 
+/// The per-head matmul's shapes: glm-4.7-flash's query absorption (each of 20 heads reads the 192
+/// un-rotated lanes of its 256 through its `[192, 512]` kernel) and value decompression (each
+/// reads its 512 latent lanes through its `[512, 256]` kernel), at decode and a prefill rung; and
+/// a small one. (M, HEADS, LANES, K, N a head).
+const HEAD_MATMUL_SHAPES: &[(u32, u32, u32, u32, u32)] = &[
+    (1, 20, 256, 192, 512),
+    (31, 20, 256, 192, 512),
+    (1, 20, 512, 512, 256),
+    (31, 20, 512, 512, 256),
+    (1, 4, 128, 64, 128),
+];
+
+/// ⭐ A MATMUL PER HEAD IS ONE CONTRACTION A HEAD — `kernels/headmatmul.py` through the door: the
+/// name law, and one dense contraction for each head, each over its window of the activation, its
+/// block of the one kernel and its window of the output.
+#[test]
+fn spliced_head_matmul_lowers_through_the_door() {
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir(m, heads, lanes, k, n);
+        let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let node = &ir.nodes[0];
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            node, &ir, true,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled {what}: {e}"));
+        assert_eq!(
+            spliced.op_name,
+            format!("headmatmul_s{}", node.id.index()),
+            "op_name ({what})"
+        );
+        let mut sym = 0i64;
+        let emitted = door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| panic!("spliced program lowered ({what}): {}", e.message));
+        let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+        for o in &emitted {
+            for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            funcs,
+            [("batchmatmul".to_string(), heads as usize)]
+                .into_iter()
+                .collect(),
+            "one contraction a head and nothing else ({what})"
+        );
+    }
+}
+
+/// ⭐ A HEAD'S LANES AND ITS KERNEL'S WHOLE STICKS — the splice refuses, by name, a head whose
+/// lanes, kernel depth or output lanes are not whole sticks: a window of a stick-major tensor is a
+/// run of whole stick columns.
+#[test]
+fn a_head_matmul_off_whole_sticks_is_refused_by_name() {
+    for (lanes, k, n, names) in [
+        (96u32, 64u32, 128u32, "lanes of the activation"),
+        (128, 96, 128, "kernel depth"),
+        (128, 64, 96, "lanes of the output"),
+    ] {
+        let ir = head_matmul_ir(1, 4, lanes, k, n);
+        let err = match scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir.nodes[0],
+            &ir,
+            true,
+        ) {
+            Ok(_) => panic!("lanes={lanes} k={k} n={n} lowered"),
+            Err(e) => e,
+        };
+        assert!(err.contains(names), "lanes={lanes} k={k} n={n}: {err}");
+    }
+}
+
+/// ⭐ THE PER-HEAD MATMUL COMPUTES EACH HEAD THROUGH ITS OWN KERNEL — the real spliced program
+/// through the production session entry, against a host reference over the weight as the kernel
+/// states it, `[heads·n, k]` (head `h`'s block its rows `h·n ..`). The lanes of a head its kernel
+/// does not read hold values that would show in the result, every head's kernel differs, and no
+/// kernel is square, so a wrong window, a neighbour's block or a transposed read each miss.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn spliced_head_matmul_executes_the_real_program() {
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir(m, heads, lanes, k, n);
+        // A value in (-1, 1) that repeats along no axis of either tensor.
+        let noise = |i: u32, salt: u32| -> f32 {
+            let x = i
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt)
+                .rotate_left(13);
+            (x.wrapping_mul(2246822519) >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let x: Vec<f32> = (0..m * heads * lanes)
+            .map(|i| {
+                // The lanes past a head's first `k` are not its kernel's: large, so a read of
+                // one moves the result past the tolerance.
+                if i % lanes < k {
+                    noise(i, 1) * 0.25
+                } else {
+                    8.0
+                }
+            })
+            .collect();
+        let w: Vec<f32> = (0..heads * n * k).map(|i| noise(i, 2) * 0.125).collect();
+        let mut want = vec![0.0f32; (m * heads * n) as usize];
+        for r in 0..m {
+            for h in 0..heads {
+                for j in 0..n {
+                    let mut acc = 0.0f32;
+                    for i in 0..k {
+                        acc += x[(r * heads * lanes + h * lanes + i) as usize]
+                            * w[((h * n + j) * k + i) as usize];
+                    }
+                    want[(r * heads * n + h * n + j) as usize] = acc;
+                }
+            }
+        }
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[spliced_node_group(&ir, 0)], &[2u64])],
+            Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("build the one-program session ({what}): {e:?}"));
+        let out = session
+            .run_step(
+                0,
+                vec![
+                    (0, x, vec![m as usize, (heads * lanes) as usize]),
+                    (1, w, vec![(heads * n) as usize, k as usize]),
+                ],
+                &[(2, 0)],
+            )
+            .unwrap_or_else(|e| panic!("run the spliced head matmul ({what}): {e:?}"));
+        let max_abs = max_abs_err(&out[&2], &want);
+        assert!(
+            max_abs < 0.05,
+            "the per-head matmul diverged from the host reference ({what}): max abs err {max_abs}"
+        );
+    }
+}
+
 /// ⛔ THE GOLDEN IS NOT EXECUTION. The byte-identity gate pins the DESCRIPTOR emission
 /// through the door, but the E2E serving path (`spyre-emu`) executes the spliced KTIR
 /// programs themselves through the emulator's fused/resident path — a different consumer
@@ -1911,6 +2068,40 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
         op: SubOp::MatmulTile {
             n,
+            weight: scratchy_subtile::lower::GemmWeight::Dense,
+        },
+        inputs: vec![whole(0), whole(1)],
+        output: whole(2),
+    };
+    SubtileIR {
+        dims: Dims::default(),
+        tensors,
+        num_sources: 2,
+        nodes: vec![node],
+        result: TensorId::from_index(2),
+        op_output: Vec::new(),
+    }
+}
+
+/// `x[m, heads·lanes]`, head `h` reading its first `k` lanes through its own `[k, n]` kernel into
+/// its `n` lanes of `out[m, heads·n]`, as a one-node [`SubtileIR`]: the tape's `HeadMatmul`, its
+/// weight stated as the tape states it, `[heads·k, n]`.
+fn head_matmul_ir(m: u32, heads: u32, lanes: u32, k: u32, n: u32) -> SubtileIR {
+    let tensors = vec![
+        TensorShape::lit(m, heads * lanes),
+        TensorShape::lit(heads * k, n),
+        TensorShape::lit(m, heads * n),
+    ];
+    let whole = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: tensors[t].whole(),
+    };
+    let node = SubtileNode {
+        id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
+        op: SubOp::HeadMatmul {
+            heads: scratchy_triton_splice::QueryHeads::new(heads),
+            k,
+            n: heads * n,
             weight: scratchy_subtile::lower::GemmWeight::Dense,
         },
         inputs: vec![whole(0), whole(1)],
