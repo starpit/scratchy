@@ -878,7 +878,8 @@ fn lanes(seed: u64, n: usize) -> Vec<f64> {
 
 /// One request's step over a latent cache: `rows` query rows (the context's last tokens) of
 /// `HEADS` query heads over one kv head whose key is `K` lanes and whose value `V`, walking
-/// `walk`'s pages of a `pages`-page pool.
+/// `walk`'s pages of a `pages`-page pool. A head's query is `Q` lanes, its key query the `K` of
+/// them from lane `NOPE` on.
 struct LatentStep {
     rows: usize,
     pages: usize,
@@ -894,6 +895,9 @@ impl LatentStep {
     const HEADS: usize = 4;
     const K: usize = 64;
     const V: usize = 128;
+    /// The lanes of a head's query ahead of its key query.
+    const NOPE: usize = 192;
+    const Q: usize = Self::NOPE + Self::K;
     const BLOCK: usize = 64;
     /// The live slots of the last walked page: the context ends inside it.
     const LIVE_TAIL: usize = 37;
@@ -905,7 +909,7 @@ impl LatentStep {
         Mla::new(
             QueryHeads::new(Self::HEADS as u32),
             LatentRank::new(Self::V as u32),
-            HeadDim::new(192),
+            HeadDim::new(Self::NOPE as u32),
             RotDim::new(Self::K as u32),
             HeadDim::new(256),
             AttnScale::new(Self::SCALE as f32),
@@ -916,6 +920,65 @@ impl LatentStep {
     /// Slot `slot` of page `page`'s `width` lanes of a folded pool.
     fn slot(pool: &[f64], width: usize, page: usize, slot: usize) -> &[f64] {
         &pool[(page * Self::BLOCK + slot) * width..][..width]
+    }
+
+    /// The heads' whole queries holding the key queries `qk` (`K` lanes a head): each head's `Q`
+    /// lanes, its key query from lane `NOPE` on and every lane ahead of it LOUD, as large as a key
+    /// query's — a kernel that took a head's key query from anywhere else scores against those.
+    fn whole_query(qk: &[f64]) -> Vec<f64> {
+        let heads = qk.len() / Self::K;
+        let mut q: Vec<f64> = lanes(41, heads * Self::Q)
+            .iter()
+            .map(|lane| 4.5 * lane)
+            .collect();
+        for (head, key) in qk.chunks(Self::K).enumerate() {
+            q[head * Self::Q + Self::NOPE..][..Self::K].copy_from_slice(key);
+        }
+        q
+    }
+
+    /// What a kernel that read each head's FIRST `K` lanes of the whole queries `q` would take
+    /// for the key queries.
+    fn first_lanes(q: &[f64]) -> Vec<f64> {
+        q.chunks(Self::Q)
+            .flat_map(|head| head[..Self::K].iter().copied())
+            .collect()
+    }
+
+    /// The kernels' `key_lanes` operand, `[Q, K]`, as the splice states it
+    /// ([`LatentLanes::picks`]).
+    fn key_lanes() -> Arg {
+        let lanes = LatentLanes::of(Self::latent()).expect("the latent cache's lanes");
+        let picks: Vec<f64> = (0..Self::Q as u32)
+            .flat_map(|lane| {
+                (0..Self::K as u32).map(move |key| f64::from(u8::from(lanes.picks(lane, key))))
+            })
+            .collect();
+        f16_arg(&picks, vec![Self::Q, Self::K])
+    }
+
+    /// ⭐ THE KEY QUERY IS READ WHERE IT LIES. `got` is the kernel's answer at key queries `qk` and
+    /// value queries `qv`, whose `reference` is the attention's own arithmetic: the attention
+    /// whose key queries are each head's FIRST lanes of the whole query misses it by at least
+    /// `CONTROL_MARGIN` gates, so an answer inside the gate read the lanes from `NOPE` on.
+    fn reads_the_key_where_it_lies(
+        what: &str,
+        got: &[f64],
+        gate: f64,
+        qk: &[f64],
+        qv: &[f64],
+        reference: impl Fn(&[f64], &[f64]) -> Vec<f64>,
+    ) {
+        let misplaced = Self::first_lanes(&Self::whole_query(qk));
+        let miss = max_abs(got, &reference(&misplaced, qv));
+        println!("{what}: a key query read from each head's first lanes misses ours by {miss:.3e}");
+        assert!(
+            miss > CONTROL_MARGIN * gate,
+            "{what}: the attention of each head's first {} lanes lands {miss:.3e} from the \
+             kernel's answer — inside {CONTROL_MARGIN} gates, so this step cannot tell where the \
+             key query was read",
+            Self::K
+        );
     }
 
     /// Row `r`'s head `h`'s key query points at one cached token's key and its value query at
@@ -1003,8 +1066,9 @@ impl LatentStep {
         .blocks() as usize
     }
 
-    /// The step on the emulator, at key queries `qk` and value queries `qv`: the decode kernel at
-    /// one query row, the prefill kernel past it.
+    /// The step on the emulator, at key queries `qk` (handed over inside the heads' whole
+    /// queries, [`Self::whole_query`]) and value queries `qv`: the decode kernel at one query row,
+    /// the prefill kernel past it.
     fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
         let rows = TokenRows::new(nz(self.rows as u32));
         let k = latent_attn_kernel::<Fp16>(LatentAttnGeometry {
@@ -1053,7 +1117,11 @@ impl LatentStep {
         let row_index: Vec<i32> = (0..self.rows as i32).collect();
         let out_shape = vec![self.rows, Self::HEADS * Self::V];
         let mut bound = vec![
-            f16_arg(qk, vec![self.rows, Self::HEADS * Self::K]),
+            f16_arg(
+                &Self::whole_query(qk),
+                vec![self.rows, Self::HEADS * Self::Q],
+            ),
+            Self::key_lanes(),
             f16_arg(qv, out_shape.clone()),
             i32_arg(&row_index, vec![self.rows]),
             f16_arg(&self.keys, vec![self.pages, Self::BLOCK * Self::K]),
@@ -1105,6 +1173,9 @@ impl LatentStep {
                  {CONTROL_MARGIN} gates, so this step cannot tell the two-part score from it"
             );
         }
+        Self::reads_the_key_where_it_lies(what, &got, gate, &self.qk, &self.qv, |qk, qv| {
+            self.reference(qk, qv)
+        });
         // The kernel itself, its value query zeroed, IS the key-only attention: the control's
         // reference is one the kernel can reach.
         let err = max_abs(
@@ -1243,7 +1314,8 @@ impl LatentBatch {
             )
     }
 
-    /// The batch on the emulator, at key queries `qk` and value queries `qv`.
+    /// The batch on the emulator, at key queries `qk` (inside the heads' whole queries,
+    /// [`LatentStep::whole_query`]) and value queries `qv`.
     fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
         let c = self.chunking();
         assert_eq!(
@@ -1292,7 +1364,11 @@ impl LatentBatch {
         let out = run(
             &f,
             vec![
-                f16_arg(qk, vec![self.seqs, Self::HEADS * Self::K]),
+                f16_arg(
+                    &LatentStep::whole_query(qk),
+                    vec![self.seqs, Self::HEADS * LatentStep::Q],
+                ),
+                LatentStep::key_lanes(),
                 f16_arg(qv, out_shape.clone()),
                 i32_arg(&rep, vec![e]),
                 f16_arg(&self.keys, vec![self.pages(), Self::BLOCK * Self::K]),
@@ -1336,6 +1412,9 @@ impl LatentBatch {
                  {CONTROL_MARGIN} gates, so this batch cannot tell the two-part score from it"
             );
         }
+        LatentStep::reads_the_key_where_it_lies(what, &got, gate, &self.qk, &self.qv, |qk, qv| {
+            self.reference(qk, qv)
+        });
     }
 }
 

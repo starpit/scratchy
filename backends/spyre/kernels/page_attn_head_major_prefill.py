@@ -182,15 +182,21 @@ def page_attn_head_major_prefill_kernel(query, query_row_index, k_pages, v_pages
 # THE PREFILL KERNEL ABOVE OVER A LATENT CACHE (multi-head latent attention, absorbed): one kv head
 # every query head shares, its key `K_SIZE` lanes (the token's rotated rope key) and its value
 # `V_SIZE` lanes (the token's latent). A head's score over a cached token is its key query against
-# the key PLUS its value query against the value — `query_k` `[num_tokens, num_heads * K_SIZE]`,
-# `query_v` `[num_tokens, num_heads * V_SIZE]` — and its output is the softmax-weighted values,
+# the key PLUS its value query against the value, and its output is the softmax-weighted values,
 # `out` `[num_tokens, num_heads * V_SIZE]`. Every other operand, the walk in trips and the online
 # softmax are the kernel above's at `num_kv_heads = 1`.
+#
+# A HEAD'S KEY QUERY IS `K_SIZE` OF ITS `Q_SIZE` LANES OF `query` `[num_tokens, num_heads * Q_SIZE]`
+# (the rotated part of the head's query, where the model's projection left it): `key_lanes`
+# `[Q_SIZE, K_SIZE]` holds a one where a head's lane is that key lane and a zero elsewhere, so one
+# `tl.dot` against it reads every head's key query. Its value query is its `V_SIZE` lanes of
+# `query_v` `[num_tokens, num_heads * V_SIZE]`.
 @triton.jit
-def page_attn_latent_prefill_kernel(query_k, query_v, query_row_index, k_pages, v_pages,  #
-                                    page_index_table, mask_stack, out,  #
+def page_attn_latent_prefill_kernel(query, key_lanes, query_v, query_row_index, k_pages,  #
+                                    v_pages, page_index_table, mask_stack, out,  #
                                     NUM_TOKENS: tl.constexpr, NUM_HEADS: tl.constexpr,  #
-                                    K_SIZE: tl.constexpr, V_SIZE: tl.constexpr,  #
+                                    Q_SIZE: tl.constexpr, K_SIZE: tl.constexpr,  #
+                                    V_SIZE: tl.constexpr,  #
                                     BLOCK_SIZE: tl.constexpr, NUM_PAGES: tl.constexpr,  #
                                     NUM_BLOCKS: tl.constexpr, TRIP_BLOCKS: tl.constexpr,
                                     PADDED_QUERY_LEN: tl.constexpr,  #
@@ -198,10 +204,12 @@ def page_attn_latent_prefill_kernel(query_k, query_v, query_row_index, k_pages, 
     INT32_ELEMS_PER_STICK: tl.constexpr = 32
     P: tl.constexpr = PADDED_QUERY_LEN
     G: tl.constexpr = NUM_HEADS
+    lanes = tl.make_tensor_descriptor(key_lanes, shape=[Q_SIZE, K_SIZE], strides=[K_SIZE, 1],
+                                      block_shape=[Q_SIZE, K_SIZE])
     if P >= 8:
-        qk_desc = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS, NUM_HEADS * K_SIZE],
-                                            strides=[NUM_HEADS * K_SIZE, 1],
-                                            block_shape=[1, NUM_HEADS * K_SIZE])
+        q_desc = tl.make_tensor_descriptor(query, shape=[NUM_TOKENS, NUM_HEADS * Q_SIZE],
+                                           strides=[NUM_HEADS * Q_SIZE, 1],
+                                           block_shape=[1, NUM_HEADS * Q_SIZE])
         qv_desc = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
                                             strides=[NUM_HEADS * V_SIZE, 1],
                                             block_shape=[1, NUM_HEADS * V_SIZE])
@@ -211,12 +219,12 @@ def page_attn_latent_prefill_kernel(query_k, query_v, query_row_index, k_pages, 
         rows_desc = tl.make_tensor_descriptor(query_row_index, shape=[P], strides=[1],
                                               block_shape=[P])
         rows = rows_desc.load([0])
-        qk_rows = qk_desc.gather(rows, 0)
+        q_rows = q_desc.gather(rows, 0)
         qv_rows = qv_desc.gather(rows, 0)
     else:
-        qk_tile = tl.make_tensor_descriptor(query_k, shape=[NUM_TOKENS, NUM_HEADS * K_SIZE],
-                                            strides=[NUM_HEADS * K_SIZE, 1],
-                                            block_shape=[P, NUM_HEADS * K_SIZE])
+        q_tile = tl.make_tensor_descriptor(query, shape=[NUM_TOKENS, NUM_HEADS * Q_SIZE],
+                                           strides=[NUM_HEADS * Q_SIZE, 1],
+                                           block_shape=[P, NUM_HEADS * Q_SIZE])
         qv_tile = tl.make_tensor_descriptor(query_v, shape=[NUM_TOKENS, NUM_HEADS * V_SIZE],
                                             strides=[NUM_HEADS * V_SIZE, 1],
                                             block_shape=[P, NUM_HEADS * V_SIZE])
@@ -224,8 +232,11 @@ def page_attn_latent_prefill_kernel(query_k, query_v, query_row_index, k_pages, 
                                              strides=[NUM_HEADS * V_SIZE, 1],
                                              block_shape=[P, NUM_HEADS * V_SIZE])
         first = tl.load(query_row_index)
-        qk_rows = qk_tile.load([first, 0])
+        q_rows = q_tile.load([first, 0])
         qv_rows = qv_tile.load([first, 0])
+    # each head's key query: the lanes of its query `key_lanes` picks
+    qk_rows = tl.dot(tl.reshape(q_rows, [1, P * NUM_HEADS, Q_SIZE]),
+                     tl.reshape(lanes.load([0, 0]), [1, Q_SIZE, K_SIZE]), out_dtype=tl.float16)
     qk = tl.reshape(tl.trans(tl.reshape(qk_rows, [P, NUM_HEADS, K_SIZE]), (1, 0, 2)),
                     [1, G * P, K_SIZE])
     qv = tl.reshape(tl.trans(tl.reshape(qv_rows, [P, NUM_HEADS, V_SIZE]), (1, 0, 2)),
