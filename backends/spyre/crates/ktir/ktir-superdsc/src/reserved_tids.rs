@@ -306,24 +306,24 @@ pub const KV_BLOCK_INDEX_TID: u32 = u32::MAX - 120;
 
 /// ⭐⭐⭐⭐⭐ THE ROPE-P **CLASS** REGION — one P placement per class of the rope-P class set.
 ///
-/// ## The one class the factored rotate leaves
-/// Only a rotate's lane factor reads a staged P ([`RotateHalf`](crate::sdsc_abstract::RotateHalf)),
-/// and at fp16 only the one-stick head (`hd` 64) has one; a head whose half is whole sticks rotates
-/// by stick moves. So the class set ([`rope_p_table_class_hds`]) is empty or `[64]`, its one class
-/// is [`ROPE_P_TID`], and no bake names a slot of this region. The slots stay reserved: a baked id
-/// is never repointed.
+/// ## The classes the factored rotate leaves
+/// Only a rotate's lane factor reads a staged P ([`RotateHalf`](crate::sdsc_abstract::RotateHalf)).
+/// At fp16 that is the one-stick head (`hd` 64) and every rotation unit inside a stick
+/// ([`StickUnit`](crate::sdsc_abstract::StickUnit): two, for a rope that pairs adjacent lanes); a
+/// head whose half is whole sticks rotates by stick moves. A model whose ropes share one rotation
+/// unit has the one class, [`ROPE_P_TID`], and names no slot of this region.
 ///
 /// ## Class ordering
-/// Classes are head dims sorted descending; class 0 is [`ROPE_P_TID`]. Later classes would take
-/// this region's slots, each its own `[hd_c, hd_c]` table (never a composite P: a wide class's
-/// contraction would read a narrow class's block).
+/// Classes are rotation units sorted descending; class 0 is [`ROPE_P_TID`]. Later classes take
+/// this region's slots, each its own `[side, side]` table
+/// ([`rope_p_side`](crate::sdsc_abstract::rope_p_side); never a composite P: one class's
+/// contraction would read another class's block).
 ///
 /// [`rope_p_class_hds`]: crate::reserved_tids::rope_p_class_hds
 pub const ROPE_P_CLASS_BASE: u32 = u32::MAX - 121;
 
 /// Reserved tid for the rope-P table of class `idx` of the rope-P class set
-/// ([`rope_p_table_class_hds`], sorted descending; class 0 = the widest = [`ROPE_P_TID`] itself). The
-/// set holds at most the one-stick head, so class 0 is the one class a bake names.
+/// ([`rope_p_table_class_hds`], sorted descending; class 0 = the widest = [`ROPE_P_TID`] itself).
 pub fn rope_p_class_tid(idx: usize) -> u32 {
     KernelTableFamily::RopeP.class_tid(idx)
 }
@@ -429,10 +429,11 @@ pub fn rope_p_class_hds(hds: impl Iterator<Item = u32>) -> Vec<u32> {
     out
 }
 
-/// The rope-P class set: the distinct head dims, in class order ([`rope_p_class_hds`]), of ropes
-/// whose rotate has a lane factor
-/// ([`RotateHalf::reads_lane_table`](crate::sdsc_abstract::RotateHalf::reads_lane_table)), at fp16
-/// empty or `[64]`. The placement pass, the wiring and the Triton layout all read this.
+/// The rope-P class set: the distinct rotation units, in class order ([`rope_p_class_hds`]), of
+/// ropes whose rotate has a lane factor
+/// ([`RotateHalf::reads_lane_table`](crate::sdsc_abstract::RotateHalf::reads_lane_table)): at fp16
+/// the one-stick head and the units inside a stick. The placement pass, the wiring and the Triton
+/// layout all read this.
 pub fn rope_p_table_class_hds(hds: impl Iterator<Item = u32>) -> Vec<u32> {
     rope_p_class_hds(hds)
         .into_iter()
@@ -1128,4 +1129,20 @@ fn only_a_lane_factor_rope_takes_a_p_class() {
         Vec::<u32>::new()
     );
     assert_eq!(rope_p_table_class_hds([64u32].into_iter()), vec![64]);
+}
+
+/// A rotation unit inside a stick moves lanes inside it at any plane width, so it takes a class:
+/// two (adjacent lanes) alone is class 0, and beside a one-stick head it is the narrower class.
+/// A width that neither is whole sticks nor divides one has no factored rotate and takes none.
+#[test]
+fn a_unit_inside_a_stick_takes_a_p_class() {
+    assert_eq!(rope_p_table_class_hds([2u32, 2].into_iter()), vec![2]);
+    assert_eq!(
+        rope_p_table_class_hds([2u32, 256, 64].into_iter()),
+        vec![64, 2]
+    );
+    assert_eq!(
+        rope_p_table_class_hds([3u32, 48, 96].into_iter()),
+        Vec::<u32>::new()
+    );
 }

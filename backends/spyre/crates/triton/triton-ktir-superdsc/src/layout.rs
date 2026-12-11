@@ -594,7 +594,9 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // and its ops name `ROPE_P_TID` exactly as a uniform model's do (the byte-identity law).
         rope_class_hds = rope_p_table_class_hds(std::iter::once(hd));
         for (class, &hd_c) in rope_class_hds.iter().enumerate() {
-            let size = synth_footprint_bytes(&[hd_c, hd_c], Df::Fp16);
+            // `[side, side]`: the class's unit in whole sticks.
+            let side = ktir_superdsc::sdsc_abstract::rope_p_side(hd_c);
+            let size = synth_footprint_bytes(&[side, side], Df::Fp16);
             pack(
                 name,
                 rope_p_class_tid(class),

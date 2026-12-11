@@ -1549,9 +1549,54 @@ fn a_prompt_chunks_rope_does_not_grow_with_its_rows() {
 }
 
 /// One spliced rope program through the production session entry, checked against a
-/// host NeoX reference over the worker-staged bytes.
+/// host NeoX reference over the worker-staged bytes: granite's theta 1e7, every head of a position
+/// at that position's angles.
 #[cfg(feature = "spyre-emu")]
 fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
+    let theta = 1e7f32;
+    let ran = run_one_spliced_rope(mq, heads, hd, |p, _head, i| {
+        let inv_freq = theta.powf(-(2.0 * i as f32) / hd as f32);
+        p as f32 * inv_freq
+    });
+    let max_abs = max_abs_f32(&ran.got, &ran.want);
+    assert!(
+        max_abs < 0.05,
+        "the REAL spliced rope program diverged from the host reference (mq={mq} \
+         heads={heads} hd={hd}): max abs err {max_abs}"
+    );
+}
+
+/// What one spliced rope program read and wrote ([`run_one_spliced_rope`]): the plane and its
+/// logical tables as staged, the program's output, and the host reference.
+#[cfg(feature = "spyre-emu")]
+struct SplicedRope {
+    x: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    got: Vec<f32>,
+    want: Vec<f32>,
+}
+
+#[cfg(feature = "spyre-emu")]
+fn max_abs_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0, f32::max)
+}
+
+/// One spliced rope program through the production session entry, beside the host reference over
+/// the worker-staged bytes: rotate-half inside every `hd`-wide unit, unit `u` of position `p`
+/// turning its pair `i` by `angle(p, u, i)`. A NeoX rope's unit is its head; a rope that pairs
+/// adjacent lanes has a unit of two, one pair each.
+#[cfg(feature = "spyre-emu")]
+fn run_one_spliced_rope(
+    mq: u32,
+    heads: u32,
+    hd: u32,
+    angle: impl Fn(usize, usize, usize) -> f32,
+) -> SplicedRope {
     use std::borrow::Cow;
 
     // ⛔ PRODUCTION'S PLANE, NOT THE TALL NODE: `rope_ir` states `[mq·heads, hd]`, which the splice reads
@@ -1601,30 +1646,24 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
 
     // The host data, staged EXACTLY as the worker stages it: x token-major
     // `[mq*heads, hd]` (row = position*heads + head), and cos/sin as `spyre_forward`'s
-    // `tile` builds them — `rope_cos_sin(pos, hd, theta)` rows replicated across the
-    // heads of each position (granite's theta 1e7). The f32 reference is NeoX
-    // `x*cos + rotate_half(x)*sin` over the same bytes.
+    // `tile` builds them — each unit's full-width row, both halves equal. The f32 reference
+    // is `x*cos + rotate_half(x)*sin` over the same bytes.
     let tall = (mq * heads) as usize;
     let half = (hd / 2) as usize;
-    let theta = 1e7f32;
     let x: Vec<f32> = (0..tall * hd as usize)
         .map(|i| ((i % 13) as f32) * 0.01 - 0.06)
         .collect();
     let table = |which: usize| -> Vec<f32> {
         let mut buf = vec![0.0f32; tall * hd as usize];
         for p in 0..mq as usize {
-            // `rope_cos_sin`'s own row: full-width, both halves equal.
-            let mut row = vec![0.0f32; hd as usize];
-            for i in 0..half {
-                let inv_freq = theta.powf(-(2.0 * i as f32) / hd as f32);
-                let ang = p as f32 * inv_freq;
-                let (s, c) = ang.sin_cos();
-                row[i] = if which == 0 { c } else { s };
-                row[i + half] = if which == 0 { c } else { s };
-            }
             for h in 0..heads as usize {
                 let off = (p * heads as usize + h) * hd as usize;
-                buf[off..off + hd as usize].copy_from_slice(&row);
+                for i in 0..half {
+                    let (s, c) = angle(p, h, i).sin_cos();
+                    let v = if which == 0 { c } else { s };
+                    buf[off + i] = v;
+                    buf[off + i + half] = v;
+                }
             }
         }
         buf
@@ -1643,14 +1682,11 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
     // ⭐ THE DEVICE FORM OF THE SIN TABLE — the kernel reads `sin'` for a rotate of stick moves
     // (`SIN_SIGNED`), so the session is staged the worker's way: the plain table through its
     // rotate's own `SinTable` (the one law). The host reference above keeps the plain table.
-    let mut sin_device = sin;
-    ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks(hd),
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    )
-    .unwrap_or_else(|| panic!("hd {hd} has a factored rotate"))
-    .sin_table()
-    .sign_heads(&mut sin_device);
+    let mut sin_device = sin.clone();
+    ktir_superdsc::sdsc_abstract::RotUnit::of(hd)
+        .and_then(|unit| unit.sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16))
+        .unwrap_or_else(|| panic!("hd {hd} has a factored rotate"))
+        .sign_heads(&mut sin_device);
 
     let mut session =
         scratchy_target_spyre::runner::SpyreSession::new_multi(&[(&[group], &[2u64])], Vec::new())
@@ -1659,28 +1695,68 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
         .run_step(
             0,
             vec![
-                (0, x, vec![tall, hd as usize]),
-                (1, cos, vec![tall, hd as usize]),
+                (0, x.clone(), vec![tall, hd as usize]),
+                (1, cos.clone(), vec![tall, hd as usize]),
                 (2, sin_device, vec![tall, hd as usize]),
             ],
             &[(3, 0)],
         )
         .unwrap_or_else(|_| panic!("run the spliced rope program (mq={mq} heads={heads} hd={hd})"));
-    let got = &out[&3];
+    let got = out[&3].clone();
     assert_eq!(
         got.len(),
         tall * hd as usize,
         "mq={mq} heads={heads} hd={hd}"
     );
-    let mut max_abs = 0.0f32;
-    for (g, w) in got.iter().zip(&want) {
-        max_abs = max_abs.max((g - w).abs());
+    SplicedRope {
+        x,
+        cos,
+        sin,
+        got,
+        want,
     }
-    assert!(
-        max_abs < 0.05,
-        "the REAL spliced rope program diverged from the host reference (mq={mq} \
-         heads={heads} hd={hd}): max abs err {max_abs}"
-    );
+}
+
+/// ⭐ A ROPE THAT PAIRS ADJACENT LANES, EXECUTED — the rotate of `(x[2i] + i·x[2i+1]) · e^{iθ_i}`,
+/// which is rotate-half at a unit of two lanes: the SAME kernel, told its unit, through the same
+/// session entry. Three planes: a decode's shared 64-lane key, a prompt chunk of it (positions
+/// outnumber its 32 pairs, so the kernel loops over the pairs), and a 576-lane plane no head dim
+/// has. Pair `k` of every 64 lanes turns at its own frequency, and the positions start at one —
+/// position zero turns nothing, and a rotate that turns nothing is every rotate.
+///
+/// THE CONTROL: the same bytes rotated as a one-stick head rotates them (lane `i` with lane
+/// `i + 32`) miss the program's output by several times the gate, so the gate can tell the two.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn a_rope_of_adjacent_lanes_executes_as_a_unit_of_two() {
+    const GATE: f32 = 5e-3;
+    let angle = |p: usize, pair: usize, _i: usize| {
+        (p + 1) as f32 * 1e6f32.powf(-(2.0 * (pair % 32) as f32) / 64.0)
+    };
+    for (mq, lanes) in [(1u32, 64u32), (64, 64), (4, 576)] {
+        let ran = run_one_spliced_rope(mq, lanes / 2, 2, angle);
+        // The one-stick head's rotate over the same plane and tables.
+        let mut halves = vec![0.0f32; ran.x.len()];
+        for row in 0..ran.x.len() / 64 {
+            for i in 0..32 {
+                let (lo, hi) = (row * 64 + i, row * 64 + i + 32);
+                halves[lo] = ran.x[lo] * ran.cos[lo] - ran.x[hi] * ran.sin[lo];
+                halves[hi] = ran.x[hi] * ran.cos[hi] + ran.x[lo] * ran.sin[hi];
+            }
+        }
+        let control = max_abs_f32(&ran.want, &halves);
+        assert!(
+            control > 4.0 * GATE,
+            "mq={mq} lanes={lanes}: pairing adjacent lanes and pairing halves differ by only \
+             {control}, so this data cannot tell them apart"
+        );
+        let err = max_abs_f32(&ran.got, &ran.want);
+        assert!(
+            err < GATE,
+            "mq={mq} lanes={lanes}: the spliced rope at a unit of two is not the adjacent-lane \
+             rotate: max abs err {err}"
+        );
+    }
 }
 
 /// ⛔ THE BATCHED-DECODE LM-HEAD GATE. A result-width matmul with an ODD vocab at
@@ -2220,6 +2296,74 @@ fn spliced_rope_lowers_through_the_door() {
             });
         }
     }
+}
+
+/// ⭐ A ROPE THAT PAIRS ADJACENT LANES IS THE ONE-STICK HEAD'S DEVICE PROGRAM. A rotation unit of
+/// two lowers through the door to the lane factor — `xc`, ONE matmul against the staged P, `rs`,
+/// the add — and over the same plane those four descriptors are the one-stick head's, operand for
+/// operand: the two ropes differ in the bytes of the P table they stage
+/// (`a_class_stages_its_p_over_whole_sticks`) and nowhere in what the device runs. A head whose
+/// half is whole sticks has no such matmul.
+#[test]
+fn a_rope_of_adjacent_lanes_lowers_as_the_lane_factor() {
+    let lower = |mq: u32, heads: u32, hd: u32| {
+        let ir = rope_plane_ir(mq, heads, hd);
+        let weight_ids: HashSet<u32> = [0u32, 1u32, 2u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, mq),
+        )
+        .unwrap_or_else(|e| panic!("layout minted mq={mq} heads={heads} hd={hd}: {e}"));
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir.nodes[0],
+            &ir,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled mq={mq} heads={heads} hd={hd}: {e}"));
+        let mut sym = 0i64;
+        door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "spliced program lowered (mq={mq} heads={heads} hd={hd}): {}",
+                e.message
+            )
+        })
+        .into_iter()
+        .map(|o| (o.op_name, o.op))
+        .collect::<Vec<_>>()
+    };
+    // (rows, lanes): a decode's shared key, a prompt chunk of it, and twenty heads of 256 lanes.
+    for (mq, lanes) in [(1u32, 64u32), (64, 64), (4, 5120)] {
+        let adjacent = lower(mq, lanes / 2, 2);
+        let names: Vec<&str> = adjacent.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["rope_xc_o3", "rope_rot_o3", "rope_rs_o3", "rope_out_o3"],
+            "mq={mq} lanes={lanes}: a unit of two is the lane factor's four ops"
+        );
+        assert_eq!(
+            adjacent,
+            lower(mq, lanes / 64, 64),
+            "mq={mq} lanes={lanes}: the device program is the one-stick head's"
+        );
+    }
+    let wide = lower(4, 40, 128);
+    assert!(
+        wide.iter().all(|(n, _)| n != "rope_rot_o3"),
+        "a head whose half is whole sticks rotates by stick moves, with no P matmul"
+    );
 }
 
 /// One rope node as a one-node [`SubtileIR`]: `rotate(x, cos, sin) -> out` over
