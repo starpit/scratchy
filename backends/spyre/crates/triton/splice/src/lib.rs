@@ -1878,7 +1878,7 @@ pub use ktir_superdsc::sdsc_abstract::{
 /// The shared head facts every paged kernel's geometry states — re-exported so the leg and the tests
 /// mint them from the same crate the splice reads them from.
 pub use scratchy_ir::model_facts::{
-    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim,
+    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, LatentRank, Mla, QueryHeads, RotDim,
 };
 
 /// An int32 stick (spyre-inference's `INT32_ELEMS_PER_STICK`) — the baked generation's flit in
@@ -2274,6 +2274,18 @@ pub fn batched_decode_row() -> TritonKernelRow {
 }
 
 /// The paged KV write's row — `reshape_and_cache_head_major.py`, spyre-inference's
+/// THE ATTENTION FAMILY's decode kernel over a latent cache — `page_attn_head_major_decode.py`'s
+/// `page_attn_latent_decode_kernel`: the decode kernel at one kv head whose key and value differ in
+/// width and whose score reads both (a multi-head latent attention, absorbed).
+pub fn latent_attn_decode_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/page_attn_head_major_decode.py"),
+        file: "page_attn_head_major_decode.py",
+        entry: "page_attn_latent_decode_kernel",
+        program: Program::PagedAttn,
+    }
+}
+
 /// `reshape_and_cache_head_major_kernel`: the scatter half of a KV writer (`RopeAppend`), its own
 /// program.
 pub fn kv_write_row() -> TritonKernelRow {
@@ -4621,6 +4633,75 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
 /// ([`KvPoolFormat`]) per window, and the card's KV round-trip leg launches it as minted.
 pub fn paged_attn_program<P: DataFormat>(g: PagedAttnGeometry) -> Result<KtirNode, String> {
     paged_attn_kernel::<P>(g)?.program()
+}
+
+/// ⭐ A LATENT CACHE'S DECODE ATTENTION GEOMETRY — what `page_attn_latent_decode_kernel` is compiled
+/// at: the query's rows, the latent attention's own facts (its heads, its key's lanes — the rope
+/// part — its value's lanes — the latent — and its scale), the scheduler's block, the pages its
+/// view of the pools covers and the pages its walk reads.
+#[derive(Clone, Copy, Debug)]
+pub struct LatentAttnGeometry {
+    /// `NUM_TOKENS` — the query's rows.
+    pub rows: TokenRows,
+    /// `NUM_HEADS`, `K_SIZE` (its rope part), `V_SIZE` (its latent) and `SCALE`.
+    pub latent: Mla,
+    /// `BLOCK_SIZE` — the scheduler's block.
+    pub block: SchedulerBlockTokens,
+    /// `NUM_PAGES` — the pages the kernel's view of the pools covers.
+    pub pages: ContextPages,
+    /// `NUM_BLOCKS` — the pages the walk reads.
+    pub blocks: WalkBlocks,
+}
+
+/// ⭐ A LATENT CACHE'S DECODE ATTENTION KERNEL — `page_attn_latent_decode_kernel` at `g`
+/// (`[query_k, query_v, query_row_index, k_pages, v_pages, page_index_table, kv_row_pool,
+/// mask_stack, out]`), its pools 16-bit. The key and the value are each whole sticks — a cached
+/// page's key rows and value rows are then whole stick planes — refused, naming the width, where
+/// one is not.
+pub fn latent_attn_decode_kernel(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
+    use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+    let LatentAttnGeometry {
+        rows,
+        latent,
+        block,
+        pages,
+        blocks,
+    } = g;
+    let whole = |what: &str, v: u32| {
+        StickExtent::<Fp16>::new(v)
+            .map(|s| s.elems())
+            .map_err(|e| format!("triton splice: a latent cache's {what}: {e}"))
+    };
+    paged_kernel(
+        latent_attn_decode_row(),
+        vec![
+            ("query_k", fixed("*fp16")?),
+            ("query_v", fixed("*fp16")?),
+            ("query_row_index", fixed("*i32")?),
+            ("k_pages", pool_ptr::<Fp16>()),
+            ("v_pages", pool_ptr::<Fp16>()),
+            ("page_index_table", fixed("*i32")?),
+            ("kv_row_pool", fixed("*i32")?),
+            ("mask_stack", fixed("*fp16")?),
+            ("out", fixed("*fp16")?),
+        ],
+        vec![
+            ("NUM_TOKENS", int(rows.get())),
+            ("NUM_HEADS", int(latent.heads().get())),
+            (
+                "K_SIZE",
+                int(whole("key (its rope part)", latent.rope().get())?),
+            ),
+            (
+                "V_SIZE",
+                int(whole("value (its latent)", latent.latent().get())?),
+            ),
+            ("BLOCK_SIZE", int(block.get())),
+            ("NUM_PAGES", int(pages.get())),
+            ("NUM_BLOCKS", int(blocks.get())),
+            ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+        ],
+    )
 }
 
 /// ⭐ A BATCHED DECODE'S GEOMETRY — what `batched_decode_head_major` is compiled at: one query row a
