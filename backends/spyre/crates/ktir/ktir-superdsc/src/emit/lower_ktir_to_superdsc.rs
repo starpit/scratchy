@@ -5825,20 +5825,7 @@ pub struct RopeAt<'a> {
 pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     a: RopeAt<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let RopeAt {
-        name: _name,
-        x,
-        cos,
-        sin,
-        out,
-        t,
-        mq: rows_e,
-        total: total_e,
-        head: hd_e,
-        sym_id_base,
-        layout,
-    } = a;
-    let (mq, total) = (rows_e.get(), total_e.get());
+    let (t, total) = (a.t, a.total.get());
     // ⭐ THE HEAD WIDTH IS A TYPE — nonzero and a whole number of sticks by construction, so the
     // old `hd == 0` and part-stick cases cannot be written here at all.
     let hdw = crate::sdsc_abstract::HeadWidth::of_whole_sticks(HD);
@@ -5850,7 +5837,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     }
     // ⭐ THE ROPE'S EXTENTS, AS THE PRODUCER DECLARED THEM: its rows, its columns and its head
     // width, and the head count their quotient.
-    let heads = total_e.per(hd_e).get();
+    let heads = a.total.per(a.head).get();
     // ⭐ THE ROTATE, FACTORED — read off `rope_p_entry` by the ONE derivation, at the rope's fp16
     // lanes. A head whose half straddles a stick has no factored form: a build error, by name.
     let lanes = crate::sdsc_abstract::Lanes::FP16;
@@ -5863,6 +5850,108 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
             hdw.sticks()
         ));
     };
+    rope_emit(
+        a,
+        RopeFactors {
+            stick: Some(StickFactor {
+                moves: rotate.stick_moves(),
+                heads,
+                pitch_sticks: hdw.sticks(),
+            }),
+            lane: rotate.lane().map(|lane| LaneFactor {
+                lane,
+                unit: hd,
+                sticks: heads * hdw.sticks(),
+            }),
+        },
+    )
+}
+
+/// RoPE at a rotation unit INSIDE a stick ([`StickUnit`](crate::sdsc_abstract::StickUnit)) — a
+/// rope that pairs adjacent lanes is the unit of two. Sticks stay in place at such a unit, so the
+/// rotate is the lane factor alone
+/// ([`LaneSwap::of_stick_unit`](crate::sdsc_abstract::LaneSwap::of_stick_unit), read off
+/// `rope_p_entry`): the same `xc`, one matmul against the unit's staged P, `rs` and the add that
+/// [`rope_at`] emits for a one-stick head, over a plane of any whole number of sticks.
+pub fn rope_in_stick<T: crate::collective::Tp>(
+    a: RopeAt<'_>,
+    unit: crate::sdsc_abstract::StickUnit,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let t = a.t;
+    // The lane factor contracts the plane's stick-column rows, so the plane is whole sticks.
+    let plane = crate::superdsc_opspec::StickExtent::<crate::superdsc_opspec::Fp16>::of(a.total)
+        .map_err(|e| Error {
+            message: format!(
+                "RopeRotate t{t}: a rope of rotation unit {} rotates whole sticks of lanes: {e}",
+                unit.get()
+            ),
+        })?;
+    let lanes = crate::sdsc_abstract::Lanes::FP16;
+    let Some(lane) = crate::sdsc_abstract::LaneSwap::of_stick_unit(unit, lanes) else {
+        return err(format!(
+            "RopeRotate t{t}: a rotation unit of {} pairs no lanes (`rope_p_entry`), so there is \
+             no rotate to lower",
+            unit.get()
+        ));
+    };
+    rope_emit(
+        a,
+        RopeFactors {
+            stick: None,
+            lane: Some(LaneFactor {
+                lane,
+                unit: unit.get(),
+                sticks: plane.elems() / FP16_ELEMS_PER_STICK,
+            }),
+        },
+    )
+}
+
+/// What a rope's lowering spends of its rotate ([`rope_emit`]).
+struct RopeFactors<'r> {
+    /// The stick factor — `None` for a unit inside a stick, whose sticks stay in place.
+    stick: Option<StickFactor<'r>>,
+    /// The lane factor — `None` for a head whose rotate is stick moves alone.
+    lane: Option<LaneFactor>,
+}
+
+/// A lane factor as the plane spends it: the rotation unit its P class is keyed by
+/// ([`BundleLayout::rope_p_tid`], `rope_p_entry`'s `hd`) and the plane's width in sticks — the
+/// stick-column rows the one matmul contracts per row.
+struct LaneFactor {
+    lane: crate::sdsc_abstract::LaneSwap,
+    unit: u32,
+    sticks: u32,
+}
+
+/// A head's stick factor: its moves, each banded over `heads` heads `pitch_sticks` sticks apart.
+struct StickFactor<'r> {
+    moves: &'r [crate::sdsc_abstract::StickMove],
+    heads: u32,
+    pitch_sticks: u32,
+}
+
+/// The rope's ops from its rotate's factors: `xc`, the stick moves, the lane factor, the add.
+fn rope_emit<T: crate::collective::Tp>(
+    a: RopeAt<'_>,
+    factors: RopeFactors<'_>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let RopeAt {
+        name: _name,
+        x,
+        cos,
+        sin,
+        out,
+        t,
+        mq: rows_e,
+        total: total_e,
+        head: _,
+        sym_id_base,
+        layout,
+    } = a;
+    let RopeFactors { stick, lane } = factors;
+    let (mq, total) = (rows_e.get(), total_e.get());
+    let lanes = crate::sdsc_abstract::Lanes::FP16;
     use SynthRole as R;
     let out_id = PlaceId::Act(t);
     let xc = syn(layout, out_id.synth(R::Xc)); // x · cos
@@ -5878,7 +5967,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     }
     let rows_all = crate::sdsc_abstract::RowCount::of_token_rows(rows_e);
     let cols_all = crate::sdsc_abstract::BlockCols::of_feature_cols(total_e);
-    let mut ops: Vec<EmittedOp<T>> = Vec::with_capacity(rotate.stick_moves().len() + 4);
+    let mut ops: Vec<EmittedOp<T>> = Vec::new();
     // cos/sin are the worker's head-TILED `[mq, total]` tables (`tile_one` replicates the hd-wide row
     // across `total/hd` heads), so a whole-tensor read sees, for every head, its position's angles.
     ops.push(pw2(
@@ -5896,46 +5985,53 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     // A move multiplies its sticks of EVERY head of `x` by the signed table at its OWN output
     // sticks and writes them to the same output sticks of `rs`, every row, every lane in place: the
     // heads are the bands, the head width their pitch.
-    for m in rotate.stick_moves() {
-        ops.push(
-            crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands(
-                &format!("rope_rs_s{}_o{t}", m.dst()),
-                op_func_from_str("multiply"),
-                &[
+    if let Some(StickFactor {
+        moves,
+        heads,
+        pitch_sticks,
+    }) = stick
+    {
+        for m in moves {
+            ops.push(
+                crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands(
+                    &format!("rope_rs_s{}_o{t}", m.dst()),
+                    op_func_from_str("multiply"),
+                    &[
+                        crate::ir::bridge::tiled_op_sdsc_op::BandAt {
+                            name: &x,
+                            stick: m.src(),
+                        },
+                        crate::ir::bridge::tiled_op_sdsc_op::BandAt {
+                            name: &sin,
+                            stick: m.dst(),
+                        },
+                    ],
                     crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                        name: &x,
-                        stick: m.src(),
-                    },
-                    crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                        name: &sin,
+                        name: &rs,
                         stick: m.dst(),
                     },
-                ],
-                crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                    name: &rs,
-                    stick: m.dst(),
-                },
-                crate::ir::bridge::tiled_op_sdsc_op::StickBands {
-                    rows: mq,
-                    bands: heads,
-                    band_sticks: m.sticks(),
-                    pitch_sticks: hdw.sticks(),
-                    df: Df::Fp16,
-                },
-                sym_id_base,
-                layout,
-            )
-            .map_err(|e| Error { message: e })?,
-        );
+                    crate::ir::bridge::tiled_op_sdsc_op::StickBands {
+                        rows: mq,
+                        bands: heads,
+                        band_sticks: m.sticks(),
+                        pitch_sticks,
+                        df: Df::Fp16,
+                    },
+                    sym_id_base,
+                    layout,
+                )
+                .map_err(|e| Error { message: e })?,
+            );
+        }
     }
     // The lane factor: every stick permutes its lanes the same way, so P's stick-0 block, one
     // `[lanes, lanes]` kernel, serves every stick-column row; K = N = one stick. P carries the
     // sign, so this rope reads the plain table.
-    if let Some(lane) = rotate.lane() {
-        let p_tid = layout.and_then(|l| l.rope_p_tid(hd)).ok_or_else(|| Error {
+    if let Some(LaneFactor { lane, unit, sticks }) = lane {
+        let p_tid = layout.and_then(|l| l.rope_p_tid(unit)).ok_or_else(|| Error {
             message: format!(
-                "RopeRotate t{t}: head_dim {hd}'s rotate moves lanes inside a stick, so it reads a \
-                 staged P table, and BundleLayout.rope_class_hds {:?} holds no class for it \
+                "RopeRotate t{t}: a rotation unit of {unit} moves lanes inside a stick, so it reads \
+                 a staged P table, and BundleLayout.rope_class_hds {:?} holds no class for it \
                  (registry desync — the placement pass and this lowering disagree about which P \
                  table it reads)",
                 layout.map(|l| l.rope_class_hds.clone()).unwrap_or_default(),
@@ -5948,8 +6044,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
         }
         let width = lane.width().get();
         let m = MatM::of_stick_column_rows(crate::sdsc_abstract::RowCount::of_stick_column_rows(
-            heads * hdw.sticks(),
-            mq,
+            sticks, mq,
         ));
         ops.push(assemble_matmul_off(
             &format!("rope_rot_o{t}"),

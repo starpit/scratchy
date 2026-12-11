@@ -11,6 +11,16 @@ which, written per half (x1 = x[..., :d//2], x2 = x[..., d//2:]), is
     out1 = x1 * cos - x2 * sin
     out2 = x2 * cos + x1 * sin
 
+⭐ `HEAD_DIM` IS THE ROTATION UNIT — the lanes one rotate-half spans — and `H` the units of one
+position. A NeoX rope's unit is its head, as above. A rope that pairs ADJACENT lanes,
+
+    out[2i]   = x[2i] * cos_i - x[2i+1] * sin_i
+    out[2i+1] = x[2i+1] * cos_i + x[2i] * sin_i
+
+is this kernel at `HEAD_DIM = 2`, `HALF = 1`, `H = lanes / 2`: each pair is a unit, `x1` its even
+lane and `x2` its odd one. Nothing below reads which it is. The tables are staged a full unit
+wide with both halves equal, so pair `i`'s two lanes both hold `cos_i` (and `sin_i`).
+
 THE SPLICE'S CONTRACT — the door (`ktir_superdsc_door::rope`) derives the node's facts
 from the program's own views and access tiles, so the kernel states them:
 
