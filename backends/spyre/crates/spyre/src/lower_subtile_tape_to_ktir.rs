@@ -700,6 +700,77 @@ fn slice_cols<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     }
 }
 
+/// ⭐ A LATENT ATTENTION'S QUERY ROTATION — `MlaRopeQ`: the output is the query plane with each
+/// head's rope part rotated at its row's position. `kernels/mlarope.py` writes the rope parts,
+/// reading the graph's minted tables and permutation ([`crate::latent_rotary::LatentRotary`]); a
+/// head's un-rotated lanes reach the output as they are, one block copy a head (`blockcopy.py`
+/// over the head's run of stick columns).
+///
+/// A plane of one head is refused by the rotation's own front end: its kernel is one contraction
+/// beside other compute (`mlarope.py`, SEVERAL HEADS).
+fn mla_rope_q<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    rotary: Option<&crate::latent_rotary::LatentRotary>,
+    mla: scratchy_ir::model_facts::Mla,
+) -> NodeLowering<T> {
+    use scratchy_subtile::subtile_ir::{Range, Region, TensorRegion};
+    let name = format!("mlaropeq_s{}", node.id.index());
+    let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
+        let rotary = rotary.ok_or_else(|| {
+            format!("{name}: no rotation tables were minted into this graph for it to read")
+        })?;
+        let g =
+            scratchy_triton_splice::MlaRopeGeometry::of(mla.heads(), mla.nope().get(), mla.rope())?;
+        let (x, out) = (node.inputs[0], node.output);
+        let stored = |t: TensorId| ir.tensors[t.index()].cols.len();
+        let whole = |t: TensorId| TensorRegion {
+            tensor: t,
+            region: ir.tensors[t.index()].whole(),
+        };
+        // Head `h`'s un-rotated lanes of a plane: the first `nope` of its `lanes`.
+        let unrotated = |plane: TensorRegion, h: u32| TensorRegion {
+            tensor: plane.tensor,
+            region: Region {
+                rows: plane.region.rows,
+                cols: Range::new(
+                    plane.region.cols.start + h * g.lanes(),
+                    Extent::lit(g.nope()),
+                ),
+            },
+        };
+        let mut ops = Vec::with_capacity(g.heads() as usize + 1);
+        for h in 0..g.heads() {
+            ops.push(scratchy_triton_splice::lower_block_copy(
+                node,
+                unrotated(x, h),
+                stored(x.tensor),
+                unrotated(out, h),
+                stored(out.tensor),
+                &format!("{name}_h{h}"),
+            )?);
+        }
+        ops.push(scratchy_triton_splice::lower_mla_rope(
+            node,
+            ir,
+            scratchy_triton_splice::MlaRopeOperands {
+                x,
+                cos: whole(rotary.cos()),
+                sin: whole(rotary.sin()),
+                p: whole(rotary.partner()),
+                out,
+            },
+            g,
+            &name,
+        )?);
+        Ok(ops)
+    })();
+    match lowered {
+        Ok(ops) => NodeLowering::Ops(ops),
+        Err(reason) => NodeLowering::Unhandled(reason),
+    }
+}
+
 /// ⭐ WHAT AN EXCHANGE SENDS — a collective's first exchange its node's own operand; every later
 /// one (an all-reduce's round past 0) the running sum entering it, the node's output, which the
 /// round before wrote. The emitter's consumes and the bake's emulator gate both read it here.
@@ -1222,7 +1293,15 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         return NodeLowering::Ops(Vec::new());
     }
     let Some(block) = blocks.driven_by(node.id) else {
-        return lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows);
+        return lower_one_node(
+            node,
+            ir,
+            folds,
+            mints,
+            active_cap,
+            rows_are_requests,
+            query_rows,
+        );
     };
     let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
         let g = block.geometry;
@@ -1268,6 +1347,9 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     // The IR's weight folds, recognised once for the whole walk ([`WeightFolds::of`]).
     folds: &WeightFolds,
+    // What was minted into the graph: the sources a step's device form reads that the step
+    // itself does not state (a latent attention's rotation tables and permutation).
+    mints: &crate::graph_mints::GraphMints,
     // Sweep KV extent for AttnDecode (paged-attn ladder rung); FULL ⇒ full cap. See main's
     // `lower_attn_node`.
     active_cap: ActiveCap,
@@ -1333,10 +1415,10 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         | SubOp::Mamba2 { .. }
         | SubOp::ExpertAct { .. }
         | SubOp::Mean
-        | SubOp::MlaRopeQ { .. }
         | SubOp::MlaAppend { .. }
         | SubOp::MlaAttend { .. } => Unhandled(format!("{:?} has no SuperDSC kernel", node.op)),
         SubOp::SliceCols { offset, cols } => slice_cols(node, ir, *offset, *cols),
+        SubOp::MlaRopeQ { mla } => mla_rope_q(node, ir, mints.latent_rotary.as_ref(), *mla),
         // ⭐ A MATMUL PER HEAD — `kernels/headmatmul.py`: one windowed contraction a head, over
         // its lanes of the activation, its block of the one kernel and its lanes of the output.
         SubOp::HeadMatmul { .. } => {
@@ -1675,10 +1757,11 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // layer boundary to split the weight segment on. An empty map is what tells the layout that
     // banking is not expressible here, leaving the tail spill as the only lever (`&Default::default()`
     // rather than a bool, so there is one spelling of "the layer structure" and not two).
+    // The unrolled lowering walks the graph as the front end states it: nothing is minted into it.
+    let mints = crate::graph_mints::GraphMints::default();
     let bundle_layout = compute_bundle_layout::<T, F>(
         ir,
-        // The unrolled lowering walks node by node: it folds nothing.
-        &crate::graph_mints::GraphMints::default(),
+        &mints,
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &[],
@@ -1700,7 +1783,15 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // stop; everything else collects into the worklist/host-routed sets below.
     let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
-        match lower_one_node(node, ir, &folds, active_cap, rows_are_requests, query_rows) {
+        match lower_one_node(
+            node,
+            ir,
+            &folds,
+            &mints,
+            active_cap,
+            rows_are_requests,
+            query_rows,
+        ) {
             NodeLowering::Ops(v) => ops.extend(v),
             NodeLowering::Unhandled(s) => {
                 // A MALFORMED matmul is an immediate hard stop (it must never bake);
@@ -4897,5 +4988,125 @@ mod attn_scale_weight_fold_tests {
             attn_scale_weight_folds(&ir).is_empty(),
             "a scale of 1.0 multiplies nothing and must fold nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod mla_rope_q_tests {
+    use super::*;
+    use crate::graph_mints::GraphMints;
+    use crate::latent_rotary::LatentRotary;
+    use scratchy_ir::model_facts as mf;
+    use scratchy_subtile::extent::Dims;
+    use scratchy_subtile::subtile_ir::{TensorRegion, TensorShape};
+
+    type Alone = ktir_superdsc::collective::TpWorld<1>;
+
+    const ROWS: u32 = 4;
+
+    /// glm-4.7-flash's query plane over [`ROWS`] rows (20 heads, each 192 un-rotated lanes then a
+    /// 64-lane rope part), rotated into a plane of its own: the one source, then the output.
+    fn graph() -> SubtileIR {
+        let mla = mf::Mla::new(
+            mf::QueryHeads::new(20),
+            mf::LatentRank::new(512),
+            mf::HeadDim::new(192),
+            mf::RotDim::new(64),
+            mf::HeadDim::new(256),
+            mf::AttnScale::new(0.0625),
+        )
+        .expect("glm-4.7-flash's latent attention");
+        let plane = TensorShape::lit(ROWS, 20 * 256);
+        let whole = |t: usize| TensorRegion {
+            tensor: TensorId::from_index(t),
+            region: plane.whole(),
+        };
+        SubtileIR {
+            dims: Dims::default(),
+            tensors: vec![plane, plane],
+            num_sources: 1,
+            nodes: vec![SubtileNode {
+                id: SubtileId::from_index(0),
+                op: SubOp::MlaRopeQ { mla },
+                inputs: vec![whole(0)],
+                output: whole(1),
+            }],
+            result: TensorId::from_index(1),
+            op_output: Vec::new(),
+        }
+    }
+
+    fn lowered(ir: &SubtileIR, mints: &GraphMints) -> NodeLowering<Alone> {
+        let pair = ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
+            ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(ROWS).expect("nonzero rows"),
+            ktir_superdsc::sdsc_abstract::RungCap::ONE,
+        )
+        .expect("one request's rows fit a u32");
+        let query_rows = scratchy_triton_splice::GraphExtent::of(ir, pair, false)
+            .unwrap_or_else(|e| panic!("the one-request pair describes its graph: {e}"));
+        lower_one_node(
+            &ir.nodes[0],
+            ir,
+            &WeightFolds::of(ir),
+            mints,
+            ActiveCap::FULL,
+            false,
+            query_rows,
+        )
+    }
+
+    /// The step is a block copy a head, then the rotation, which binds the plane, the graph's
+    /// minted cos table, sin table and permutation in the kernel's parameter order, and the
+    /// output.
+    #[test]
+    fn the_query_rotation_is_a_copy_a_head_and_the_rotation() {
+        let mut ir = graph();
+        let rotary = LatentRotary::mint(&mut ir, 1e6)
+            .expect("one rotating step")
+            .expect("the graph rotates");
+        let mints = GraphMints {
+            latent_rotary: Some(rotary),
+            ..Default::default()
+        };
+        let ops = match lowered(&ir, &mints) {
+            NodeLowering::Ops(ops) => ops,
+            NodeLowering::Unhandled(why) => panic!("the rotation did not lower: {why}"),
+            NodeLowering::HostRouted(what) => panic!("the rotation was routed to the host: {what}"),
+        };
+        let names: Vec<&str> = ops.iter().map(|o| o.op_name.as_str()).collect();
+        let want: Vec<String> = (0..20)
+            .map(|h| format!("mlaropeq_s0_h{h}"))
+            .chain(["mlaropeq_s0".to_string()])
+            .collect();
+        assert_eq!(names, want);
+        let bound = |o: &EmittedOp<Alone>| -> Vec<u32> {
+            let k = o.ktir.as_ref().expect("each op carries its program");
+            k.bindings.iter().map(|b| b.get()).collect()
+        };
+        // The plane is source 0, the minted tables and permutation sources 1..=3, the output 4.
+        assert_eq!(bound(&ops[20]), [0, 1, 2, 3, 4], "the rotation's operands");
+        for (h, copy) in ops[..20].iter().enumerate() {
+            assert_eq!(
+                bound(copy),
+                [0, 4],
+                "head {h}'s copy reads the plane into the output"
+            );
+        }
+    }
+
+    /// A graph nothing was minted into has no tables for the step to read: refused, by name.
+    #[test]
+    fn a_rotation_with_no_minted_tables_is_refused() {
+        let ir = graph();
+        match lowered(&ir, &GraphMints::default()) {
+            NodeLowering::Unhandled(why) => {
+                assert!(
+                    why.contains("mlaropeq_s0") && why.contains("no rotation tables"),
+                    "{why}"
+                )
+            }
+            NodeLowering::Ops(ops) => panic!("lowered to {} op(s) with no tables", ops.len()),
+            NodeLowering::HostRouted(what) => panic!("routed to the host: {what}"),
+        }
     }
 }
