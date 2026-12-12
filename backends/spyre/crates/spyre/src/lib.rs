@@ -26,6 +26,8 @@ pub use scratchy_spyre_bundle as bundle_code;
 /// Where a launched op reads and writes KV: the shim launch loop's per-op, per-page offset
 /// arithmetic, lifted out of C++. No SDK dependency and no feature gate — it is arithmetic, so it
 /// builds and is tested on any host, including one with no Spyre toolchain.
+/// The embedding table of a model whose decode head is a second matrix.
+pub mod embed_table;
 pub mod fold_plan;
 pub mod ir;
 /// THE MODEL-GEOMETRY DOOR — all that is left of KTIR → SuperDSC on this side, and it is NOT the

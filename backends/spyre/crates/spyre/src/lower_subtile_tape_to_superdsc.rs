@@ -3253,6 +3253,12 @@ fn stage_synth_weights<F: RopeForm>(
             SubOp::AllRowsMatmul => {
                 gemm_weights.insert(node.inputs[2].tensor.index() as u32);
             }
+            // The chained head's gather reads its table as the kernel weight it is staged as: a
+            // tied model's is its projection's own operand (above), an untied model's a source
+            // of its own.
+            SubOp::EmbedRowGather { .. } => {
+                gemm_weights.insert(node.inputs[2].tensor.index() as u32);
+            }
             _ => {}
         }
     }
@@ -12523,7 +12529,8 @@ mod tests {
             assert_eq!(bank.stated_frame(), bank.staged_frame(), "{what}");
             assert_eq!(banks.len(), 1, "{what}: a dense weight states no scales");
             assert_eq!(
-                tensor_shapes_of_ir(&ir).unwrap_or_else(|e| panic!("{what}: {e}"))[1],
+                tensor_shapes_of_ir(&ir, &crate::latent::GraphFacts::default())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))[1],
                 (heads * n, k),
                 "{what}: the host holds the bank's rows, each head's `[n, k]`"
             );

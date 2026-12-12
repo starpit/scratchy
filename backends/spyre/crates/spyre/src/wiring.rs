@@ -1565,8 +1565,8 @@ pub struct Wiring {
     ///
     /// A decode wiring that reaches this field carries `Decode` BY
     /// CONSTRUCTION: the expansion's mint refuses any decode-slot rung that
-    /// would not mint (untied embedding, no EmbeddedHidden source), so no
-    /// emitted decode wiring exists without the chain.
+    /// would not mint (no EmbeddedHidden source), so no emitted decode wiring
+    /// exists without the chain.
     pub phase: crate::forward_tape::ForwardPhase,
 }
 

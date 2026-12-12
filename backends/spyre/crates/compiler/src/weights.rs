@@ -13,8 +13,32 @@ use scratchy_forward_compiler_macro::weight_bindings::{
     self, EmbedStorage, MlpPacking, TapeWeights, WeightAbi,
 };
 use scratchy_forward_compiler_macro::weight_vocab::WeightKind;
-use scratchy_subtile::lower::InputRef;
-use scratchy_subtile::subtile_ir::SubOp;
+use scratchy_target_spyre::embed_table::{EmbedTable, EmbedTie, kernel_operands};
+
+/// ⭐ THE MODEL'S TIE — whether its vocabulary projection is its embedding table
+/// ([`EmbedTie`]): the config's own fact, and for an untied model the weight its embedding is,
+/// as every arch reports it (`codegen::lent_weight_id`). The weight binding and the bake both
+/// state an untied model's table by this one value.
+pub(crate) fn embed_tie(
+    program: &scratchy_forward_compiler_frontend::classified::Program,
+    fuf: &scratchy_forward_compiler_macro::fuf::Fuf,
+    model: &scratchy_forward_compiler_macro::config::ModelParams,
+) -> Result<EmbedTie, String> {
+    if model.tie_word_embeddings {
+        return Ok(EmbedTie::Tied);
+    }
+    scratchy_forward_compiler_macro::codegen::lent_weight_id(
+        program,
+        fuf,
+        model,
+        scratchy_forward_compiler::LentWeight::EmbedTokens,
+    )
+    .map(|embed| EmbedTie::Untied { embed: embed.0 })
+    .ok_or_else(|| {
+        "the model does not tie its word embeddings and its program names no embedding weight"
+            .to_string()
+    })
+}
 
 /// THE MODEL'S WEIGHT BINDING, from the tape both backends lower.
 ///
@@ -90,7 +114,12 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
     // its arms can name `w.self_attn_q_proj[3]` directly. Only generated code
     // can name a generated field.
     let bindings = match (lowered.as_ref(), families.as_ref(), tw.as_ref()) {
-        (Some(l), Some(families), Some(t)) => emit_weight_bindings(l, families, t)
+        // ⭐ AN UNTIED MODEL'S EMBEDDING TABLE IS STATED ON THE TAPE THE BINDING WALKS — as the
+        // bake states it on every rung's (`bake::bake_tape`), directly after the bridge's own
+        // sources, so the source it is staged under is the one its field is bound to here.
+        (Some(l), Some(families), Some(t)) => embed_tie(program, fuf, model)
+            .and_then(|tie| Ok((EmbedTable::state(l.clone(), tie)?, tie)))
+            .and_then(|(stated, tie)| emit_weight_bindings(&stated, tie, families, t))
             .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem)),
         // ⛔ THE FN IS ALWAYS EMITTED, AND IT REFUSES. The loaded model's
         // `superdsc_weights` names it per variant, so omitting it
@@ -135,7 +164,9 @@ pub(crate) struct WeightSource {
 ///
 /// A source's gemm-ness decides its staged orientation, and is read here, from the tape: a
 /// per-channel fp8 `weight_scale` is 2-D on disk and is NOT a gemm operand, so a rank test would
-/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1. A bundle
+/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1, or when
+/// it is an untied model's embedding table, which the chained head's gather reads in a kernel's
+/// layout ([`kernel_operands`]). A bundle
 /// tensor's orientation is the tensor's own fact: an expansion op never sits at those positions
 /// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere). The router's
 /// projection is stated as its disk transpose, as every `MatmulTile` weight is, so it is staged by
@@ -144,18 +175,10 @@ pub(crate) struct WeightSource {
 /// `HeadMatmul` reads, its heads' kernel blocks.
 pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
     lowered: &scratchy_subtile::handoff::LoweredDecode<E>,
-) -> Vec<Option<WeightSource>> {
-    let gemm_operands: std::collections::HashSet<usize> = lowered
-        .input
-        .ops
-        .iter()
-        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. }))
-        .filter_map(|od| match od.inputs.get(1) {
-            Some(InputRef::Ext(e)) => Some(*e),
-            _ => None,
-        })
-        .collect();
-    lowered
+    tie: EmbedTie,
+) -> Result<Vec<Option<WeightSource>>, String> {
+    let gemm_operands = kernel_operands(lowered, tie)?;
+    Ok(lowered
         .bindings()
         .iter()
         .enumerate()
@@ -179,7 +202,7 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
                 },
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Whether the forward states bundle tensor `t` as the TRANSPOSE of its on-disk bytes — the fact
@@ -208,6 +231,7 @@ const fn stated_transposed(t: scratchy_subtile::handoff::BundleTensor) -> bool {
 /// COMPILE error in generated code, not a `weight not found` at model load.
 fn emit_weight_bindings(
     lowered: &LoweredDecode,
+    tie: EmbedTie,
     families: &weight_bindings::Families,
     tw: &TapeWeights,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -249,7 +273,7 @@ fn emit_weight_bindings(
 
     let mut arms: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut impls: Vec<proc_macro2::TokenStream> = Vec::new();
-    for (i, source) in weight_sources(lowered).into_iter().enumerate() {
+    for (i, source) in weight_sources(lowered, tie)?.into_iter().enumerate() {
         let Some(WeightSource {
             id,
             index,
@@ -363,12 +387,13 @@ fn emit_weight_bindings(
 
     // ── The embedding table ──
     //
-    // ⛔ NOT ONE OF THE SOURCES ABOVE. The tape starts at the ALREADY-EMBEDDED
-    // hidden row, so the gather `embed_tokens[token]` is the host's job and the
-    // table binds to no launch source. The worker still needs it, and after
-    // `try_load` it lives in `Weights` (the generated loader took it out of the
-    // weight store), so it cannot be re-read by name from `gw` afterwards — it
-    // has to be handed over from the field.
+    // ⛔ THE HOST'S COPY, WHATEVER THE SOURCES ABOVE BIND. The tape starts at the
+    // ALREADY-EMBEDDED hidden row, so a prompt's gather `embed_tokens[token]` is the
+    // host's job, on every model (a decode's is the card's, out of the launch source
+    // the chained head reads: a tied model's projection, an untied model's table).
+    // The worker needs the table for it, and after `try_load` it lives in `Weights`
+    // (the generated loader took it out of the weight store), so it cannot be re-read
+    // by name from `gw` afterwards — it has to be handed over from the field.
     let embed_field = tw
         .kind_of_field
         .iter()

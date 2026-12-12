@@ -2517,6 +2517,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rayon",
+ "scratchy-forward-compiler",
  "scratchy-forward-compiler-frontend",
  "scratchy-forward-compiler-macro",
  "scratchy-ir",

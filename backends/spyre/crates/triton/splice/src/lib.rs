@@ -2933,9 +2933,8 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         // (torch-spyre#4033), and their per-sequence LOOP — one launch a sequence — serves that step
         // instead. We have no per-sequence loop: one rung is one launch, so the only honest answer
         // is this refusal, by name. It needs a pool of at most `CORES` pages to fire, i.e. a context
-        // of at most `CORES · SchedulerBlockTokens::REFERENCE` positions, and the one config in scope that small
-        // (tinyllama-1.1b, 2048) bakes no spyre decode at all (its head is untied). PORTING their
-        // loop is what admits such a pool.
+        // of at most `CORES · SchedulerBlockTokens::REFERENCE` positions (the one config in scope that small is
+        // tinyllama-1.1b, 2048). PORTING their loop is what admits such a pool.
         let chunking = BatchChunking::of(mq, blocks, g.kv_heads(), g.q_width(), g.head_dim());
         if !chunk_fits_pool(&chunking, pools.pages()) {
             return Err(format!(

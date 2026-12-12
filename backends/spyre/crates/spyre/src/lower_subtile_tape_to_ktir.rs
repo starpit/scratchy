@@ -2053,6 +2053,26 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
     Ok(pairs)
 }
 
+/// ⭐ EVERY KERNEL WEIGHT'S HOST PAIR — the matmuls' operands ([`gemm_weight_host_pairs`]) and an
+/// untied model's embedding table, at the `[hidden, vocab]` its checkpoint holds
+/// ([`crate::embed_table::EmbedTable::kernel`]): the chained head's gather reads the table in a
+/// kernel's layout, and no matmul reads it (the table's own law), so the fact is the graph's
+/// ([`crate::latent::GraphFacts::table`]) on every rung — a prompt chunk's graph holds no gather
+/// and stages the same weight.
+pub(crate) fn kernel_host_pairs<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
+) -> Result<std::collections::BTreeMap<u32, (u32, u32)>, SuperDscError> {
+    let mut pairs = gemm_weight_host_pairs(ir)?;
+    pairs.extend(
+        facts
+            .table
+            .as_ref()
+            .map(crate::embed_table::EmbedTable::kernel),
+    );
+    Ok(pairs)
+}
+
 /// ⭐ THE BANK EACH PER-HEAD MATMUL READS — per weight a `HeadMatmul` reads, the bank of kernel
 /// blocks its heads' kernels are ([`scratchy_triton_splice::HeadKernelGeometry::bank`]), and per
 /// `weight_scale` one reads as its third operand, that bank's scales
@@ -2169,18 +2189,20 @@ pub(crate) fn banks_of_ir<F: RopeForm>(
 
 /// The wiring's `tensor_shapes` — every tensor's HOST pair: the stated shape, with every
 /// gemm weight's entry replaced by the union of its matmul consumers' view regions
-/// ([`gemm_weight_host_pairs`]' law), and every per-head matmul's weight and scales by the frame
+/// ([`gemm_weight_host_pairs`]' law), an untied model's embedding table's by the pair its
+/// checkpoint holds ([`kernel_host_pairs`]), and every per-head matmul's weight and scales by the frame
 /// their checkpoint bytes are held in ([`head_banks`],
 /// [`scratchy_triton_splice::BankRows::tensor_frame`]): the tape states a per-head weight as its
 /// heads' `[k, n]` kernel blocks and its scales as a row, in kernel order as it states every
 /// projection, and the checkpoint holds each head's `[n, k]` rows and a scale a row of them.
 pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
 ) -> Result<Vec<(u32, u32)>, SuperDscError> {
     let mut shapes: Vec<(u32, u32)> = (ir.tensors.iter())
         .map(|t| (t.rows.len(), t.cols.len()))
         .collect();
-    for (&w, &(rows, cols)) in &gemm_weight_host_pairs(ir)? {
+    for (&w, &(rows, cols)) in &kernel_host_pairs(ir, facts)? {
         shapes[w as usize] = (rows, cols);
     }
     for (&tid, bank) in &head_banks(ir)? {
@@ -2528,7 +2550,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE HOST PAIRS, NOT THE STATED SHAPES: every gemm weight's entry is the
     // union of its matmul consumers' view regions (the widen keeps the tied embed
     // weight's STATED cols at the pad while the host stages the real vocab region).
-    let tensor_shapes: Vec<(u32, u32)> = tensor_shapes_of_ir(ir)?;
+    let tensor_shapes: Vec<(u32, u32)> = tensor_shapes_of_ir(ir, facts)?;
     let paged = paged_step_of_ir(
         ir,
         facts.latent.as_ref(),
@@ -3308,8 +3330,9 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // ⭐ THE GEMM WEIGHTS' HOST PAIRS — the union of each weight's matmul consumers'
     // view regions, computed ONCE here: the wiring's `tensor_shapes` and the
     // three-width-laws check's worker law both read this map, so the host pair
-    // cannot drift between them (see [`gemm_weight_host_pairs`]' law).
-    let host_pairs = gemm_weight_host_pairs(ir)?;
+    // cannot drift between them (see [`gemm_weight_host_pairs`]' law) — an untied model's
+    // embedding table among them ([`kernel_host_pairs`]).
+    let host_pairs = kernel_host_pairs(ir, facts)?;
     // ⛔ THE `set_rows_are_requests` / `RestoreRar` DANCE IS DELETED. It pushed the row KIND into a
     // thread-local for the duration of one bundle's lowering, with a `Drop` guard to restore it, purely
     // so the matmul splitter would not need the fact in its signature. That made the kind ambient: no
@@ -4046,6 +4069,14 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             &bundle_layout,
         )
         .declare(&bundle_layout);
+    }
+    // An untied model's embedding table is a kernel weight no matmul of the graph reads: the
+    // chained head's gather reads it in the vocabulary projection's own layout, `[k = hidden, n =
+    // vocab]` at the same unconditional device width, so it is one more row of the manifest, on
+    // every rung (the staged buffer is one per model).
+    if let Some(table) = &facts.table {
+        let (tid, (hidden, vocab)) = table.kernel();
+        kernel0.push((tid, hidden, DeviceWidth::for_pointwise(vocab).get()));
     }
     // Device re-tile manifest: each matmul kernel weight (layer 0) + its per-layer
     // copies → a RetileDescriptor built SOLELY from the DeviceTileLayout witness (the

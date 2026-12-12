@@ -34,6 +34,8 @@ snt1p0 = ["scratchy-target-spyre/snt1p0"]
 # bake reads (`to_wavefront`, `shape`, `config`, ...).
 scratchy-forward-compiler-macro = { path = "../../../../crates/compiler/macros" }
 scratchy-forward-compiler-frontend = { path = "../../../../crates/compiler/frontend" }
+# `LentWeight`: the name every arch reports its embedding table under (`codegen::lent_weight_id`).
+scratchy-forward-compiler = { path = "../../../../crates/compiler" }
 # The target: the lowering the bake drives, and the types the baked program is rendered as.
 scratchy-target-spyre = { path = "../spyre", default-features = false }
 # The IR types the baked program is CONSTRUCTED from — rendered here as const tokens, so this

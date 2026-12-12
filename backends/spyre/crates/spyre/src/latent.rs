@@ -24,13 +24,15 @@ use scratchy_subtile::subtile_ir::{
 use scratchy_triton_splice::{LatentLanes, LatentPools, RotaryTables};
 
 /// ⭐ THE FACTS OF A GRAPH ITS NODES DO NOT STATE — the routed blocks found in it and their minted
-/// buffers ([`crate::routed_block::RoutedBlocks`]), and its latent attention's sources
-/// ([`LatentGraph`]). One value, since each is a verdict about this graph's own nodes and
-/// sources: a lowering takes all of it or none.
+/// buffers ([`crate::routed_block::RoutedBlocks`]), its latent attention's sources
+/// ([`LatentGraph`]), and an untied model's embedding table
+/// ([`crate::embed_table::EmbedTable`]). One value, since each is a verdict about this graph's own
+/// nodes and sources: a lowering takes all of it or none.
 #[derive(Clone, Debug, Default)]
 pub struct GraphFacts {
     pub blocks: crate::routed_block::RoutedBlocks,
     pub latent: Option<LatentGraph>,
+    pub table: Option<crate::embed_table::EmbedTable>,
 }
 
 /// ⭐ A LATENT ATTENTION'S TAPE SOURCES — its facts, the rotary tables its two rotations read and
@@ -504,19 +506,27 @@ impl GraphFacts {
     /// ops): the latent attention's sources read off the tape and its key-lane table minted
     /// ([`LatentGraph::mint`]), then the routed blocks found and their buffers minted
     /// ([`crate::routed_block::RoutedBlocks::mint`]). In that order, and after every other source
-    /// insert into `ir`: a routed block holds node ids, which a later insert moves.
+    /// insert into `ir`: a routed block holds node ids, which a later insert moves. An untied
+    /// model's embedding table (`tie`) is read off the tape, where the target stated it
+    /// ([`crate::embed_table::EmbedTable::of`]).
     pub fn mint<E: EmbedState, F: RopeForm>(
         tape: &LoweredDecode<E>,
         forward: &scratchy_subtile::lower::LoweringInput,
         ir: &mut SubtileIR<F>,
+        tie: crate::embed_table::EmbedTie,
     ) -> Result<Self, String> {
+        let table = crate::embed_table::EmbedTable::of(tape, tie)?;
         let latent = match LatentSources::of(tape)? {
             Some(sources) => Some(LatentGraph::mint(sources, ir)?),
             None => None,
         };
         let mut blocks = crate::routed_block::RoutedBlocks::of(forward, ir)?;
         blocks.mint(ir)?;
-        Ok(Self { blocks, latent })
+        Ok(Self {
+            blocks,
+            latent,
+            table,
+        })
     }
 
     /// ⭐ THE KV POOLS — every attention's K and V cache tensors, each once, in layer order: a
@@ -640,7 +650,13 @@ mod tests {
             &tape.input,
             NonZeroU32::new(8192).expect("8192 != 0"),
         );
-        let facts = GraphFacts::mint(&tape, &tape.input, &mut ir).expect("the graph's facts");
+        let facts = GraphFacts::mint(
+            &tape,
+            &tape.input,
+            &mut ir,
+            crate::embed_table::EmbedTie::Tied,
+        )
+        .expect("the graph's facts");
         let pools = facts
             .latent
             .as_ref()

@@ -4497,8 +4497,13 @@ fn a_latent_attention_wires_through_its_graphs_facts() {
                 &tape.input,
                 std::num::NonZeroU32::new(8192).expect("8192 != 0"),
             );
-            let facts = GraphFacts::mint(&tape, &tape.input, &mut ir)
-                .unwrap_or_else(|e| panic!("{at}: the graph's facts: {e}"));
+            let facts = GraphFacts::mint(
+                &tape,
+                &tape.input,
+                &mut ir,
+                scratchy_target_spyre::embed_table::EmbedTie::Tied,
+            )
+            .unwrap_or_else(|e| panic!("{at}: the graph's facts: {e}"));
             let key_lanes = (
                 10,
                 scratchy_target_spyre::wiring::LoadConst::KeyLanes {
