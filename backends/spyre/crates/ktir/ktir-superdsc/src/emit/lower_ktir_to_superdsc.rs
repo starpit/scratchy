@@ -7092,6 +7092,11 @@ pub fn fill<T: crate::collective::Tp>(
 /// output as those blocks ([`batch_transpose`]), and a one-stick-wide `[b·k, n]` flat frame IS them.
 /// The caller proves which of the two its kernel is; the descriptor here reads blocks.
 ///
+/// The activation and the output may each be a whole-stick column window over every row of its view
+/// ([`BatchSpan::Columns`]): a stick-major tensor of its own at the window's corner, whose batch
+/// slices are the same rows at the same pitch. The forms that state ONE op over the batch name their
+/// operands at the buffer base, so those take whole views only.
+///
 /// An activation in [`BatchFrame::Blocks`] is read the same way, batch `i` the standalone stick-major
 /// `[m, k]` at `i·m·k`. The walk lays a multi-stick activation so before the contraction: a slice of
 /// the flat frame wider than a stick has its sticks `b·m` rows apart, and the card's contraction steps
@@ -7115,12 +7120,12 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     let batch = batch_e.get();
     // The kernel may sit at a row corner — the run of its bank's blocks a walk's trip reads
     // ([`kernel_run`]) — so the operands split with no base-address guard, and each states its
-    // own: the activation and the output are whole views, the kernel a run of whole blocks.
+    // own: the activation and the output their spans, the kernel a run of whole blocks.
     let (ins, out) = split_regions(name, r, layout, 2, &[])?;
     let (a, w) = (ins[0], ins[1]);
-    for (x, role) in [(&a, "activation"), (&out, "output")] {
-        whole_view(name, role, x)?;
-    }
+    let a_span = BatchSpan::of(name, "activation", &a)?;
+    let o_span = BatchSpan::of(name, "output", &out)?;
+    let (a_cols, o_cols) = (a_span.cols(&a), o_span.cols(&out));
     let stick = Fp16::ELEMS_PER_STICK;
     // The kernel's own block count: under the query-row-major form each KV head's block serves a
     // whole group of query heads, so the kernel holds the fold's kv heads; every other form holds
@@ -7147,21 +7152,20 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
-    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
-    {
+    let (m, k, n) = (a.v_rows.get() / a_batches, a_cols.get(), w.v_cols.get());
+    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), o_cols.get()) != (batch * m, n) {
         return err(format!(
             "{name}: the batched contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` in \
              its flat frames: A t{} `[{}, {}]`, W t{} `[{}, {}]`, O t{} `[{}, {}]` at batch {batch}",
             a.tid,
             a.v_rows.get(),
-            a.v_cols.get(),
+            a_cols.get(),
             w.tid,
             w.r_len.get(),
             w.v_cols.get(),
             out.tid,
             out.v_rows.get(),
-            out.v_cols.get()
+            o_cols.get()
         ));
     }
     let run = kernel_run(name, &w, k)?;
@@ -7182,15 +7186,17 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         } else {
             a.v_rows.per(batch_e)
         },
-        n: out.v_cols,
-        k: a.v_cols,
+        n: o_cols,
+        k: a_cols,
     };
     // ⭐ THE PROMPT TRIP'S FORM, under the plan that holds the walk query-row-major: ONE contraction,
     // the rows split into the plan's chunks and every batch on every core, its kernel the kv head's
     // own block read from HBM at one start — the group of query heads that share a kv head folded
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
     if let BatchFrame::HeadsInner { fold } = activation {
-        whole_view(name, "kernel", &w)?;
+        for (x, role) in [(&a, "activation"), (&w, "kernel"), (&out, "output")] {
+            whole_view(name, role, x)?;
+        }
         let Some(crate::placement::WalkDivision::HeadsInner { chunks }) =
             layout.and_then(|l| l.lx_division.get())
         else {
@@ -7231,6 +7237,9 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         && let Some(chunks) = l.lx_division.get().and_then(|d| d.batch_runs(batch))
         && activation == BatchFrame::Flat
     {
+        for (x, role) in [(&a, "activation"), (&out, "output")] {
+            whole_view(name, role, x)?;
+        }
         let w_name = w.name();
         if chunks.get() == 1 {
             whole_view(name, "kernel", &w)?;
@@ -7277,6 +7286,9 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             "{name}: a query-row-major activation has no per-batch rows of its own"
         )),
     };
+    // Each span's first element, at the row pitch its operand is addressed with.
+    let a_base = a_span.base(name, "activation", &a, a_at(0)?.0)?;
+    let o_base = o_span.base(name, "output", &out, rows)?;
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
@@ -7293,7 +7305,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: a_off,
+                    off: a_base + a_off,
                 },
                 RowsOperand {
                     h: &w_h,
@@ -7301,7 +7313,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 },
                 RowsOperand {
                     h: &o_h,
-                    off: i * m * stick,
+                    off: o_base + i * m * stick,
                 },
                 sym_id_base,
                 layout,
@@ -7355,8 +7367,72 @@ fn kernel_run(name: &str, w: &Region, k: u32) -> Result<KernelRun, Error> {
     })
 }
 
-/// A batched contraction's operand is its whole view: its per-batch slices are addressed from the
-/// buffer base, so a window of the view names no batch.
+/// ⭐ WHERE A BATCHED CONTRACTION'S ACTIVATION OR OUTPUT LIES IN ITS VIEW — the whole of it, or a
+/// whole-stick column window over every one of its rows. Such a window is a stick-major tensor of
+/// its own at the window's corner ([`crate::addr::ColWindow`]): its rows are the view's rows at the
+/// view's pitch, so batch `i`'s row slice of it is the slice of the whole view, the corner further
+/// in. A window of the rows names no whole batch, and has no span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchSpan {
+    /// The whole view, at the buffer base.
+    View,
+    /// The columns from this corner, over every row.
+    Columns(crate::addr::ColWindow),
+}
+
+impl BatchSpan {
+    fn of(name: &str, role: &str, x: &Region) -> Result<BatchSpan, Error> {
+        if x.r_start != 0 || x.r_len.get() != x.v_rows.get() {
+            return err(format!(
+                "{name}: the batched contraction's {role} t{} is rows [{}, {}) of its `[{}, {}]` \
+                 view — its per-batch slices are rows of the whole view",
+                x.tid,
+                x.r_start,
+                x.r_start + x.r_len.get(),
+                x.v_rows.get(),
+                x.v_cols.get()
+            ));
+        }
+        if x.c_start == 0 && x.c_len.get() == x.v_cols.get() {
+            return Ok(BatchSpan::View);
+        }
+        crate::addr::col_window_of(x.v_rows.get(), x.v_cols.get(), x.c_start, Df::Fp16)
+            .map(BatchSpan::Columns)
+            .map_err(|message| Error {
+                message: format!(
+                    "{name}: the batched contraction's {role} t{}: {message}",
+                    x.tid
+                ),
+            })
+    }
+
+    /// The columns the span holds: the view's, or the window's.
+    fn cols(self, x: &Region) -> Extent {
+        match self {
+            BatchSpan::View => x.v_cols,
+            BatchSpan::Columns(_) => x.c_len,
+        }
+    }
+
+    /// The span's first element from the buffer base, for an operand addressed at `pitch` rows a
+    /// stick: a window is the stick-major tensor its corner names only at its view's own row count.
+    fn base(self, name: &str, role: &str, x: &Region, pitch: u32) -> Result<u32, Error> {
+        match self {
+            BatchSpan::View => Ok(0),
+            BatchSpan::Columns(w) if w.is_stick_major_for(pitch) => Ok(w.dev().into_raw_elems()),
+            BatchSpan::Columns(_) => err(format!(
+                "{name}: the batched contraction's {role} t{} is a column window of its `[{}, {}]` \
+                 view, read at {pitch} rows a stick — the window's sticks lie the view's rows apart",
+                x.tid,
+                x.v_rows.get(),
+                x.v_cols.get()
+            )),
+        }
+    }
+}
+
+/// An operand of a form that names it at the buffer base is its whole view: a window of the view
+/// has no address there.
 fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
     if x.r_start != 0
         || x.c_start != 0
@@ -9385,6 +9461,71 @@ mod elementwise_tests {
                 }
             }
         }
+    }
+
+    /// ⭐ ONE HEAD OF A PER-HEAD PROJECTION — a contraction of one batch whose activation and
+    /// output are a head's whole-stick column window of `[m, heads·lanes]` and `[m, heads·n]`, its
+    /// kernel the head's block of the bank. A column window over every row is a stick-major tensor
+    /// at its corner, `c · m` elements in: the op reads its `[m, k]` there, writes its `[m, n]`
+    /// there, and reads the bank at the head's block. A corner inside a stick names no such
+    /// tensor, and neither does a window of the rows.
+    #[test]
+    fn a_batch_reads_and_writes_a_column_window_at_its_corner() {
+        let (m, heads, lanes, k, n, h) = (2u32, 20u32, 256u32, 192u32, 512u32, 3u32);
+        let lit = Extent::lit;
+        let window = |r: Region, c_start: u32, width: u32| Region {
+            c_start,
+            c_len: lit(width),
+            c_cover: (c_start, c_start + width),
+            ..r
+        };
+        let kernel = Region {
+            r_start: h * k,
+            r_len: lit(k),
+            r_cover: (h * k, (h + 1) * k),
+            ..reg(6, heads * k, n, false)
+        };
+        let lower = |a: Region| {
+            let mut sym = 0i64;
+            batch_matmul::<crate::collective::TpWorld<1>>(
+                "headmatmul_s0",
+                lit(1),
+                BatchFrame::Flat,
+                &node(a, kernel, window(reg(7, m, heads * n, true), h * n, n)),
+                &mut sym,
+                None,
+            )
+        };
+        let a = reg(5, m, heads * lanes, false);
+        let ops = lower(window(a, h * lanes, k))
+            .unwrap_or_else(|e| panic!("a head's window lowers: {}", e.message));
+        let [op] = &ops[..] else {
+            panic!("one contraction, {} emitted", ops.len());
+        };
+        assert_eq!(
+            bound_at(op, "t5"),
+            h * lanes * m,
+            "the activation's window corner"
+        );
+        assert_eq!(bound_at(op, "t6"), h * k * n, "the head's kernel block");
+        assert_eq!(bound_at(op, "t7"), h * n * m, "the output's window corner");
+        let Err(e) = lower(window(a, h * lanes + 32, k)) else {
+            panic!("a corner inside a stick is no window");
+        };
+        assert!(
+            e.message.contains("not a whole 64-lane stick"),
+            "{}",
+            e.message
+        );
+        let Err(e) = lower(Region {
+            r_start: 1,
+            r_len: lit(1),
+            r_cover: (1, 2),
+            ..window(a, h * lanes, k)
+        }) else {
+            panic!("a window of the rows names no batch");
+        };
+        assert!(e.message.contains("rows [1, 2)"), "{}", e.message);
     }
 
     /// ⭐⭐ AN INNER SPRAY IS ONE ROW-VECTOR BROADCAST — a decode batch's mask over its query-head
