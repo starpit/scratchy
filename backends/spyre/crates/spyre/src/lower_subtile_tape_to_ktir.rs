@@ -3211,7 +3211,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // tape, same `ComputeInput::External::per_layer` the walk below reads — collected once, here.
     // ONE MAP PER ATTENTION CLASS: a class-split roll's loops carry different-length per-layer
     // tables, and the layout needs to know which class a tensor belongs to before it can pack.
-    let per_layer_ext = per_layer_external_tids(tape);
+    let per_layer_ext = per_layer_external_tids(tape, ir, facts)?;
     // ⭐ AND THE BODY'S PER-LAYER TWINS, each placed at its representative's bytes.
     let twins = per_layer_output_twins(tape, ir);
     // The layout's budget passes (spill/bank) take the per-loop maps directly: the spill reasons
@@ -3592,6 +3592,21 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                                 .or_insert_with(|| pl.iter().map(|t| t.index() as u32).collect());
                         }
                     }
+                    // A latent attention's pools of THIS class: the pre-pass filed their tables
+                    // (its ops name a cache by layer, so no operand carries one), and the body
+                    // that names them owns them.
+                    if let Some(latent) = &facts.latent
+                        && iters > 1
+                        && per_layer_out.len() as u32 == iters
+                    {
+                        for (pool, layers) in latent
+                            .per_layer_pools(ir, per_layer_out)
+                            .map_err(SuperDscError)?
+                        {
+                            body_representatives[bi].push(pool);
+                            per_layer.entry(pool).or_insert(layers);
+                        }
+                    }
                     // RESIDENT kct per-layer registration (kill-the-restickify residency): the score reads a
                     // per-layer RESIDENT Kᵀ kernel `kct_resident_tid(k_id)`. It's neither an External nor a node
                     // output, so the loops above never add it — insert it manually: map each layer's
@@ -3617,12 +3632,17 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                             .or_insert(kct_tids);
                     }
                     // ⭐ THE CLASS'S LAYER IDS, from its OWN writer table: the body's KV writer (a
-                    // RopeAppend or a KvAppend — "a layer is named by its KV writer") carries `per_layer_out`
+                    // RopeAppend, a KvAppend or a latent cache's MlaAppend — "a layer is named by its KV writer") carries `per_layer_out`
                     // naming this class's rope nodes; `layer_index()` on each gives the ABSOLUTE
                     // layer id per class-relative iteration. This is the only source of the true
                     // order, and it is the tape's own. FIRST matching table wins.
                     if bodies[bi].layer_ids.is_empty()
-                        && matches!(n.op, SubOp::RopeAppend { .. } | SubOp::KvAppend { .. })
+                        && matches!(
+                            n.op,
+                            SubOp::RopeAppend { .. }
+                                | SubOp::KvAppend { .. }
+                                | SubOp::MlaAppend { .. }
+                        )
                         && per_layer_out.len() as u32 == iters
                     {
                         bodies[bi].layer_ids = per_layer_out
