@@ -1055,7 +1055,7 @@ impl LatentStep {
         out
     }
 
-    /// The blocks one trip of this step's walk reads: one at one query row (the decode kernel).
+    /// The blocks one trip of this step's walk reads.
     fn trip(&self) -> usize {
         TripWalk::of(
             self.rows as u32,
@@ -1067,18 +1067,11 @@ impl LatentStep {
     }
 
     /// The step on the emulator, at key queries `qk` (handed over inside the heads' whole
-    /// queries, [`Self::whole_query`]) and value queries `qv`: the decode kernel at one query row,
-    /// the prefill kernel past it.
+    /// queries, [`Self::whole_query`]) and value queries `qv`: the prompt-chunk kernel.
     fn run(&self, qk: &[f64], qv: &[f64]) -> Vec<f64> {
         let rows = TokenRows::new(nz(self.rows as u32));
         let k = latent_attn_kernel::<Fp16>(LatentAttnGeometry {
-            seq: if self.rows == 1 {
-                PagedSequence::Decode
-            } else {
-                PagedSequence::Prefill {
-                    padded_query_len: rows,
-                }
-            },
+            padded_query_len: rows,
             rows,
             latent: Self::latent(),
             block: scheduler_block(Self::BLOCK as i128),
@@ -1116,7 +1109,7 @@ impl LatentStep {
             .collect();
         let row_index: Vec<i32> = (0..self.rows as i32).collect();
         let out_shape = vec![self.rows, Self::HEADS * Self::V];
-        let mut bound = vec![
+        let bound = vec![
             f16_arg(
                 &Self::whole_query(qk),
                 vec![self.rows, Self::HEADS * Self::Q],
@@ -1127,16 +1120,9 @@ impl LatentStep {
             f16_arg(&self.keys, vec![self.pages, Self::BLOCK * Self::K]),
             f16_arg(&self.values, vec![self.pages, Self::BLOCK * Self::V]),
             table,
+            f16_arg(&mask, vec![nb / j * self.rows, w]),
+            f16_arg(&vec![0.0; self.rows * Self::HEADS * Self::V], out_shape),
         ];
-        if self.rows == 1 {
-            let pool: Vec<i32> = (0..self.pages as i32).collect();
-            bound.push(i32_arg(&pool, vec![self.pages, 1]));
-        }
-        bound.push(f16_arg(&mask, vec![nb / j * self.rows, w]));
-        bound.push(f16_arg(
-            &vec![0.0; self.rows * Self::HEADS * Self::V],
-            out_shape,
-        ));
         run(&f, bound).last().expect("the out operand").clone()
     }
 
@@ -1188,11 +1174,6 @@ impl LatentStep {
              gate {gate:.3e}"
         );
     }
-}
-
-#[test]
-fn the_latent_decode_scores_the_key_and_the_value_and_mixes_the_value() {
-    LatentStep::new(1, 4, &[2, 0]).is_the_attention("latent decode", 1);
 }
 
 /// Eight query rows — the gather floor, so the rows are gathered and scattered — a page a trip.

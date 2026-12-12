@@ -162,6 +162,40 @@ pub struct Region {
     pub band: Option<RowBand>,
 }
 
+/// ⭐ THE HEAD DIM A ROPE PROGRAM STATES — read off its `x` view and first access tile, ONE reading
+/// for the door that lowers the rope at it and for every layout that places the rope's P table at
+/// its class. The tile is a half-head in both forms, and the forms are told apart by the view's
+/// width: a rope whose positions outnumber its heads loops over the heads and views `x` as the
+/// plane it is, `[mq, heads·hd]` — two or more heads, so wider than two tiles — and every other
+/// rope loops over the positions and views it tall, `[rows·heads, hd]`, exactly two tiles wide.
+#[derive(Clone, Copy, Debug)]
+pub enum RopeView {
+    /// `[mq, heads·hd]`: the head dim is twice the tile's columns.
+    Plane { hd: Extent },
+    /// `[rows·heads, hd]`: the head dim is the view's columns.
+    Tall { hd: Extent },
+}
+
+impl RopeView {
+    /// The form `x` — a rope program's first input region — states, with its head dim.
+    pub fn of(x: &Region) -> RopeView {
+        if x.c_len.get() > 0 && x.v_cols.get() > 2 * x.c_len.get() {
+            RopeView::Plane {
+                hd: x.c_len.times(Extent::lit(2)),
+            }
+        } else {
+            RopeView::Tall { hd: x.v_cols }
+        }
+    }
+
+    /// The head dim, whichever form stated it.
+    pub fn hd(self) -> Extent {
+        match self {
+            RopeView::Plane { hd } | RopeView::Tall { hd } => hd,
+        }
+    }
+}
+
 /// ⭐⭐⭐ THE FLUSH ROW BAND — `positions` cores each computing `stride` rows, flush.
 ///
 /// A per-core uniform row corner (`stride·core_id + base`, the form
