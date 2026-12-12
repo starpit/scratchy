@@ -229,13 +229,18 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
         # The group's lanes once, a column; each trip compares them against the picks shifted down
         # by the trip's first expert (exact: both are integers below 2048 in fp16).
         lane3 = tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)[:, :, None]
+        # MEASUREMENT ONLY: the group's lanes a row of `TOP_K` each, and the picks and their weights
+        # at the group's `GROUP` copies, each laid once before the walk, so a trip's compare and
+        # select read whole rows and no trip states an op per expert.
+        lane_k = tl.broadcast_to(lane3, [GROUP, 1, TOP_K])
+        idx_g = tl.broadcast_to(tl.reshape(indices, [1, TOKENS, TOP_K]), [GROUP, TOKENS, TOP_K])
+        w_g = tl.broadcast_to(tl.reshape(weights, [1, TOKENS, TOP_K]), [GROUP, TOKENS, TOP_K])
         xg = tl.broadcast_to(tl.reshape(xv, [1, TOKENS, H]), [GROUP, TOKENS, H])
         acc_g = tl.zeros([GROUP, TOKENS, H], dtype=xv.dtype)
         for t in tl.static_range(E // GROUP):
             # R:433-448, the trip's `GROUP` rows of the dense route (R:497, tile t): expert
             # `t·GROUP + g`'s weight in each token's slots, or an exact 0.
-            shifted = indices - t * GROUP
-            route_gt = tl.sum(tl.where(shifted[None, :, :] == lane3, weights[None, :, :], 0.0), 2)
+            route_gt = tl.sum(tl.where(idx_g == lane_k + t * GROUP, w_g, 0.0), 2)
             # R:526-534 `_expert_tile`, against the trip's experts' out-major blocks.
             g = tl.reshape(g_grp.load([t * GROUP, 0]), [GROUP, I, H])
             u = tl.reshape(u_grp.load([t * GROUP, 0]), [GROUP, I, H])
