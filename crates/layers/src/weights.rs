@@ -1992,6 +1992,18 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         Ok(true)
     }
 
+    /// Begin splitting the per-head packed projection `{packed_prefix}.weight` — `[heads · block,
+    /// cols]`, each head's `block` rows its parts' rows one part after another — into its parts,
+    /// named in that order on the split this returns ([`HeadSplit`]). Multi-head latent
+    /// attention's `kv_b_proj` is one: each head's key rows, then its value rows.
+    ///
+    /// Used by scratchy-forward-compiler's manifest-driven `__packed_head_splits__` prelude, one
+    /// call a layer before any field loads. A checkpoint that ships the parts (an MLX
+    /// conversion) has no packed projection, and the split does nothing.
+    pub fn split_per_head(&mut self, packed_prefix: &str, heads: usize) -> Result<HeadSplit<'_>> {
+        HeadSplit::of(&mut self.tensors, packed_prefix, heads)
+    }
+
     /// Number of loaded tensors.
     pub fn len(&self) -> usize {
         self.tensors.len()
@@ -2480,6 +2492,190 @@ where
         .any(|role| contains(&format!("{role}.scales")))
 }
 
+/// How a part's block lies in a head's rows of the packed projection.
+#[derive(Clone, Copy)]
+enum HeadLie {
+    /// Its `[n, k]` block is `n` rows as they lie.
+    Rows,
+    /// Its `[n, k]` block is the transpose of `k` rows.
+    Transposed,
+}
+
+/// The packed projection a [`HeadSplit`] reads, taken out of the store.
+struct PackedHeadRows {
+    /// The packed tensor's name, for a refusal.
+    name: String,
+    /// The prefix its parts are named under: the packed prefix without its leaf.
+    parent: String,
+    weight: CpuTensorRef,
+    /// Its float8 scale, one for the whole tensor.
+    scale: Option<CpuTensorRef>,
+    heads: usize,
+    /// A head's rows.
+    block: usize,
+    /// The rows of a head's block the parts named so far hold.
+    taken: usize,
+}
+
+/// ⭐ A PER-HEAD PACKED PROJECTION, SPLIT PART BY PART ([`GpuWeights::split_per_head`]). Each call
+/// names the next part of a head's block and how it lies; [`Self::done`] checks the parts cover
+/// the block. A part is written as its own conversion ships it, `{parent}.{leaf}.weight` at
+/// `[heads, n, k]`, so one loader reads both layouts.
+///
+/// The packed projection's float8 scale goes to every part unchanged, which only a scale of the
+/// whole tensor can: a scale a row runs along a transposed part's input, where no projection
+/// carries one. A packed projection with a bias has no parts at all (a transposed part's output
+/// is not the bias's axis). Both are refused where the projection is taken.
+pub struct HeadSplit<'w> {
+    tensors: &'w mut HashMap<String, CpuTensorRef>,
+    /// `None`: the checkpoint ships the parts, and every call is inert.
+    packed: Option<PackedHeadRows>,
+}
+
+impl<'w> HeadSplit<'w> {
+    fn of(
+        tensors: &'w mut HashMap<String, CpuTensorRef>,
+        packed_prefix: &str,
+        heads: usize,
+    ) -> Result<Self> {
+        let name = format!("{packed_prefix}.weight");
+        let Some(weight) = tensors.remove(&name) else {
+            return Ok(Self {
+                tensors,
+                packed: None,
+            });
+        };
+        let parent = packed_prefix
+            .rsplit_once('.')
+            .map(|(parent, _)| parent.to_string())
+            .ok_or_else(|| anyhow::anyhow!("packed prefix has no parent: {packed_prefix}"))?;
+        let &[rows, _] = weight.shape.as_slice() else {
+            bail!(
+                "per-head packed `{name}` is stored {:?}, expected `[heads * block, cols]`",
+                weight.shape
+            );
+        };
+        anyhow::ensure!(
+            heads > 0 && rows.is_multiple_of(heads),
+            "per-head packed `{name}` has {rows} rows, not a whole block for each of {heads} heads"
+        );
+        anyhow::ensure!(
+            !tensors.contains_key(&format!("{packed_prefix}.bias")),
+            "per-head packed `{name}` has a bias, which its parts have no place for"
+        );
+        let scale = tensors.remove(&format!("{packed_prefix}.weight_scale"));
+        if let Some(scale) = &scale {
+            let scales: usize = scale.shape.iter().product();
+            anyhow::ensure!(
+                scales == 1,
+                "per-head packed `{name}` has {scales} scales ({:?}); only one scale for the \
+                 whole tensor splits to its parts",
+                scale.shape
+            );
+        }
+        Ok(Self {
+            tensors,
+            packed: Some(PackedHeadRows {
+                name,
+                parent,
+                weight,
+                scale,
+                heads,
+                block: rows / heads,
+                taken: 0,
+            }),
+        })
+    }
+
+    /// The next part: `rows` of each head's block as they lie. `{leaf}.weight` is
+    /// `[heads, rows, cols]`.
+    pub fn rows(self, leaf: &str, rows: usize) -> Result<Self> {
+        self.part(leaf, rows, HeadLie::Rows)
+    }
+
+    /// The next part: the transpose of `rows` of each head's block. `{leaf}.weight` is
+    /// `[heads, cols, rows]`.
+    pub fn transposed(self, leaf: &str, rows: usize) -> Result<Self> {
+        self.part(leaf, rows, HeadLie::Transposed)
+    }
+
+    fn part(mut self, leaf: &str, rows: usize, lie: HeadLie) -> Result<Self> {
+        let Some(packed) = self.packed.as_mut() else {
+            return Ok(self);
+        };
+        anyhow::ensure!(
+            packed.taken + rows <= packed.block,
+            "per-head packed `{}`: part `{leaf}` takes rows {}..{} of a head's {}",
+            packed.name,
+            packed.taken,
+            packed.taken + rows,
+            packed.block
+        );
+        let heads = packed.heads;
+        let cols = packed.weight.shape[1];
+        let elem = packed.weight.dtype.size_bytes();
+        let src = packed.weight.data();
+        // A head's block and a head's part, in bytes; the part's first byte within the block.
+        let (block, part) = (packed.block * cols * elem, rows * cols * elem);
+        let first = packed.taken * cols * elem;
+        let mut buf = vec![0u8; heads * part];
+        let shape = match lie {
+            HeadLie::Rows => {
+                for head in 0..heads {
+                    let from = head * block + first;
+                    buf[head * part..(head + 1) * part].copy_from_slice(&src[from..from + part]);
+                }
+                vec![heads, rows, cols]
+            }
+            HeadLie::Transposed => {
+                let timer = std::time::Instant::now();
+                for head in 0..heads {
+                    let (from, to) = (head * block + first, head * part);
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let s = from + (r * cols + c) * elem;
+                            let d = to + (c * rows + r) * elem;
+                            buf[d..d + elem].copy_from_slice(&src[s..s + elem]);
+                        }
+                    }
+                }
+                crate::load_time::record_transpose(buf.len(), timer);
+                vec![heads, cols, rows]
+            }
+        };
+        let base = format!("{}.{leaf}", packed.parent);
+        let weight = CpuTensorRef {
+            mmap: None,
+            data_offset: 0,
+            size_bytes: buf.len(),
+            shape,
+            dtype: packed.weight.dtype,
+            owned: Some(Arc::new(buf)),
+        };
+        let scale = packed.scale.clone();
+        packed.taken += rows;
+        self.tensors.insert(format!("{base}.weight"), weight);
+        if let Some(scale) = scale {
+            self.tensors.insert(format!("{base}.weight_scale"), scale);
+        }
+        Ok(self)
+    }
+
+    /// The split is whole: the parts named hold every row of a head's block.
+    pub fn done(self) -> Result<()> {
+        if let Some(packed) = &self.packed {
+            anyhow::ensure!(
+                packed.taken == packed.block,
+                "per-head packed `{}`: its parts hold {} of a head's {} rows",
+                packed.name,
+                packed.taken,
+                packed.block
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod affine_width_tests {
     use std::collections::HashMap;
@@ -2888,6 +3084,99 @@ mod tests {
         assert_eq!(two.size_bytes, 16);
         assert_eq!(two.data(), (0u8..16).collect::<Vec<_>>());
         assert!(t.leading_rows(4).is_err());
+    }
+
+    /// A `[rows, cols]` tensor of two-byte elements, element `(r, c)` holding `10 * r + c`.
+    fn grid(rows: usize, cols: usize) -> CpuTensorRef {
+        let bytes: Vec<u8> = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (10 * r + c) as u16))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        CpuTensorRef {
+            mmap: None,
+            data_offset: 0,
+            size_bytes: bytes.len(),
+            shape: vec![rows, cols],
+            dtype: DType::BF16,
+            owned: Some(Arc::new(bytes)),
+        }
+    }
+
+    fn elems(t: &CpuTensorRef) -> Vec<u16> {
+        (t.data().chunks_exact(2))
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    }
+
+    /// A packed projection of two heads, each two rows of a transposed part then one row of a
+    /// part that lies as its rows: each part comes out as its own conversion ships it, the one
+    /// scale goes to both, and the packed tensors are gone.
+    #[test]
+    fn a_per_head_packed_projection_splits_into_its_parts() {
+        let mut tensors = HashMap::new();
+        tensors.insert("l.attn.kv_b.weight".to_string(), grid(6, 3));
+        let mut scale = grid(1, 1);
+        scale.shape = vec![];
+        tensors.insert("l.attn.kv_b.weight_scale".to_string(), scale);
+        let split = HeadSplit::of(&mut tensors, "l.attn.kv_b", 2).expect("the projection");
+        let split = split.transposed("q", 2).expect("the transposed part");
+        split.rows("v", 1).and_then(HeadSplit::done).expect("whole");
+
+        let q = &tensors["l.attn.q.weight"];
+        assert_eq!(q.shape, [2, 3, 2]);
+        assert_eq!(elems(q), [0, 10, 1, 11, 2, 12, 30, 40, 31, 41, 32, 42]);
+        let v = &tensors["l.attn.v.weight"];
+        assert_eq!(v.shape, [2, 1, 3]);
+        assert_eq!(elems(v), [20, 21, 22, 50, 51, 52]);
+        for part in ["q", "v"] {
+            let s = &tensors[&format!("l.attn.{part}.weight_scale")];
+            assert_eq!((s.shape.len(), elems(s)), (0, vec![0]));
+        }
+        assert_eq!(tensors.len(), 4, "the packed weight and its scale are gone");
+    }
+
+    /// A checkpoint that ships the parts is left as it is.
+    #[test]
+    fn a_checkpoint_without_the_packed_projection_is_untouched() {
+        let mut tensors = HashMap::new();
+        tensors.insert("l.attn.q.weight".to_string(), grid(2, 2));
+        let split = HeadSplit::of(&mut tensors, "l.attn.kv_b", 2).expect("nothing to split");
+        let split = split.transposed("q", 2).and_then(|s| s.rows("v", 1));
+        split.and_then(HeadSplit::done).expect("inert");
+        assert_eq!(tensors.len(), 1);
+        assert_eq!(elems(&tensors["l.attn.q.weight"]), [0, 1, 10, 11]);
+    }
+
+    /// What has no split is refused: parts that leave rows of a head's block, parts that take
+    /// more than it holds, rows that are no whole block a head, a scale a row, and a bias.
+    #[test]
+    fn a_per_head_split_that_does_not_cover_its_projection_is_refused() {
+        let store = |extra: &[(&str, CpuTensorRef)]| {
+            let mut tensors = HashMap::new();
+            tensors.insert("l.attn.kv_b.weight".to_string(), grid(6, 3));
+            for (name, t) in extra {
+                tensors.insert(format!("l.attn.kv_b.{name}"), t.clone());
+            }
+            tensors
+        };
+        let mut tensors = store(&[]);
+        let short = HeadSplit::of(&mut tensors, "l.attn.kv_b", 2)
+            .and_then(|s| s.rows("v", 2))
+            .and_then(HeadSplit::done);
+        assert!(short.is_err());
+        let mut tensors = store(&[]);
+        let long = HeadSplit::of(&mut tensors, "l.attn.kv_b", 2).and_then(|s| s.rows("v", 4));
+        assert!(long.is_err());
+        assert!(HeadSplit::of(&mut store(&[]), "l.attn.kv_b", 4).is_err());
+        assert!(
+            HeadSplit::of(
+                &mut store(&[("weight_scale", grid(6, 1))]),
+                "l.attn.kv_b",
+                2
+            )
+            .is_err()
+        );
+        assert!(HeadSplit::of(&mut store(&[("bias", grid(6, 1))]), "l.attn.kv_b", 2).is_err());
     }
 
     /// A lent name keeps its suffix under the new prefix, or stands alone under the empty one (a
