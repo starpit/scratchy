@@ -4161,11 +4161,10 @@ impl LatentShape {
 /// eight).
 const LATENT_ATTENTIONS: [(u32, u32); 2] = [(4, 128), (20, 512)];
 
-/// The sequence walks a latent attention lowers at: a decode row on the ceiling rung and on a
-/// two-page one, a prompt's first chunk (no cached prefix), a later one over the whole cache, a
-/// chunk shorter than the descriptor floor of eight rows, and, at GLM's own attention, a 512-row
-/// chunk over a cache of sixteen pages.
-fn latent_sequence_shapes() -> Vec<LatentShape> {
+/// The prompt chunks a latent attention lowers at: a prompt's first chunk (no cached prefix), a
+/// later one over the whole cache, a chunk shorter than the descriptor floor of eight rows, and,
+/// at GLM's own attention, a 512-row chunk over a cache of sixteen pages.
+fn latent_prompt_chunks() -> Vec<LatentShape> {
     use ktir_superdsc::ktir_node::ActiveCap;
     let mut shapes = Vec::new();
     for (heads, latent) in LATENT_ATTENTIONS {
@@ -4177,8 +4176,6 @@ fn latent_sequence_shapes() -> Vec<LatentShape> {
             rung,
         };
         shapes.extend([
-            at(1, 4, ActiveCap::FULL),
-            at(1, 4, ActiveCap::new(2 * LatentShape::P)),
             at(64, 4, ActiveCap::NONE),
             at(64, 4, ActiveCap::FULL),
             at(7, 4, ActiveCap::NONE),
@@ -4191,6 +4188,22 @@ fn latent_sequence_shapes() -> Vec<LatentShape> {
         pages: 16,
         rung: ktir_superdsc::ktir_node::ActiveCap::FULL,
     });
+    shapes
+}
+
+/// The row counts a latent attention's rotations and cache write lower at: every prompt chunk's
+/// ([`latent_prompt_chunks`]) and a decode rung's one row, on the ceiling rung.
+fn latent_row_shapes() -> Vec<LatentShape> {
+    let mut shapes = latent_prompt_chunks();
+    for (heads, latent) in LATENT_ATTENTIONS {
+        shapes.push(LatentShape {
+            heads,
+            latent,
+            mq: 1,
+            pages: 4,
+            rung: ktir_superdsc::ktir_node::ActiveCap::FULL,
+        });
+    }
     shapes
 }
 
@@ -4324,7 +4337,7 @@ fn latent_layout(
 /// four ops (`a_rope_of_adjacent_lanes_lowers_as_the_lane_factor`), whatever the plane's rows.
 #[test]
 fn a_latent_attentions_rotations_lower_as_the_lane_factor() {
-    for s in latent_sequence_shapes() {
+    for s in latent_row_shapes() {
         let g = latent_ir(s);
         for (what, node, x, tables) in [
             ("query", g.rope_q(), g.rope_q().inputs[0], g.query_tables),
@@ -4385,7 +4398,7 @@ fn a_latent_attentions_rotations_lower_as_the_lane_factor() {
 /// reserved write rows, and lowered through the door with the pools allocated row-outermost.
 #[test]
 fn a_latent_caches_write_splices_with_its_contract() {
-    for s in latent_sequence_shapes() {
+    for s in latent_row_shapes() {
         let g = latent_ir(s);
         let node = g.append();
         let at = format!("{s:?}");
@@ -4432,14 +4445,15 @@ fn a_latent_caches_write_splices_with_its_contract() {
 }
 
 /// ⭐ THE LATENT ATTENTION SPLICES WITH ITS CONTRACT — `MlaAttend` over its layer's pools at every
-/// sequence walk: one window named `attn_s{id}`, bound `the_paged_attention_splices_with_its_contract`'s
+/// prompt chunk: one window named `attn_s{id}`, bound `the_paged_attention_splices_with_its_contract`'s
 /// operands with the query in its two parts (`[query, key lanes, latent queries, query rows, key
-/// pool, value pool, page table, (row pool,) mask, out]`), and lowered through the door under a
-/// layout whose pools are row-outermost — its body marked for the card's per-trip relaunch exactly
-/// when the walk loops, and with no fold-fused twin.
+/// pool, value pool, page table, mask, out]`), and lowered through the door under a layout whose
+/// pools are row-outermost — its body marked for the card's per-trip relaunch exactly when the walk
+/// loops, and with no fold-fused twin. A decode rung's rows are requests, one row included, and
+/// take the batch's kernel (`a_latent_decode_batch_splices_with_its_contract`).
 #[test]
 fn the_latent_attention_splices_with_its_contract() {
-    for s in latent_sequence_shapes() {
+    for s in latent_prompt_chunks() {
         let g = latent_ir(s);
         let node = g.attend();
         let at = format!("{s:?}");
@@ -4474,20 +4488,21 @@ fn the_latent_attention_splices_with_its_contract() {
             scratchy_triton_splice::AttnStepKey::latent().class(),
         );
         let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
-        let mut want = vec![
-            g.rope_q().output.tensor.index() as u32,
-            g.key_lanes.index() as u32,
-            node.inputs[0].tensor.index() as u32,
-            tids.query_rows,
-            g.pools.key.index() as u32,
-            g.pools.value.index() as u32,
-            tids.page_table,
-        ];
-        if s.mq == 1 {
-            want.push(tids.kv_row_pool);
-        }
-        want.extend([tids.mask, node.output.tensor.index() as u32]);
-        assert_eq!(bound, want, "{at}");
+        assert_eq!(
+            bound,
+            [
+                g.rope_q().output.tensor.index() as u32,
+                g.key_lanes.index() as u32,
+                node.inputs[0].tensor.index() as u32,
+                tids.query_rows,
+                g.pools.key.index() as u32,
+                g.pools.value.index() as u32,
+                tids.page_table,
+                tids.mask,
+                node.output.tensor.index() as u32,
+            ],
+            "{at}"
+        );
         assert_eq!(k.mask.map(|m| m.get()), Some(tids.mask), "{at}");
         let layout = latent_layout(k, g.pools, &at);
         let mut sym = 0i64;

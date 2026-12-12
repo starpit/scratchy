@@ -44,7 +44,7 @@
 //! see [`reserved_consts_for`].
 
 use ktir_core::ir::IRFunction;
-use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, regions};
+use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, RopeView, regions};
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{
@@ -552,9 +552,9 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     //
     // ⭐ AND ITS EXTENT IS READ, NOT INVENTED, WHICH IS WHY THIS ONE RESERVED CONST CAN BE PLACED
     // HERE AT ALL. P is `[hd, hd]` fp16 — scratchy places it at `hd * hd * 2` — and `hd` is stated
-    // by the program: `Region`'s own doc says the rope views its plane as `[rows·heads, hd]`, so the
-    // OUTPUT view's column count IS the head dim. Nothing is guessed, so the footprint guard keeps
-    // its teeth for P as well.
+    // by the program on its `x` view, in the one reading the door lowers the rope at
+    // ([`RopeView`]): a class registered from any other reading is a table the door never asks
+    // for. Nothing is guessed, so the footprint guard keeps its teeth for P as well.
     //
     // ⛔ IT IS A DEVICE CONSTANT AND NOT A PARAMETER, so it is placed with the per-launch inputs
     // (`SegRole::Activation`) and not in the output segment: scratchy's own comment at this
@@ -569,24 +569,25 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // read ONE registry, never two.
     let mut rope_class_hds: Vec<u32> = Vec::new();
     if matches!(node.program, Program::Rope) {
-        let out = r.iter().find(|reg| reg.is_out).ok_or_else(|| Error {
+        // `x` is the program's first input, as the door reads it (`split_out`'s parameter order).
+        let x = r.iter().find(|reg| !reg.is_out).ok_or_else(|| Error {
             stage: "layout",
             message: format!(
-                "{name}: Rope states no parameter its program stores through, so there is no output \
-                 view to read the head dim off and P's `[hd, hd]` extent cannot be stated. A rope \
-                 that writes nothing is a malformed program, not a placement to invent."
+                "{name}: Rope states no parameter its program reads, so there is no `x` view to \
+                 read the head dim off and P's `[hd, hd]` extent cannot be stated. A rope that \
+                 reads nothing is a malformed program, not a placement to invent."
             ),
         })?;
-        let hd = out.v_cols.get();
+        let hd = RopeView::of(x).hd().get();
         if hd == 0 {
             return Err(Error {
                 stage: "layout",
                 message: format!(
-                    "{name}: the output t{} states a `[{}, 0]` view, so its head dim is zero and P \
-                     would be a zero-byte placement — which `resolve_seg_base`'s synth arm records \
-                     the device reads as `1 << 27` flits = 16 GiB.",
-                    out.tid,
-                    out.v_rows.get(),
+                    "{name}: the `x` view t{} states a `[{}, 0]` view, so its head dim is zero and \
+                     P would be a zero-byte placement — which `resolve_seg_base`'s synth arm \
+                     records the device reads as `1 << 27` flits = 16 GiB.",
+                    x.tid,
+                    x.v_rows.get(),
                 ),
             });
         }
