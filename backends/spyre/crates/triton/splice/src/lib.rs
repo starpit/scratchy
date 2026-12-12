@@ -3116,7 +3116,7 @@ fn window_family<T: ktir_superdsc::collective::Tp>(
 
 /// The rotation unit `MlaRopeQ` and `MlaAppend` state: their op pairs lanes `(2i, 2i + 1)`, a
 /// rotate-half over two lanes.
-const LATENT_ROPE_UNIT: HeadDim = HeadDim::new(2);
+pub const LATENT_ROPE_UNIT: HeadDim = HeadDim::new(2);
 
 /// ⭐ THE UNIT `op` ROTATES BY — a rope's own head dim (`SubOp::rope_head_dim`), a latent
 /// attention's two rotations' unit of two lanes; `None` for an op that rotates nothing. The one

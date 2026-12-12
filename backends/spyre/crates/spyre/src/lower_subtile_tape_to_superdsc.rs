@@ -2434,9 +2434,15 @@ pub(crate) fn per_layer_output_twins<F: RopeForm>(
 /// `External` arm downstream extends this map, it does not rebuild it.
 /// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, which now
 /// lives in [`crate::lower_subtile_tape_to_ktir`]. Same visibility widening `lower_one_node` took.
-pub(crate) fn per_layer_external_tids(
+///
+/// ⭐ A LATENT ATTENTION'S POOLS ARE PER-LAYER TOO, and no operand says so: its ops name their
+/// cache by layer, so their tables are read off each body step's copies
+/// ([`crate::latent::LatentGraph::per_layer_pools`]) and filed here beside the operands'.
+pub(crate) fn per_layer_external_tids<F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-) -> Vec<std::collections::BTreeMap<u32, Vec<u32>>> {
+    ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
+) -> Result<Vec<std::collections::BTreeMap<u32, Vec<u32>>>, SuperDscError> {
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     // ── ONE MAP PER LOOP (attention class), with the loop's OWN iteration count ──
     // A class-split roll's sibling loops carry different-length per-layer tables: gemma-4's
@@ -2472,7 +2478,7 @@ pub(crate) fn per_layer_external_tids(
     }
     let any_iters: u32 = loops.iter().map(|(_, it)| *it).max().unwrap_or(0);
     if any_iters < 2 {
-        return Vec::new(); // nothing repeats: no layer structure, so no banking is expressible
+        return Ok(Vec::new()); // nothing repeats: no layer structure, so no banking is expressible
     }
     // A loop's instrs may be indices into the WHOLE tape, so walk instrs once and file each
     // External table under the loop whose `iters` its length names — the only loop it can belong
@@ -2486,7 +2492,12 @@ pub(crate) fn per_layer_external_tids(
             continue;
         }
         for instr in &instrs[range.clone()] {
-            if let Instr::Compute { inputs, .. } = instr {
+            if let Instr::Compute {
+                inputs,
+                per_layer_out,
+                ..
+            } = instr
+            {
                 for ci in inputs.iter() {
                     if let ComputeInput::External {
                         tensor,
@@ -2500,10 +2511,20 @@ pub(crate) fn per_layer_external_tids(
                             .or_insert_with(|| pl.iter().map(|t| t.index() as u32).collect());
                     }
                 }
+                if let Some(latent) = &facts.latent
+                    && per_layer_out.len() as u32 == *iters
+                {
+                    for (pool, layers) in latent
+                        .per_layer_pools(ir, per_layer_out)
+                        .map_err(SuperDscError)?
+                    {
+                        out[li].entry(pool).or_insert(layers);
+                    }
+                }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// ⭐⭐⭐ THE WEIGHT SEGMENT AS A **BANK** OF DEVICE REGIONS — what lifts the 16 GiB ceiling on a
@@ -12365,7 +12386,9 @@ mod tests {
         let rolled = reroll_subtile_tape(&unrolled, &ir);
         let twins = per_layer_output_twins(&rolled, &ir);
         assert!(!twins.is_empty(), "a four-layer roll has twins");
-        let per_layer_ext = per_layer_external_tids(&rolled);
+        let per_layer_ext =
+            per_layer_external_tids(&rolled, &ir, &crate::latent::GraphFacts::default())
+                .expect("a roll with no latent attention has its operands' tables");
         let at = |twins: &std::collections::BTreeMap<u32, u32>| {
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,

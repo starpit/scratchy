@@ -217,6 +217,39 @@ fn superdsc_rotary_kind(
     }
 }
 
+/// ⭐ THE ROTARY CLASS OF ONE COS/SIN SOURCE — the value the wiring's tokens spell and the numeric
+/// gate stages rows by. A latent attention's tables are their attention's own
+/// ([`scratchy_target_spyre::latent::LatentSources::rotary_kind`]: the query's a window of each
+/// head, the key's all window) and its tape states no other; every other tape's sources take the
+/// class their `local` flag names ([`superdsc_rotary_kind`]).
+fn superdsc_source_rotary_kind(
+    model: &ModelParams,
+    latent: Option<&scratchy_target_spyre::latent::LatentSources>,
+    source: u32,
+    local: bool,
+) -> scratchy_target_spyre::wiring::RotaryKind {
+    let theta = model.text.rope_theta.get();
+    match latent {
+        Some(latent) => latent
+            .rotary_kind(
+                scratchy_subtile::subtile_ir::TensorId::from_index(source as usize),
+                (theta as f32).to_bits(),
+            )
+            .unwrap_or_else(|e| panic!("[superdsc-wiring] {}: {e}", model.source_stem)),
+        None => superdsc_rotary_kind(model, superdsc_model_head_dim(model), theta, local),
+    }
+}
+
+/// The latent attention's sources of `lwd`, where its tape states one — read once per consumer
+/// of [`superdsc_source_rotary_kind`].
+fn superdsc_latent_sources(
+    model: &ModelParams,
+    lwd: &BakeTape,
+) -> Option<scratchy_target_spyre::latent::LatentSources> {
+    scratchy_target_spyre::latent::LatentSources::of(lwd)
+        .unwrap_or_else(|e| panic!("[superdsc-wiring] {}: {e}", model.source_stem))
+}
+
 /// One decode batch rung as a bake commits it: its request count, its swept extent and its body
 /// fingerprint. Its wiring is its own cell ([`WiringCells`]'s `decode_batch`), joined by request
 /// count where the ladder renders.
@@ -684,8 +717,9 @@ fn emit_superdsc_wiring(
     // the bake-time numeric gate's prefill probe; the tokens below are its
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
-    let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
+    let latent = superdsc_latent_sources(model, lwd);
+    let rot_kind = |source: u32, local: bool| -> proc_macro2::TokenStream {
+        match superdsc_source_rotary_kind(model, latent.as_ref(), source, local) {
             scratchy_target_spyre::wiring::RotaryKind::Default {
                 head_dim,
                 theta_bits,
@@ -762,8 +796,8 @@ fn emit_superdsc_wiring(
     // `SinTable` (`wiring::sin_table_of`, the one law over `rope_p_entry`), spelled here beside the
     // source so every stager reads it and none derives it. A signed table is spelled through
     // `SignedSin::baked`, whose one-sign-per-stick law is const-evaluated in the wiring static.
-    let sin_table = |local: bool| -> proc_macro2::TokenStream {
-        let kind = superdsc_rotary_kind(model, hd, f64::from(theta), local);
+    let sin_table = |source: u32, local: bool| -> proc_macro2::TokenStream {
+        let kind = superdsc_source_rotary_kind(model, latent.as_ref(), source, local);
         match scratchy_target_spyre::wiring::sin_table_of(kind, &model.source_stem) {
             scratchy_target_spyre::wiring::SinTable::Plain => {
                 quote! { ::scratchy_target_spyre::wiring::SinTable::Plain }
@@ -792,14 +826,14 @@ fn emit_superdsc_wiring(
     let cos_toks: Vec<proc_macro2::TokenStream> = cos_v
         .iter()
         .map(|&(i, w, local)| {
-            let (i, w, k) = (u32l(i), u32l(w), rot_kind(local));
+            let (i, w, k) = (u32l(i), u32l(w), rot_kind(i, local));
             quote! { (#i, #w, #k) }
         })
         .collect();
     let sin_toks: Vec<proc_macro2::TokenStream> = sin_v
         .iter()
         .map(|&(i, w, local)| {
-            let (i, w, k, s) = (u32l(i), u32l(w), rot_kind(local), sin_table(local));
+            let (i, w, k, s) = (u32l(i), u32l(w), rot_kind(i, local), sin_table(i, local));
             quote! { (#i, #w, #k, #s) }
         })
         .collect();
@@ -5642,8 +5676,7 @@ pub(crate) fn dump_wavefront_mega(
                                         );
                                         let prefill_classes: Option<PrefillRotaryClasses> =
                                             prefill_mq.map(|mq| {
-                                            let hd = superdsc_model_head_dim(model);
-                                            let theta = model.text.rope_theta.get();
+                                            let latent = superdsc_latent_sources(model, lwd);
                                             let mut rotary_cos = Vec::new();
                                             let mut rotary_sin = Vec::new();
                                             for (i, b) in lwd.bindings().iter().enumerate() {
@@ -5656,8 +5689,12 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                     _ => continue,
                                                 };
-                                                let kind =
-                                                    superdsc_rotary_kind(model, hd, theta, local);
+                                                let kind = superdsc_source_rotary_kind(
+                                                    model,
+                                                    latent.as_ref(),
+                                                    i as u32,
+                                                    local,
+                                                );
                                                 let pair = (i as u32, kind);
                                                 if want_cos {
                                                     rotary_cos.push(pair)
