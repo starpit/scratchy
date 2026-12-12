@@ -4415,7 +4415,7 @@ impl ModelDims {
                 // Every kind, by name: a new `WeightKind` is a compile error here, not a panic in
                 // someone's build.
                 match first.kind {
-                    // Held by the shape handles below (`W1`, `W2`, `Q2`, `Q3`).
+                    // Held by the shape handles below (`W1`, `W2`, `W3`, `Q2`, `Q3`).
                     WeightKind::Linear
                     // An fp8 per-channel linear (`Fp8AnyLinear`): `[in, out]` with no affine codes,
                     // so the dense rank-2 handle (`W2`) holds it.
@@ -4483,6 +4483,14 @@ impl ModelDims {
                             let (h, k, n) = (dim(h)?, dim(k)?, dim(n)?);
                             let (b, g) = (format_ident!("B{bits}"), format_ident!("G{group}"));
                             Some(quote!(#w::Q3<#h, #k, #n, #w::#b, #w::#g, #layer>))
+                        }
+                        // The same blocks with no affine codes: a dense linear's, or a float8
+                        // one's.
+                        ([h, k, n], None)
+                            if matches!(first.kind, WeightKind::Linear | WeightKind::Fp8) =>
+                        {
+                            let (h, k, n) = (dim(h)?, dim(k)?, dim(n)?);
+                            Some(quote!(#w::W3<#h, #k, #n, #layer>))
                         }
                         _ => None,
                     })
@@ -10091,6 +10099,85 @@ mod fingerprint_tests {
                 refused.is_err(),
                 arch == "qwen3-5-moe",
                 "{stem}: Refuse's path"
+            );
+        }
+    }
+
+    /// A float8 checkpoint's per-head matmuls (GLM-4.7-Flash's `embed_q` and `unembed_out`, the
+    /// two halves of its `kv_b_proj`) lower as float8 matmuls, each binding its own weight's
+    /// scales as its third input; read as dense, their e4m3 bytes would be taken for bf16.
+    #[test]
+    fn an_fp8_per_head_weight_lowers_with_its_scales() {
+        use crate::to_wavefront::{
+            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
+        };
+        use scratchy_subtile::handoff::SourceBinding;
+        use scratchy_subtile::lower::{GemmWeight, InputRef};
+        use scratchy_subtile::subtile_ir::SubOp;
+        let (arch, stem) = ("glm4-moe-lite", "glm-4.7-flash");
+        let model = variant_of(arch, stem, "fp8-dynamic-per-tensor")
+            .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
+        let ast = crate::draft_capture::insert(&dsl_of(arch));
+        let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+        let wp = crate::workload::WorkloadPoint {
+            num_tokens: 1,
+            sk_bucket: 256,
+        };
+        let bounds = bounds_for_wp(&model, wp, 1);
+        let facts = fill_canonical_params(
+            &model,
+            1,
+            fuf_kv_rope(&fuf),
+            mla_of(&fuf, &model),
+            &KvCacheLayers::of(&fuf),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        let bridge = crate::to_wavefront::BridgeModel {
+            params: &model,
+            facts: &facts,
+        };
+        let prefix = KvPool::at_context(PrefixCapacity::new(
+            std::num::NonZeroU32::new(8192).unwrap(),
+        ));
+        let lowered = lower_decode_to_wavefront(
+            &fuf,
+            &inferred,
+            &bounds,
+            &bridge,
+            prefix,
+            1,
+            DenseExperts::Lower,
+        )
+        .expect("the fp8 model lowers");
+        let heads: Vec<_> = (lowered.input.ops.iter())
+            .filter(|o| matches!(o.op, SubOp::HeadMatmul { .. }))
+            .collect();
+        assert!(!heads.is_empty(), "{stem}: no per-head matmul");
+        for o in heads {
+            let SubOp::HeadMatmul { weight, .. } = o.op else {
+                continue;
+            };
+            assert_eq!(weight, GemmWeight::Fp8Dynamic);
+            let [_, InputRef::Ext(w), InputRef::Ext(s)] = o.inputs[..] else {
+                panic!("a float8 per-head matmul's inputs are {:?}", o.inputs);
+            };
+            let bindings = lowered.bindings();
+            let (
+                SourceBinding::Weight { id, index },
+                SourceBinding::WeightScale {
+                    id: of,
+                    index: of_index,
+                },
+            ) = (&bindings[w], &bindings[s])
+            else {
+                panic!("bound {:?} and {:?}", bindings[w], bindings[s]);
+            };
+            assert_eq!(
+                (id, index),
+                (of, of_index),
+                "the scales are the weight's own"
             );
         }
     }

@@ -1685,8 +1685,10 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     MlaAppend { mla: Mla, layer: u32 },
     /// A matmul per head: head `h` of `x` (the first `k` of its `x.cols / heads` lanes) times
     /// weight block `h` (`[k, n / heads]`), into head `h`'s `n / heads` output lanes. `inputs` =
-    /// `[x, W]`, `W` the `[heads, k, n / heads]` blocks; `n` is the whole output width. MLA's
-    /// query absorption (`embed_q`) and value decompression (`unembed_out`).
+    /// `[x, W]`, `W` the `[heads, k, n / heads]` blocks; `n` is the whole output width. A float8
+    /// `W` ([`crate::lower::GemmWeight::Fp8Dynamic`]) is followed by its scales, one an output
+    /// lane (`[1, n]`): `inputs` = `[x, W, w_scale]`, and its values are its codes times them.
+    /// MLA's query absorption (`embed_q`) and value decompression (`unembed_out`).
     HeadMatmul {
         heads: QueryHeads,
         k: u32,
