@@ -3103,9 +3103,8 @@ mod tests {
     }
 
     fn elems(t: &CpuTensorRef) -> Vec<u16> {
-        (t.data().chunks_exact(2))
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect()
+        let (pairs, _) = t.data().as_chunks::<2>();
+        pairs.iter().map(|b| u16::from_le_bytes(*b)).collect()
     }
 
     /// A packed projection of two heads, each two rows of a transposed part then one row of a
