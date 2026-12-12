@@ -190,10 +190,11 @@ def page_attn_head_major_prefill_kernel(query, query_row_index, k_pages, v_pages
 # (the rotated part of the head's query, where the model's projection left it): `key_lanes`
 # `[Q_SIZE, K_SIZE]` holds a one where a head's lane is that key lane and a zero elsewhere, so one
 # `tl.dot` against it reads every head's key query. Its value query is its `V_SIZE` lanes of
-# `query_v` `[num_tokens, num_heads * V_SIZE]`.
+# `query_v` `[num_tokens, num_heads * V_SIZE]`. Both follow `out`, so every operand the kernel
+# above has sits at the kernel above's position.
 @triton.jit
-def page_attn_latent_prefill_kernel(query, key_lanes, query_v, query_row_index, k_pages,  #
-                                    v_pages, page_index_table, mask_stack, out,  #
+def page_attn_latent_prefill_kernel(query, query_row_index, k_pages, v_pages,  #
+                                    page_index_table, mask_stack, out, key_lanes, query_v,  #
                                     NUM_TOKENS: tl.constexpr, NUM_HEADS: tl.constexpr,  #
                                     Q_SIZE: tl.constexpr, K_SIZE: tl.constexpr,  #
                                     V_SIZE: tl.constexpr,  #

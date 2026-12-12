@@ -113,11 +113,18 @@ type BakeTape = scratchy_subtile::handoff::LoweredDecode<scratchy_subtile::hando
 /// ([`scratchy_subtile::kv_codec::expand_kv_quantize`]); a dense model's tape is the bridge's own,
 /// untouched. Spyre stores no int8 cache (its emitter never selects one), so a model built with one
 /// is a build error by name.
+///
+/// ⭐ A LATENT ATTENTION'S SOURCES ARE STATED HERE, ONCE FOR EVERY RUNG — its rotary tables and each
+/// layer's pools at `pool_slots`, the context the bridge sized a standard cache at
+/// ([`scratchy_target_spyre::latent::LatentSources::state`]); a tape with none is the bridge's own.
 fn bake_tape(
     stem: &str,
     l: scratchy_forward_compiler_macro::to_wavefront::LoweredDecode,
     kv_codec: scratchy_ir::KvCodec,
+    pool_slots: std::num::NonZeroU32,
 ) -> BakeTape {
+    let l = scratchy_target_spyre::latent::LatentSources::state(l, pool_slots)
+        .unwrap_or_else(|e| panic!("[spyre-superdsc] {stem}: the latent attention's sources: {e}"));
     let tape = l.into_decode().unwrap_or_else(|scratchy_subtile::handoff::NoEmbedRow| {
         panic!(
             "[spyre-superdsc] {stem}: the lowered tape gathers no embed row — a spyre bake lowers \
@@ -466,6 +473,19 @@ pub(crate) fn load_const_kind_tokens(
                     contents: #contents,
                     rows: #rows,
                     cols: #cols,
+                }
+            }
+        }
+        // The lanes' own law, const-evaluated in the wiring static (`LatentLanes::baked`).
+        scratchy_target_spyre::wiring::LoadConst::KeyLanes { lanes } => {
+            let [query, key_first, key, value] =
+                [lanes.query(), lanes.key_first(), lanes.key(), lanes.value()]
+                    .map(proc_macro2::Literal::u32_unsuffixed);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::KeyLanes {
+                    lanes: ::scratchy_target_spyre::wiring::LatentLanes::baked(
+                        #query, #key_first, #key, #value,
+                    ),
                 }
             }
         }
@@ -3788,10 +3808,10 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
-    /// The routed blocks found in `krg`, their buffers minted, which the emulator's
-    /// numeric gate stages as the bake does.
+    /// The facts `krg`'s nodes do not state (its routed blocks, its latent attention's sources),
+    /// their buffers minted, which the emulator's numeric gate lowers by as the bake does.
     #[cfg(feature = "spyre-emu")]
-    blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
+    graph_facts: scratchy_target_spyre::latent::GraphFacts,
     weight_ids: std::collections::HashSet<u32>,
     gk: scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     /// The pages the ceiling body walks.
@@ -4207,7 +4227,7 @@ pub(crate) fn dump_wavefront_mega(
             );
             return;
         }
-        Ok(l) => bake_tape(stem, l, facts.kv_codec()),
+        Ok(l) => bake_tape(stem, l, facts.kv_codec(), prefix_len),
         Err(to_wavefront::BridgeError::UnsupportedWeight { detail, .. }) => {
             eprintln!(
                 "[wavefront] {stem}: no superdsc bundle — weight scheme unsupported here \
@@ -4738,15 +4758,14 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
-                // ⭐ THE ROUTED BLOCKS — each found from its combine in the forward `krg` was
-                // lowered from, and each block kernel's buffers minted as sources. LAST of the
-                // mints: a later source insert would move the minted ids.
-                let mut blocks = scratchy_target_spyre::routed_block::RoutedBlocks::of(&fused, &krg)
+                // ⭐ THE GRAPH'S FACTS — its latent attention's sources read off the tape and its
+                // routed blocks each found from its combine in the forward `krg` was lowered
+                // from, every buffer they need minted as a source. LAST of the mints: a later
+                // source insert would move the minted ids.
+                let graph_facts = scratchy_target_spyre::latent::GraphFacts::mint(lwd, &fused, &mut krg)
                     .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
-                blocks
-                    .mint(&mut krg)
-                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
-                let mut groups: Vec<(u32, u32, u32)> = blocks
+                let mut groups: Vec<(u32, u32, u32)> = graph_facts
+                    .blocks
                     .geometries()
                     .map(|g| (g.group.get(), g.experts, g.tokens))
                     .collect();
@@ -4758,8 +4777,8 @@ pub(crate) fn dump_wavefront_mega(
                 eprintln!(
                     "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed, \
                      group [{}]",
-                    blocks.count(),
-                    blocks.absorbed_count(),
+                    graph_facts.blocks.count(),
+                    graph_facts.blocks.absorbed_count(),
                     groups.join("; "),
                 );
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
@@ -4818,7 +4837,7 @@ pub(crate) fn dump_wavefront_mega(
                 .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let gk = match scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<$W, _>(
                     &krg,
-                    &blocks,
+                    &graph_facts,
                     &weight_ids,
                     active_cap,
                     scratchy_target_spyre::paged_step::PagedRows::of_requests(rows_are_requests),
@@ -4864,7 +4883,7 @@ pub(crate) fn dump_wavefront_mega(
                 );
                 let folded = scratchy_target_spyre::routed_block::FoldedGraph {
                     ir: &krg,
-                    blocks: &blocks,
+                    facts: &graph_facts,
                 };
                 let walked = superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                     &tape_rolled,
@@ -4952,7 +4971,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    graph_facts,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 })
             },
@@ -4964,7 +4983,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    graph_facts,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 } = declared;
                 let is_prefill = prefill_mq.is_some();
@@ -5740,7 +5759,7 @@ pub(crate) fn dump_wavefront_mega(
                                                         active_cap,
                                                         query_rows,
                                                         shards: shards.as_deref(),
-                                                        blocks: &blocks,
+                                                        facts: &graph_facts,
                                                     };
                                                     // The shipped bundle's own pin window, read
                                                     // from its layout, so the twin's programs carry
@@ -6434,7 +6453,7 @@ pub(crate) fn dump_wavefront_mega(
                 crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_b) => {
-                    let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
+                    let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec(), prefix_len);
                     let (declared, tp) = rayon::join(
                         || {
                             declare_one(
@@ -6585,7 +6604,7 @@ pub(crate) fn dump_wavefront_mega(
             );
             match lowered {
                 Ok(lwd_p) => {
-                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
+                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec(), prefix_len);
                     // One rung's bake, stamped for each world `lwd` may be lowered for.
                     macro_rules! bake_rung_with {
                         ($bake:ident) => {
@@ -6732,7 +6751,7 @@ pub(crate) fn dump_wavefront_mega(
                 crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
-                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
+                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec(), prefix_len);
                     let (declared, tp) = rayon::join(
                         || {
                             declare_one(
@@ -6807,7 +6826,7 @@ pub(crate) fn dump_wavefront_mega(
                 crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
-                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
+                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec(), prefix_len);
                     let (declared, tp) = rayon::join(
                         || {
                             declare_one(

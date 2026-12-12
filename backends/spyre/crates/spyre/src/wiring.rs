@@ -43,7 +43,9 @@ pub use ktir_superdsc::sdsc_abstract::{
 };
 // The step's head facts, as the model facts state them — `PagedStep`'s literal names them through
 // this same prefix.
-pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim};
+pub use scratchy_triton_splice::{
+    BlockSize, HeadDim, HeadGeometry, KvHeads, LatentLanes, QueryHeads, RotDim,
+};
 
 /// ⭐ A SIN SOURCE'S TABLE FORM, AS BAKED — [`SinTable`] over the bake's `&'static` sign list (a
 /// signed table's [`SignedSin::baked`], its width and one sign per stick of it), the fourth field
@@ -1645,6 +1647,11 @@ pub enum LoadConst {
         rows: u32,
         cols: u32,
     },
+    /// ⭐ A LATENT ATTENTION'S KEY-LANE TABLE — `[query lanes, key lanes]` fp16, a one where a
+    /// head's query lane is that key lane and a zero elsewhere ([`LatentLanes::picks`], the one
+    /// statement of where a head's rope part lies in its query): what the latent attention
+    /// kernels read each head's key query through.
+    KeyLanes { lanes: LatentLanes },
 }
 
 /// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
@@ -1768,6 +1775,21 @@ impl LoadConst {
                 let (bytes, dt) = compiler_buffer_values(contents);
                 (bytes, dt, [rows as usize, cols as usize])
             }
+            // The dense form: row-major, a one where the lane is picked.
+            LoadConst::KeyLanes { lanes } => {
+                let (query, key) = (lanes.query(), lanes.key());
+                let bytes = (0..query)
+                    .flat_map(|lane| (0..key).map(move |key_lane| lanes.picks(lane, key_lane)))
+                    .flat_map(|picked| {
+                        half::f16::from_f32(if picked { 1.0 } else { 0.0 }).to_le_bytes()
+                    })
+                    .collect();
+                (
+                    bytes,
+                    scratchy_tensors::DType::F16,
+                    [query as usize, key as usize],
+                )
+            }
         }
     }
 
@@ -1784,8 +1806,8 @@ impl LoadConst {
             // never the seeds' one-word-per-row class.
             LoadConst::ChainStageTable { .. } => false,
             // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
-            // seeds' spread.
-            LoadConst::CompilerBuffer { .. } => false,
+            // seeds' spread; the key-lane table is laid the same way.
+            LoadConst::CompilerBuffer { .. } | LoadConst::KeyLanes { .. } => false,
         }
     }
 
@@ -1824,6 +1846,14 @@ impl LoadConst {
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
             LoadConst::CompilerBuffer { rows, cols, .. } => {
                 return (card_frame(&bytes, dt, rows, cols), dt, shape);
+            }
+            // The kernels' `[query lanes, key lanes]` operand, in the door's frame.
+            LoadConst::KeyLanes { lanes } => {
+                return (
+                    card_frame(&bytes, dt, lanes.query(), lanes.key()),
+                    dt,
+                    shape,
+                );
             }
         };
         if self.is_uniform_col() {
