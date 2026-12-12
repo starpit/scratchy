@@ -467,3 +467,73 @@ fn every_batch_lowers_at_glm_4_7_flash_geometry() {
         .collect();
     assert!(failed.is_empty(), "routed block:\n{}", failed.join("\n"));
 }
+
+/// MEASUREMENT ONLY (not for merge): the persistent block's descriptors and launched trips by op
+/// family, fp8 and 16-bit banks, at gemma-4-26b's shapes on one card (`inter` 704) and on each of
+/// two (`inter` 352), at trip widths the bake picks there.
+#[test]
+fn persistent_block_trips_by_family() {
+    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
+    let cores = ktir_superdsc::device_gen::BUILD_CORES;
+    let fp8 = RoutedBanks {
+        gate: Fp8Dynamic,
+        up: Fp8Dynamic,
+        down: Fp8Dynamic,
+    };
+    for (inter, tokens, group) in [
+        (352, 31, 32),
+        (352, 31, 1),
+        (352, 71, 1),
+        (352, 96, 16),
+        (352, 128, 8),
+        (352, 256, 4),
+        (352, 512, 2),
+        (704, 256, 4),
+        (704, 512, 1),
+    ] {
+        let Some(group) = ExpertGroup::new(group, 128, cores) else {
+            eprintln!("block inter={inter} rows={tokens} group={group}: not an admitted group");
+            continue;
+        };
+        for (label, banks) in [("fp8", fp8), ("f16", RoutedBanks::DENSE)] {
+            let g = RoutedBlockGeometry {
+                inter,
+                group,
+                banks,
+                ..gemma_4_26b(tokens)
+            };
+            let ops = match lowered(g) {
+                Ok(ops) => ops,
+                Err(e) => {
+                    eprintln!(
+                        "block {label} inter={inter} rows={tokens} group={}: {e}",
+                        group.get()
+                    );
+                    continue;
+                }
+            };
+            let mut families: std::collections::BTreeMap<String, (usize, u64)> =
+                std::collections::BTreeMap::new();
+            for o in &ops {
+                let family: String = o
+                    .op_name
+                    .split("_o")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !c.is_ascii_digit())
+                    .collect();
+                let at = families.entry(family).or_default();
+                at.0 += 1;
+                at.1 += u64::from(o.time.max(1));
+            }
+            let trips: u64 = families.values().map(|v| v.1).sum();
+            eprintln!(
+                "block {label} inter={inter} rows={tokens} group={}: {} descriptors, {trips} \
+                 trips, (descriptors, trips) by family {families:?}",
+                group.get(),
+                ops.len()
+            );
+        }
+    }
+}
