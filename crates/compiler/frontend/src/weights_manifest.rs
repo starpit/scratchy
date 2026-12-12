@@ -45,6 +45,16 @@ pub struct WeightsManifest {
     /// appear in `entries`. An MLX-affine one loads still packed
     /// (`LinearLayer::load_affine_quant_rows_concat`).
     pub packed_concats: BTreeMap<String, Vec<String>>,
+    /// Optional `__packed_head_splits__` top-level key: a checkpoint ships ONE projection where
+    /// the DSL reads several per-head weights (multi-head latent attention's
+    /// `self_attn.kv_b_proj`, whose rows are, head after head, the absorbed form's
+    /// `self_attn.embed_q` then `self_attn.unembed_out`; an MLX conversion ships the parts). Each
+    /// entry maps the packed prefix to its parts in the order their rows lie in a head's block.
+    /// Each part is a `[heads, k, n]` entry of its own, and how it lies follows from the one axis
+    /// every part shares, which the packed projection reads ([`PackedHeads`]). At load time the
+    /// codegen-emitted prelude splits it (`GpuWeights::split_per_head`) before any field loads,
+    /// and a checkpoint that ships the parts is left as it is.
+    pub packed_head_splits: BTreeMap<String, PackedHeads>,
     /// Optional `__pad_to_mult8__` top-level key — list of weights to
     /// zero-pad on a specified axis to the next multiple of 8 at CPU
     /// load time. Each entry pairs a stem (matched against the
@@ -63,6 +73,114 @@ pub struct WeightsManifest {
     /// the matching `LinearLayer` accessor to the alternate loader.
     /// See [`ManifestEntryKind`] for the variants.
     pub kinds: BTreeMap<String, ManifestEntryKind>,
+}
+
+/// How one head's block of a per-head weight `[heads, k, n]` lies in the packed projection it is
+/// a part of. The packed projection reads the axis every part shares; a part's own stored block
+/// is `[n, k]`, as every projection's is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadBlock {
+    /// The part reads the shared axis (`k`): its `[n, k]` block is `n` of the packed
+    /// projection's rows as they lie.
+    Rows,
+    /// The part writes the shared axis (`n`): its `[n, k]` block is the transpose of `k` of the
+    /// packed projection's rows.
+    Transposed,
+}
+
+/// One part of a per-head packed projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadPart {
+    /// The part's weight path, an entry of its own.
+    pub path: String,
+    /// Its rows of each head's block of the packed projection.
+    pub rows: Dim,
+    pub lies: HeadBlock,
+}
+
+/// A per-head packed projection's parts (`__packed_head_splits__`), each as it lies in a head's
+/// block: derived once, where the manifest is read, from the parts' declared shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedHeads {
+    /// The heads: every part's leading dim.
+    pub heads: Dim,
+    /// The parts, in the order their rows lie in a head's block.
+    pub parts: Vec<HeadPart>,
+}
+
+impl PackedHeads {
+    /// The packed projection whose parts are `parts`, as `entries` declares them. Every part is
+    /// `[heads, k, n]` of one `heads`, and exactly one axis is every part's `k` or `n`: the axis
+    /// the packed projection reads. A part whose `k` it is lies as its rows; a part whose `n` it
+    /// is lies transposed. A set of parts that does not decide the axis, or a part square on it,
+    /// is refused, naming what it found.
+    pub fn of(parts: &[String], entries: &BTreeMap<String, Shape>) -> Result<Self, String> {
+        let mut shapes: Vec<(&String, &Dim, &Dim, &Dim)> = Vec::with_capacity(parts.len());
+        for part in parts {
+            match entries.get(part).map(Vec::as_slice) {
+                Some([heads, k, n]) => shapes.push((part, heads, k, n)),
+                Some(other) => {
+                    return Err(format!(
+                        "part `{part}` is declared {other:?}, not a per-head `[heads, k, n]`"
+                    ));
+                }
+                None => return Err(format!("part `{part}` has no entry of its own")),
+            }
+        }
+        let Some(&(_, heads, k0, n0)) = shapes.first() else {
+            return Err("it names no part".to_string());
+        };
+        for &(part, h, _, _) in &shapes {
+            if h != heads {
+                return Err(format!(
+                    "part `{part}` has {h:?} heads, the first part {heads:?}"
+                ));
+            }
+        }
+        let mut shared: Vec<&Dim> = Vec::new();
+        for axis in [k0, n0] {
+            let every = shapes.iter().all(|&(_, _, k, n)| k == axis || n == axis);
+            if every && !shared.contains(&axis) {
+                shared.push(axis);
+            }
+        }
+        let shared = match shared[..] {
+            [one] => one,
+            [] => {
+                return Err(
+                    "its parts share no axis, so no one projection reads them all".to_string(),
+                );
+            }
+            _ => {
+                return Err(format!(
+                    "its parts share both {k0:?} and {n0:?}: which of them the packed projection \
+                     reads is not decided"
+                ));
+            }
+        };
+        let mut out = Vec::with_capacity(shapes.len());
+        for &(part, _, k, n) in &shapes {
+            let (rows, lies) = match (k == shared, n == shared) {
+                (true, false) => (n, HeadBlock::Rows),
+                (false, true) => (k, HeadBlock::Transposed),
+                _ => {
+                    return Err(format!(
+                        "part `{part}` is `[{k:?}, {n:?}]` a head over the shared axis {shared:?}: \
+                         whether it reads that axis or writes it is not decided"
+                    ));
+                }
+            };
+            out.push(HeadPart {
+                path: part.clone(),
+                rows: rows.clone(),
+                lies,
+            });
+        }
+        Ok(Self {
+            heads: heads.clone(),
+            parts: out,
+        })
+    }
 }
 
 /// Per-entry storage convention. The default
@@ -137,6 +255,7 @@ impl WeightsManifest {
             entries: out,
             packed_splits: BTreeMap::new(),
             packed_concats: BTreeMap::new(),
+            packed_head_splits: BTreeMap::new(),
             pad_to_mult8: Vec::new(),
             kinds: BTreeMap::new(),
         }
@@ -249,6 +368,7 @@ pub fn load_file(path: &Path) -> Result<WeightsManifest, ManifestError> {
     let mut entries: BTreeMap<String, Shape> = BTreeMap::new();
     let mut packed_splits: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut packed_concats: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut packed_head_parts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut pad_to_mult8: Vec<PadHint> = Vec::new();
     let mut kinds: BTreeMap<String, ManifestEntryKind> = BTreeMap::new();
     for (k, v) in obj {
@@ -291,7 +411,7 @@ pub fn load_file(path: &Path) -> Result<WeightsManifest, ManifestError> {
             }
             continue;
         }
-        if k == "__packed_splits__" || k == "__packed_concats__" {
+        if k == "__packed_splits__" || k == "__packed_concats__" || k == "__packed_head_splits__" {
             let map = v.as_object().ok_or_else(|| ManifestError::BadShape {
                 path: path.to_path_buf(),
                 weight: k.clone(),
@@ -299,6 +419,7 @@ pub fn load_file(path: &Path) -> Result<WeightsManifest, ManifestError> {
             })?;
             let into = match k.as_str() {
                 "__packed_splits__" => &mut packed_splits,
+                "__packed_head_splits__" => &mut packed_head_parts,
                 _ => &mut packed_concats,
             };
             for (packed, targets_v) in map {
@@ -341,10 +462,20 @@ pub fn load_file(path: &Path) -> Result<WeightsManifest, ManifestError> {
             });
         }
     }
+    let mut packed_head_splits: BTreeMap<String, PackedHeads> = BTreeMap::new();
+    for (packed, parts) in &packed_head_parts {
+        let heads = PackedHeads::of(parts, &entries).map_err(|reason| ManifestError::BadShape {
+            path: path.to_path_buf(),
+            weight: packed.clone(),
+            reason,
+        })?;
+        packed_head_splits.insert(packed.clone(), heads);
+    }
     Ok(WeightsManifest {
         entries,
         packed_splits,
         packed_concats,
+        packed_head_splits,
         pad_to_mult8,
         kinds,
     })
@@ -452,6 +583,61 @@ mod tests {
             }
             _ => panic!("expected Mul"),
         }
+    }
+
+    /// Multi-head latent attention's `kv_b_proj`: the key half writes the latent (it lies
+    /// transposed, its `k` rows a head), the value half reads it (its `n` rows as they lie).
+    #[test]
+    fn a_packed_head_projections_parts_lie_by_the_axis_they_share() {
+        let m = WeightsManifest::from_literals(&[
+            ("embed_q", &["heads", "nope", "rank"]),
+            ("unembed_out", &["heads", "rank", "value"]),
+        ]);
+        let parts = ["embed_q".to_string(), "unembed_out".to_string()];
+        let got = PackedHeads::of(&parts, &m.entries).unwrap();
+        let bound = |s: &str| Dim::Bound(s.to_string());
+        assert_eq!(got.heads, bound("heads"));
+        assert_eq!(
+            got.parts,
+            vec![
+                HeadPart {
+                    path: "embed_q".into(),
+                    rows: bound("nope"),
+                    lies: HeadBlock::Transposed,
+                },
+                HeadPart {
+                    path: "unembed_out".into(),
+                    rows: bound("value"),
+                    lies: HeadBlock::Rows,
+                },
+            ]
+        );
+    }
+
+    /// Parts that do not decide the axis the packed projection reads are refused: one part alone
+    /// (either axis could be it), parts with no axis in common, a part square on the shared
+    /// axis, a part of another rank, and parts of different head counts.
+    #[test]
+    fn a_packed_head_projection_whose_axis_is_undecided_is_refused() {
+        let m = WeightsManifest::from_literals(&[
+            ("a", &["heads", "nope", "rank"]),
+            ("b", &["heads", "rank", "value"]),
+            ("c", &["heads", "other", "value"]),
+            ("square", &["heads", "rank", "rank"]),
+            ("flat", &["rank", "value"]),
+            ("fewer", &["groups", "rank", "value"]),
+        ]);
+        let of = |parts: &[&str]| {
+            let parts: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
+            PackedHeads::of(&parts, &m.entries)
+        };
+        assert!(of(&["a"]).unwrap_err().contains("share both"));
+        assert!(of(&["a", "c"]).unwrap_err().contains("share no axis"));
+        assert!(of(&["a", "square"]).unwrap_err().contains("`square`"));
+        assert!(of(&["a", "flat"]).unwrap_err().contains("not a per-head"));
+        assert!(of(&["a", "fewer"]).unwrap_err().contains("heads"));
+        assert!(of(&["a", "missing"]).unwrap_err().contains("no entry"));
+        assert!(of(&[]).unwrap_err().contains("no part"));
     }
 
     #[test]

@@ -3577,6 +3577,58 @@ fn emit_weights_struct(
             #(#calls)*
         }
     };
+    // Per-head packed projections (`__packed_head_splits__`): one split a layer before any
+    // `FieldLoad`, each part named as the manifest derived it lies (`PackedHeads`), its heads and
+    // rows off the model's bounds. The projection is named under the root its parts load under.
+    // A checkpoint that ships the parts has no packed projection, and the split does nothing.
+    let packed_head_splits_prelude: TokenStream = {
+        use crate::weights_manifest::HeadBlock;
+        let layers = model.text.layers.get();
+        let layers_root = under_root(&model.arch.decoder_root(), "layers");
+        let closed = |d: &crate::dim::Dim, packed: &str| -> proc_macro2::Literal {
+            let n = crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
+                panic!(
+                    "model `{}`: __packed_head_splits__ `{packed}` names `{d:?}`, which did not \
+                     resolve against bounds",
+                    model.source_stem,
+                )
+            });
+            proc_macro2::Literal::usize_unsuffixed(n as usize)
+        };
+        let mut calls: Vec<TokenStream> = Vec::new();
+        for (packed_prefix, packed) in &manifest.packed_head_splits {
+            let heads = closed(&packed.heads, packed_prefix);
+            let packed_parent = packed_prefix.rsplit_once('.').map_or("", |(p, _)| p);
+            let parts: Vec<TokenStream> = (packed.parts.iter())
+                .map(|part| {
+                    let rows = closed(&part.rows, packed_prefix);
+                    let leaf = part
+                        .path
+                        .strip_prefix(&format!("{packed_parent}."))
+                        .unwrap_or(&part.path);
+                    match part.lies {
+                        HeadBlock::Rows => quote! { .rows(#leaf, #rows)? },
+                        HeadBlock::Transposed => quote! { .transposed(#leaf, #rows)? },
+                    }
+                })
+                .collect();
+            calls.push(quote! {
+                for __l in 0..#layers {
+                    let __pp = ::std::format!(
+                        concat!(#layers_root, ".{}.{}"), __l, #packed_prefix,
+                    );
+                    gw.split_per_head(&__pp, #heads)? #(#parts)* .done()?;
+                }
+            });
+        }
+        quote! {
+            #(#calls)*
+        }
+    };
+    let packed_splits_prelude = quote! {
+        #packed_splits_prelude
+        #packed_head_splits_prelude
+    };
 
     // `Self { a, b, c }` shorthand — fields are the just-bound
     // locals. Unindexed and Vec-compressed groups contribute one

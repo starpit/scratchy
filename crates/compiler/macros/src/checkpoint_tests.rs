@@ -435,6 +435,37 @@ fn verdict(c: &Checked, id: WeightId, declared: &Shape, want: &[u64]) -> Result<
             }
         }
     }
+    // A part of a per-head packed projection (`__packed_head_splits__`): the parent's rows are, a
+    // head, its parts' rows summed, and its columns the axis its parts share.
+    for (parent, packed) in &c.manifest.packed_head_splits {
+        let Some(part) = packed.parts.iter().find(|p| p.path == path) else {
+            continue;
+        };
+        let leaf = path.rsplit('.').next().unwrap();
+        let parent_leaf = parent.rsplit('.').next().unwrap();
+        let block: Option<u64> = packed.parts.iter().map(|p| eval(c, &p.rows)).sum();
+        let rows = (eval(c, &packed.heads).zip(block)).map(|(heads, block)| heads * block);
+        let shared = match part.lies {
+            crate::weights_manifest::HeadBlock::Rows => want.get(1),
+            crate::weights_manifest::HeadBlock::Transposed => want.get(2),
+        };
+        for n in names_of(c, id) {
+            let n = n.replace(&format!(".{leaf}."), &format!(".{parent_leaf}."));
+            if let Some(stored) = c.header.get(&n) {
+                let ok = match stored.as_slice() {
+                    [r, cols] => Some(*r) == rows && Some(cols) == shared,
+                    _ => false,
+                };
+                return match ok {
+                    true => Ok(()),
+                    false => Err(format!(
+                        "`{path}` packed in {n} {stored:?}: declared {declared:?} = {want:?}, its \
+                         parent's rows {rows:?} over {shared:?}"
+                    )),
+                };
+            }
+        }
+    }
     // A tied head is its embedding table.
     if path == "lm_head" && c.model.tie_word_embeddings && found.is_empty() {
         let embed = (tables(&c.program).first().copied()).ok_or("a tied lm_head and no table")?;
