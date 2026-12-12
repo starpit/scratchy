@@ -1163,7 +1163,8 @@ fn emit_superdsc_wiring(
     //  where its n (49155 → 769 PRIME sticks) needs the full-occupancy bump to 51200. The host
     //  staged 49155 unpadded columns into a placement sized for 51200.
     //
-    //  The consuming `Gemm` carries `n`. So the orientation is checkable, and this checks it.
+    //  The consuming `Gemm` carries `n`. So the orientation is checkable, and this checks it. A
+    //  per-head matmul's `n` is its heads' one kernel's, the pair its weight is staged by.
     // ══════════════════════════════════════════════════════════════════════════════════════════
     {
         use scratchy_forward_compiler_macro::to_wavefront::SourceBinding as SB;
@@ -1171,7 +1172,7 @@ fn emit_superdsc_wiring(
         use scratchy_subtile::subtile_ir::SubOp;
         let mut bad: Vec<String> = Vec::new();
         for od in &lwd.input.ops {
-            let SubOp::MatmulTile { n, .. } = od.op else {
+            let (SubOp::MatmulTile { n, .. } | SubOp::HeadMatmul { n, .. }) = od.op else {
                 continue;
             };
             let Some(InputRef::Ext(e)) = od.inputs.get(1) else {

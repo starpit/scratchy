@@ -874,6 +874,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // count of elements no whole number of its blocks fills. The rows are the STAGED ones
     // ([`scratchy_triton_splice::BankRows`]): the blocks its kernel binds, every expert's.
     let banks = facts.blocks.banks(ir).map_err(SuperDscError)?;
+    // ⭐ A HEAD KERNEL RESERVES THE KERNEL IT IS — the `[k, n]` its heads' blocks are
+    // ([`crate::lower_subtile_tape_to_ktir::head_kernels`]), `k` rows of the footprint a dense
+    // projection's `[k, n]` weight takes: the bytes its re-tile stages. The tape states it as its
+    // blocks, whose footprint would pad each block's width and not the kernel's.
+    let head_kernels = crate::lower_subtile_tape_to_ktir::head_kernels(ir)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -917,6 +922,10 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         if let Some(bank) = banks.get(&tid) {
             let (rows, cols) = bank.staged_shape();
             return rows * row_stick_bytes(cols.get(), df);
+        }
+        if let Some(head) = head_kernels.get(&tid) {
+            let (k, n) = head.kernel();
+            return u64::from(k) * row_footprint_bytes(n, df);
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };
@@ -12435,6 +12444,155 @@ mod tests {
             inter(&shared),
             inter(&apart)
         );
+    }
+
+    /// `x[1, heads·lanes]` through a per-head matmul, head `h` reading its first `k` lanes through
+    /// its `[k, n]` block into its `n` lanes of the output; the weight (t1) stated as the tape
+    /// states it, `[heads·k, n]`, and `weight_region` of it read.
+    fn head_matmul_graph(
+        heads: u32,
+        lanes: u32,
+        k: u32,
+        n: u32,
+        weight_region: impl Fn(
+            &scratchy_subtile::subtile_ir::TensorShape,
+        ) -> scratchy_subtile::subtile_ir::Region,
+    ) -> SubtileIR {
+        use scratchy_subtile::subtile_ir::{
+            Region, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
+        };
+        let tensors = vec![
+            TensorShape::lit(1, heads * lanes),
+            TensorShape::lit(heads * k, n),
+            TensorShape::lit(1, heads * n),
+        ];
+        let at = |t: usize, region: Region| TensorRegion {
+            tensor: TensorId::from_index(t),
+            region,
+        };
+        let nodes = vec![SubtileNode {
+            id: SubtileId::from_index(0),
+            op: SubOp::HeadMatmul {
+                heads: scratchy_triton_splice::QueryHeads::new(heads),
+                k,
+                n: heads * n,
+                weight: GemmWeight::Dense,
+            },
+            inputs: vec![at(0, tensors[0].whole()), at(1, weight_region(&tensors[1]))],
+            output: at(2, tensors[2].whole()),
+        }];
+        SubtileIR {
+            dims: Dims::default(),
+            tensors,
+            num_sources: 2,
+            nodes,
+            result: TensorId::from_index(2),
+            op_output: Vec::new(),
+        }
+    }
+
+    /// ⭐ A HEAD KERNEL IS STAGED AS THE ONE KERNEL ITS BLOCKS ARE: the host pair of a per-head
+    /// matmul's weight is `[k, heads·n]`, the wiring's shape for it is that pair, and its slot
+    /// holds that kernel's re-tile at the device width — GLM-4.7-flash's query absorption and
+    /// value decompression, and 37 heads of 8 sticks, whose kernel (296 sticks) pads to 320 where
+    /// each block's own 8 pad nothing, so the blocks' stated footprint would not hold it.
+    #[test]
+    fn a_head_kernels_weight_is_staged_as_one_dense_kernel() {
+        use crate::lower_subtile_tape_to_ktir::{
+            gemm_weight_host_pairs, kernel_retile, retile_bytes, slot_holds, tensor_shapes_of_ir,
+        };
+        use scratchy_subtile::subtile_ir::TensorShape;
+        let mut padded = 0;
+        for (heads, lanes, k, n) in [
+            (20u32, 256u32, 192u32, 512u32),
+            (20, 512, 512, 256),
+            (37, 64, 64, 512),
+        ] {
+            let what = format!("heads={heads} lanes={lanes} k={k} n={n}");
+            let ir = head_matmul_graph(heads, lanes, k, n, TensorShape::whole);
+            let kernel = (k, heads * n);
+            assert_eq!(
+                gemm_weight_host_pairs(&ir)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    .get(&1),
+                Some(&kernel),
+                "{what}"
+            );
+            assert_eq!(
+                tensor_shapes_of_ir(&ir).unwrap_or_else(|e| panic!("{what}: {e}"))[1],
+                kernel,
+                "{what}"
+            );
+            let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
+            let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+                &ir,
+                &crate::latent::GraphFacts::default(),
+                &weight_ids,
+                scratchy_triton_splice::PagedRows::Sequence,
+                &[],
+                &Default::default(),
+                one_request_of(&ir, 1),
+            )
+            .unwrap_or_else(|e| panic!("{what} lays out: {e}"));
+            let desc = kernel_retile(1, k, DeviceWidth::for_pointwise(heads * n).get(), Df::Fp16)
+                .unwrap_or_else(|e| panic!("{what} re-tiles: {e}"));
+            assert_eq!(
+                slot_holds(layout.placements.get(&1), &desc),
+                Ok(()),
+                "{what}: the slot holds {:?} B, the re-tile stages {} B",
+                layout.placements.get(&1).map(|p| p.size),
+                retile_bytes(&desc)
+            );
+            let blocks = u64::from(heads * k) * row_footprint_bytes(n, Df::Fp16);
+            padded += usize::from(blocks < retile_bytes(&desc));
+        }
+        assert_eq!(
+            padded, 1,
+            "one of the shapes is a kernel its blocks' stated footprint does not hold"
+        );
+    }
+
+    /// ⛔ A head kernel's weight is its whole stated blocks, and one kernel: a weight stated at any
+    /// other shape, read in part, or read by a plain matmul too is refused by name.
+    #[test]
+    fn a_head_kernels_weight_is_its_whole_blocks_and_one_kernel() {
+        use crate::lower_subtile_tape_to_ktir::gemm_weight_host_pairs;
+        use scratchy_subtile::extent::Extent;
+        use scratchy_subtile::subtile_ir::{
+            Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
+        };
+        let refused = |ir: &SubtileIR, names: &str| {
+            let err = match gemm_weight_host_pairs(ir) {
+                Ok(pairs) => panic!("{names}: staged as {pairs:?}"),
+                Err(e) => e.0,
+            };
+            assert!(err.contains(names), "{names}: {err}");
+        };
+        let mut wide = head_matmul_graph(4, 128, 64, 128, TensorShape::whole);
+        wide.tensors[1] = TensorShape::lit(4 * 64, 256);
+        refused(&wide, "the weight is stated `[256, 256]`");
+        let part = head_matmul_graph(4, 128, 64, 128, |w| Region {
+            rows: Range::new(0, Extent::lit(64)),
+            cols: w.whole().cols,
+        });
+        refused(&part, "read whole");
+        let mut twice = head_matmul_graph(4, 128, 64, 128, TensorShape::whole);
+        let weight = twice.nodes[0].inputs[1];
+        let out = twice.tensors.len();
+        twice.tensors.push(TensorShape::lit(1, 128));
+        twice.nodes.push(SubtileNode {
+            id: SubtileId::from_index(1),
+            op: SubOp::MatmulTile {
+                n: 128,
+                weight: GemmWeight::Dense,
+            },
+            inputs: vec![twice.nodes[0].inputs[0], weight],
+            output: TensorRegion {
+                tensor: TensorId::from_index(out),
+                region: twice.tensors[out].whole(),
+            },
+        });
+        refused(&twice, "one weight is one kernel");
     }
 }
 
