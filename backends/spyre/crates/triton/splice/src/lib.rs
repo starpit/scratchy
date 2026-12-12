@@ -3117,6 +3117,16 @@ fn window_family<T: ktir_superdsc::collective::Tp>(
 /// rotate-half over two lanes.
 const LATENT_ROPE_UNIT: HeadDim = HeadDim::new(2);
 
+/// ⭐ THE UNIT `op` ROTATES BY — a rope's own head dim (`SubOp::rope_head_dim`), a latent
+/// attention's two rotations' unit of two lanes; `None` for an op that rotates nothing. The one
+/// reader of the fact for the rope table classes a bundle stages.
+pub fn rotation_unit<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> Option<HeadDim> {
+    match op {
+        SubOp::MlaRopeQ { .. } | SubOp::MlaAppend { .. } => Some(LATENT_ROPE_UNIT),
+        _ => op.rope_head_dim(),
+    }
+}
+
 /// ⭐ A ROTATION'S TABLES — the `cos` and `sin` sources a rotary's rows read, a row a token. A
 /// latent attention's tape states none on its ops (their positions are the forward's), so the
 /// target states the sources and names them here.
@@ -3202,7 +3212,7 @@ pub fn lower_latent_rope<
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     tables: RotaryTables,
-    rows_are_requests: bool,
+    paged_rows: PagedRows,
 ) -> Result<EmittedOp<T>, String> {
     let x = match (&node.op, &node.inputs[..]) {
         (SubOp::MlaRopeQ { .. }, [q]) => q,
@@ -3235,7 +3245,7 @@ pub fn lower_latent_rope<
         inputs: vec![*x, table(tables.cos), table(tables.sin)],
         output: node.output,
     };
-    lower_one(&rotate, ir, rows_are_requests)
+    lower_one(&rotate, ir, paged_rows == PagedRows::Batch)
 }
 
 /// ⭐ A LATENT CACHE'S WRITE — the paged write `MlaAppend` states beside its rotation: the rotated
@@ -3299,10 +3309,11 @@ pub fn lower_latent_write<
 /// node's rows — the prompt-chunk kernel for one sequence's rows, the batched decode kernel for a
 /// decode rung's requests (one request included, as every decode rung is baked) — at the cache's
 /// step ([`AttnStepKey::latent`], [`LatentLanes::step`]) and the rung's walk ([`walk_pages_at`]). Its
-/// operands are [`lower_attn`]'s with the query in its two parts — `[query, key_lanes, query_v,
-/// …]`: the heads' whole rotated query (the node's second operand), the table that reads each
-/// head's key part out of it (`key_lanes`, [`LatentLanes::picks`]), and the latent queries (its
-/// first). A packed prefill is the window family [`lower_attn`]'s is.
+/// operands are [`lower_attn`]'s, each at [`lower_attn`]'s position, with the query's other two
+/// parts after them — `[query, …, out, key_lanes, query_v]`: the heads' whole rotated query (the
+/// node's second operand), the table that reads each head's key part out of it (`key_lanes`,
+/// [`LatentLanes::picks`]), and the latent queries (its first). A packed prefill is the window
+/// family [`lower_attn`]'s is.
 pub fn lower_latent_attn<
     T: ktir_superdsc::collective::Tp,
     F: scratchy_subtile::subtile_ir::RopeForm,
@@ -3416,14 +3427,14 @@ pub fn lower_latent_attn<
             name.clone(),
             vec![
                 t(q),
-                pool(key_lanes),
-                t(q_latent),
                 BufferId::new(tids.rep_rows),
                 pool(pools.key),
                 pool(pools.value),
                 BufferId::new(tids.chunk_pages),
                 BufferId::new(tids.chunk_masks),
                 t(&node.output),
+                pool(key_lanes),
+                t(q_latent),
             ],
             Some(BufferId::new(tids.chunk_masks)),
         )?;
@@ -3448,14 +3459,14 @@ pub fn lower_latent_attn<
         let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
         let bindings = vec![
             t(q),
-            pool(key_lanes),
-            t(q_latent),
             window(WindowTable::QueryRows),
             pool(pools.key),
             pool(pools.value),
             window(WindowTable::PageTable),
             window(WindowTable::Mask),
             t(&node.output),
+            pool(key_lanes),
+            t(q_latent),
         ];
         (bindings, window(WindowTable::Mask))
     })
@@ -5224,19 +5235,56 @@ pub struct LatentLanes {
 }
 
 impl LatentLanes {
+    /// The one law: a head's query, the key and the value are each whole fp16 sticks, and the key
+    /// part lies inside the head's query from lane `key_first`.
+    const fn new(query: u32, key_first: u32, key: u32, value: u32) -> Option<Self> {
+        const STICK: u32 = <ktir_superdsc::superdsc_opspec::Fp16 as DataFormat>::ELEMS_PER_STICK;
+        const fn whole(lanes: u32) -> bool {
+            lanes != 0 && lanes.is_multiple_of(STICK)
+        }
+        match key_first.checked_add(key) {
+            Some(end) if end <= query && whole(query) && whole(key) && whole(value) => Some(Self {
+                query,
+                key_first,
+                key,
+                value,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The lanes of `latent`'s cache and of a head's query.
     pub fn of(latent: Mla) -> Result<Self, String> {
-        use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
-        let whole = |what: &str, v: u32| {
-            StickExtent::<Fp16>::new(v)
-                .map(|s| s.elems())
-                .map_err(|e| format!("triton splice: a latent cache's {what}: {e}"))
-        };
-        Ok(Self {
-            query: whole("head's query", latent.q_head())?,
-            key_first: latent.nope().get(),
-            key: whole("key (its rope part)", latent.rope().get())?,
-            value: whole("value (its latent)", latent.latent().get())?,
+        let (query, key_first, key, value) = (
+            latent.q_head(),
+            latent.nope().get(),
+            latent.rope().get(),
+            latent.latent().get(),
+        );
+        Self::new(query, key_first, key, value).ok_or_else(|| {
+            format!(
+                "triton splice: a latent cache's lanes — a head's query {query}, its key part \
+                 {key} from lane {key_first}, its value (the latent) {value} — are not each whole \
+                 sticks with the key part inside the head's query"
+            )
         })
+    }
+
+    /// [`Self::of`]'s law for a wiring's own literal, const-evaluated in the wiring static: lanes
+    /// the law refuses fail the build of the model that states them.
+    pub const fn baked(query: u32, key_first: u32, key: u32, value: u32) -> Self {
+        match Self::new(query, key_first, key, value) {
+            Some(lanes) => lanes,
+            None => panic!(
+                "a latent cache's lanes are each whole sticks, the key part inside the head's \
+                 query"
+            ),
+        }
+    }
+
+    /// The lane of a head's query its key part starts at.
+    pub const fn key_first(self) -> u32 {
+        self.key_first
     }
 
     /// A head's lanes of the query: the kernels' `Q_SIZE`.
@@ -5296,9 +5344,9 @@ impl LatentLanes {
 }
 
 /// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent prompt-chunk kernel at `g` with its pools held
-/// at format `P` (`[query, key_lanes, query_v, query_row_index, k_pages, v_pages,
-/// page_index_table, mask_stack, out]`): [`paged_attn_kernel`]'s operands with the
-/// query in its two parts, the key part read out of the heads' whole query through `key_lanes`
+/// at format `P` (`[query, query_row_index, k_pages, v_pages, page_index_table, mask_stack, out,
+/// key_lanes, query_v]`): [`paged_attn_kernel`]'s operands at its positions, then the query's
+/// other two parts, the key part read out of the heads' whole query through `key_lanes`
 /// ([`LatentLanes::picks`]).
 pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
     latent_attn_kernel_of::<P>(AttnExtents::NONE, g)
@@ -5322,14 +5370,14 @@ pub fn latent_attn_kernel_of<P: DataFormat>(
     let lanes = LatentLanes::of(latent)?;
     let pointers = vec![
         ("query", fixed("*fp16")?),
-        ("key_lanes", fixed("*fp16")?),
-        ("query_v", fixed("*fp16")?),
         ("query_row_index", fixed("*i32")?),
         ("k_pages", pool_ptr::<P>()),
         ("v_pages", pool_ptr::<P>()),
         ("page_index_table", fixed("*i32")?),
         ("mask_stack", fixed("*fp16")?),
         ("out", fixed("*fp16")?),
+        ("key_lanes", fixed("*fp16")?),
+        ("query_v", fixed("*fp16")?),
     ];
     // The trip's law at the cache's step: its one kv head, the wider of its two rows.
     let step = lanes.step(latent.heads());
@@ -5372,9 +5420,9 @@ pub struct LatentBatchedDecodeGeometry {
 }
 
 /// ⭐ A LATENT CACHE'S BATCHED DECODE KERNEL — `batched_decode_latent_kernel` at `g` with its pools
-/// held at format `P` (`[query, key_lanes, query_v, rep_row_ids, k_pages, v_pages,
-/// chunk_page_ids, mask_by_chunk, out]`): [`batched_decode_kernel`]'s operands with the query in
-/// its two parts, the key part read as [`latent_attn_kernel`]'s is.
+/// held at format `P` (`[query, rep_row_ids, k_pages, v_pages, chunk_page_ids, mask_by_chunk,
+/// out, key_lanes, query_v]`): [`batched_decode_kernel`]'s operands at its positions, then the
+/// query's other two parts, the key part read as [`latent_attn_kernel`]'s is.
 pub fn latent_batched_decode_kernel<P: DataFormat>(
     g: LatentBatchedDecodeGeometry,
 ) -> Result<PagedKernel, String> {
@@ -5399,14 +5447,14 @@ pub fn latent_batched_decode_kernel_of<P: DataFormat>(
         latent_batched_decode_row(),
         vec![
             ("query", fixed("*fp16")?),
-            ("key_lanes", fixed("*fp16")?),
-            ("query_v", fixed("*fp16")?),
             ("rep_row_ids", fixed("*i32")?),
             ("k_pages", pool_ptr::<P>()),
             ("v_pages", pool_ptr::<P>()),
             ("chunk_page_ids", fixed("*i32")?),
             ("mask_by_chunk", fixed("*fp16")?),
             ("out", fixed("*fp16")?),
+            ("key_lanes", fixed("*fp16")?),
+            ("query_v", fixed("*fp16")?),
         ],
         vec![
             ("NUM_TOKENS", int_at(d.rows, rows.get())),
