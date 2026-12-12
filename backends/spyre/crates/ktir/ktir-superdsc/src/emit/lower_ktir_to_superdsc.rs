@@ -2600,6 +2600,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             ins.len(),
         ));
     }
+    // ⭐ ONE ROW OF A SOURCE HELD AS ROWS OF ITS ELEMENTS IS A ROW VECTOR IN A ONE-ROW OP TOO
+    // ([`element_row_modes`]): the modes from here on are the program's, with that operand `Mb`.
+    let element_rows = element_row_modes(&ins, bcast, &out, df, layout);
+    let bcast = element_rows.as_deref().unwrap_or(bcast);
     // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
     // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
     // the whole output's worth of work on a descriptor whose only input is one lane per row. The
@@ -2632,6 +2636,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // ⭐ AND A ROW-SPLIT SOURCE'S ROW WINDOW where its spray runs column-wise ([`y_body`]), which
     // addresses every operand at its own row window (a trip's experts' rows of a per-channel scale,
     // each sprayed over the trip's tokens).
+    // ⭐ AND THE OUTPUT'S COLUMN WINDOW where a row vector's spray runs a source row at a time
+    // ([`mb_sprays_source_rows`]): that body addresses the output at its own window, as the dense
+    // arm does (a head's lanes of a per-head matmul's output, scaled by the head's row of the
+    // bank's scales).
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
         let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
@@ -2644,16 +2652,19 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                     YBody::ByColumn | YBody::BySourceRow
                 ))
     };
+    let out_placed = out.r_start == 0
+        && (out.c_start == 0 || mb_sprays_source_rows(name, &ins, bcast, &out, df, layout));
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
-        && (out.c_start != 0
-            || out.r_start != 0
-            || !ins.iter().enumerate().all(corner_free_or_placed))
+        && !(out_placed && ins.iter().enumerate().all(corner_free_or_placed))
     {
+        // The operand no body places: the first input, else the output.
         let (who, corner) = ins
             .iter()
-            .map(|x| (format!("input t{}", x.tid), x))
-            .chain(std::iter::once((format!("the output t{}", out.tid), &out)))
-            .find(|(_, x)| x.c_start != 0 || x.r_start != 0)
+            .enumerate()
+            .filter(|&at| !corner_free_or_placed(at))
+            .map(|(_, x)| (format!("input t{}", x.tid), x))
+            .chain((!out_placed).then(|| (format!("the output t{}", out.tid), &out)))
+            .next()
             .map(|(who, x)| {
                 let corner = if x.c_start != 0 {
                     format!("column corner {}", x.c_start)
@@ -3526,18 +3537,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
     let lanes = df.elems_per_stick();
-    if ins
-        .iter()
-        .zip(bcast)
-        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
-    {
-        let as_rows: Vec<Option<BcastAxis>> = bcast
-            .iter()
-            .map(|b| match b {
-                Some(BcastAxis::Mb) => Some(BcastAxis::Y(Spray::outer(rows))),
-                other => *other,
-            })
-            .collect();
+    if let Some(as_rows) = mb_rows_as_sprays(ins, bcast, out, df, rows) {
         return elementwise_y_by_column(
             BcastReq {
                 name,
@@ -3804,6 +3804,89 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     )?])
 }
 
+/// ⭐ ONE ROW OF A SOURCE HELD AS ROWS OF ITS ELEMENTS, READ BY AN OP OF ONE ROW, IS A ROW VECTOR —
+/// the operand modes with each such operand `Mb`, `None` where there is none (the modes are then
+/// the program's own). A one-row op's program states no broadcast: a row sprayed down one row is
+/// itself, so the operand arrives dense. A dense read addresses its source stick-major, where row
+/// `r` of a `[R, C]` source several sticks wide lies one stick a column plane, `R` sticks apart,
+/// and an allocation of rows of elements ([`crate::placement::RowOrder::Elements`]) lays the row's
+/// sticks one after another: the dense read would take other rows' elements. The row-vector read
+/// places the row as the allocation lays it ([`elementwise_by_source_row`]), the body the same
+/// source's spray down several rows runs on. A source one stick wide is the same bytes either
+/// way, and keeps its mode.
+fn element_row_modes(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> Option<Vec<Option<BcastAxis>>> {
+    let stated = |i: usize| bcast.get(i).copied().flatten();
+    let element_row = |(i, x): (usize, &Region)| {
+        stated(i).is_none()
+            && out.r_len.get() == 1
+            && x.r_len.get() == 1
+            && x.v_rows.get() > 1
+            && x.v_cols.get() > df.elems_per_stick()
+            && layout.and_then(|l| l.row_order(x.tid)) == Some(crate::placement::RowOrder::Elements)
+    };
+    ins.iter().enumerate().any(element_row).then(|| {
+        ins.iter()
+            .enumerate()
+            .map(|at| {
+                if element_row(at) {
+                    Some(BcastAxis::Mb)
+                } else {
+                    stated(at.0)
+                }
+            })
+            .collect()
+    })
+}
+
+/// ⭐ A ROW VECTOR THAT IS ONE ROW OF A MULTI-ROW VIEW, AS THE SPRAY IT IS — the modes with every
+/// `Mb` operand an outer spray of `rows` copies, where some operand is such a row beside an
+/// output wider than one stick ([`mb_rows_by_column`]); `None` where none is. The one statement
+/// of the route [`elementwise_broadcast`] takes and the corner guard reads
+/// ([`mb_sprays_source_rows`]).
+fn mb_rows_as_sprays(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    rows: u32,
+) -> Option<Vec<Option<BcastAxis>>> {
+    (ins.iter().zip(bcast))
+        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
+        .then(|| {
+            bcast
+                .iter()
+                .map(|b| match b {
+                    Some(BcastAxis::Mb) => Some(BcastAxis::Y(Spray::outer(rows))),
+                    other => *other,
+                })
+                .collect()
+        })
+}
+
+/// ⭐ WHETHER A ROW VECTOR'S SPRAY OVER `out` RUNS A SOURCE ROW AT A TIME
+/// ([`elementwise_by_source_row`]) — by the route [`elementwise_broadcast`] takes it
+/// ([`mb_rows_as_sprays`], then [`y_body`]'s choice), so the corner guard ([`elementwise_df`])
+/// admits the output's column window exactly where the body it routes to places it.
+fn mb_sprays_source_rows(
+    name: &str,
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> bool {
+    pointwise_rows(name, out).is_ok_and(|rows| {
+        mb_rows_as_sprays(ins, bcast, out, df, rows.get())
+            .is_some_and(|sprays| y_body(ins, &sprays, out, df, layout) == YBody::BySourceRow)
+    })
+}
+
 /// ⭐ ONE ROW OF A ONE-STICK SOURCE, READ AS A ROW VECTOR — its element in the stick-major
 /// source. Row `r` of a source one stick wide is the one stick at element `r · stick`, so a
 /// row-vector (`Mb`) operand placed there reads exactly the row the program loads (an unrolled
@@ -3966,6 +4049,10 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
 /// output ([`band_corner`], the band addressed at its parent's row pitch):
 ///
 /// `out[b·y + j, c] = dense[b·y + j, c] ∘ src[r_start + b, c]`, one op per `b`, every column.
+///
+/// The output is addressed at its own window: where one run is every row of it, a whole-stick
+/// column window is a stick-major tensor at its corner ([`crate::addr::ColWindow`]) — a head's
+/// lanes of a per-head matmul's output, scaled by the head's row of the bank's scales.
 fn elementwise_by_source_row<T: crate::collective::Tp>(
     req: BcastReq<'_>,
     (y, rows_e): (u32, Extent),
@@ -3984,10 +4071,10 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
     } = req;
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
-    if !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) || out.c_start != 0 {
+    if !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) {
         return err(format!(
             "{what} {name}: a spray of {y} over the `[{rows}, {cols}]` output t{} — the spray of a \
-             source's rows needs whole sprays of rows and whole {stick}-element sticks from column 0",
+             source's rows needs whole sprays of rows and whole {stick}-element sticks",
             out.tid
         ));
     }
@@ -4063,10 +4150,14 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let o = band(out, b);
-        let out_off: crate::addr::OutCorner = if is_whole_view(&o, y) {
-            crate::addr::DevOff::ZERO.into()
-        } else {
-            crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?)
+        let out_off: crate::addr::OutCorner = match (is_whole_view(&o, y), o.c_start) {
+            (true, 0) => crate::addr::DevOff::ZERO.into(),
+            (true, c) => crate::addr::col_window_of(o.v_rows.get(), o.v_cols.get(), c, df)
+                .map_err(|e| Error {
+                    message: format!("{what} {name}: the output t{}: {e}", o.tid),
+                })?
+                .into(),
+            (false, _) => crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?),
         };
         ops.push(assemble_pointwise_broadcast_off_from_tile(
             &match mb {
@@ -9934,11 +10025,18 @@ mod elementwise_tests {
 
     /// A layout holding `t{tid}` as `rows` rows of `cols` fp16 elements, allocated row-outermost
     /// ([`BundleLayout::allocate_row_outermost`]) — a bank's per-channel scales, one expert a row —
-    /// beside the op's dense operand `t5` and output `t7`, the `dense` intermediates they are.
-    fn rows_of_elements(tid: u32, rows: u32, cols: u32, dense: [u32; 2]) -> BundleLayout {
+    /// beside the op's dense operand `t5` and output `t7`, the `dense` and `out` intermediates
+    /// they are.
+    fn rows_of_elements(
+        tid: u32,
+        rows: u32,
+        cols: u32,
+        dense: [u32; 2],
+        out: [u32; 2],
+    ) -> BundleLayout {
         let mut l = BundleLayout::default();
-        for t in [5, 7] {
-            l.synth(crate::place::SynthId::Act(t), &dense);
+        for (t, dims) in [(5, dense), (7, out)] {
+            l.synth(crate::place::SynthId::Act(t), &dims);
         }
         l.ids
             .borrow_mut()
@@ -9972,7 +10070,7 @@ mod elementwise_tests {
             reg(6, 4, 128, false),
             reg(7, 256, 128, true),
         );
-        let l = rows_of_elements(6, 4, 128, [256, 128]);
+        let l = rows_of_elements(6, 4, 128, [256, 128], [256, 128]);
         let mut sym = 0i64;
         let ops = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
@@ -10002,7 +10100,7 @@ mod elementwise_tests {
             reg(6, 1, 128, false),
             reg(7, 256, 128, true),
         );
-        let l = rows_of_elements(6, 1, 128, [256, 128]);
+        let l = rows_of_elements(6, 1, 128, [256, 128], [256, 128]);
         let ops = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
             Elementwise::Mul,
@@ -10022,6 +10120,60 @@ mod elementwise_tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    /// ⭐ A HEAD'S ROW OF A BANK'S SCALES OVER THE HEAD'S LANES OF THE OUTPUT — a per-head matmul's
+    /// scaling: head `h`'s `[m, n]` contraction output times row `h` of the `[heads, n]` scales,
+    /// written to columns `h · n..(h + 1) · n` of the `[m, heads · n]` output. One op: the scales'
+    /// row read as the contiguous run at element `h · n` the allocation lays it at, the output at
+    /// its column window's corner, `h · n · m` elements into the stick-major output. At one row
+    /// the program states no broadcast and the offsets are the same law: read stick-major, the
+    /// row would start at `h · 64`, among other heads' scales.
+    #[test]
+    fn a_row_of_rows_of_elements_scales_a_column_window_of_the_output() {
+        let (heads, n, h) = (20u32, 512u32, 3u32);
+        let lit = crate::extent::Extent::lit;
+        for (m, modes) in [
+            (31u32, &[None, Some(BcastAxis::Mb)][..]),
+            (1, &[None, None][..]),
+            (1, &[][..]),
+        ] {
+            let scales = Region {
+                r_start: h,
+                r_len: lit(1),
+                r_cover: (h, h + 1),
+                ..reg(6, heads, n, false)
+            };
+            let out = Region {
+                c_start: h * n,
+                c_len: lit(n),
+                c_cover: (h * n, (h + 1) * n),
+                ..reg(7, m, heads * n, true)
+            };
+            let r = node(reg(5, m, n, false), scales, out);
+            let l = rows_of_elements(6, heads, n, [m, n], [m, heads * n]);
+            let mut sym = 0i64;
+            let ops = elementwise::<crate::collective::TpWorld<1>>(
+                "headmatmul_s0",
+                Elementwise::Mul,
+                &r,
+                modes,
+                &mut sym,
+                Some(&l),
+            )
+            .unwrap_or_else(|e| {
+                panic!("m={m} {modes:?}: the head's scaling lowers: {}", e.message)
+            });
+            let [op] = &ops[..] else {
+                panic!("m={m} {modes:?}: one op, {} emitted", ops.len());
+            };
+            assert_eq!(
+                (bound_at(op, "t5"), bound_at(op, "t6"), bound_at(op, "t7")),
+                (0, h * n, h * n * m),
+                "m={m} {modes:?}: the contraction's output whole, the head's row of the scales, \
+                 the head's lanes of the output"
+            );
+        }
     }
 
     /// ⛔ THE NEIGHBOURS IT MUST NOT STEAL FROM, AND ITS NEAR-MISS — the same multiply over a
@@ -10053,7 +10205,7 @@ mod elementwise_tests {
             ..reg(6, 4, 128, false)
         };
         let r = node(reg(5, 256, 128, false), narrow, reg(7, 256, 128, true));
-        let l = rows_of_elements(6, 4, 256, [256, 128]);
+        let l = rows_of_elements(6, 4, 256, [256, 128], [256, 128]);
         let Err(e) = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
             Elementwise::Mul,
