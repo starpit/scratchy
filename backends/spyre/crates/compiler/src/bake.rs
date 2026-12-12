@@ -4826,6 +4826,7 @@ pub(crate) fn dump_wavefront_mega(
                             scratchy_subtile::subtile_ir::TensorId::from_index(embed_row),
                             pick,
                             mint.vocab,
+                            scratchy_subtile::subtile_ir::ChainTable::Head,
                         );
                         eprintln!(
                             "[spyre-superdsc] {base}: the chained head minted — the embed row \

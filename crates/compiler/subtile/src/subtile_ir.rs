@@ -2978,8 +2978,9 @@ pub fn chain_l_seed(toks: &[u32], hidden: u32, rows: usize, block: ChainBlock) -
 /// What [`widen_tied_embed_weight`] stated, for the caller's bake log.
 #[derive(Clone, Copy, Debug)]
 pub struct TiedEmbedWiden {
-    /// The widened weight's SOURCE id — the lm-head matmul's `inputs[1]`,
-    /// the tied embedding matrix.
+    /// The widened table's SOURCE id — the lm-head matmul's `inputs[1]` (the
+    /// tied embedding matrix), or the table a caller named
+    /// ([`widen_embed_table`]).
     pub weight: TensorId,
     /// The weight's REAL column count — the vocab the walk read off the
     /// tensor before widening. The number the bake log reports; never the
@@ -3055,15 +3056,25 @@ pub fn widen_tied_embed_weight<F: RopeForm>(graph: &mut SubtileIR<F>) -> Option<
     if !graph.is_source(weight) {
         return None;
     }
-    let vocab = graph.tensors[weight.index()].cols.len();
+    Some(widen_embed_table(graph, weight))
+}
+
+/// Widen the embedding table `table`'s STATED columns to its vocabulary's pad —
+/// [`widen_tied_embed_weight`]'s law over a table the caller names. A model that ties its word
+/// embeddings holds one matrix, its decode head's weight, which that pass finds by the result
+/// tail; a model whose decode head is a second matrix names the table's own source
+/// ([`ChainTable::Source`]). Once per graph, as that pass is: the pad is stated off the columns
+/// the table states when this runs.
+pub fn widen_embed_table<F: RopeForm>(graph: &mut SubtileIR<F>, table: TensorId) -> TiedEmbedWiden {
+    let vocab = graph.tensors[table.index()].cols.len();
     let pad_vocab = sample_pad_vocab(vocab);
     // The padded width is the widening's law over the vocabulary, a number of its own.
-    graph.tensors[weight.index()].cols = Extent::lit(pad_vocab);
-    Some(TiedEmbedWiden {
-        weight,
+    graph.tensors[table.index()].cols = Extent::lit(pad_vocab);
+    TiedEmbedWiden {
+        weight: table,
         vocab,
         pad_vocab,
-    })
+    }
 }
 
 // ── The chained head's mint (the pipelined decode's graph cut) ──────
@@ -3103,6 +3114,20 @@ pub struct EmbedChainMint {
     pub block: u32,
 }
 
+/// ⭐ THE MATRIX THE CHAINED HEAD'S GATHER READS — the embedding table, named by the caller of
+/// [`mint_embed_chain`], which owns the model's tie fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainTable {
+    /// The decode head's own weight: a model that ties its word embeddings holds ONE matrix, the
+    /// head's projection and the embedding table both. The mint finds it by the result tail's
+    /// walk, and a split projection's rank reads its own column block of it.
+    Head,
+    /// A source of its own, stated `[hidden, pad_vocab]` ([`widen_embed_table`]): the embedding
+    /// table of a model whose decode head is a second matrix, read whole — the mint holds it to
+    /// the pad it derives, so a table stated at any other width does not mint.
+    Source(TensorId),
+}
+
 /// Append the CHAINED HEAD to a decode graph: the persistent s/l stick
 /// sources and the decompose's two staged tables, an `EmbedRowGather` at the
 /// entry (every whole-tensor consumer of `embed_row` re-pointed onto its
@@ -3134,13 +3159,14 @@ pub struct EmbedChainMint {
 /// `AttnDecode` — cross-submission ordering the ring already provides
 /// (per-CB fences; FIFO = program order). One law, two consumers.
 ///
-/// ⭐ THE TIE IS THE CALLER'S FACT: the gather's matrix operand is the
-/// lm-head's own weight source, which is the embedding matrix IFF the
-/// model ties embeddings. This mint asserts the structure (the weight is
-/// a source of shape `[hidden, vocab]`, the embed rows a `[width, hidden]`
-/// source); the tie itself is checked where the model config lives, and
-/// an untied model does not mint (a named follow-up admission, not a
-/// silent scope).
+/// ⭐ THE TABLE IS A NAMED OPERAND, AND THE TIE IS THE CALLER'S FACT
+/// ([`ChainTable`]): the gather's matrix operand is the lm-head's own
+/// weight source where the model ties its embeddings ([`ChainTable::Head`]),
+/// which is the embedding matrix IFF it does, and the table's own source
+/// where the head is a second matrix ([`ChainTable::Source`]). This mint
+/// asserts the structure (the table is a source of shape `[hidden, pad]`,
+/// the embed rows a `[width, hidden]` source); the tie itself is checked
+/// where the model config lives.
 ///
 /// ⭐ THE FOUR-SOURCE INSERT renumbers every op-output tid up by four
 /// (shift = 4); source ids below the old `num_sources` — the caller's
@@ -3168,6 +3194,7 @@ pub fn mint_embed_chain<F: RopeForm>(
     embed_row: TensorId,
     pick_stick: TensorId,
     vocab: u32,
+    table: ChainTable,
 ) -> EmbedChainMint {
     // 1) The pick: an OP OUTPUT (device-produced), one row per request. The
     //    caller named it and its vocab; these asserts catch a caller that
@@ -3193,34 +3220,45 @@ pub fn mint_embed_chain<F: RopeForm>(
     //    mutates.
     // ⭐ A SPLIT PROJECTION'S ALL-GATHER IS CROSSED, NOT REFUSED: below it the projection reads
     // one rank's column block of the table, and that block is what this rank's gather reads.
-    let mut t = graph.nodes[pick_node].inputs[0].tensor;
-    let mut split = false;
-    let weight = loop {
-        let node = graph
-            .nodes
-            .iter()
-            .find(|n| n.output.tensor == t)
-            .expect("the result tail's writer");
-        match &node.op {
-            SubOp::ScalarMul { .. } | SubOp::TanhSoftCap { .. } if node.inputs.len() == 1 => {
-                t = node.inputs[0].tensor;
-            }
-            SubOp::AllGather { .. } if !split => {
-                split = true;
-                t = node.inputs[0].tensor;
-            }
-            SubOp::MatmulTile { .. } => break node.inputs[1].tensor,
-            other => panic!(
-                "mint_embed_chain walked a {other:?} result tail — the admission gate \
-                 (an arity-2 Dense lm-head under single-input ScalarMul/TanhSoftCap, \
-                 gathered once when split) refuses this graph, so the mint was called outside it"
-            ),
+    let (weight, split) = match table {
+        ChainTable::Head => {
+            let mut t = graph.nodes[pick_node].inputs[0].tensor;
+            let mut split = false;
+            let weight = loop {
+                let node = graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.output.tensor == t)
+                    .expect("the result tail's writer");
+                match &node.op {
+                    SubOp::ScalarMul { .. } | SubOp::TanhSoftCap { .. }
+                        if node.inputs.len() == 1 =>
+                    {
+                        t = node.inputs[0].tensor;
+                    }
+                    SubOp::AllGather { .. } if !split => {
+                        split = true;
+                        t = node.inputs[0].tensor;
+                    }
+                    SubOp::MatmulTile { .. } => break node.inputs[1].tensor,
+                    other => panic!(
+                        "mint_embed_chain walked a {other:?} result tail — the admission gate \
+                         (an arity-2 Dense lm-head under single-input ScalarMul/TanhSoftCap, \
+                         gathered once when split) refuses this graph, so the mint was called \
+                         outside it"
+                    ),
+                }
+            };
+            (weight, split)
         }
+        // A table of its own is read whole: the pad law below holds it to that.
+        ChainTable::Source(table) => (table, false),
     };
     assert!(
         graph.is_source(weight),
-        "mint_embed_chain: the lm-head's weight operand must be a source (the tied \
-         embedding matrix the gather reads)"
+        "mint_embed_chain: the gather's matrix t{} must be a source (the embedding table: a \
+         tied model's lm-head weight, or the table a caller names)",
+        weight.index()
     );
     let (w_rows, w_cols) = {
         let s = graph.shape(weight);
@@ -6457,6 +6495,50 @@ mod tests {
         }
     }
 
+    /// ⭐ A TABLE OF ITS OWN — a model whose decode head is a second matrix names its embedding
+    /// table's source: the gather reads THAT source, widened to the pad, whole (the block the
+    /// mint reports is the pad), and the head's own weight keeps the vocabulary it states. Read
+    /// through the head instead, the gather would embed tokens with the output projection.
+    #[test]
+    fn the_embed_chain_gathers_the_table_its_caller_names() {
+        let nz = |k| std::num::NonZeroU32::new(k).unwrap();
+        let mut input = chained_head_fixture(1, 2);
+        input.sources.push(SourceShape::lit(2, FIXTURE_VOCAB));
+        let mut g = lower_region(&input, nz(64));
+        // Three sources: the embed rows, the head's weight, the table; t3 the matmul's output,
+        // t4 the pick stick (the result).
+        assert_eq!((g.num_sources, g.result.0), (3, 4));
+        let table = TensorId(2);
+        let widen = widen_embed_table(&mut g, table);
+        assert_eq!(
+            (widen.weight, widen.vocab, widen.pad_vocab),
+            (table, FIXTURE_VOCAB, 4096)
+        );
+        let mint = mint_embed_chain(
+            &mut g,
+            TensorId(0),
+            TensorId(4),
+            FIXTURE_VOCAB,
+            ChainTable::Source(table),
+        );
+        assert_eq!(
+            (mint.hidden, mint.vocab, mint.block),
+            (2, FIXTURE_VOCAB, 4096)
+        );
+        let gather = &g.nodes[0];
+        assert!(matches!(gather.op, SubOp::EmbedRowGather { .. }));
+        assert_eq!(
+            gather.inputs[2].tensor, table,
+            "the gather reads the named table"
+        );
+        assert_eq!(
+            g.shape(TensorId(1)).cols.len(),
+            FIXTURE_VOCAB,
+            "the head's weight is not the table, and is not widened"
+        );
+        ValidatedGraph::new(&g).expect("the minted graph validates");
+    }
+
     /// ⭐ THE EMBED-CHAIN MINT'S SURGERY, stated as the graph's own
     /// invariants, at every width the front serves (1 = the degenerate solo
     /// case; 2 and 8 = batched): the four persistent/staged sources INSERTED
@@ -6489,7 +6571,13 @@ mod tests {
                 "the pad is the next power of two"
             );
 
-            let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+            let mint = mint_embed_chain(
+                &mut g,
+                TensorId(0),
+                TensorId(3),
+                FIXTURE_VOCAB,
+                ChainTable::Head,
+            );
             assert_eq!(
                 (mint.hidden, mint.vocab, mint.width),
                 (2, FIXTURE_VOCAB, width),
@@ -6612,7 +6700,13 @@ mod tests {
         // index TWO sticks wide, the l table two sticks per row.
         let mut g = lower_region(&chained_head_fixture(2, 4096), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        let mint = mint_embed_chain(
+            &mut g,
+            TensorId(0),
+            TensorId(3),
+            FIXTURE_VOCAB,
+            ChainTable::Head,
+        );
         assert_eq!(
             (
                 g.tensors[mint.l_stick.index()].rows.len(),
@@ -6695,7 +6789,13 @@ mod tests {
 
             let mut chained = lower_region(&chained_head_fixture(width, hidden), nz(64));
             widen_tied_embed_weight(&mut chained).expect("the toy's tail admits the widening");
-            mint_embed_chain(&mut chained, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+            mint_embed_chain(
+                &mut chained,
+                TensorId(0),
+                TensorId(3),
+                FIXTURE_VOCAB,
+                ChainTable::Head,
+            );
             // The host no longer seeds the rows (zeros — nothing reads them);
             // each stick row carries its request's decompose — the SEED laws
             // the device's own ChainStage writes (idempotent with them).
@@ -6800,7 +6900,13 @@ mod tests {
         let width = 3u32;
         let mut g = lower_region(&chained_head_fixture(width, hidden), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        mint_embed_chain(
+            &mut g,
+            TensorId(0),
+            TensorId(3),
+            FIXTURE_VOCAB,
+            ChainTable::Head,
+        );
         // Row 0 carries a real pick; row 1 the sentinel ramp (the mark);
         // row 2 a pick inside [vocab, pad) — the pad columns' own zeros.
         let s_seed: Vec<f32> = [0u32, 0, 3000 >> 6]
@@ -6880,7 +6986,13 @@ mod tests {
         let picks = [(5u32, 33u32), (7, 60)];
         let mut g = lower_region(&chained_head_fixture(width, hidden), nz(64));
         widen_tied_embed_weight(&mut g).expect("the toy's tail admits the widening");
-        mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
+        mint_embed_chain(
+            &mut g,
+            TensorId(0),
+            TensorId(3),
+            FIXTURE_VOCAB,
+            ChainTable::Head,
+        );
         let s_seed: Vec<f32> = picks
             .iter()
             .flat_map(|&(s, _)| {

@@ -3582,8 +3582,9 @@ mod tests {
     /// staged by the host.
     fn chained_head_over_a_split_table(vocab: u32, token: u32) {
         use crate::subtile_ir::{
-            ChainBlock, Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion, chain_l_row,
-            chain_l_seed, chain_s_row, chain_s_seed, chain_slab_entries, mint_embed_chain,
+            ChainBlock, ChainTable, Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion,
+            chain_l_row, chain_l_seed, chain_s_row, chain_s_seed, chain_slab_entries,
+            mint_embed_chain,
         };
         type W = TpWorld<2>;
         let (input, gather) = tied_head_input(vocab);
@@ -3620,7 +3621,13 @@ mod tests {
             SourceShard::ColBlocks { block } => block.get(),
             other => panic!("the table is cut by columns, not {other:?}"),
         };
-        let mint = mint_embed_chain(&mut g, TensorId::from_index(gather.row), pick, vocab);
+        let mint = mint_embed_chain(
+            &mut g,
+            TensorId::from_index(gather.row),
+            pick,
+            vocab,
+            ChainTable::Head,
+        );
         assert_eq!(mint.block, lc, "the gather reads this rank's block");
         let SubOp::EmbedRowGather { .. } = g.nodes[0].op else {
             panic!("the chain's gather is the forward's first op")
