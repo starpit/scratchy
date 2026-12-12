@@ -234,11 +234,11 @@ def page_attn_latent_prefill_kernel(query, key_lanes, query_v, query_row_index, 
         first = tl.load(query_row_index)
         q_rows = q_tile.load([first, 0])
         qv_rows = qv_tile.load([first, 0])
+    # the heads' queries head-major, as the kernel above lays `q`: `[1, G * P, Q_SIZE]`
+    q = tl.reshape(tl.trans(tl.reshape(q_rows, [P, NUM_HEADS, Q_SIZE]), (1, 0, 2)),
+                   [1, G * P, Q_SIZE])
     # each head's key query: the lanes of its query `key_lanes` picks
-    qk_rows = tl.dot(tl.reshape(q_rows, [1, P * NUM_HEADS, Q_SIZE]),
-                     tl.reshape(lanes.load([0, 0]), [1, Q_SIZE, K_SIZE]), out_dtype=tl.float16)
-    qk = tl.reshape(tl.trans(tl.reshape(qk_rows, [P, NUM_HEADS, K_SIZE]), (1, 0, 2)),
-                    [1, G * P, K_SIZE])
+    qk = tl.dot(q, tl.reshape(lanes.load([0, 0]), [1, Q_SIZE, K_SIZE]), out_dtype=tl.float16)
     qv = tl.reshape(tl.trans(tl.reshape(qv_rows, [P, NUM_HEADS, V_SIZE]), (1, 0, 2)),
                     [1, G * P, V_SIZE])
     # the `* scale` of `scores` below, taken into the queries once
