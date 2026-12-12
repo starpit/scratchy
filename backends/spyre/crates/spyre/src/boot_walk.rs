@@ -439,43 +439,122 @@ pub struct PlayedWalk<'a> {
     step: ElementStep,
 }
 
-/// ⭐ THE WALK'S INNERMOST AXES AS A TRANSPOSE — `runs` runs of `run` consecutive share elements,
-/// one `rows`-row step apart down the share (a SUPER-ROW, `per` device rows), the axis `col`
-/// outside them one run's width on along the share row. Consecutive super-rows then read the
-/// same share rows a run further on each, so a block of them reads each share row's columns
-/// once, as the run of bytes they are ([`BootWalk::fill_rows`]). Derived once, from the axes.
+/// ⭐ THE WALK'S INNERMOST AXES AS A TRANSPOSE — `lines.runs()` runs of `run` consecutive share
+/// elements down the share, the `k`-th from share row `lines.row(k)` (a SUPER-ROW, `per` device
+/// rows), the axis `col` outside them one run's width on along the share row. Consecutive
+/// super-rows then read the same share rows a run further on each, so a block of them reads each
+/// share row's columns once, as the run of bytes they are ([`BootWalk::fill_rows`]). Derived
+/// once, from the axes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Transpose {
     col: usize,
-    runs: usize,
-    rows: usize,
+    lines: Lines,
     run: usize,
     per: usize,
 }
 
+/// A super-row's runs down the share: row axes, INNERMOST first, each `(extent, rows)` — `extent`
+/// runs one `rows`-row step apart — so the `k`-th run's share row is `k`'s mixed radix over them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Lines {
+    axes: [(usize, usize); MAX_AXES],
+    len: usize,
+}
+
+impl Lines {
+    /// The lines of no axis: every slot past `len` is `(1, 0)`, so two lists of the same axes are
+    /// equal.
+    const EMPTY: Self = Self {
+        axes: [(1, 0); MAX_AXES],
+        len: 0,
+    };
+
+    /// `axis` outside the last, or `false` when every slot is taken.
+    const fn push(&mut self, axis: (usize, usize)) -> bool {
+        if self.len == MAX_AXES {
+            return false;
+        }
+        self.axes[self.len] = axis;
+        self.len += 1;
+        true
+    }
+
+    const fn as_slice(&self) -> &[(usize, usize)] {
+        self.axes.split_at(self.len).0
+    }
+
+    /// The runs a super-row holds.
+    const fn runs(&self) -> usize {
+        let (mut n, mut i) = (1, 0);
+        while i < self.len {
+            n *= self.axes[i].0;
+            i += 1;
+        }
+        n
+    }
+
+    /// The share rows past its first that a super-row reaches.
+    const fn reach(&self) -> usize {
+        let (mut r, mut i) = (0, 0);
+        while i < self.len {
+            r += self.axes[i].0.saturating_sub(1) * self.axes[i].1;
+            i += 1;
+        }
+        r
+    }
+
+    /// The share row, past the super-row's first, its `k`-th run reads.
+    fn row(&self, k: usize) -> usize {
+        let mut rest = k;
+        let mut row = 0;
+        for &(extent, rows) in self.as_slice() {
+            row += (rest % extent) * rows;
+            rest /= extent;
+        }
+        row
+    }
+}
+
 impl Transpose {
-    /// The transpose `outer` and `inner` make, if any: a device row down the share's rows with
-    /// the axis outside it one column on (a run of one element), or a device row of one run
-    /// along a share row, the axis outside it down the share's rows and the one outside that a
-    /// run on. The column axis is never the outermost, so a block stays inside one group.
+    /// The transpose `outer` and `inner` make, if any: device rows down the share's rows — the
+    /// innermost axis and every row axis outside it up to an axis one column on (runs of one
+    /// element, the super-row the rows those row axes hold) — or a device row of one run along a
+    /// share row, the axis outside it down the share's rows and the one outside that a run on.
+    /// The column axis is never the outermost, so a block stays inside one group.
     const fn of(outer: &[Axis], inner: Axis) -> Option<Self> {
         let n = outer.len();
         match (outer, inner.step) {
-            ([_, .., c], Step::Row(rows)) if rows > 0 && matches!(c.step, Step::Col(1)) => {
+            (_, Step::Row(rows)) if rows > 0 => {
+                // The innermost axis, then each row axis outside it, up to the column axis.
+                let mut lines = Lines::EMPTY;
+                lines.push((inner.extent, rows));
+                let (mut c, mut per) = (n, 1);
+                while c > 0 {
+                    match outer[c - 1].step {
+                        Step::Row(r) if r > 0 && lines.push((outer[c - 1].extent, r)) => {
+                            per *= outer[c - 1].extent;
+                            c -= 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if c < 2 || !matches!(outer[c - 1].step, Step::Col(1)) {
+                    return None;
+                }
                 Some(Self {
-                    col: n - 1,
-                    runs: inner.extent,
-                    rows,
+                    col: c - 1,
+                    lines,
                     run: 1,
-                    per: 1,
+                    per,
                 })
             }
             ([_, .., c, x], Step::Col(1)) => match (x.step, c.step) {
                 (Step::Row(rows), Step::Col(run)) if rows > 0 && run == inner.extent => {
+                    let mut lines = Lines::EMPTY;
+                    lines.push((x.extent, rows));
                     Some(Self {
                         col: n - 2,
-                        runs: x.extent,
-                        rows,
+                        lines,
                         run: inner.extent,
                         per: x.extent,
                     })
@@ -815,7 +894,7 @@ impl BootWalk {
     fn transpose_block(&self, cur: &Cursor, rows: usize) -> Option<(Transpose, usize)> {
         let t = self.transpose.filter(|_| self.step == DeviceStep::Fp8)?;
         let ((row, col), b) = (cur.at, &self.share);
-        let last = (t.runs - 1) * t.rows;
+        let last = t.lines.reach();
         let real = match b.rows_from(row) {
             ShareRows::Real(n) => n,
             ShareRows::Zeros(_) => 0,
@@ -852,12 +931,13 @@ impl BootWalk {
                 let line = block * t.run;
                 let (dst, rest) = std::mem::take(&mut out).split_at_mut(block * t.per * rb);
                 let s = at(self.share.row_offset(cur.at.0) + cur.at.1);
-                let stride = t.rows * self.share.row_stride() * sb;
-                tile.resize(t.runs * line, 0);
+                let stride = self.share.row_stride() * sb;
+                let runs = t.lines.runs();
+                tile.resize(runs * line, 0);
                 for (k, l) in tile.chunks_exact_mut(line).enumerate() {
-                    l.copy_from_slice(&win.bytes[s + k * stride..][..line]);
+                    l.copy_from_slice(&win.bytes[s + t.lines.row(k) * stride..][..line]);
                 }
-                for (j, sup) in dst.chunks_exact_mut(t.runs * t.run).enumerate() {
+                for (j, sup) in dst.chunks_exact_mut(runs * t.run).enumerate() {
                     for (o, l) in sup.chunks_exact_mut(t.run).zip(tile.chunks_exact(line)) {
                         for (d, b) in o.iter_mut().zip(&l[j * t.run..]) {
                             *d = *b;
@@ -1044,6 +1124,9 @@ mod tests {
             if width.is_multiple_of(2) {
                 out.push(vec![(r / s, s * w), (w / 2, 2), (s, w), (2, 1)]);
             }
+            // A stick staged as a deal of its lanes, the halves interleaved: device position
+            // `2m + h` holds lane `m + h·s/2` (a float8 bank's widen staging, at this stick).
+            out.push(vec![(r / s, s * w), (w, 1), (s / 2, w), (2, s / 2 * w)]);
         }
         if width.is_multiple_of(STK) {
             out.push(vec![(w / s, s), (r, w), (s, 1)]);
@@ -1216,17 +1299,23 @@ mod tests {
                 .transpose
         };
         let all = walks(rows, width);
-        let [plain, tile, pair, ..] = &all[..] else {
+        let [plain, tile, pair, dealt, ..] = &all[..] else {
             panic!("the tests' walks over a {rows}×{width} share")
         };
         assert_eq!(of(plain), None);
         let (r, s) = (1, STK);
+        let lines = |axes: &[(usize, usize)]| {
+            let mut l = Lines::EMPTY;
+            for &a in axes {
+                assert!(l.push(a));
+            }
+            l
+        };
         assert_eq!(
             of(tile),
             Some(Transpose {
                 col: 1,
-                runs: s,
-                rows: r,
+                lines: lines(&[(s, r)]),
                 run: 1,
                 per: 1
             })
@@ -1235,12 +1324,26 @@ mod tests {
             of(pair),
             Some(Transpose {
                 col: 1,
-                runs: s,
-                rows: r,
+                lines: lines(&[(s, r)]),
                 run: 2,
                 per: s
             })
         );
+        // The dealt stick: its two halves the innermost lines, its pairs the lines outside them,
+        // a super-row of the stick's `s / 2` device rows.
+        let dealt_lines = lines(&[(2, s / 2), (s / 2, r)]);
+        assert_eq!(
+            of(dealt),
+            Some(Transpose {
+                col: 1,
+                lines: dealt_lines,
+                run: 1,
+                per: s / 2
+            })
+        );
+        let read: Vec<usize> = (0..dealt_lines.runs()).map(|k| dealt_lines.row(k)).collect();
+        let want: Vec<usize> = (0..s).map(|p| p / 2 + (p % 2) * s / 2).collect();
+        assert_eq!(read, want, "device position 2m + h reads share row m + h·s/2");
     }
 
     /// The row-parallel weight the boot reads most: every rank's tile of a K-split gemm weight
