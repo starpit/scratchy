@@ -117,6 +117,10 @@ type BakeTape = scratchy_subtile::handoff::LoweredDecode<scratchy_subtile::hando
 /// ⭐ A LATENT ATTENTION'S SOURCES ARE STATED HERE, ONCE FOR EVERY RUNG — its rotary tables and each
 /// layer's pools at `pool_slots`, the context the bridge sized a standard cache at
 /// ([`scratchy_target_spyre::latent::LatentSources::state`]); a tape with none is the bridge's own.
+///
+/// ⛔ A LATENT ATTENTION'S CACHE IS 16-BIT. The shared expansion rewrites a standard writer's steps
+/// and passes a latent one through, and the pools stated here are 16-bit, so a build that names a
+/// float8 cache over a latent attention would bake a 16-bit one under that name: a build error.
 fn bake_tape(
     stem: &str,
     l: scratchy_forward_compiler_macro::to_wavefront::LoweredDecode,
@@ -134,6 +138,15 @@ fn bake_tape(
     match kv_codec {
         scratchy_ir::KvCodec::Dense => tape,
         scratchy_ir::KvCodec::Fp8E4m3(scales) => {
+            if !matches!(
+                scratchy_target_spyre::latent::LatentSources::of(&tape),
+                Ok(None)
+            ) {
+                panic!(
+                    "[spyre-superdsc] {stem}: a float8 KV cache over a latent attention — spyre \
+                     stores a latent attention's cache 16-bit; name `kv/dense`"
+                );
+            }
             scratchy_subtile::kv_codec::expand_kv_quantize(&tape, scales).unwrap_or_else(|e| {
                 panic!("[spyre-superdsc] {stem}: the float8 KV cache's steps do not expand: {e}")
             })
