@@ -198,10 +198,14 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
         i = tl.min(tl.where(free, tl.where(logits == m[:, None], lanes, E), E), 1).to(logits.dtype)
         top_v = tl.where(slots == s, m[:, None], top_v)
         indices = tl.where(slots == s, i[:, None], indices)
-        # The one lane the pick names holds its expert's scale; every other lane adds an exact 0.
-        pick_scale = tl.where(slots == s, tl.sum(tl.where(lanes == i[:, None], pes, 0.0), 1)[:, None],
-                              pick_scale)
         taken = tl.where(lanes == i[:, None], 1.0, taken)
+    # MEASUREMENT ONLY: `RouteExpertScale`'s scale of each pick's expert, read off the rounds'
+    # stored indices after the rounds, so no value of a round is read outside its own chain.
+    for s in tl.static_range(TOP_K):
+        picked = tl.sum(tl.where(slots == s, indices, 0.0), 1).to(logits.dtype)
+        # The one lane the pick names holds its expert's scale; every other lane adds an exact 0.
+        pick_scale = tl.where(slots == s, tl.sum(tl.where(lanes == picked[:, None], pes, 0.0), 1)[:, None],
+                              pick_scale)
     # `RouteGatherScores` is the values the rounds took; `RouteScale` scales the 16-bit scores;
     # `RouteSoftmax` runs over the `TOP_K` picks.
     scores = (top_v.to(tl.float16) * ROUTE_SCALE).to(tl.float32)
