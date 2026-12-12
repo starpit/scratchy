@@ -470,6 +470,31 @@ impl<'a> Builder<'a> {
         e
     }
 
+    /// The scales of the float8 weight at `w`: its checkpoint sibling `weight_scale`, one scale
+    /// an output lane (`[1, n]`), a source of its own bound by the weight's `(id, index)`. The
+    /// third input of every op that contracts a float8 weight.
+    fn fp8_scale_source(
+        &mut self,
+        tile: TileId,
+        w: InputRef,
+        n: Extent,
+    ) -> Result<InputRef, BridgeError> {
+        let InputRef::Ext(we) = w else {
+            return Err(BridgeError::UnsupportedWeight {
+                tile,
+                detail: "fp8 weight input is not an external Weight source",
+            });
+        };
+        let SourceBinding::Weight { id, index } = self.bindings[we] else {
+            return Err(BridgeError::UnsupportedWeight {
+                tile,
+                detail: "fp8 weight source is not a Weight binding",
+            });
+        };
+        let ws = self.push_source(Extent::lit(1), n, SourceBinding::WeightScale { id, index });
+        Ok(InputRef::Ext(ws))
+    }
+
     /// Resolve a Tile / Weight input to an `InputRef`. Externs and
     /// scalars are op-specific and must be handled by the caller.
     fn resolve(&mut self, tile: TileId, inp: &FufInput) -> Result<InputRef, BridgeError> {
@@ -675,7 +700,7 @@ fn head_blocks(
 }
 
 /// The storage scheme of the per-head weight at `node`'s input `idx`, its blocks `k` rows deep:
-/// dense, or MLX-affine with groups that tile `k`.
+/// dense, float8 with a scale an output lane, or MLX-affine with groups that tile `k`.
 fn head_weight(
     tile: TileId,
     node: &FufNode,
@@ -685,6 +710,9 @@ fn head_weight(
     match node.inputs.get(idx) {
         Some(FufInput::Weight { storage, .. }) => match storage {
             StorageFormat::Dense => Ok(GemmWeight::Dense),
+            StorageFormat::Fp8 {
+                block_size: None, ..
+            } => Ok(GemmWeight::Fp8Dynamic),
             StorageFormat::Mlx(codes) if codes.is_affine() => {
                 AffineInt4::mint(codes.bits(), codes.group(), k)
                     .map(|affine| GemmWeight::Affine { affine })
@@ -696,7 +724,8 @@ fn head_weight(
             }
             _ => Err(BridgeError::UnsupportedWeight {
                 tile,
-                detail: "per-head weight: only dense and MLX-affine storage are lowered",
+                detail: "per-head weight: only dense, fp8 a scale an output lane and MLX-affine \
+                         storage are lowered",
             }),
         },
         _ => Err(BridgeError::MalformedOp {
@@ -1159,33 +1188,7 @@ pub fn lower_decode_to_wavefront(
                 // reuses the weight's `(id, index)` (worker resolves `{prefix}.weight_scale`), shape `[1,n]`.
                 let inputs = match weight {
                     GemmWeight::Fp8Dynamic => {
-                        let we = match w {
-                            InputRef::Ext(e) => e,
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight input is not an external Weight source",
-                                });
-                            }
-                        };
-                        let (wid, widx) = match &bx.bindings[we] {
-                            SourceBinding::Weight { id, index } => (*id, *index),
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight source is not a Weight binding",
-                                });
-                            }
-                        };
-                        let ws = bx.push_source(
-                            Extent::lit(1),
-                            n_extent,
-                            SourceBinding::WeightScale {
-                                id: wid,
-                                index: widx,
-                            },
-                        );
-                        vec![act, InputRef::Ext(we), InputRef::Ext(ws)]
+                        vec![act, w, bx.fp8_scale_source(tile, w, n_extent)?]
                     }
                     _ => vec![act, w],
                 };
@@ -1921,20 +1924,25 @@ pub fn lower_decode_to_wavefront(
                 result = Some(idx);
             }
             // head_matmul(x, w): a matmul per head, each of the weight's `[heads, k, n_head]`
-            // blocks times the first `k` lanes of its head's part of `x`.
+            // blocks times the first `k` lanes of its head's part of `x`. A float8 weight's
+            // scales are its third input, as a gemm's are.
             OpKind::HeadMatmul => {
                 let x = bx.input_at(tile, 0)?;
                 let w = bx.input_at(tile, 1)?;
                 let (heads, k) = head_blocks(tile, node, &bx.bounds, bx.inferred)?;
                 let n = bx.out_cols(tile, 0, "head_matmul cols")?;
                 let weight = head_weight(tile, node, 1, k)?;
+                let inputs = match weight {
+                    GemmWeight::Fp8Dynamic => vec![x, w, bx.fp8_scale_source(tile, w, n)?],
+                    GemmWeight::Dense | GemmWeight::Affine { .. } => vec![x, w],
+                };
                 let op = SubOp::HeadMatmul {
                     heads: scratchy_ir::model_facts::QueryHeads::new(heads),
                     k,
                     n: n.len(),
                     weight,
                 };
-                let idx = bx.push_own(op, vec![x, w], n.dim());
+                let idx = bx.push_own(op, inputs, n.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }

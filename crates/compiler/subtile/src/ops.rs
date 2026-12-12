@@ -196,7 +196,8 @@ macro_rules! for_each_subop {
             // `[latent, k_pe]`: the output is the rotated key.
             MlaAppend [SubOp::MlaAppend { .. }] arity = (|n| n == 2), cols = [in1], rows = [in0],
                 gemm_w = [none], tp = [whole];
-            HeadMatmul [SubOp::HeadMatmul { .. }] arity = (|n| n == 2), cols = [field n],
+            // 2 = `[x, W]` dense / affine; 3 = `[x, W, w_scale]` float8, as a `MatmulTile`'s.
+            HeadMatmul [SubOp::HeadMatmul { .. }] arity = (|n| n == 2 || n == 3), cols = [field n],
                 rows = [in0], gemm_w = [none], tp = [whole];
             // `[q_latent, q, k_pe]`: the output is as wide as the latent queries.
             MlaAttend [SubOp::MlaAttend { .. }] arity = (|n| n == 3), cols = [in0], rows = [in0],
