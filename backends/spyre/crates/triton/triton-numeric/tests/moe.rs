@@ -575,7 +575,12 @@ fn check_fp8(g: Geometry, seed: u64) {
     // and the down's columns by zero codes.
     let gate_up = |first: usize| {
         let codes = padded(&bank_rows(&gu_codes, e, i, h, first), e, [i, h], [inter, h]);
-        let scales = padded(&bank_rows(&gu_scales, e, i, 1, first), e, [i, 1], [inter, 1]);
+        let scales = padded(
+            &bank_rows(&gu_scales, e, i, 1, first),
+            e,
+            [i, 1],
+            [inter, 1],
+        );
         let scales = scales
             .iter()
             .enumerate()
@@ -625,7 +630,11 @@ fn check_fp8(g: Geometry, seed: u64) {
         })
         .collect();
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
-    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)

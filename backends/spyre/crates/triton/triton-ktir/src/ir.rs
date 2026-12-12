@@ -1237,11 +1237,12 @@ impl Module {
     /// buffers the compiler appended after them: the one statement of what each parameter binds,
     /// which every binder reads by position, never by counting a kind of parameter.
     pub fn parameters(&self) -> impl Iterator<Item = Parameter> + '_ {
-        self.args
-            .iter()
-            .copied()
-            .map(Parameter::Kernel)
-            .chain(self.compiler_buffers.iter().copied().map(Parameter::Compiler))
+        self.args.iter().copied().map(Parameter::Kernel).chain(
+            self.compiler_buffers
+                .iter()
+                .copied()
+                .map(Parameter::Compiler),
+        )
     }
 }
 

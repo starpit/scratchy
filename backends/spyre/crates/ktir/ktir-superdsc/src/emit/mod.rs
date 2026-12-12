@@ -30,8 +30,7 @@ use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{
     Allocation, AnyTensorArg, ArgView, Component, DataFormat, DeviceTileLayout, Df, ExUnit, Fp8,
     Fp16, Fp32, IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, OutAxis, Role, Scale,
-    SdscFoldSet,
-    StickExtent, TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
+    SdscFoldSet, StickExtent, TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
 };
 use crate::wire::{
     AllocName, AllocNode, ComputeAttrs, ComputeOp, ConcreteStart, ConstantInfo, Dim, Dsc,
@@ -5308,7 +5307,7 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
                     <OutAxis as crate::superdsc_opspec::WalkAxis>::NAME,
                     w.parent_cols(),
                 )
-                    .map_err(refused)?;
+                .map_err(refused)?;
             }
         }
     }

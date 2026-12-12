@@ -2248,7 +2248,10 @@ impl BundleLayout {
             let RowOrder::KernelBlock(row) = order else {
                 continue;
             };
-            let (held, block) = (self.row_outermost_layout(tid, row.held().df())?, row.block());
+            let (held, block) = (
+                self.row_outermost_layout(tid, row.held().df())?,
+                row.block(),
+            );
             let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
                 |_| SuperDscError(format!("t{tid}: more `{row:?}` rows than a u32 counts")),
             )?;

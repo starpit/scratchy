@@ -1355,12 +1355,8 @@ struct RowRead<T: crate::collective::Tp> {
     /// A run of whole rows, read as f16 blocks ([`PageFormat::kernel_run`]).
     run: fn(RunCx<'_, T>, Region, crate::sdsc_abstract::StickLayout) -> Result<Region, Error>,
     /// The landing of the gathered rows ([`land_page`]).
-    land: fn(
-        PageCx<'_, T>,
-        &Gather,
-        crate::superdsc_opspec::LandingFrame,
-        Ssa,
-    ) -> Result<(), Error>,
+    land:
+        fn(PageCx<'_, T>, &Gather, crate::superdsc_opspec::LandingFrame, Ssa) -> Result<(), Error>,
 }
 
 impl<T: crate::collective::Tp> RowRead<T> {

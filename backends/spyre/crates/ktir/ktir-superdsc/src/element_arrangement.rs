@@ -72,7 +72,8 @@ pub const FP8TODL16_STAGING: [StickAxis; 3] = fp8todl16_staging(&FP8TODL16_OCTIL
 const OCTILES: usize = 16;
 /// The lanes of one octile.
 const OCTILE_LANES: u32 =
-    <crate::superdsc_opspec::Fp8 as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK / OCTILES as u32;
+    <crate::superdsc_opspec::Fp8 as crate::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
+        / OCTILES as u32;
 
 /// The staging over a widen's octile table: staged octile `s` must hold the logical octile the
 /// widen lands at the position `s` goes to, `inv[s]`. Staged octile `s = 2m + h` (the octile pair
@@ -82,7 +83,10 @@ const fn fp8todl16_staging(widen: &[u8; OCTILES]) -> [StickAxis; 3] {
     let mut o = 0;
     while o < OCTILES {
         let s = widen[o] as usize;
-        assert!(s < OCTILES && inv[s] == OCTILES as u8, "the fp8todl16 octile table is no permutation of 16 octiles");
+        assert!(
+            s < OCTILES && inv[s] == OCTILES as u8,
+            "the fp8todl16 octile table is no permutation of 16 octiles"
+        );
         inv[s] = o as u8;
         o += 1;
     }
@@ -96,9 +100,18 @@ const fn fp8todl16_staging(widen: &[u8; OCTILES]) -> [StickAxis; 3] {
         s += 1;
     }
     [
-        StickAxis { extent: OCTILES as u32 / 2, lanes: pair * OCTILE_LANES },
-        StickAxis { extent: 2, lanes: half * OCTILE_LANES },
-        StickAxis { extent: OCTILE_LANES, lanes: 1 },
+        StickAxis {
+            extent: OCTILES as u32 / 2,
+            lanes: pair * OCTILE_LANES,
+        },
+        StickAxis {
+            extent: 2,
+            lanes: half * OCTILE_LANES,
+        },
+        StickAxis {
+            extent: OCTILE_LANES,
+            lanes: 1,
+        },
     ]
 }
 
@@ -175,8 +188,15 @@ mod tests {
     /// every f16 position holding its own logical lane.
     #[test]
     fn the_widen_is_pinned_to_the_measured_map_and_the_staging_undoes_it() {
-        let measured: Vec<u8> = (0..8).map(|m| 2 * m).chain((0..8).map(|m| 2 * m + 1)).collect();
-        assert_eq!(FP8TODL16_OCTILES.to_vec(), measured, "the measured widen: even octiles, then odd");
+        let measured: Vec<u8> = (0..8)
+            .map(|m| 2 * m)
+            .chain((0..8).map(|m| 2 * m + 1))
+            .collect();
+        assert_eq!(
+            FP8TODL16_OCTILES.to_vec(),
+            measured,
+            "the measured widen: even octiles, then odd"
+        );
         // The logical lane each staged position holds, over the staging's axes.
         let mut staged = Vec::new();
         let [a, b, c] = FP8TODL16_STAGING;
@@ -190,7 +210,10 @@ mod tests {
         assert_eq!(staged.len(), 128, "the staging covers one float8 stick");
         for q in 0..128usize {
             let from = 8 * FP8TODL16_OCTILES[q / 8] as usize + q % 8;
-            assert_eq!(staged[from], q as u32, "widened position {q} reads staged {from}");
+            assert_eq!(
+                staged[from], q as u32,
+                "widened position {q} reads staged {from}"
+            );
         }
     }
 

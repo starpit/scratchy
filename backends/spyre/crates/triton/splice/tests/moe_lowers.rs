@@ -118,7 +118,10 @@ fn an_fp8_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
     for (p, want) in [
         ("gate", scaled(g.hidden)),
         ("up", scaled(g.hidden)),
-        ("down", scaled(g.bound_inter().unwrap_or_else(|e| panic!("{e}")))),
+        (
+            "down",
+            scaled(g.bound_inter().unwrap_or_else(|e| panic!("{e}"))),
+        ),
         ("x", ArgSpec::parse("*fp16").expect("a signature spelling")),
     ] {
         assert_eq!(k.spec.signature.get(p), Some(&want), "`{p}`");
@@ -162,7 +165,11 @@ fn the_persistent_form_lowers_fp8_banks_at_every_group() {
             }
         })
         .collect();
-    assert!(failed.is_empty(), "fp8 routed block:\n{}", failed.join("\n"));
+    assert!(
+        failed.is_empty(),
+        "fp8 routed block:\n{}",
+        failed.join("\n")
+    );
 }
 
 #[test]

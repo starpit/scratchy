@@ -403,10 +403,8 @@ impl<'a> CodeGen<'a> {
                     (Laid::One((ty, id)), Val::Ir(id))
                 }
                 ArgKind::Scaled(storage) => {
-                    let codes = block_arg(
-                        Type::ptr(Type::Float(storage.codes)),
-                        func_loc.named(name),
-                    );
+                    let codes =
+                        block_arg(Type::ptr(Type::Float(storage.codes)), func_loc.named(name));
                     let scales = block_arg(
                         Type::ptr(Type::Float(storage.value)),
                         func_loc.named(&format!("{name}.scale")),
@@ -3267,7 +3265,9 @@ impl CodeGen<'_> {
             list(&block, "block_shape")?,
         );
         let last = |items: &[Val], what: &str| -> Result<Vec<Val>> {
-            let (l, lead) = items.split_last().map_or((None, &[][..]), |(l, r)| (Some(l), r));
+            let (l, lead) = items
+                .split_last()
+                .map_or((None, &[][..]), |(l, r)| (Some(l), r));
             let mut out = lead.to_vec();
             out.push(per_group(l.unwrap_or(&Val::None), what)?);
             Ok(out)
@@ -3316,7 +3316,11 @@ impl CodeGen<'_> {
     /// times fewer.
     fn scaled_offset(&self, v: Option<&Val>, storage: GroupScaled, pos: Pos) -> Result<Val> {
         let v = v.ok_or_else(|| {
-            Error::new("a group-scaled read needs its column offset", pos.line, pos.col)
+            Error::new(
+                "a group-scaled read needs its column offset",
+                pos.line,
+                pos.col,
+            )
         })?;
         let g = i128::from(storage.group.get());
         match v.as_int() {

@@ -1341,9 +1341,14 @@ mod tests {
                 per: s / 2
             })
         );
-        let read: Vec<usize> = (0..dealt_lines.runs()).map(|k| dealt_lines.row(k)).collect();
+        let read: Vec<usize> = (0..dealt_lines.runs())
+            .map(|k| dealt_lines.row(k))
+            .collect();
         let want: Vec<usize> = (0..s).map(|p| p / 2 + (p % 2) * s / 2).collect();
-        assert_eq!(read, want, "device position 2m + h reads share row m + h·s/2");
+        assert_eq!(
+            read, want,
+            "device position 2m + h reads share row m + h·s/2"
+        );
     }
 
     /// The row-parallel weight the boot reads most: every rank's tile of a K-split gemm weight

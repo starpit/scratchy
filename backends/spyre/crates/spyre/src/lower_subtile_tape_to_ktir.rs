@@ -3016,11 +3016,8 @@ fn bank_retile(
     match row.held() {
         ktir_superdsc::placement::RowFormat::Fp16 => at::<Fp16>(in_k, out_n),
         ktir_superdsc::placement::RowFormat::Fp8 => {
-            let tile = DeviceTileLayout::<Fp8>::new(
-                &["in", "out"],
-                "out",
-                &[in_k as u64, out_n as u64],
-            )?;
+            let tile =
+                DeviceTileLayout::<Fp8>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
             let (device_size, stride_map) = tile.disk_order_widen_staged();
             Ok(RetileDescriptor {
                 device_size,

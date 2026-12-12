@@ -3271,10 +3271,7 @@ mod bank_pad_tests {
         assert_eq!(frame, (2, 3));
         assert_eq!(framed, SourceShard::ColBlocks { block: nz(2) });
         let column: Vec<f32> = (0..6).map(|v| v as f32).collect();
-        for r in [
-            Rank::<TpWorld<2>>::of::<0>(),
-            Rank::<TpWorld<2>>::of::<1>(),
-        ] {
+        for r in [Rank::<TpWorld<2>>::of::<0>(), Rank::<TpWorld<2>>::of::<1>()] {
             assert_eq!(
                 slice_source(&column, SourceShape::lit(6, 1), law, r),
                 slice_source(&column, SourceShape::lit(2, 3), framed, r),

@@ -95,8 +95,8 @@ pub fn run(module: &mut Module) -> Result<()> {
         let order = def
             .get(&dot.operands[1])
             .and_then(|t| t.attr(&AttrKey::Order).cloned());
-        let [t, dw, e, b] = ["kernel", "unscaled", "scale_row", "scale_rows"]
-            .map(|h| module.fresh_named(h));
+        let [t, dw, e, b] =
+            ["kernel", "unscaled", "scale_row", "scale_rows"].map(|h| module.fresh_named(h));
         let mut trans = Op::new(OpKind::TtTrans)
             .with_result(t, tty)
             .with_operands([m.w]);
@@ -272,7 +272,11 @@ module {{
 
     fn unchanged(src: &str) {
         let (before, after) = run_on(src);
-        assert_eq!(print::print(&before), print::print(&after), "the chain does not close");
+        assert_eq!(
+            print::print(&before),
+            print::print(&after),
+            "the chain does not close"
+        );
     }
 
     #[test]
@@ -290,7 +294,11 @@ module {{
             &ops[at(OpKind::TtBroadcast)],
             &ops[at(OpKind::ArithMulf)],
         );
-        assert_eq!(trans.operands, vec![w], "the contraction reads the unscaled rows");
+        assert_eq!(
+            trans.operands,
+            vec![w],
+            "the contraction reads the unscaled rows"
+        );
         assert_eq!(dot.operands[1], trans.results[0]);
         assert_eq!(expand.attr(&AttrKey::Axis).and_then(Attr::as_int), Some(1));
         assert_eq!(bcast.operands, expand.results);
@@ -301,9 +309,17 @@ module {{
         );
         assert_eq!(mul.operands, vec![dot.results[0], bcast.results[0]]);
         assert!(at(OpKind::TtDot) < at(OpKind::ArithMulf));
-        assert_eq!(count(&m, "tt.reshape"), 0, "the product's re-frames go with it");
+        assert_eq!(
+            count(&m, "tt.reshape"),
+            0,
+            "the product's re-frames go with it"
+        );
         assert_eq!(count(&m, "arith.mulf"), 1);
-        assert_eq!(count(&m, "tt.expand_dims"), 1, "the spread along k goes with it");
+        assert_eq!(
+            count(&m, "tt.expand_dims"),
+            1,
+            "the spread along k goes with it"
+        );
         assert_eq!(count(&m, "tt.broadcast"), 1);
     }
 
@@ -312,8 +328,16 @@ module {{
         let (_, m) = run_on(&kernel(&format!(
             "{SCALED}\n    %d = tt.dot %a, %t, %zero : tensor<8x4x128xf16>\n    %n = arith.negf %b : tensor<8x128x64xf16>"
         )));
-        assert_eq!(count(&m, "tt.reshape"), 0, "the scaled contraction is rewritten");
-        assert_eq!(count(&m, "tt.expand_dims"), 2, "the read spread stays beside the new one");
+        assert_eq!(
+            count(&m, "tt.reshape"),
+            0,
+            "the scaled contraction is rewritten"
+        );
+        assert_eq!(
+            count(&m, "tt.expand_dims"),
+            2,
+            "the read spread stays beside the new one"
+        );
         assert_eq!(count(&m, "tt.broadcast"), 2);
         let ops = ops(&m);
         let neg = ops.iter().find(|o| o.kind == OpKind::ArithNegf).unwrap();

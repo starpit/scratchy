@@ -9717,7 +9717,11 @@ mod elementwise_tests {
         for (b, op) in ops.iter().enumerate() {
             let b = b as u32;
             assert_eq!(op.op_name, format!("multiplyr{b}_o7"));
-            assert_eq!(bound_at(op, "t6"), b * 128, "row {b}: the source's own row, whole");
+            assert_eq!(
+                bound_at(op, "t6"),
+                b * 128,
+                "row {b}: the source's own row, whole"
+            );
             assert_eq!(bound_at(op, "t5"), b * 64 * 64, "row {b}: the dense band");
             assert_eq!(bound_at(op, "t7"), b * 64 * 64, "row {b}: the output band");
         }
@@ -9741,7 +9745,11 @@ mod elementwise_tests {
         assert_eq!(ops.len(), 1, "one source row, one op");
         assert_eq!(ops[0].op_name, "multiply_o7");
         assert_eq!(
-            (bound_at(&ops[0], "t5"), bound_at(&ops[0], "t6"), bound_at(&ops[0], "t7")),
+            (
+                bound_at(&ops[0], "t5"),
+                bound_at(&ops[0], "t6"),
+                bound_at(&ops[0], "t7")
+            ),
             (0, 0, 0)
         );
     }

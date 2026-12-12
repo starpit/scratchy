@@ -373,7 +373,9 @@ impl RoutedBlocks {
         };
         let weight = |id: SubtileId, role: &str| match *op(id) {
             SubOp::ExpertMatmul { weight, .. } => Ok(weight),
-            _ => Err(format!("a routed block's {role} is not an expert projection")),
+            _ => Err(format!(
+                "a routed block's {role} is not an expert projection"
+            )),
         };
         let banks = scratchy_triton_splice::RoutedBanks {
             gate: weight(nodes.gate, "gate")?,

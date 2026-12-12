@@ -116,7 +116,10 @@ fn the_parameter_is_passed_as_its_codes_and_then_its_scales() {
 
 #[test]
 fn a_read_is_the_codes_widened_times_their_runs_scales() {
-    for (read, op) in [(GATHER, "tt.descriptor_gather"), (LOAD, "tt.descriptor_load")] {
+    for (read, op) in [
+        (GATHER, "tt.descriptor_gather"),
+        (LOAD, "tt.descriptor_load"),
+    ] {
         let m = compile(read, ArgSpec::Scaled(storage())).unwrap_or_else(|e| panic!("{e}"));
         let plain = compile(read, ArgSpec::Ptr(Type::f16())).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
@@ -124,7 +127,11 @@ fn a_read_is_the_codes_widened_times_their_runs_scales() {
             count(&plain, op) + 1,
             "`{read}` reads the codes and the scales"
         );
-        assert_eq!(count(&m, "tt.fp_to_fp"), 1, "`{read}` widens the codes once");
+        assert_eq!(
+            count(&m, "tt.fp_to_fp"),
+            1,
+            "`{read}` widens the codes once"
+        );
         assert_eq!(
             count(&m, "arith.mulf"),
             count(&plain, "arith.mulf") + 1,
@@ -138,7 +145,10 @@ fn a_read_is_the_codes_widened_times_their_runs_scales() {
 fn a_read_at_a_column_inside_a_run_does_not_compile() {
     let e = compile("v = tiles.load([0, 32])", ArgSpec::Scaled(storage()))
         .expect_err("a column offset inside a run of 64 has no scale column");
-    assert!(e.contains("not a compile-time multiple of its group of 64"), "{e}");
+    assert!(
+        e.contains("not a compile-time multiple of its group of 64"),
+        "{e}"
+    );
 }
 
 #[test]

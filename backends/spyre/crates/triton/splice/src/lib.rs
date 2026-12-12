@@ -3708,7 +3708,9 @@ impl RoutedParameters {
             .parameters()
             .map(|p| {
                 Ok(match p {
-                    Parameter::Kernel(KernelArg::Param(ix)) => RoutedParameter::Operand(operand(ix)?),
+                    Parameter::Kernel(KernelArg::Param(ix)) => {
+                        RoutedParameter::Operand(operand(ix)?)
+                    }
                     Parameter::Kernel(KernelArg::Scale { of, .. }) => {
                         RoutedParameter::Scale(operand(of)?)
                     }
@@ -3841,9 +3843,8 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
 ) -> Result<Vec<EmittedOp<T>>, String> {
     let k = routed_block_kernel(g)?;
     let positional = k.program()?;
-    let buffer = |t: &scratchy_subtile::subtile_ir::TensorRegion| {
-        BufferId::new(t.tensor.index() as u32)
-    };
+    let buffer =
+        |t: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(t.tensor.index() as u32);
     let mut minted = o.compiler_buffers.iter().copied();
     let bindings = RoutedParameters::compiled(&k)?
         .iter()
