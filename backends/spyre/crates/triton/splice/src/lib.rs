@@ -2286,20 +2286,10 @@ pub fn batched_decode_row() -> TritonKernelRow {
     }
 }
 
-/// THE ATTENTION FAMILY's decode kernel over a latent cache — `page_attn_head_major_decode.py`'s
-/// `page_attn_latent_decode_kernel`: the decode kernel at one kv head whose key and value differ in
-/// width and whose score reads both (a multi-head latent attention, absorbed).
-pub fn latent_attn_decode_row() -> TritonKernelRow {
-    TritonKernelRow::Spliced {
-        src: include_str!("../../../../kernels/page_attn_head_major_decode.py"),
-        file: "page_attn_head_major_decode.py",
-        entry: "page_attn_latent_decode_kernel",
-        program: Program::PagedAttn,
-    }
-}
-
-/// THE ATTENTION FAMILY's prefill kernel over a latent cache — `page_attn_head_major_prefill.py`'s
-/// `page_attn_latent_prefill_kernel`: [`latent_attn_decode_row`]'s attention past one query row.
+/// THE ATTENTION FAMILY's prompt-chunk kernel over a latent cache —
+/// `page_attn_head_major_prefill.py`'s `page_attn_latent_prefill_kernel`: the prefill kernel at one
+/// kv head whose key and value differ in width and whose score reads both (a multi-head latent
+/// attention, absorbed).
 pub fn latent_attn_row() -> TritonKernelRow {
     TritonKernelRow::Spliced {
         src: include_str!("../../../../kernels/page_attn_head_major_prefill.py"),
@@ -2310,7 +2300,7 @@ pub fn latent_attn_row() -> TritonKernelRow {
 }
 
 /// THE ATTENTION FAMILY's batched decode kernel over a latent cache —
-/// `batched_decode_head_major.py`'s `batched_decode_latent_kernel`: [`latent_attn_decode_row`]'s
+/// `batched_decode_head_major.py`'s `batched_decode_latent_kernel`: [`latent_attn_row`]'s
 /// attention for a decode rung whose rows are separate sequences.
 pub fn latent_batched_decode_row() -> TritonKernelRow {
     TritonKernelRow::Spliced {
@@ -3306,9 +3296,9 @@ pub fn lower_latent_write<
 }
 
 /// ⭐ A LATENT CACHE'S ATTENTION — `MlaAttend` over its layer's `pools`: the latent kernel for this
-/// node's rows, dispatched as [`lower_attn`] dispatches (the decode kernel at one row, the prefill
-/// kernel past it, the batched decode kernel for a decode batch), at the cache's step
-/// ([`AttnStepKey::latent`], [`LatentLanes::step`]) and the rung's walk ([`walk_pages_at`]). Its
+/// node's rows — the prompt-chunk kernel for one sequence's rows, the batched decode kernel for a
+/// decode rung's requests (one request included, as every decode rung is baked) — at the cache's
+/// step ([`AttnStepKey::latent`], [`LatentLanes::step`]) and the rung's walk ([`walk_pages_at`]). Its
 /// operands are [`lower_attn`]'s with the query in its two parts — `[query, key_lanes, query_v,
 /// …]`: the heads' whole rotated query (the node's second operand), the table that reads each
 /// head's key part out of it (`key_lanes`, [`LatentLanes::picks`]), and the latent queries (its
@@ -3326,7 +3316,6 @@ pub fn lower_latent_attn<
     paged_rows: PagedRows,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     let batch = paged_rows == PagedRows::Batch;
-    let decode = !batch && node.output.region.rows.len() == 1;
     let (latent, q_latent, q) = match (&node.op, &node.inputs[..]) {
         (SubOp::MlaAttend { mla, .. }, [q_latent, q, _]) => (*mla, q_latent, q),
         (op, inputs) => {
@@ -3369,12 +3358,12 @@ pub fn lower_latent_attn<
             lanes.key()
         ));
     }
-    // The walk's extent is [`lower_attn`]'s: one request's rows for a prefill chunk, the graph's
-    // rows for the decode and batched kernels. A latent attention is causal.
+    // The walk's extent is [`lower_attn`]'s: one request's rows for a prompt chunk, the graph's
+    // rows for the batched kernel. A latent attention is causal.
     let rows_e = declared_extent(node.output.region.rows.extent());
     let blocks_e = walk_pages_at(
         view.get(),
-        if batch || decode {
+        if batch {
             rows_e
         } else {
             AttnExtents::per_request_of(rows_e, query_rows)
@@ -3445,13 +3434,7 @@ pub fn lower_latent_attn<
     let positional = latent_attn_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
         dims,
         LatentAttnGeometry {
-            seq: if decode {
-                PagedSequence::Decode
-            } else {
-                PagedSequence::Prefill {
-                    padded_query_len: TokenRows::new(query_rows.per_request().rows()),
-                }
-            },
+            padded_query_len: TokenRows::new(query_rows.per_request().rows()),
             rows: TokenRows::new(query_rows.graph_rows().rows()),
             latent,
             block: SchedulerBlockTokens::REFERENCE,
@@ -3460,14 +3443,10 @@ pub fn lower_latent_attn<
         },
     )?
     .program_declared()?;
-    let windows = if decode {
-        1
-    } else {
-        packed_windows(&at, query_rows)?
-    };
+    let windows = packed_windows(&at, query_rows)?;
     window_family(positional, node.id.index(), windows, |r| {
         let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
-        let mut bindings = vec![
+        let bindings = vec![
             t(q),
             pool(key_lanes),
             t(q_latent),
@@ -3475,11 +3454,9 @@ pub fn lower_latent_attn<
             pool(pools.key),
             pool(pools.value),
             window(WindowTable::PageTable),
+            window(WindowTable::Mask),
+            t(&node.output),
         ];
-        if decode {
-            bindings.push(BufferId::new(tids.kv_row_pool));
-        }
-        bindings.extend([window(WindowTable::Mask), t(&node.output)]);
         (bindings, window(WindowTable::Mask))
     })
 }
@@ -5209,14 +5186,16 @@ pub fn paged_attn_program<P: DataFormat>(g: PagedAttnGeometry) -> Result<KtirNod
     paged_attn_kernel::<P>(g)?.program()
 }
 
-/// ⭐ A LATENT CACHE'S ATTENTION GEOMETRY — what `page_attn_latent_decode_kernel` /
-/// `_prefill_kernel` is compiled at: which of the two, the query's rows, the latent attention's own
-/// facts (its heads, its key's lanes — the rope part — its value's lanes — the latent — and its
-/// scale), the scheduler's block, the pages its view of the pools covers and the pages its walk
-/// reads.
+/// ⭐ A LATENT CACHE'S ATTENTION GEOMETRY — what `page_attn_latent_prefill_kernel` is compiled at:
+/// one request's rows and the query's, the latent attention's own facts (its heads, its key's
+/// lanes — the rope part — its value's lanes — the latent — and its scale), the scheduler's block,
+/// the pages its view of the pools covers and the pages its walk reads. A decode rung's rows are
+/// requests at every width, one row included, and take the batch's kernel
+/// ([`LatentBatchedDecodeGeometry`]).
 #[derive(Clone, Copy, Debug)]
 pub struct LatentAttnGeometry {
-    pub seq: PagedSequence,
+    /// `PADDED_QUERY_LEN` — one request's rows.
+    pub padded_query_len: TokenRows,
     /// `NUM_TOKENS` — the query's rows.
     pub rows: TokenRows,
     /// `NUM_HEADS`, `Q_SIZE` (a head's query), `K_SIZE` (its rope part), `V_SIZE` (its latent) and
@@ -5316,9 +5295,9 @@ impl LatentLanes {
     }
 }
 
-/// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent kernel for `g.seq` at `g` with its pools held
+/// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent prompt-chunk kernel at `g` with its pools held
 /// at format `P` (`[query, key_lanes, query_v, query_row_index, k_pages, v_pages,
-/// page_index_table, (kv_row_pool,) mask_stack, out]`): [`paged_attn_kernel`]'s operands with the
+/// page_index_table, mask_stack, out]`): [`paged_attn_kernel`]'s operands with the
 /// query in its two parts, the key part read out of the heads' whole query through `key_lanes`
 /// ([`LatentLanes::picks`]).
 pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
@@ -5333,7 +5312,7 @@ pub fn latent_attn_kernel_of<P: DataFormat>(
     g: LatentAttnGeometry,
 ) -> Result<PagedKernel, String> {
     let LatentAttnGeometry {
-        seq,
+        padded_query_len,
         rows,
         latent,
         block,
@@ -5341,7 +5320,7 @@ pub fn latent_attn_kernel_of<P: DataFormat>(
         blocks,
     } = g;
     let lanes = LatentLanes::of(latent)?;
-    let mut pointers = vec![
+    let pointers = vec![
         ("query", fixed("*fp16")?),
         ("key_lanes", fixed("*fp16")?),
         ("query_v", fixed("*fp16")?),
@@ -5349,12 +5328,18 @@ pub fn latent_attn_kernel_of<P: DataFormat>(
         ("k_pages", pool_ptr::<P>()),
         ("v_pages", pool_ptr::<P>()),
         ("page_index_table", fixed("*i32")?),
+        ("mask_stack", fixed("*fp16")?),
+        ("out", fixed("*fp16")?),
     ];
-    if seq == PagedSequence::Decode {
-        pointers.push(("kv_row_pool", fixed("*i32")?));
-    }
-    pointers.extend([("mask_stack", fixed("*fp16")?), ("out", fixed("*fp16")?)]);
-    let mut constexprs = vec![
+    // The trip's law at the cache's step: its one kv head, the wider of its two rows.
+    let step = lanes.step(latent.heads());
+    let trip = TripWalk::of(
+        padded_query_len.get(),
+        blocks,
+        step.kv_heads(),
+        step.head_dim(),
+    );
+    let constexprs = vec![
         ("NUM_TOKENS", int_at(d.rows, rows.get())),
         ("NUM_HEADS", int(latent.heads().get())),
         ("Q_SIZE", int(lanes.query())),
@@ -5364,27 +5349,13 @@ pub fn latent_attn_kernel_of<P: DataFormat>(
         ("NUM_PAGES", int(pages.get())),
         ("NUM_BLOCKS", int_at(d.blocks, blocks.get())),
         ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+        (
+            "PADDED_QUERY_LEN",
+            int_at(d.per_request, padded_query_len.get()),
+        ),
+        ("TRIP_BLOCKS", int(trip.blocks())),
     ];
-    let row = match seq {
-        PagedSequence::Decode => latent_attn_decode_row(),
-        PagedSequence::Prefill { padded_query_len } => {
-            constexprs.push((
-                "PADDED_QUERY_LEN",
-                int_at(d.per_request, padded_query_len.get()),
-            ));
-            // The trip's law at the cache's step: its one kv head, the wider of its two rows.
-            let step = lanes.step(latent.heads());
-            let trip = TripWalk::of(
-                padded_query_len.get(),
-                blocks,
-                step.kv_heads(),
-                step.head_dim(),
-            );
-            constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
-            latent_attn_row()
-        }
-    };
-    paged_kernel(row, pointers, constexprs)
+    paged_kernel(latent_attn_row(), pointers, constexprs)
 }
 
 /// ⭐ A LATENT CACHE'S BATCHED DECODE GEOMETRY — what `batched_decode_latent_kernel` is compiled

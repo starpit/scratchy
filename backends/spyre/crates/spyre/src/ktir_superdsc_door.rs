@@ -257,39 +257,43 @@ fn rope<T: ktir_superdsc::collective::Tp>(
             ));
         }
     }
-    // ⭐ TWO FORMS, TOLD APART BY THE VIEW'S WIDTH, and the access tile is a half-head either way.
-    // A rope whose positions outnumber its heads loops over the HEADS (`rope.py`'s `_rope_per_head`):
-    // it views `x` as the plane it is, `[mq, heads·hd]`, one `[mq, hd/2]` tile per head half, so its
-    // program stops growing with the chunk. Every other rope loops over the POSITIONS and views `x`
-    // tall, `[rows·heads, hd]` — the arm below. A tall view is one head dim wide, i.e. exactly twice
-    // its tile; a plane view of two or more heads is wider than that.
-    if ins[0].c_len.get() > 0 && ins[0].v_cols.get() > 2 * ins[0].c_len.get() {
-        let hd = 2 * ins[0].c_len.get();
-        if !ins[0].v_cols.get().is_multiple_of(hd) || ins[0].r_len.get() != ins[0].v_rows.get() {
-            return err(format!(
-                "{name}: the `x` view states `[{}, {}]` and its first tile `[{}, {}]` — a per-head \
-                 rope tiles every row of a plane a whole number of heads wide, half a head at a time",
-                ins[0].v_rows.get(),
-                ins[0].v_cols.get(),
-                ins[0].r_len.get(),
-                ins[0].c_len.get(),
-            ));
+    // ⭐ TWO FORMS, TOLD APART BY THE VIEW'S WIDTH ([`lk::RopeView`], the one reading), and the
+    // access tile is a half-head either way. A rope whose positions outnumber its heads loops over
+    // the HEADS (`rope.py`'s `_rope_per_head`): it views `x` as the plane it is, `[mq, heads·hd]`,
+    // one `[mq, hd/2]` tile per head half, so its program stops growing with the chunk. Every other
+    // rope loops over the POSITIONS and views `x` tall, `[rows·heads, hd]` — the arm below.
+    let hd_e = match lk::RopeView::of(&ins[0]) {
+        lk::RopeView::Tall { hd } => hd,
+        lk::RopeView::Plane { hd: hd_e } => {
+            let hd = hd_e.get();
+            if !ins[0].v_cols.get().is_multiple_of(hd) || ins[0].r_len.get() != ins[0].v_rows.get()
+            {
+                return err(format!(
+                    "{name}: the `x` view states `[{}, {}]` and its first tile `[{}, {}]` — a \
+                     per-head rope tiles every row of a plane a whole number of heads wide, half a \
+                     head at a time",
+                    ins[0].v_rows.get(),
+                    ins[0].v_cols.get(),
+                    ins[0].r_len.get(),
+                    ins[0].c_len.get(),
+                ));
+            }
+            return rope_at_geometry(
+                name,
+                &ins,
+                &out,
+                RopePlane {
+                    hd: hd_e,
+                    mq: ins[0].v_rows,
+                    total: ins[0].v_cols,
+                },
+                sym_id_base,
+                layout,
+            );
         }
-        return rope_at_geometry(
-            name,
-            &ins,
-            &out,
-            RopePlane {
-                hd: ins[0].c_len.times(ktir_superdsc::extent::Extent::lit(2)),
-                mq: ins[0].v_rows,
-                total: ins[0].v_cols,
-            },
-            sym_id_base,
-            layout,
-        );
-    }
+    };
     // The rope program views `x` as `[rows·heads, hd]`, so the view's COLUMN extent is the head dim.
-    let hd = ins[0].v_cols.get();
+    let hd = hd_e.get();
     // ⭐⭐⭐ ROWS AND WIDTH, BOTH READ OFF THE PROGRAM — AND THE READING IS THE TILE, NOT A VIEW.
     // The rope program views `x` as `[rows·heads, hd]` and takes one access tile
     // `(ri·heads, 0, heads, half)` per position, so the ACCESS TILE's row extent IS `heads` — the
@@ -327,7 +331,7 @@ fn rope<T: ktir_superdsc::collective::Tp>(
             ins[0].c_len.get(),
         ));
     }
-    let (hd_e, heads_e) = (ins[0].v_cols, ins[0].r_len);
+    let heads_e = ins[0].r_len;
     rope_at_geometry(
         name,
         &ins,
