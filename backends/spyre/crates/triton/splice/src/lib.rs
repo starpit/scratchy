@@ -5717,6 +5717,18 @@ impl HeadKernelGeometry {
             n: whole("lanes of the output", n)?,
         })
     }
+
+    /// The heads.
+    pub const fn heads(&self) -> u32 {
+        self.heads
+    }
+
+    /// ⭐ THE ONE `[k, n]` KERNEL THE HEADS' BLOCKS ARE — `k` deep and every head's out lanes wide,
+    /// head `h`'s block its out lanes `h · n / heads ..` (`headmatmul.py`'s `desc_w`, presented
+    /// `[n, k]` as every kernel is). The pair a dense projection's weight states as its shape.
+    pub const fn kernel(&self) -> (u32, u32) {
+        (self.k, self.heads * self.n)
+    }
 }
 
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(

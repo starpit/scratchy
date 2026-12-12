@@ -1991,6 +1991,9 @@ type WeightSpans = Vec<(u32, u32)>;
 /// union equals the stated shape — whole gemms by their single consumer, splits by
 /// their tiling — byte-identical to a stated-driven pair; for the widened tied embed
 /// it is the REAL vocab while the stated cols carry the pad.
+///
+/// A per-head matmul's weight is a kernel too, and its pair is the kernel its blocks are
+/// ([`head_kernels`]).
 pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<std::collections::BTreeMap<u32, (u32, u32)>, SuperDscError> {
@@ -2048,7 +2051,82 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
         let cols = merge("cols", col_spans, stated.cols.len())?;
         pairs.insert(w, (rows, cols));
     }
+    for (w, head) in head_kernels(ir)? {
+        if pairs.insert(w, head.kernel()).is_some() {
+            return Err(SuperDscError(format!(
+                "gemm weight t{w}: a matmul reads it as its `[k, n]` kernel and a per-head matmul \
+                 as its heads' blocks — one weight is one kernel"
+            )));
+        }
+    }
     Ok(pairs)
+}
+
+/// ⭐ THE KERNEL EACH PER-HEAD MATMUL READS — per weight a `HeadMatmul` reads, the geometry whose
+/// ONE `[k, n]` kernel its heads' blocks are
+/// ([`scratchy_triton_splice::HeadKernelGeometry::kernel`]).
+///
+/// The tape states the weight as its blocks, `[heads · k, n / heads]`, and the checkpoint holds
+/// each block `[n / heads, k]`, one head after another (`[heads, out, in]`, the `[out, in]` every
+/// projection's weight is stored in). Those bytes are the `[k, n]` kernel's `[n, k]` disk order:
+/// head `h`'s block is its out lanes `h · n / heads ..`. So the host stages it as it stages a dense
+/// projection's weight — the same pair, the same re-tile ([`kernel_retile`]), the same width pad —
+/// and `kernels/headmatmul.py` reads each head's block where it lies.
+///
+/// A weight read at any region but its whole stated blocks, or by two per-head matmuls that
+/// disagree on its kernel, is refused.
+pub(crate) fn head_kernels<F: RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Result<
+    std::collections::BTreeMap<u32, scratchy_triton_splice::HeadKernelGeometry>,
+    SuperDscError,
+> {
+    let mut kernels = std::collections::BTreeMap::new();
+    for node in &ir.nodes {
+        let SubOp::HeadMatmul {
+            heads, k, n: out, ..
+        } = node.op
+        else {
+            continue;
+        };
+        let weight = &node.inputs[1];
+        let w = weight.tensor.index() as u32;
+        let head = scratchy_triton_splice::HeadKernelGeometry::of(
+            heads,
+            node.inputs[0].region.cols.len(),
+            k,
+            out,
+        )
+        .map_err(|e| SuperDscError(format!("head kernel t{w}: {e}")))?;
+        let stated = ir.tensors[weight.tensor.index()];
+        let blocks = (head.heads() * k, out / head.heads());
+        if (stated.rows.len(), stated.cols.len()) != blocks || weight.region != stated.whole() {
+            return Err(SuperDscError(format!(
+                "head kernel t{w}: its {} heads' `[{k}, {}]` blocks are `[{}, {}]`, read whole, \
+                 and the weight is stated `[{}, {}]` and read at {:?}",
+                head.heads(),
+                blocks.1,
+                blocks.0,
+                blocks.1,
+                stated.rows.len(),
+                stated.cols.len(),
+                weight.region
+            )));
+        }
+        if let Some(held) = kernels.insert(w, head)
+            && (held.heads(), held.kernel()) != (head.heads(), head.kernel())
+        {
+            return Err(SuperDscError(format!(
+                "head kernel t{w}: one per-head matmul reads it as {} heads of the {:?} kernel \
+                 and another as {} heads of the {:?} kernel",
+                held.heads(),
+                held.kernel(),
+                head.heads(),
+                head.kernel()
+            )));
+        }
+    }
+    Ok(kernels)
 }
 
 /// The wiring's `tensor_shapes` — every tensor's HOST pair: the stated shape, with every
@@ -3026,7 +3104,7 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
 /// shim's host re-tile, built SOLELY from the same tile witness the per-core address takes, so the
 /// two cannot diverge. Every kernel weight the manifest stages takes it — a dense projection's, and
 /// a bank of kernel blocks' (the dense `[k, rows·n]` kernel its bytes are).
-fn kernel_retile(
+pub(crate) fn kernel_retile(
     w_tid: u32,
     in_k: u32,
     out_n: u32,
@@ -3095,14 +3173,17 @@ fn kernel_retile(
 }
 
 /// The bytes a re-tile stages: `prod(device_size) · word_length`.
-fn retile_bytes(desc: &RetileDescriptor) -> u64 {
+pub(crate) fn retile_bytes(desc: &RetileDescriptor) -> u64 {
     desc.device_size.iter().product::<u64>() * u64::from(desc.word_length)
 }
 
 /// ⛔ THE RESERVATION LAW — a kernel weight's slot holds at least the bytes its re-tile stages
 /// ([`retile_bytes`]); over-reservation is the safe direction, under-reservation aliases the next
 /// placement. `Err` names which way it broke.
-fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result<(), &'static str> {
+pub(crate) fn slot_holds(
+    slot: Option<&TensorPlacement>,
+    desc: &RetileDescriptor,
+) -> Result<(), &'static str> {
     match slot {
         None => Err("the bake reserved no placement for the weight"),
         Some(p) if p.size < retile_bytes(desc) => {
@@ -3433,25 +3514,21 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // `out` = output cols). fp8 W8A8 weights are collected too (the fp8 payload, its
                 // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
                 // the KSPLIT branch (out > 16384) never fires for them.
-                // ⛔ A HEAD KERNEL HAS NO STAGING ARM. `HeadMatmul`'s weight is ONE `[k, heads·n]`
-                // kernel, each head's contraction reading its block of it
-                // (`kernels/headmatmul.py`), presented `[heads·n, k]`. No row of this manifest
-                // re-tiles it and no loader presents it, so its checkpoint bytes would be staged
-                // VERBATIM, in the tape's `[heads·k, n]` order, into the slot that kernel
-                // addresses: the router-defect class above, refused at bake the same way.
-                if let SubOp::HeadMatmul {
-                    heads, k, n: out, ..
-                } = n.op
-                {
-                    let msg = format!(
-                        "reroll-superdsc: op {} (t{}) reads t{} as the `[{k}, {out}]` kernel of                          its {} heads, and the kernel-weight manifest has no row for a head                          kernel — its weight would be staged VERBATIM into a stick-tiled slot",
-                        n.op.name(),
-                        n.output.tensor.index(),
-                        n.inputs[1].tensor.index(),
-                        heads.get()
-                    );
-                    eprintln!("[spyre-gemm-weights] REFUSING TO BAKE: {msg}");
-                    return Err(SuperDscError(msg));
+                // ⭐ A HEAD KERNEL IS ONE KERNEL — `HeadMatmul`'s weight is the `[k, n]` kernel its
+                // heads' blocks are ([`head_kernels`]), its checkpoint bytes that kernel's disk
+                // order, so its row is a dense projection's: the same pair the host stages it by
+                // (`host_pairs`), at the same device width.
+                if let SubOp::HeadMatmul { .. } = n.op {
+                    let w = n.inputs[1].tensor.index() as u32;
+                    let Some(&(k, out)) = host_pairs.get(&w) else {
+                        return Err(SuperDscError(format!(
+                            "reroll-superdsc: op {} (t{}) reads t{w} as its heads' kernel, and \
+                             the host-pair walk states no kernel for it",
+                            n.op.name(),
+                            n.output.tensor.index()
+                        )));
+                    };
+                    kernel0.push((w, k, DeviceWidth::for_pointwise(out).get()));
                 }
                 match n.op.gemm_weight_input() {
                     Some(1)
@@ -3960,7 +4037,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             // inputs, so no copy tid can be in the map.
             if !host_pairs.contains_key(w_tid) {
                 return Err(SuperDscError(format!(
-                    "reroll-superdsc: gemm weight t{w_tid} was collected from a MatmulTile \
+                    "reroll-superdsc: gemm weight t{w_tid} was collected from a matmul \
                      but the host-pair walk finds no consumer for it — the collection and \
                      the walk disagree, and the host pair law has no region to read"
                 )));

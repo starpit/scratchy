@@ -135,7 +135,8 @@ pub(crate) struct WeightSource {
 ///
 /// A source's gemm-ness decides its staged orientation, and is read here, from the tape: a
 /// per-channel fp8 `weight_scale` is 2-D on disk and is NOT a gemm operand, so a rank test would
-/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1. A bundle
+/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1, or a
+/// `HeadMatmul` does: its heads' blocks are one kernel, stored as every projection's is. A bundle
 /// tensor's orientation is the tensor's own fact: an expansion op never sits at those positions
 /// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere). The router's
 /// projection is stated as its disk transpose, as every `MatmulTile` weight is, so it is staged by
@@ -148,7 +149,7 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
         .input
         .ops
         .iter()
-        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. }))
+        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. } | SubOp::HeadMatmul { .. }))
         .filter_map(|od| match od.inputs.get(1) {
             Some(InputRef::Ext(e)) => Some(*e),
             _ => None,
