@@ -868,17 +868,15 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             _ => None,
         }
     };
-    // ⭐ A BANK ALLOCATED AS ROWS OF KERNEL BLOCKS RESERVES ITS TRUE ROW BYTES — its rows sit one
-    // after another and are never core-split ([`row_stick_bytes`]' flat-buffer law, the KV page's),
+    // ⭐ A BANK RESERVES ITS TRUE BYTES — its rows sit one after another and are never core-split,
     // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
     // count of elements no whole number of its blocks fills. The rows are the STAGED ones
-    // ([`scratchy_triton_splice::BankRows`]): the blocks its kernel binds, every expert's.
-    let banks = facts.blocks.banks(ir).map_err(SuperDscError)?;
-    // ⭐ A HEAD KERNEL RESERVES THE KERNEL IT IS — the `[k, n]` its heads' blocks are
-    // ([`crate::lower_subtile_tape_to_ktir::head_kernels`]), `k` rows of the footprint a dense
-    // projection's `[k, n]` weight takes: the bytes its re-tile stages. The tape states it as its
-    // blocks, whose footprint would pad each block's width and not the kernel's.
-    let head_kernels = crate::lower_subtile_tape_to_ktir::head_kernels(ir)?;
+    // ([`scratchy_triton_splice::BankRows`]): what its kernel binds, every expert's or head's.
+    // - Rows of kernel blocks hold each block's `k · n` elements, stick-blocked on `n` (whole
+    //   sticks, the allocation's own law): no pad on `k`, whose rows of sticks need not be whole.
+    // - Rows of elements (a bank's scales) hold each row's whole sticks ([`row_stick_bytes`]'
+    //   flat-buffer law, the KV page's).
+    let banks = crate::lower_subtile_tape_to_ktir::banks_of_ir(ir, facts)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -920,12 +918,15 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 * df.word_length() as u64;
         }
         if let Some(bank) = banks.get(&tid) {
-            let (rows, cols) = bank.staged_shape();
-            return rows * row_stick_bytes(cols.get(), df);
-        }
-        if let Some(head) = head_kernels.get(&tid) {
-            let (k, n) = head.kernel();
-            return u64::from(k) * row_footprint_bytes(n, df);
+            return match bank.form() {
+                scratchy_triton_splice::BankForm::Rows => {
+                    bank.staged_elems() * df.word_length() as u64
+                }
+                scratchy_triton_splice::BankForm::Channels => {
+                    let (rows, cols) = bank.staged_shape();
+                    rows * row_stick_bytes(cols.get(), df)
+                }
+            };
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };
@@ -1803,6 +1804,14 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .blocks
         .allocate_banks(ir, &layout)
         .map_err(SuperDscError)?;
+    // ⭐ AND EVERY PER-HEAD MATMUL'S WEIGHT, the bank of its heads' kernel blocks
+    // ([`crate::lower_subtile_tape_to_ktir::head_banks`]), at the format its kernel states.
+    for node in &ir.nodes {
+        if matches!(node.op, SubOp::HeadMatmul { .. }) {
+            scratchy_triton_splice::allocate_head_kernel_bank(node, ir, &layout)
+                .map_err(SuperDscError)?;
+        }
+    }
     // ⭐ THE CACHE IS ALLOCATED ROW-OUTERMOST, as spyre-inference's `allocate_pages` allocates it
     // (`head_major_kv_layout`) — before any op addresses it.
     for &(tid, format) in kv_pools.iter().filter(|(p, _)| pools.contains(p)) {
@@ -12491,18 +12500,16 @@ mod tests {
         }
     }
 
-    /// ⭐ A HEAD KERNEL IS STAGED AS THE ONE KERNEL ITS BLOCKS ARE: the host pair of a per-head
-    /// matmul's weight is `[k, heads·n]`, the wiring's shape for it is that pair, and its slot
-    /// holds that kernel's re-tile at the device width — GLM-4.7-flash's query absorption and
-    /// value decompression, and 37 heads of 8 sticks, whose kernel (296 sticks) pads to 320 where
-    /// each block's own 8 pad nothing, so the blocks' stated footprint would not hold it.
+    /// ⭐ A PER-HEAD MATMUL'S WEIGHT IS A BANK OF ITS HEADS' KERNEL BLOCKS: its bank is `heads`
+    /// rows of one head's `[n, k]` disk rows, the layout allocates it as rows of `[k, n]` kernel
+    /// blocks at 16 bits, one a head, and reserves exactly their elements — GLM-4.7-flash's query
+    /// absorption and value decompression, and 37 heads of 8 sticks, a kernel a dense projection's
+    /// width pad would widen where a bank's rows take none.
     #[test]
-    fn a_head_kernels_weight_is_staged_as_one_dense_kernel() {
-        use crate::lower_subtile_tape_to_ktir::{
-            gemm_weight_host_pairs, kernel_retile, retile_bytes, slot_holds, tensor_shapes_of_ir,
-        };
+    fn a_per_head_weight_is_a_bank_of_its_heads_kernel_blocks() {
+        use crate::lower_subtile_tape_to_ktir::{head_banks, tensor_shapes_of_ir};
+        use ktir_superdsc::placement::{RowFormat, RowOrder};
         use scratchy_subtile::subtile_ir::TensorShape;
-        let mut padded = 0;
         for (heads, lanes, k, n) in [
             (20u32, 256u32, 192u32, 512u32),
             (20, 512, 512, 256),
@@ -12510,18 +12517,15 @@ mod tests {
         ] {
             let what = format!("heads={heads} lanes={lanes} k={k} n={n}");
             let ir = head_matmul_graph(heads, lanes, k, n, TensorShape::whole);
-            let kernel = (k, heads * n);
-            assert_eq!(
-                gemm_weight_host_pairs(&ir)
-                    .unwrap_or_else(|e| panic!("{what}: {e}"))
-                    .get(&1),
-                Some(&kernel),
-                "{what}"
-            );
+            let banks = head_banks(&ir).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bank = banks.get(&1).unwrap_or_else(|| panic!("{what}: no bank"));
+            assert_eq!(bank.staged_frame(), [heads * n, k], "{what}");
+            assert_eq!(bank.stated_frame(), bank.staged_frame(), "{what}");
+            assert_eq!(banks.len(), 1, "{what}: a dense weight states no scales");
             assert_eq!(
                 tensor_shapes_of_ir(&ir).unwrap_or_else(|e| panic!("{what}: {e}"))[1],
-                kernel,
-                "{what}"
+                (heads * n, k),
+                "{what}: the host holds the bank's rows, each head's `[n, k]`"
             );
             let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
@@ -12534,36 +12538,45 @@ mod tests {
                 one_request_of(&ir, 1),
             )
             .unwrap_or_else(|e| panic!("{what} lays out: {e}"));
-            let desc = kernel_retile(1, k, DeviceWidth::for_pointwise(heads * n).get(), Df::Fp16)
-                .unwrap_or_else(|e| panic!("{what} re-tiles: {e}"));
+            let Some(RowOrder::KernelBlock(row)) = layout.row_order(1) else {
+                panic!(
+                    "{what}: the weight's rows are {:?}, not kernel blocks",
+                    layout.row_order(1)
+                );
+            };
+            assert_eq!(row.held(), RowFormat::Fp16, "{what}");
             assert_eq!(
-                slot_holds(layout.placements.get(&1), &desc),
-                Ok(()),
-                "{what}: the slot holds {:?} B, the re-tile stages {} B",
-                layout.placements.get(&1).map(|p| p.size),
-                retile_bytes(&desc)
+                (row.block().rows as u32, row.block().cols as u32),
+                (k, n),
+                "{what}"
             );
-            let blocks = u64::from(heads * k) * row_footprint_bytes(n, Df::Fp16);
-            padded += usize::from(blocks < retile_bytes(&desc));
+            assert_eq!(
+                layout
+                    .kernel_row_banks()
+                    .unwrap_or_else(|e| panic!("{what}: {e}")),
+                vec![(1, row, heads)],
+                "{what}: one row a head"
+            );
+            assert_eq!(
+                layout.placements.get(&1).map(|p| p.size),
+                Some(u64::from(heads) * u64::from(k) * u64::from(n) * 2),
+                "{what}: the slot holds the blocks' elements and no pad"
+            );
         }
-        assert_eq!(
-            padded, 1,
-            "one of the shapes is a kernel its blocks' stated footprint does not hold"
-        );
     }
 
-    /// ⛔ A head kernel's weight is its whole stated blocks, and one kernel: a weight stated at any
-    /// other shape, read in part, or read by a plain matmul too is refused by name.
+    /// ⛔ A per-head matmul's weight is its whole stated blocks, and one bank: a weight stated at
+    /// any other shape, read in part, or read by a plain matmul too is refused by name.
     #[test]
-    fn a_head_kernels_weight_is_its_whole_blocks_and_one_kernel() {
-        use crate::lower_subtile_tape_to_ktir::gemm_weight_host_pairs;
+    fn a_per_head_weight_is_its_whole_blocks_and_one_bank() {
+        use crate::lower_subtile_tape_to_ktir::head_banks;
         use scratchy_subtile::extent::Extent;
         use scratchy_subtile::subtile_ir::{
             Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
         };
         let refused = |ir: &SubtileIR, names: &str| {
-            let err = match gemm_weight_host_pairs(ir) {
-                Ok(pairs) => panic!("{names}: staged as {pairs:?}"),
+            let err = match head_banks(ir) {
+                Ok(banks) => panic!("{names}: staged as {banks:?}"),
                 Err(e) => e.0,
             };
             assert!(err.contains(names), "{names}: {err}");
@@ -12592,7 +12605,7 @@ mod tests {
                 region: twice.tensors[out].whole(),
             },
         });
-        refused(&twice, "one weight is one kernel");
+        refused(&twice, "one weight is staged one way");
     }
 }
 

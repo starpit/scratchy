@@ -651,7 +651,7 @@ const HEAD_MATMUL_SHAPES: &[(u32, u32, u32, u32, u32)] = &[
 
 /// ⭐ A MATMUL PER HEAD IS ONE CONTRACTION A HEAD — `kernels/headmatmul.py` through the door: the
 /// name law, and one dense contraction for each head, each over its window of the activation, its
-/// block of the one kernel and its window of the output.
+/// row of the bank of kernel blocks and its window of the output.
 #[test]
 fn spliced_head_matmul_lowers_through_the_door() {
     for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
@@ -704,6 +704,63 @@ fn spliced_head_matmul_lowers_through_the_door() {
     }
 }
 
+/// ⭐ A FLOAT8 MATMUL PER HEAD IS STILL ONE CONTRACTION A HEAD — `kernels/headmatmul.py` with its
+/// weight stored as float8 codes and a scale an output lane, through the door: each head's row of
+/// the bank is widened, contracted once and scaled. The device ops it lowers to are printed, a
+/// head's worth the cost of one decode step's absorption or decompression.
+#[test]
+fn spliced_fp8_head_matmul_lowers_through_the_door() {
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("fp8 m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir_of(
+            m,
+            heads,
+            lanes,
+            k,
+            n,
+            scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
+        );
+        let weight_ids: HashSet<u32> = [0u32, 1u32, 2u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::latent::GraphFacts::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let node = &ir.nodes[0];
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            node, &ir, true,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled {what}: {e}"));
+        let mut sym = 0i64;
+        let emitted = door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| panic!("spliced program lowered ({what}): {}", e.message));
+        let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+        for o in &emitted {
+            for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+            }
+        }
+        println!("{what}: {funcs:?}");
+        assert_eq!(
+            funcs.get("batchmatmul"),
+            Some(&(heads as usize)),
+            "one contraction a head ({what}): {funcs:?}"
+        );
+    }
+}
+
 /// ⭐ A HEAD'S LANES AND ITS KERNEL'S WHOLE STICKS — the splice refuses, by name, a head whose
 /// lanes, kernel depth or output lanes are not whole sticks: a window of a stick-major tensor is a
 /// run of whole stick columns.
@@ -728,8 +785,8 @@ fn a_head_matmul_off_whole_sticks_is_refused_by_name() {
 }
 
 /// ⭐ THE PER-HEAD MATMUL COMPUTES EACH HEAD THROUGH ITS OWN KERNEL — the real spliced program
-/// through the production session entry, against a host reference over the weight as the kernel
-/// states it, `[heads·n, k]` (head `h`'s block its rows `h·n ..`). The lanes of a head its kernel
+/// through the production session entry, against a host reference over the weight as the
+/// checkpoint holds it, `[heads·n, k]` (head `h`'s block its rows `h·n ..`). The lanes of a head its kernel
 /// does not read hold values that would show in the result, every head's kernel differs, and no
 /// kernel is square, so a wrong window, a neighbour's block or a transposed read each miss.
 #[test]
@@ -2184,32 +2241,62 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
 /// its `n` lanes of `out[m, heads·n]`, as a one-node [`SubtileIR`]: the tape's `HeadMatmul`, its
 /// weight stated as the tape states it, `[heads·k, n]`.
 fn head_matmul_ir(m: u32, heads: u32, lanes: u32, k: u32, n: u32) -> SubtileIR {
-    let tensors = vec![
+    head_matmul_ir_of(
+        m,
+        heads,
+        lanes,
+        k,
+        n,
+        scratchy_subtile::lower::GemmWeight::Dense,
+    )
+}
+
+/// [`head_matmul_ir`] with its weight stored as `weight`: the activation (t0) and the weight (t1,
+/// the tape's `[heads·k, n]`), a float8 weight's scales after them (`[1, heads·n]`, one an output
+/// lane), and the output last.
+fn head_matmul_ir_of(
+    m: u32,
+    heads: u32,
+    lanes: u32,
+    k: u32,
+    n: u32,
+    weight: scratchy_subtile::lower::GemmWeight,
+) -> SubtileIR {
+    use scratchy_subtile::lower::GemmWeight;
+    let scales = match weight {
+        GemmWeight::Fp8Dynamic => Some(TensorShape::lit(1, heads * n)),
+        GemmWeight::Dense | GemmWeight::Affine { .. } => None,
+    };
+    let tensors: Vec<TensorShape> = [
         TensorShape::lit(m, heads * lanes),
         TensorShape::lit(heads * k, n),
-        TensorShape::lit(m, heads * n),
-    ];
+    ]
+    .into_iter()
+    .chain(scales)
+    .chain([TensorShape::lit(m, heads * n)])
+    .collect();
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
         region: tensors[t].whole(),
     };
+    let out = tensors.len() - 1;
     let node = SubtileNode {
         id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
         op: SubOp::HeadMatmul {
             heads: scratchy_triton_splice::QueryHeads::new(heads),
             k,
             n: heads * n,
-            weight: scratchy_subtile::lower::GemmWeight::Dense,
+            weight,
         },
-        inputs: vec![whole(0), whole(1)],
-        output: whole(2),
+        inputs: (0..out).map(whole).collect(),
+        output: whole(out),
     };
     SubtileIR {
         dims: Dims::default(),
         tensors,
-        num_sources: 2,
+        num_sources: out as u32,
         nodes: vec![node],
-        result: TensorId::from_index(2),
+        result: TensorId::from_index(out),
         op_output: Vec::new(),
     }
 }

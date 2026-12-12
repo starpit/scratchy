@@ -221,21 +221,19 @@ pub fn matmul_row(weight: &GemmWeight) -> TritonKernelRow {
     }
 }
 
-/// `SubOp::HeadMatmul`'s weight schemes: a contraction a head, each against its own block of the
-/// one kernel the heads' blocks are (`headmatmul.py`). A whole-function body: the walk lowers each
-/// head's `linalg.matmul` through the matmul door's windowed form.
+/// `SubOp::HeadMatmul`'s weight schemes: a contraction a head, each against its own row of the
+/// bank of kernel blocks the heads' weights are (`headmatmul.py`). A whole-function body: the walk
+/// reads a head's row as it reads a row of any bank of kernel blocks. ONE kernel for every scheme
+/// the bank is stored in — the scheme is the type of the kernel's weight parameter
+/// ([`HeadKernelGeometry::weight_spec`]), never kernel text.
 pub fn head_matmul_row(weight: &GemmWeight) -> TritonKernelRow {
     match weight {
-        GemmWeight::Dense => TritonKernelRow::Spliced {
+        GemmWeight::Dense | GemmWeight::Fp8Dynamic => TritonKernelRow::Spliced {
             src: include_str!("../../../../kernels/headmatmul.py"),
             file: "headmatmul.py",
             entry: "head_matmul_fwd",
             program: Program::Walk,
         },
-        GemmWeight::Fp8Dynamic => TritonKernelRow::Refused(
-            "a float8 per-head kernel: `headmatmul.py` contracts 16-bit blocks, and a W8A8 \
-             per-head form is a kernel of its own",
-        ),
         GemmWeight::Affine { .. } => TritonKernelRow::Refused(
             "the affine weight scheme: the wavefront lowering skips affine presets before a \
              tape is lowered, so no node of this shape is constructed on the spyre path",
@@ -1479,8 +1477,13 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             GemmWeight::Fp8Dynamic => 3,
             GemmWeight::Affine { .. } => 2,
         },
-        // `[x, W]`: the per-head kernel is one operand, its blocks the heads'.
-        SubOp::HeadMatmul { .. } => 2,
+        // `[x, W]`, the heads' bank one operand — and its scales a third where its scheme
+        // stores it group-scaled, as a `MatmulTile`'s.
+        SubOp::HeadMatmul { weight, .. } => match weight {
+            GemmWeight::Dense => 2,
+            GemmWeight::Fp8Dynamic => 3,
+            GemmWeight::Affine { .. } => 2,
+        },
         SubOp::Elementwise(EwKind::Silu | EwKind::Gelu) => 1,
         SubOp::Elementwise(_) => 2,
         SubOp::ScalarMul { .. } => 1,
@@ -1521,9 +1524,7 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             node.inputs.len()
         ));
     }
-    let BoundSpec { spec, ints } = kernel_spec(node, ir, file, entry)?;
-    let m = compile_kernel(src, &spec, &grid(node, ir)?)?;
-    let mut k = mint(node, &m, program, default_bindings(node))?;
+    let (BoundSpec { spec, ints }, m, mut k) = bound_kernel(node, ir, src, file, entry, program)?;
     k.values = Some(declared_values(src, &spec, &ints, &m)?);
     let name = format!("{}_s{}", program_stem(node, program), node.id.index());
     let mut e = EmittedOp::bare(name);
@@ -3985,6 +3986,15 @@ impl BankRows {
         self.frame(self.staged)
     }
 
+    /// The `[rows, cols]` its tensor holds the bank's stated elements in ([`BankForm`]): the
+    /// stated frame itself, or the one column of a value per channel.
+    pub fn tensor_frame(&self) -> [u32; 2] {
+        match self.form {
+            BankForm::Rows => self.stated_frame(),
+            BankForm::Channels => [self.experts.get() * self.stated[1].get(), 1],
+        }
+    }
+
     /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.
     pub fn staged_elems(&self) -> u64 {
         let (rows, cols) = self.staged_shape();
@@ -5817,10 +5827,10 @@ pub const fn fp8_epilogue_peak_bytes(m: u32, n: u64) -> u128 {
 /// is the only corner a stick-major tensor has an address for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadKernelGeometry {
-    heads: u32,
+    heads: std::num::NonZeroU32,
     lanes: u32,
-    k: u32,
-    n: u32,
+    k: std::num::NonZeroU32,
+    n: std::num::NonZeroU32,
 }
 
 impl HeadKernelGeometry {
@@ -5828,7 +5838,10 @@ impl HeadKernelGeometry {
     /// output, each head's kernel `k` deep — refused, naming the numbers, where a law breaks.
     pub fn of(heads: QueryHeads, x_cols: u32, k: u32, n_total: u32) -> Result<Self, String> {
         use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
-        let heads = heads.get();
+        let Some(heads_nz) = std::num::NonZeroU32::new(heads.get()) else {
+            return Err("a per-head matmul of no heads".to_string());
+        };
+        let heads = heads_nz.get();
         if !x_cols.is_multiple_of(heads) || !n_total.is_multiple_of(heads) {
             return Err(format!(
                 "{heads} heads divide neither its {x_cols}-wide activation nor its \
@@ -5847,25 +5860,181 @@ impl HeadKernelGeometry {
                 .map(|s| s.elems())
                 .map_err(|e| format!("a head's {what}: {e}"))
         };
+        let some = |what: &str, v: u32| {
+            std::num::NonZeroU32::new(v).ok_or_else(|| format!("a head has no {what}"))
+        };
         Ok(Self {
-            heads,
+            heads: heads_nz,
             lanes: whole("lanes of the activation", lanes)?,
-            k: whole("kernel depth", k)?,
-            n: whole("lanes of the output", n)?,
+            k: some("kernel depth", whole("kernel depth", k)?)?,
+            n: some("lanes of the output", whole("lanes of the output", n)?)?,
         })
     }
 
     /// The heads.
     pub const fn heads(&self) -> u32 {
-        self.heads
+        self.heads.get()
     }
 
-    /// ⭐ THE ONE `[k, n]` KERNEL THE HEADS' BLOCKS ARE — `k` deep and every head's out lanes wide,
-    /// head `h`'s block its out lanes `h · n / heads ..` (`headmatmul.py`'s `desc_w`, presented
-    /// `[n, k]` as every kernel is). The pair a dense projection's weight states as its shape.
-    pub const fn kernel(&self) -> (u32, u32) {
-        (self.k, self.heads * self.n)
+    /// One head's `[k, n]` kernel block: `k` deep, the head's out lanes wide.
+    pub const fn block(&self) -> (std::num::NonZeroU32, std::num::NonZeroU32) {
+        (self.k, self.n)
     }
+
+    /// ⭐ THE BANK THE HEADS' KERNELS ARE — `heads` rows, each one head's `[k, n]` kernel block
+    /// ([`Self::block`]), stated and staged as that block's `[n, k]` disk rows (the `[out, in]`
+    /// every projection's weight is stored in), one head after another: `headmatmul.py`'s
+    /// `desc_w`, read a row a head. Its scales, where its scheme stores them, are its
+    /// [`BankRows::channels`]: a head's `n` a row.
+    pub fn bank(&self) -> Result<BankRows, String> {
+        BankRows::new(self.heads, [self.n, self.k], [self.n, self.k]).ok_or_else(|| {
+            format!(
+                "{} heads of `[{}, {}]` kernel blocks: the bank's rows pass a u32",
+                self.heads, self.k, self.n
+            )
+        })
+    }
+
+    /// ⭐ THE KERNEL'S STATEMENT AT THIS GEOMETRY — `headmatmul.py`'s pointers, the bank at the type
+    /// its scheme stores it in ([`Self::weight_spec`]: the one place the scheme enters), and its
+    /// constexprs over `m` rows. What the splice compiles a node's kernel at and what
+    /// [`head_matmul_kernel`] hands a caller that runs it alone.
+    fn statement(
+        &self,
+        m: ktir_superdsc::extent::Extent,
+        weight: &GemmWeight,
+    ) -> Result<HeadKernelStatement, String> {
+        Ok(HeadKernelStatement {
+            pointers: [
+                ("desc_a", fixed("*fp16")?),
+                ("desc_w", self.weight_spec(weight)?),
+                ("desc_o", fixed("*fp16")?),
+            ],
+            constexprs: [
+                ("M", Bound::Int(m)),
+                ("HEADS", int(self.heads.get())),
+                ("LANES", int(self.lanes)),
+                ("K", int(self.k.get())),
+                ("N", int(self.n.get())),
+            ],
+        })
+    }
+
+    /// ⭐ HOW THE KERNEL TAKES ITS WEIGHT — at the type its scheme stores it in: a dense bank as
+    /// `*fp16`, a float8 one as its e4m3 codes with one scale per output channel, each channel
+    /// one run of the contraction depth along the head's row (`[n, k]` out-major: a run of `k`),
+    /// as a routed block's float8 bank is ([`routed_operand_spec`]).
+    fn weight_spec(&self, weight: &GemmWeight) -> Result<ArgSpec, String> {
+        match weight {
+            GemmWeight::Dense => fixed("*fp16"),
+            GemmWeight::Fp8Dynamic => Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                codes: FloatKind::F8E4M3FN,
+                value: FloatKind::F16,
+                group: self.k,
+            })),
+            GemmWeight::Affine { .. } => Err(
+                "a per-head matmul's weight in the affine scheme, a format headmatmul.py's \
+                 bank is not stated in"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// `headmatmul.py`'s pointers at their types and its constexprs at their bindings
+/// ([`HeadKernelGeometry::statement`]).
+struct HeadKernelStatement {
+    pointers: [(&'static str, ArgSpec); 3],
+    constexprs: [(&'static str, Bound); 5],
+}
+
+/// ⭐ THE PER-HEAD MATMUL'S KERNEL AT `g` OVER `m` ROWS, its weight stored as `weight` — the
+/// statement the splice compiles a `HeadMatmul` node at ([`HeadKernelGeometry::statement`]), for a
+/// caller that runs the kernel alone.
+pub fn head_matmul_kernel(
+    g: HeadKernelGeometry,
+    m: u32,
+    weight: &GemmWeight,
+) -> Result<PagedKernel, String> {
+    let stated = g.statement(ktir_superdsc::extent::Extent::lit(m), weight)?;
+    paged_kernel(
+        head_matmul_row(weight),
+        stated.pointers.into(),
+        stated.constexprs.into(),
+    )
+}
+
+/// ⭐ A PER-HEAD MATMUL'S WEIGHT ALLOCATED AS THE BANK IT IS — the kernel `node` lowers to reads
+/// its weight a row a head, so the weight's buffer is rows of kernel blocks
+/// ([`HeadKernelGeometry::block`]) at the format the kernel's own weight parameter states, and its
+/// scales, where that type states them, rows of their elements: the allocation every reader of a
+/// bank takes ([`allocate_routed_block_banks`]'s, for a routed block's).
+pub fn allocate_head_kernel_bank<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    use triton_frontend::ttir::KernelArg;
+    use triton_ktir_superdsc::layout::ParamRows;
+    let SubOp::HeadMatmul {
+        heads,
+        k,
+        n,
+        weight,
+    } = &node.op
+    else {
+        return Err(format!("{:?} is no per-head matmul", node.op));
+    };
+    let TritonKernelRow::Spliced {
+        src,
+        file,
+        entry,
+        program,
+    } = head_matmul_row(weight)
+    else {
+        return Err(format!(
+            "a per-head matmul's weight stored {weight:?} lowers to no kernel"
+        ));
+    };
+    if node.inputs.len() < 2 {
+        return Err(format!(
+            "a per-head matmul of {} operand(s) reads no weight",
+            node.inputs.len()
+        ));
+    }
+    let g = HeadKernelGeometry::of(*heads, node.inputs[0].region.cols.len(), *k, *n)?;
+    let (block_k, block_n) = g.block();
+    let (_, m, kernel) = bound_kernel(node, ir, src, file, entry, &program)?;
+    // The kernel's parameter the node's weight is bound at, and the scales the kernel's own
+    // argument list states for that parameter.
+    let w_tid = node.inputs[1].tensor.index() as u32;
+    let Some(weight_param) = (m.args.iter().zip(&kernel.bindings)).find_map(|(a, b)| match a {
+        KernelArg::Param(p) if b.get() == w_tid => Some(*p),
+        KernelArg::Param(_) | KernelArg::Scale { .. } => None,
+    }) else {
+        return Err(format!(
+            "{}: no parameter of the kernel binds the node's weight t{w_tid}",
+            kernel.func.name
+        ));
+    };
+    for (at, arg) in m.args.iter().enumerate() {
+        let rows = match arg {
+            KernelArg::Param(p) if *p == weight_param => ParamRows::KernelBlocks {
+                k: block_k,
+                n: block_n,
+            },
+            KernelArg::Scale { of, .. } if *of == weight_param => ParamRows::Elements,
+            KernelArg::Param(_) | KernelArg::Scale { .. } => continue,
+        };
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            &kernel,
+            at,
+            kernel.bindings[at].get(),
+            rows,
+            layout,
+        )?;
+    }
+    Ok(())
 }
 
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
@@ -6067,27 +6236,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 heads,
                 k,
                 n,
-                weight: GemmWeight::Dense,
+                weight,
             },
             "head_matmul_fwd",
         ) => {
-            for p in ["desc_a", "desc_w", "desc_o"] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
-                );
-            }
-            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
-                bind(&mut signature, &mut constexprs, &mut ints, k, v);
-                Ok(())
-            };
+            let named =
+                |e: String| format!("triton splice: headmatmul t{}: {e}", out.tensor.index());
             let g = HeadKernelGeometry::of(*heads, node.inputs[0].region.cols.len(), *k, *n)
-                .map_err(|e| format!("triton splice: headmatmul t{}: {e}", out.tensor.index()))?;
-            ce("M", Bound::Int(m_e))?;
-            ce("HEADS", Bound::Int(lit(g.heads)))?;
-            ce("LANES", Bound::Int(lit(g.lanes)))?;
-            ce("K", Bound::Int(lit(g.k)))?;
-            ce("N", Bound::Int(lit(g.n)))?;
+                .map_err(named)?;
+            let stated = g.statement(m_e, weight).map_err(named)?;
+            for (p, ty) in stated.pointers {
+                signature.insert(p.to_string(), ty);
+            }
+            for (name, v) in stated.constexprs {
+                bind(&mut signature, &mut constexprs, &mut ints, name, v);
+            }
         }
         (SubOp::SiluMul, "silumul_fwd") => {
             // The kernel's own parameter spellings: desc_g, desc_u, desc_o, then the
@@ -7087,6 +7250,94 @@ fn default_bindings<F: scratchy_subtile::subtile_ir::RopeForm>(
     bindings
 }
 
+/// ⭐ A NODE'S OPERANDS IN ITS KERNEL'S ARGUMENT ORDER — the node states its operands where its op
+/// reads them ([`default_bindings`]), a group-scaled one as its codes and then its scales (a
+/// float8 weight, then its `weight_scale`), and the kernel takes them as
+/// [`triton_frontend::ttir::lay_out`] orders its arguments: every parameter at its place, then
+/// every scale. `params` is the kernel's parameters, in order, each as what it lays out. The same
+/// operands in the same order for a kernel with no group-scaled parameter; a count that differs
+/// from the operands' is refused.
+fn kernel_order<T>(
+    operands: Vec<T>,
+    params: impl IntoIterator<Item = triton_frontend::ttir::Laid<()>>,
+) -> Result<Vec<T>, String> {
+    use triton_frontend::ttir::{Laid, lay_out};
+    let stated = operands.len();
+    let mut next = operands.into_iter();
+    let mut laid = Vec::new();
+    let mut taken = 0usize;
+    for p in params {
+        let mut take = || {
+            taken += 1;
+            next.next()
+        };
+        let one = match p {
+            Laid::One(()) => take().map(Laid::One),
+            Laid::Scaled { .. } => take()
+                .zip(take())
+                .map(|(codes, scales)| Laid::Scaled { codes, scales }),
+        };
+        match one {
+            Some(l) => laid.push(l),
+            None => {
+                return Err(format!(
+                    "triton splice: the kernel's parameters take at least {taken} operand(s) and \
+                     the node states {stated} — the registry's operand-order contract is violated"
+                ));
+            }
+        }
+    }
+    if next.next().is_some() {
+        return Err(format!(
+            "triton splice: the kernel's parameters take {taken} operand(s) and the node states \
+             {stated} — the registry's operand-order contract is violated"
+        ));
+    }
+    Ok(lay_out(laid))
+}
+
+/// What each of a compiled kernel's parameters lays out, in parameter order
+/// ([`triton_ktir::ir::Module::args`]): one argument, or a group-scaled parameter's two.
+fn laid_params(m: &triton_ktir::ir::Module) -> Vec<triton_frontend::ttir::Laid<()>> {
+    use triton_frontend::ttir::{KernelArg, Laid};
+    m.args
+        .iter()
+        .filter_map(|a| match a {
+            KernelArg::Param(p) => Some(
+                if (m.args.iter()).any(|s| matches!(s, KernelArg::Scale { of, .. } if of == p)) {
+                    Laid::Scaled {
+                        codes: (),
+                        scales: (),
+                    }
+                } else {
+                    Laid::One(())
+                },
+            ),
+            KernelArg::Scale { .. } => None,
+        })
+        .collect()
+}
+
+/// ⭐ THE NODE'S KERNEL, COMPILED AT ITS GEOMETRY AND BOUND TO ITS TENSORS — the spec the node
+/// binds ([`kernel_spec`]), the compile of it, and the [`KtirNode`] it mints with the node's
+/// operands in the kernel's argument order ([`kernel_order`]). The one statement of how a
+/// `lower_one` kernel is bound: the lowering takes all three, and a reader of the kernel's own
+/// parameters (a bank's allocation) the same node the lowering emits.
+fn bound_kernel<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    src: &'static str,
+    file: &str,
+    entry: &str,
+    program: &Program,
+) -> Result<(BoundSpec, CompiledKernel, KtirNode), String> {
+    let bound = kernel_spec(node, ir, file, entry)?;
+    let m = compile_kernel(src, &bound.spec, &grid(node, ir)?)?;
+    let bindings = kernel_order(default_bindings(node), laid_params(&m))?;
+    let k = mint(node, &m, program, bindings)?;
+    Ok((bound, m, k))
+}
+
 /// ⭐ THE PYTHON PARSE, MEMOIZED BY SOURCE TEXT — the parse (a `Lexer`/`Parser` walk over
 /// the WHOLE `.py` source) is a pure function of the source alone, and the placement
 /// census calls [`operand_dfs`] once per NODE per rung per world
@@ -7223,16 +7474,16 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
             },
         });
     }
+    let params = laid.iter().map(|l| match l {
+        Laid::One(_) => Laid::One(()),
+        Laid::Scaled { .. } => Laid::Scaled {
+            codes: (),
+            scales: (),
+        },
+    });
+    let bindings = kernel_order(default_bindings(node), params)
+        .map_err(|e| format!("{e} ({file}'s {entry})"))?;
     let dfs = lay_out(laid);
-    let bindings = default_bindings(node);
-    if bindings.len() != dfs.len() {
-        return Err(format!(
-            "triton splice: {file}'s {entry} states {} buffer parameter(s) for {} operand(s) — \
-             the registry's operand-order contract is violated",
-            dfs.len(),
-            bindings.len()
-        ));
-    }
     Ok(Some(
         bindings
             .into_iter()

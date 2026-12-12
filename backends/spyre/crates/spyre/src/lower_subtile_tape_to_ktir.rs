@@ -1923,11 +1923,11 @@ pub struct BundleWiring {
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
     /// ⭐ THE BANKS STAGED IN A FRAME OTHER THAN THEIR TENSOR'S — `(tid, rows)` for every routed
-    /// block's bank whose staged frame ([`scratchy_triton_splice::BankRows::staged_frame`]) is not
-    /// its tensor's `[rows, cols]` ([`crate::routed_block::RoutedBlocks::banks`], the placement's
-    /// reading): a bank whose kernel binds rows its checkpoint does not state, or one whose kernel
-    /// reads its tensor's elements in another frame (a per-channel scale column read an expert a
-    /// row). The worker stages each expert's stated rows inside its staged ones, the rest zero,
+    /// block's or per-head matmul's bank whose staged frame
+    /// ([`scratchy_triton_splice::BankRows::staged_frame`]) is not its host `[rows, cols]`
+    /// ([`Self::tensor_shapes`]; [`banks_of_ir`], the placement's reading): a bank whose kernel
+    /// binds rows its checkpoint does not state, or one whose kernel reads its tensor's elements
+    /// in another frame (a per-channel scale column read an expert a row). The worker stages each expert's stated rows inside its staged ones, the rest zero,
     /// at the staged frame the placement frames it in.
     pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
 }
@@ -1993,9 +1993,6 @@ type WeightSpans = Vec<(u32, u32)>;
 /// union equals the stated shape — whole gemms by their single consumer, splits by
 /// their tiling — byte-identical to a stated-driven pair; for the widened tied embed
 /// it is the REAL vocab while the stated cols carry the pad.
-///
-/// A per-head matmul's weight is a kernel too, and its pair is the kernel its blocks are
-/// ([`head_kernels`]).
 pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<std::collections::BTreeMap<u32, (u32, u32)>, SuperDscError> {
@@ -2053,37 +2050,38 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
         let cols = merge("cols", col_spans, stated.cols.len())?;
         pairs.insert(w, (rows, cols));
     }
-    for (w, head) in head_kernels(ir)? {
-        if pairs.insert(w, head.kernel()).is_some() {
-            return Err(SuperDscError(format!(
-                "gemm weight t{w}: a matmul reads it as its `[k, n]` kernel and a per-head matmul \
-                 as its heads' blocks — one weight is one kernel"
-            )));
-        }
-    }
     Ok(pairs)
 }
 
-/// ⭐ THE KERNEL EACH PER-HEAD MATMUL READS — per weight a `HeadMatmul` reads, the geometry whose
-/// ONE `[k, n]` kernel its heads' blocks are
-/// ([`scratchy_triton_splice::HeadKernelGeometry::kernel`]).
+/// ⭐ THE BANK EACH PER-HEAD MATMUL READS — per weight a `HeadMatmul` reads, the bank of kernel
+/// blocks its heads' kernels are ([`scratchy_triton_splice::HeadKernelGeometry::bank`]), and per
+/// `weight_scale` one reads as its third operand, that bank's scales
+/// ([`scratchy_triton_splice::BankRows::channels`]).
 ///
 /// The tape states the weight as its blocks, `[heads · k, n / heads]`, and the checkpoint holds
 /// each block `[n / heads, k]`, one head after another (`[heads, out, in]`, the `[out, in]` every
-/// projection's weight is stored in). Those bytes are the `[k, n]` kernel's `[n, k]` disk order:
-/// head `h`'s block is its out lanes `h · n / heads ..`. So the host stages it as it stages a dense
-/// projection's weight — the same pair, the same re-tile ([`kernel_retile`]), the same width pad —
-/// and `kernels/headmatmul.py` reads each head's block where it lies.
+/// projection's weight is stored in). Those bytes are a bank's rows: head `h`'s row its `[k, n /
+/// heads]` kernel block in disk order. So the weight is allocated, reserved, staged and read as
+/// every bank of kernel blocks is — a routed block's expert bank the other — and
+/// `kernels/headmatmul.py` reads a row a head.
 ///
-/// A weight read at any region but its whole stated blocks, or by two per-head matmuls that
-/// disagree on its kernel, is refused.
-pub(crate) fn head_kernels<F: RopeForm>(
+/// A weight read at any region but its whole stated blocks, by two per-head matmuls that disagree
+/// on its bank, or by a plain matmul too, is refused; so is a scale that is not one value per
+/// output channel.
+pub(crate) fn head_banks<F: RopeForm>(
     ir: &SubtileIR<F>,
-) -> Result<
-    std::collections::BTreeMap<u32, scratchy_triton_splice::HeadKernelGeometry>,
-    SuperDscError,
-> {
-    let mut kernels = std::collections::BTreeMap::new();
+) -> Result<std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows>, SuperDscError> {
+    let mut banks: std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows> =
+        std::collections::BTreeMap::new();
+    let mut hold = |tid: u32, what: &str, bank: scratchy_triton_splice::BankRows| match banks
+        .insert(tid, bank)
+    {
+        Some(held) if held != bank => Err(SuperDscError(format!(
+            "head kernel {what} t{tid}: one per-head matmul reads it as {held:?} and another \
+             as {bank:?}"
+        ))),
+        _ => Ok(()),
+    };
     for node in &ir.nodes {
         let SubOp::HeadMatmul {
             heads, k, n: out, ..
@@ -2115,25 +2113,67 @@ pub(crate) fn head_kernels<F: RopeForm>(
                 weight.region
             )));
         }
-        if let Some(held) = kernels.insert(w, head)
-            && (held.heads(), held.kernel()) != (head.heads(), head.kernel())
-        {
+        let bank = head
+            .bank()
+            .map_err(|e| SuperDscError(format!("head kernel t{w}: {e}")))?;
+        hold(w, "weight", bank)?;
+        if let Some(scale) = node.inputs.get(2) {
+            let s = scale.tensor.index() as u32;
+            let t = ir.tensors[scale.tensor.index()];
+            let channels = bank.channels();
+            if u64::from(t.rows.len()) * u64::from(t.cols.len()) != channels.staged_elems()
+                || scale.region != t.whole()
+            {
+                return Err(SuperDscError(format!(
+                    "head kernel t{w}: its scales t{s} are `[{}, {}]`, read at {:?}, and its {} \
+                     heads' output channels are {} — one scale a channel, read whole",
+                    t.rows.len(),
+                    t.cols.len(),
+                    scale.region,
+                    head.heads(),
+                    channels.staged_elems()
+                )));
+            }
+            hold(s, "scales", channels)?;
+        }
+    }
+    let kernels = gemm_weight_host_pairs(ir)?;
+    if let Some(w) = banks.keys().find(|w| kernels.contains_key(w)) {
+        return Err(SuperDscError(format!(
+            "head kernel t{w}: a matmul reads it as its `[k, n]` kernel and a per-head matmul as \
+             its heads' bank — one weight is staged one way"
+        )));
+    }
+    Ok(banks)
+}
+
+/// ⭐ EVERY BANK OF THE GRAPH — each tensor a kernel reads as rows of a bank, with those rows: a
+/// routed block's expert banks and their scales ([`crate::routed_block::RoutedBlocks::banks`]),
+/// and a per-head matmul's weight and its scales ([`head_banks`]). The one table the placement
+/// reserves a bank by and the wiring stages it by.
+pub(crate) fn banks_of_ir<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
+) -> Result<std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows>, SuperDscError> {
+    let mut banks = facts.blocks.banks(ir).map_err(SuperDscError)?;
+    for (tid, bank) in head_banks(ir)? {
+        if banks.insert(tid, bank).is_some() {
             return Err(SuperDscError(format!(
-                "head kernel t{w}: one per-head matmul reads it as {} heads of the {:?} kernel \
-                 and another as {} heads of the {:?} kernel",
-                held.heads(),
-                held.kernel(),
-                head.heads(),
-                head.kernel()
+                "t{tid}: a routed block reads it as a bank and a per-head matmul as its heads' — \
+                 one tensor is one bank"
             )));
         }
     }
-    Ok(kernels)
+    Ok(banks)
 }
 
 /// The wiring's `tensor_shapes` — every tensor's HOST pair: the stated shape, with every
 /// gemm weight's entry replaced by the union of its matmul consumers' view regions
-/// ([`gemm_weight_host_pairs`]' law).
+/// ([`gemm_weight_host_pairs`]' law), and every per-head matmul's weight and scales by the frame
+/// their checkpoint bytes are held in ([`head_banks`],
+/// [`scratchy_triton_splice::BankRows::tensor_frame`]): the tape states a per-head weight as its
+/// heads' `[k, n]` kernel blocks and its scales as a row, in kernel order as it states every
+/// projection, and the checkpoint holds each head's `[n, k]` rows and a scale a row of them.
 pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Vec<(u32, u32)>, SuperDscError> {
@@ -2142,6 +2182,10 @@ pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
         .collect();
     for (&w, &(rows, cols)) in &gemm_weight_host_pairs(ir)? {
         shapes[w as usize] = (rows, cols);
+    }
+    for (&tid, bank) in &head_banks(ir)? {
+        let [rows, cols] = bank.tensor_frame();
+        shapes[tid as usize] = (rows, cols);
     }
     Ok(shapes)
 }
@@ -2588,6 +2632,15 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
         }
     }
+    // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by: each bank whose
+    // kernel binds a frame its host bytes are not held in.
+    let bank_pads = banks_of_ir(ir, facts)?
+        .into_iter()
+        .filter(|(tid, rows)| {
+            let (r, c) = tensor_shapes[*tid as usize];
+            rows.staged_frame() != [r, c]
+        })
+        .collect();
     Ok(BundleWiring {
         nodes,
         num_sources: ir.num_sources,
@@ -2612,17 +2665,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
-        // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
-        bank_pads: facts
-            .blocks
-            .banks(ir)
-            .map_err(SuperDscError)?
-            .into_iter()
-            .filter(|(tid, rows)| {
-                let t = &ir.tensors[*tid as usize];
-                rows.staged_frame() != [t.rows.len(), t.cols.len()]
-            })
-            .collect(),
+        bank_pads,
     })
 }
 
@@ -3556,22 +3599,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // `out` = output cols). fp8 W8A8 weights are collected too (the fp8 payload, its
                 // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
                 // the KSPLIT branch (out > 16384) never fires for them.
-                // ⭐ A HEAD KERNEL IS ONE KERNEL — `HeadMatmul`'s weight is the `[k, n]` kernel its
-                // heads' blocks are ([`head_kernels`]), its checkpoint bytes that kernel's disk
-                // order, so its row is a dense projection's: the same pair the host stages it by
-                // (`host_pairs`), at the same device width.
-                if let SubOp::HeadMatmul { .. } = n.op {
-                    let w = n.inputs[1].tensor.index() as u32;
-                    let Some(&(k, out)) = host_pairs.get(&w) else {
-                        return Err(SuperDscError(format!(
-                            "reroll-superdsc: op {} (t{}) reads t{w} as its heads' kernel, and \
-                             the host-pair walk states no kernel for it",
-                            n.op.name(),
-                            n.output.tensor.index()
-                        )));
-                    };
-                    kernel0.push((w, k, DeviceWidth::for_pointwise(out).get()));
-                }
+                // A per-head matmul's weight is no row of this manifest: it is a bank of kernel
+                // blocks ([`head_banks`]), re-tiled with every bank the layout allocated (below).
                 match n.op.gemm_weight_input() {
                     Some(1)
                         if matches!(n.op, SubOp::MatmulTile { .. })
