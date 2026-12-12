@@ -1,0 +1,471 @@
+//! ⭐ A LATENT ATTENTION'S SOURCES — what a multi-head latent attention's three steps read that
+//! their tape does not name.
+//!
+//! The shared tape states a latent attention as `MlaRopeQ`, `MlaAppend { layer }` and
+//! `MlaAttend { layer }`: a rotation's positions are the forward's and a layer's cache is its
+//! layer's, so the ops carry neither rotary tables nor cache tensors as operands. This target
+//! rotates by staged `cos`/`sin` tables and keeps each layer's cache as two paged pools, and every
+//! pass of its lowering finds a tensor through a graph source. So the target states those sources
+//! itself, once, on its own copy of the tape ([`LatentSources::state`]) under the bindings the
+//! worker already stages (`Cos`/`Sin`, `PrefixK`/`PrefixV`), reads them back by those bindings
+//! ([`LatentSources::of`]), and hands them to the lowering beside the graph ([`GraphFacts`]).
+//!
+//! The cache: a token's cached row is `[latent | rotated key]`, held once across the layer's two
+//! pools — the K pool its rotated key (the attention's rope part), the V pool its latent — at one
+//! kv head ([`scratchy_triton_splice::LatentLanes`]).
+
+use scratchy_ir::model_facts::Mla;
+use scratchy_subtile::extent::Extent;
+use scratchy_subtile::handoff::{EmbedState, LoweredDecode, SourceBinding};
+use scratchy_subtile::lower::OpDesc;
+use scratchy_subtile::subtile_ir::{
+    RopeForm, SourceShape, SubOp, SubtileIR, SubtileNode, TensorId, TensorShape, insert_sources,
+};
+use scratchy_triton_splice::{LatentLanes, LatentPools, RotaryTables};
+
+/// ⭐ THE FACTS OF A GRAPH ITS NODES DO NOT STATE — the routed blocks found in it and their minted
+/// buffers ([`crate::routed_block::RoutedBlocks`]), and its latent attention's sources
+/// ([`LatentGraph`]). One value, since each is a verdict about this graph's own nodes and
+/// sources: a lowering takes all of it or none.
+#[derive(Clone, Debug, Default)]
+pub struct GraphFacts {
+    pub blocks: crate::routed_block::RoutedBlocks,
+    pub latent: Option<LatentGraph>,
+}
+
+/// ⭐ A LATENT ATTENTION'S TAPE SOURCES — its facts, the rotary tables its two rotations read and
+/// each layer's pools, by tape source index (which is the graph's tensor id: a source keeps its
+/// index through every lowering and every later source insert).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatentSources {
+    latent: Mla,
+    /// `MlaRopeQ`'s tables: `[tokens, heads · q_head]`, the identity outside each head's rope part.
+    query: RotaryTables,
+    /// `MlaAppend`'s tables: `[tokens, rope]`, the shared key's every lane rotated.
+    key: RotaryTables,
+    /// Each layer's pools, by layer.
+    pools: Vec<LatentPools>,
+}
+
+/// The latent attention a tape's ops state, with the rows they run at and the layers that write a
+/// cache — `None` for a tape with no latent attention. Refused, naming the ops, where two ops
+/// state different attentions or rows: a model has one.
+fn stated(ops: &[OpDesc]) -> Result<Option<(Mla, Extent, Vec<u32>, Vec<u32>)>, String> {
+    let mut found: Option<(usize, Mla, Extent)> = None;
+    let (mut written, mut read) = (Vec::new(), Vec::new());
+    for (i, &OpDesc { op, m, .. }) in ops.iter().enumerate() {
+        let mla = match op {
+            SubOp::MlaRopeQ { mla } => mla,
+            SubOp::MlaAppend { mla, layer } => {
+                written.push(layer);
+                mla
+            }
+            SubOp::MlaAttend { mla, layer } => {
+                read.push(layer);
+                mla
+            }
+            _ => continue,
+        };
+        match found {
+            None => found = Some((i, mla, m)),
+            Some((first, a, rows)) if a != mla || rows != m => {
+                return Err(format!(
+                    "ops {first} and {i} state two latent attentions ({a:?} over {rows:?} row(s), \
+                     {mla:?} over {m:?}) — a model's latent attention is one"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(found.map(|(_, mla, m)| (mla, m, written, read)))
+}
+
+/// The layers `0..n` a latent attention's caches are, when `written` and `read` are each exactly
+/// those: every layer writes its cache once and reads it once.
+fn dense_layers(written: &[u32], read: &[u32]) -> Result<u32, String> {
+    let n = written.len() as u32;
+    let exact = |layers: &[u32]| {
+        let mut sorted = layers.to_vec();
+        sorted.sort_unstable();
+        sorted.iter().copied().eq(0..n)
+    };
+    if n == 0 || !exact(written) || !exact(read) {
+        return Err(format!(
+            "its cache writes name layers {written:?} and its attentions {read:?} — each of \
+             layers 0..n is written once and read once"
+        ));
+    }
+    Ok(n)
+}
+
+impl LatentSources {
+    /// ⭐ THE SOURCES, STATED — `tape` with its latent attention's tables and pools appended as
+    /// sources under the bindings the worker stages: the query's `Cos`/`Sin`, the key's (where its
+    /// width differs: at one width the two rotations are one), and each layer's
+    /// `PrefixK`/`PrefixV` at `pool_slots` rows, in layer order. A tape with no latent attention
+    /// is returned as it is. Refused where the tape already states one of those bindings: a
+    /// standard attention beside a latent one would share its step's tables.
+    pub fn state(
+        tape: LoweredDecode,
+        pool_slots: std::num::NonZeroU32,
+    ) -> Result<LoweredDecode, String> {
+        let Some((mla, tokens, written, read)) = stated(&tape.input.ops)? else {
+            return Ok(tape);
+        };
+        let layers = dense_layers(&written, &read)?;
+        if let Some(at) = tape.bindings().iter().position(|b| {
+            matches!(
+                b,
+                SourceBinding::Cos { .. }
+                    | SourceBinding::Sin { .. }
+                    | SourceBinding::PrefixK { .. }
+                    | SourceBinding::PrefixV { .. }
+            )
+        }) {
+            return Err(format!(
+                "source {at} is already a rotary table or a cache ({:?}) — a tape states a latent \
+                 attention or a standard one",
+                tape.bindings()[at]
+            ));
+        }
+        let lanes = LatentLanes::of(mla)?;
+        let mut bindings = tape.bindings().to_vec();
+        let LoweredDecode {
+            mut input,
+            op_tiles,
+            norm_gain_add_tiles,
+            op_expansion,
+            unnamed_reads,
+            ..
+        } = tape;
+        let mut push = |rows: Extent, cols: u32, binding: SourceBinding| {
+            input.sources.push(SourceShape {
+                rows,
+                cols: Extent::lit(cols),
+            });
+            bindings.push(binding);
+        };
+        let query = mla.heads().get() * lanes.query();
+        let mut widths = vec![query];
+        if lanes.key() != query {
+            widths.push(lanes.key());
+        }
+        for cols in widths {
+            push(tokens, cols, SourceBinding::Cos { local: false });
+            push(tokens, cols, SourceBinding::Sin { local: false });
+        }
+        let slots = Extent::lit(pool_slots.get());
+        for layer in 0..u64::from(layers) {
+            push(slots, lanes.key(), SourceBinding::PrefixK { layer });
+            push(slots, lanes.value(), SourceBinding::PrefixV { layer });
+        }
+        LoweredDecode::new(
+            input,
+            bindings,
+            op_tiles,
+            norm_gain_add_tiles,
+            op_expansion,
+            unnamed_reads,
+        )
+        .map_err(|e| format!("sources {} and {} are both embed rows", e.first, e.second))
+    }
+
+    /// ⭐ THE SOURCES, READ — `tape`'s latent attention with its tables and pools found by their
+    /// bindings ([`Self::state`]'s): the `Cos`/`Sin` pair at the query's width and the one at the
+    /// key's, and each layer's `PrefixK`/`PrefixV`. `None` for a tape with no latent attention.
+    /// Refused, naming what is missing, where the tape's sources are not those.
+    pub fn of<E: EmbedState>(tape: &LoweredDecode<E>) -> Result<Option<Self>, String> {
+        let Some((mla, _, written, read)) = stated(&tape.input.ops)? else {
+            return Ok(None);
+        };
+        let layers = dense_layers(&written, &read)?;
+        let lanes = LatentLanes::of(mla)?;
+        let cols = |i: usize| tape.input.sources[i].cols.len();
+        // The one source bound as `want` at `width` columns.
+        let one = |what: &str, width: u32, want: &dyn Fn(&SourceBinding) -> bool| {
+            let mut at = (tape.bindings().iter().enumerate())
+                .filter(|(i, b)| want(b) && cols(*i) == width)
+                .map(|(i, _)| i);
+            match (at.next(), at.next()) {
+                (Some(i), None) => Ok(TensorId::from_index(i)),
+                (None, _) => Err(format!(
+                    "the tape states no {what} of {width} column(s) — its latent attention's \
+                     sources are stated by `LatentSources::state`"
+                )),
+                (Some(i), Some(j)) => Err(format!(
+                    "sources {i} and {j} are both a {what} of {width} column(s)"
+                )),
+            }
+        };
+        let tables = |what: &str, width: u32| -> Result<RotaryTables, String> {
+            Ok(RotaryTables {
+                cos: one(&format!("{what} cos table"), width, &|b| {
+                    matches!(b, SourceBinding::Cos { local: false })
+                })?,
+                sin: one(&format!("{what} sin table"), width, &|b| {
+                    matches!(b, SourceBinding::Sin { local: false })
+                })?,
+            })
+        };
+        let pools = (0..u64::from(layers))
+            .map(|layer| {
+                Ok(LatentPools {
+                    key: one(&format!("layer {layer} key pool"), lanes.key(), &|b| {
+                        *b == SourceBinding::PrefixK { layer }
+                    })?,
+                    value: one(&format!("layer {layer} value pool"), lanes.value(), &|b| {
+                        *b == SourceBinding::PrefixV { layer }
+                    })?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Some(Self {
+            latent: mla,
+            query: tables("query", mla.heads().get() * lanes.query())?,
+            key: tables("key", lanes.key())?,
+            pools,
+        }))
+    }
+
+    /// The latent attention.
+    pub fn latent(&self) -> Mla {
+        self.latent
+    }
+
+    /// `MlaRopeQ`'s tables.
+    pub fn query_tables(&self) -> RotaryTables {
+        self.query
+    }
+
+    /// `MlaAppend`'s tables.
+    pub fn key_tables(&self) -> RotaryTables {
+        self.key
+    }
+
+    /// Each layer's pools, by layer.
+    pub fn pools(&self) -> &[LatentPools] {
+        &self.pools
+    }
+}
+
+/// ⭐ A GRAPH'S LATENT ATTENTION — its tape's sources ([`LatentSources`]) and the one source the
+/// graph mints for it: the key-lane table its attention kernels read each head's key query
+/// through ([`LatentLanes::picks`]), a load constant ([`Self::load_const`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatentGraph {
+    sources: LatentSources,
+    lanes: LatentLanes,
+    key_lanes: TensorId,
+}
+
+impl LatentGraph {
+    /// ⭐ THE KEY-LANE TABLE, MINTED — `ir` (the graph lowered from `sources`' tape) with the
+    /// `[query lanes, key lanes]` table inserted as a source ([`insert_sources`]: every tape
+    /// source keeps its id). Before the routed blocks' mint, which is the last.
+    pub fn mint<F: RopeForm>(
+        sources: LatentSources,
+        ir: &mut SubtileIR<F>,
+    ) -> Result<Self, String> {
+        let lanes = LatentLanes::of(sources.latent)?;
+        let key_lanes = insert_sources(ir, [TensorShape::lit(lanes.query(), lanes.key())])[0];
+        Ok(Self {
+            sources,
+            lanes,
+            key_lanes,
+        })
+    }
+
+    /// The tape's sources.
+    pub fn sources(&self) -> &LatentSources {
+        &self.sources
+    }
+
+    /// The key-lane table's load constant: its tensor and its kind.
+    pub fn load_const(&self) -> (u32, crate::wiring::LoadConst) {
+        (
+            self.key_lanes.index() as u32,
+            crate::wiring::LoadConst::KeyLanes { lanes: self.lanes },
+        )
+    }
+
+    /// `layer`'s pools — refused for a layer the tape states no cache of.
+    fn pools_of(&self, layer: u32) -> Result<LatentPools, String> {
+        self.sources
+            .pools
+            .get(layer as usize)
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "layer {layer} has no latent cache — the tape states {} layer(s)",
+                    self.sources.pools.len()
+                )
+            })
+    }
+
+    /// The pools `node`'s attention reads — an `MlaAttend`'s layer's; `None` for every other node.
+    pub fn attention_pools<F: RopeForm>(
+        &self,
+        node: &SubtileNode<F>,
+    ) -> Option<Result<LatentPools, String>> {
+        match node.op {
+            SubOp::MlaAttend { layer, .. } => Some(self.pools_of(layer)),
+            _ => None,
+        }
+    }
+
+    /// The pools `node` writes — an `MlaAppend`'s layer's; `None` for every other node.
+    pub fn written_pools<F: RopeForm>(
+        &self,
+        node: &SubtileNode<F>,
+    ) -> Option<Result<LatentPools, String>> {
+        match node.op {
+            SubOp::MlaAppend { layer, .. } => Some(self.pools_of(layer)),
+            _ => None,
+        }
+    }
+
+    /// ⭐ ONE OF THE LATENT ATTENTION'S THREE STEPS, LOWERED — `MlaRopeQ` as the rotary over the
+    /// query's tables, `MlaAppend` as the rotary over the key's and the write of its layer's cache,
+    /// `MlaAttend` as the attention over its layer's cache; `None` for every other node.
+    pub(crate) fn lower<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+        &self,
+        node: &SubtileNode<F>,
+        ir: &SubtileIR<F>,
+        active_cap: ktir_superdsc::ktir_node::ActiveCap,
+        paged_rows: scratchy_triton_splice::PagedRows,
+        query_rows: scratchy_triton_splice::GraphExtent,
+    ) -> Option<Result<Vec<ktir_superdsc::emit::EmittedOp<T>>, String>> {
+        use scratchy_triton_splice::{lower_latent_attn, lower_latent_rope, lower_latent_write};
+        Some(match node.op {
+            SubOp::MlaRopeQ { .. } => {
+                lower_latent_rope(node, ir, self.sources.query, paged_rows).map(|e| vec![e])
+            }
+            SubOp::MlaAppend { layer, .. } => self.pools_of(layer).and_then(|pools| {
+                Ok(vec![
+                    lower_latent_rope(node, ir, self.sources.key, paged_rows)?,
+                    lower_latent_write(node, ir, pools)?,
+                ])
+            }),
+            SubOp::MlaAttend { layer, .. } => self.pools_of(layer).and_then(|pools| {
+                lower_latent_attn(
+                    node,
+                    ir,
+                    pools,
+                    self.key_lanes,
+                    active_cap,
+                    query_rows,
+                    paged_rows,
+                )
+            }),
+            _ => return None,
+        })
+    }
+
+    /// Every layer's two pools, the key's then the value's, in layer order.
+    pub fn pool_tids(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.sources.pools.iter()).flat_map(|p| [p.key.index() as u32, p.value.index() as u32])
+    }
+
+    /// The slots every layer's pools hold: the key pool's rows, which each pool of the cache
+    /// shares ([`LatentSources::state`] states them all at one count).
+    fn pool_slots<F: RopeForm>(&self, ir: &SubtileIR<F>) -> Result<u32, String> {
+        let rows = |t: TensorId| ir.tensors[t.index()].rows.len();
+        let slots = (self.sources.pools.first()).map_or(0, |p| rows(p.key));
+        match self
+            .pool_tids()
+            .find(|&t| rows(TensorId::from_index(t as usize)) != slots)
+        {
+            None => Ok(slots),
+            Some(t) => Err(format!(
+                "latent pool t{t} holds {} slot(s) and the first layer's key pool {slots} — one \
+                 block table serves every layer",
+                rows(TensorId::from_index(t as usize))
+            )),
+        }
+    }
+
+    /// ⭐ THE PAGED STEP THE LATENT ATTENTION READS — one step for every layer, over the cache's
+    /// one kv head ([`LatentLanes::step`], the geometry its kernels were built at), causal, at its
+    /// class ([`scratchy_triton_splice::AttnStepKey::latent`]).
+    pub fn step<F: RopeForm>(
+        &self,
+        ir: &SubtileIR<F>,
+        active_cap: ktir_superdsc::ktir_node::ActiveCap,
+        paged_rows: scratchy_triton_splice::PagedRows,
+        query_rows: scratchy_triton_splice::GraphExtent,
+    ) -> Result<crate::wiring::PagedStep, String> {
+        crate::lower_subtile_tape_to_ktir::paged_step_over(
+            self.pool_slots(ir)?,
+            self.lanes.step(self.sources.latent.heads()),
+            None,
+            crate::wiring::AttnClass::of_index(
+                scratchy_triton_splice::AttnStepKey::latent().class(),
+            ),
+            active_cap,
+            paged_rows,
+            query_rows,
+        )
+        .map_err(|e| format!("the latent attention: {e}"))
+    }
+}
+
+impl GraphFacts {
+    /// ⭐ A GRAPH'S FACTS, FOUND AND MINTED — for `ir`, the graph lowered from `forward` (`tape`'s
+    /// ops): the latent attention's sources read off the tape and its key-lane table minted
+    /// ([`LatentGraph::mint`]), then the routed blocks found and their buffers minted
+    /// ([`crate::routed_block::RoutedBlocks::mint`]). In that order, and after every other source
+    /// insert into `ir`: a routed block holds node ids, which a later insert moves.
+    pub fn mint<E: EmbedState, F: RopeForm>(
+        tape: &LoweredDecode<E>,
+        forward: &scratchy_subtile::lower::LoweringInput,
+        ir: &mut SubtileIR<F>,
+    ) -> Result<Self, String> {
+        let latent = match LatentSources::of(tape)? {
+            Some(sources) => Some(LatentGraph::mint(sources, ir)?),
+            None => None,
+        };
+        let mut blocks = crate::routed_block::RoutedBlocks::of(forward, ir)?;
+        blocks.mint(ir)?;
+        Ok(Self { blocks, latent })
+    }
+
+    /// ⭐ THE KV POOLS — every attention's K and V cache tensors, each once, in layer order: a
+    /// standard attention's are its operands, a latent one's its layer's
+    /// ([`LatentGraph::pool_tids`]). What a card bake places in the KV segment and an emulator
+    /// bake leaves to the emulator.
+    pub fn kv_pool_tids<F: RopeForm>(&self, ir: &SubtileIR<F>) -> Vec<u32> {
+        let mut pools: Vec<u32> = Vec::new();
+        for n in &ir.nodes {
+            if let SubOp::AttnDecode { layout: kv, .. } = &n.op {
+                for t in [kv.cache_tensor(), kv.v_cache_tensor()] {
+                    let tid = t.index() as u32;
+                    if !pools.contains(&tid) {
+                        pools.push(tid);
+                    }
+                }
+            }
+        }
+        pools.extend(self.latent.iter().flat_map(|latent| latent.pool_tids()));
+        pools
+    }
+
+    /// ⭐ EVERY KV POOL'S FORMAT, in [`Self::kv_pool_tids`]' order — a standard attention's off its
+    /// cache's writer ([`scratchy_triton_splice::kv_pool_formats`]), a latent cache's the model's
+    /// 16-bit values ([`scratchy_triton_splice::kv_pool_format`] at `MlaAppend`).
+    pub fn kv_pool_formats<F: RopeForm>(
+        &self,
+        ir: &SubtileIR<F>,
+    ) -> Result<Vec<(u32, scratchy_triton_splice::KvPoolFormat)>, String> {
+        let mut formats = scratchy_triton_splice::kv_pool_formats(ir)?;
+        if let Some(latent) = &self.latent {
+            for writer in &ir.nodes {
+                let Some(pools) = latent.written_pools(writer) else {
+                    continue;
+                };
+                let (pools, format) = (pools?, scratchy_triton_splice::kv_pool_format(ir, writer)?);
+                formats.extend([pools.key, pools.value].map(|t| (t.index() as u32, format)));
+            }
+        }
+        Ok(formats)
+    }
+}

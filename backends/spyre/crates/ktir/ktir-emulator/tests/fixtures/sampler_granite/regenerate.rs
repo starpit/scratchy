@@ -319,7 +319,7 @@ fn regenerate_sampler_fixture() {
     let consts = scratchy_target_spyre::lower_subtile_tape_to_ktir::load_consts_of_ir(
         &ir,
         &staggered,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::latent::GraphFacts::default(),
     )
     .expect("the load-const list derives");
     let tables: Vec<String> = consts

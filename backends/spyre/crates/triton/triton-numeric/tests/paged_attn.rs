@@ -897,6 +897,9 @@ impl LatentStep {
     const V: usize = 128;
     /// The lanes of a head's query ahead of its key query.
     const NOPE: usize = 192;
+    /// The latent kernels' `out` operand: the standard attention's position, ahead of the query's
+    /// other two parts.
+    const OUT: usize = 6;
     const Q: usize = Self::NOPE + Self::K;
     const BLOCK: usize = 64;
     /// The live slots of the last walked page: the context ends inside it.
@@ -1114,16 +1117,19 @@ impl LatentStep {
                 &Self::whole_query(qk),
                 vec![self.rows, Self::HEADS * Self::Q],
             ),
-            Self::key_lanes(),
-            f16_arg(qv, out_shape.clone()),
             i32_arg(&row_index, vec![self.rows]),
             f16_arg(&self.keys, vec![self.pages, Self::BLOCK * Self::K]),
             f16_arg(&self.values, vec![self.pages, Self::BLOCK * Self::V]),
             table,
             f16_arg(&mask, vec![nb / j * self.rows, w]),
-            f16_arg(&vec![0.0; self.rows * Self::HEADS * Self::V], out_shape),
+            f16_arg(
+                &vec![0.0; self.rows * Self::HEADS * Self::V],
+                out_shape.clone(),
+            ),
+            Self::key_lanes(),
+            f16_arg(qv, out_shape),
         ];
-        run(&f, bound).last().expect("the out operand").clone()
+        run(&f, bound)[Self::OUT].clone()
     }
 
     /// ⭐ THE STEP IS THE ATTENTION IT STATES — its answer is the reference's with BOTH score
@@ -1349,17 +1355,20 @@ impl LatentBatch {
                     &LatentStep::whole_query(qk),
                     vec![self.seqs, Self::HEADS * LatentStep::Q],
                 ),
-                LatentStep::key_lanes(),
-                f16_arg(qv, out_shape.clone()),
                 i32_arg(&rep, vec![e]),
                 f16_arg(&self.keys, vec![self.pages(), Self::BLOCK * Self::K]),
                 f16_arg(&self.values, vec![self.pages(), Self::BLOCK * Self::V]),
                 i32_arg(&ids, vec![chunks * e]),
                 f16_arg(&mask, vec![chunks * e, Self::BLOCK]),
-                f16_arg(&vec![0.0; self.seqs * Self::HEADS * Self::V], out_shape),
+                f16_arg(
+                    &vec![0.0; self.seqs * Self::HEADS * Self::V],
+                    out_shape.clone(),
+                ),
+                LatentStep::key_lanes(),
+                f16_arg(qv, out_shape),
             ],
         );
-        out.last().expect("the out operand").clone()
+        out[LatentStep::OUT].clone()
     }
 
     /// ⭐ THE BATCH IS EVERY SEQUENCE'S OWN ATTENTION, both score parts in it: the two controls of

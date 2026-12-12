@@ -193,10 +193,11 @@ def batched_decode_head_major_kernel(query, rep_row_ids, k_pages, v_pages,  #
 # (the rotated part of the head's query, where the model's projection left it): `key_lanes`
 # `[Q_SIZE, K_SIZE]` holds a one where a head's lane is that key lane and a zero elsewhere, so one
 # `tl.dot` against it reads every head's key query. Its value query is its `V_SIZE` lanes of
-# `query_v` `[num_tokens, num_heads * V_SIZE]`.
+# `query_v` `[num_tokens, num_heads * V_SIZE]`. Both follow `out`, so every operand the kernel
+# above has sits at the kernel above's position.
 @triton.jit
-def batched_decode_latent_kernel(query, key_lanes, query_v, rep_row_ids, k_pages, v_pages,  #
-                                 chunk_page_ids, mask_by_chunk, out,  #
+def batched_decode_latent_kernel(query, rep_row_ids, k_pages, v_pages,  #
+                                 chunk_page_ids, mask_by_chunk, out, key_lanes, query_v,  #
                                  NUM_TOKENS: tl.constexpr, NUM_SEQS: tl.constexpr,  #
                                  BLOCKS_PER_CHUNK: tl.constexpr, NUM_CHUNKS: tl.constexpr,  #
                                  NUM_HEADS: tl.constexpr, BLOCK_SIZE: tl.constexpr,  #

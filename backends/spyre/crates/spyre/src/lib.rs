@@ -41,6 +41,8 @@ pub mod ir;
 /// configs cannot live in a leaf crate, and it cannot arrive as data either, because the point is that
 /// the values become `const` parameters.
 pub mod ktir_superdsc_door;
+/// A latent attention's sources, and the facts of a graph its nodes do not state.
+pub mod latent;
 /// SubtileIR → KTIR: the producer half. One KTIR program per node, and no descriptors.
 pub mod lower_subtile_tape_to_ktir;
 pub mod lower_subtile_tape_to_superdsc;
