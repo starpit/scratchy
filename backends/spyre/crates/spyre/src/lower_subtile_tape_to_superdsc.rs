@@ -64,8 +64,8 @@ pub use crate::lower_subtile_tape_to_ktir::{
 //
 // ⚠️ `ActiveCap` IS RE-EXPORTED, AND IT IS THE ONE NAME IN THIS MOVE THAT HAS TO BE. Every other
 // caller was re-pointed at the crate; this one cannot be, because its call sites are TOKENS the
-// `#[forward]` macro emits (`scratchy-target-spyre-compiler`'s `bake.rs`) which expand inside
-// `scratchy-models` and the other crates that run the spyre bake — and none of them depends on `ktir-superdsc`, only on this crate. So
+// `#[forward]` macro emits (`codegen.rs`, 9 sites) which expand inside `scratchy-models` and the other
+// crates that run the spyre bake — and none of them depends on `ktir-superdsc`, only on this crate. So
 // the generated path must resolve through here. `KtirNode` is NOT re-exported: its only callers are in
 // this crate and they name the leaf directly.
 pub use ktir_superdsc::ktir_node::ActiveCap;
@@ -3205,8 +3205,8 @@ fn stage_synth_weights<F: RopeForm>(
             .unwrap_or(1.0)
     };
     // ── The GEMM weight classification — the SAME law the manifest's
-    //    `gemm_weight` set stamps (`scratchy-subtile`'s `gemm_weight_input`: the
-    //    source a MatmulTile binds as `inputs[1]`) and
+    //    `gemm_weight` set stamps (`codegen.rs`: the source a MatmulTile binds
+    //    as `inputs[1]`) and
     //    `spyre_load.rs`'s emulator branch stages by: a GEMM weight's Arg is
     //    bound with the SWAPPED shape `[cols, rows]` and bytes in the on-disk
     //    `[n, k]` order the kernel's transpose-B indexing maps read ("the KTIR
@@ -9239,7 +9239,7 @@ pub type CoveringTwin<T> = (Vec<bundle::LaunchGroup<'static, T>>, GateTrunc);
 
 /// ⭐ THE CLASS-COVERING TWIN — the shipped bundle's per-op groups sliced to
 /// the covering depth: the SAME roll, the SAME unroll law, the SAME grouping
-/// (`FoldGrouping::Split`, the spelling every bake in the spyre compiler's `bake.rs` uses), with
+/// (`FoldGrouping::Split`, the spelling every bake in `codegen.rs` uses), with
 /// only the launch sequence truncated. The suffix rebind falls out of
 /// `unroll_layers`' own loop — the twin's last kept launch IS its `last()` —
 /// so the slice cannot drift from how the shipped bundle was constructed.

@@ -2727,11 +2727,10 @@ def main():
                 cfg["num_global_key_value_heads"] = 1
         # mrope_section: bands cover the ROTARY half (rotary_dim/2), so
         # a shrunk head_dim/partial factor needs the section rescaled to
-        # the new pair count — the emitted FACTS' `MropeOf` bound
-        # (scratchy-ir model_facts.rs) fails the build of a config whose
-        # section sums to anything else. Text decode is unaffected (all
-        # bands share the same 1D positions); only the written config
-        # must be consistent.
+        # the new pair count — the macro's expansion guard (codegen.rs
+        # mrope_section_tokens) refuses a config whose section sums to
+        # anything else. Text decode is unaffected (all bands share the
+        # same 1D positions); only the written config must be consistent.
         partial = cfg.get("partial_rotary_factor")
         if not isinstance(partial, (int, float)):
             partial = json_path(cfg, "rope_parameters.partial_rotary_factor")
