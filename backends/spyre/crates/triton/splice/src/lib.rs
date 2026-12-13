@@ -6006,9 +6006,15 @@ impl HeadKernelGeometry {
 
     /// ⭐ HOW THE KERNEL TAKES ITS WEIGHT — at the type its scheme stores it in: a dense bank as
     /// `*fp16`, a float8 one as its e4m3 codes with one scale per output channel, each channel
-    /// one run of the contraction depth along the head's row (`[n, k]` out-major: a run of `k`),
-    /// its input quantized per token as the checkpoint states it (`input_activations: dynamic,
-    /// token`), as an expert program's float8 bank is ([`MoeProgram::operand_spec`]).
+    /// one run of the contraction depth along the head's row (`[n, k]` out-major: a run of `k`).
+    ///
+    /// ⭐ CONTRACTED AT ITS VALUES. A per-head weight is a slice of a projection the checkpoint
+    /// states (MLA's `kv_b_proj`, split into its key and value halves) contracted against what that
+    /// projection never reads: absorption contracts the query's un-rotated lanes, decompression the
+    /// attention's latent output. The checkpoint's `input_activations` (dynamic, per token) is a
+    /// fact of the projection's own input, the latent it decompresses, so it states nothing about
+    /// these activations; the weight is its codes times its scales, as vLLM's MLA absorbs
+    /// `kv_b_proj` dequantized.
     fn weight_spec(&self, weight: &GemmWeight) -> Result<ArgSpec, String> {
         match weight {
             GemmWeight::Dense => fixed("*fp16"),
@@ -6016,7 +6022,7 @@ impl HeadKernelGeometry {
                 codes: FloatKind::F8E4M3FN,
                 value: FloatKind::F16,
                 group: self.k,
-                activations: triton_frontend::ttir::Activations::DynamicPerRow,
+                activations: triton_frontend::ttir::Activations::AtValue,
             })),
             GemmWeight::Affine { .. } => Err(
                 "a per-head matmul's weight in the affine scheme, a format headmatmul.py's \
