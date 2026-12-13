@@ -463,9 +463,9 @@ impl RowCapacity {
     /// through.
     ///
     /// A decode batch rung is the SAME TAPE baked at `B` rows, and the emitter says so outright:
-    /// *"a rung is the same tape baked at B rows and is addressed by FINGERPRINT, not through this
-    /// wiring"* (`codegen.rs`, the `slot.0` guard). So one `Wirings.decode` describes every rung's
-    /// tensor ids correctly while describing only the single-request graph's ROW COUNT — and
+    /// *"wider row counts are batch-ladder rungs, addressed by fingerprint, never through the solo
+    /// wiring"* (the spyre compiler's `bake.rs`, `SOLO_DECODE_ROWS`). So one `Wirings.decode`
+    /// describes every rung's tensor ids correctly while describing only the single-request graph's ROW COUNT — and
     /// [`Wiring::baked_row_capacity`], which reads the embedding placement, therefore answers 1 for
     /// a launch that is legitimately `B` rows wide.
     ///

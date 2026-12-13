@@ -43,8 +43,3 @@ pub use self::emit::*;
 pub use self::facts::*;
 pub use self::graph::*;
 pub use self::weights::*;
-
-#[cfg(test)]
-mod fingerprint_tests;
-#[cfg(test)]
-mod tests;

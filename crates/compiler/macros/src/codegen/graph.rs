@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 
+// ── Forward fn emission ──────────────────────────────────────────
+//
+// The macro lowers each canonical tape_index's solved FUF into a flat
+// instruction list (a `&[Op]` static slice), emits one per-arch
+// `Op` enum + one per-arch `__interpret` helper, then emits one
+// thin per-tape_index fn per (forward, backbone) × workload-point that:
+// 1. allocates the runtime tile table,
+// 2. runs the alias prelude (zero-copy `View` aliases the lowering
+//    surfaced via `output_alias`),
+// 3. calls `__interpret(&FORWARD_M_<N>, &mut __tiles, …)`,
+// 4. takes ownership of the slot the lowering tagged as final.
+//
+// Buckets that fold onto a canonical share the canonical's body via
+// the bucket table.
+
 /// Ident for a per-workload-tape_index `static <PREFIX>_<m>: &[Op]`.
 /// Mirrors [`bucket_fn_ident`] in shape but uses upper-case so the
 /// emitted module reads naturally — `FORWARD_M_64` /
@@ -209,4 +224,309 @@ pub fn fuf_kv_rope(fuf: &Fuf) -> Option<scratchy_ir::model_facts::KvRope> {
             false => KvRope::OnRead,
         },
     )
+}
+
+#[cfg(test)]
+pub(in crate::codegen) mod tests {
+    use super::*;
+
+    /// Build a minimal `Program` whose `WeightTable` carries one
+    /// entry — `lm_head` — at WeightId(0). Other tests can intern
+    /// additional weights to push `lm_head` off slot 0; this helper
+    /// keeps the encoder/decoder layout test focused on what matters
+    /// (the dotted weight name carried at the FUF terminal).
+    pub(in crate::codegen) fn layout_test_program(
+        weight_paths: &[&[&str]],
+    ) -> crate::classified::Program {
+        let mut weights = crate::classified::WeightTable::default();
+        for path in weight_paths {
+            let segments: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+            let _ = weights.intern_str(segments);
+        }
+        crate::classified::Program {
+            statements: Vec::new(),
+            locals: Default::default(),
+            weights,
+            reshape_targets: Default::default(),
+            dim_casts: Default::default(),
+            prelude: crate::classified::Prelude::Decoder,
+            decoder_safetensors_prefix: None,
+            weight_leaf_renames: Vec::new(),
+        }
+    }
+
+    fn shape_2d() -> Vec<crate::shape::Dim> {
+        use crate::shape::Dim;
+        vec![Dim::Lit(4), Dim::Lit(16)]
+    }
+
+    /// Decoder layout: FUF ends in `gemm(<tile>, lm_head)`.
+    /// `backbone_layout` reports `Decoder` and the carried
+    /// `(TileId, slot)` is the lm_head Gemm's hidden-state input.
+    #[test]
+    fn backbone_layout_recognizes_decoder_terminator() {
+        use crate::classified::{ExternKind, OpKind, WeightId};
+        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
+        use crate::quantization::StorageFormat;
+
+        let program = layout_test_program(&[&["lm_head", "weight"]]);
+        let fuf = Fuf {
+            nodes: vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::Embed,
+                    inputs: vec![FufInput::Extern {
+                        kind: ExternKind::InputIds,
+                        index: None,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::Gemm,
+                    inputs: vec![
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                        FufInput::Weight {
+                            id: WeightId(0),
+                            index: None,
+                            storage: StorageFormat::Dense,
+                        },
+                    ],
+                    outputs: vec![shape_2d()],
+                },
+            ],
+        };
+        match backbone_layout(&fuf, &program) {
+            BackboneLayout::Decoder => {}
+            BackboneLayout::Encoder => panic!("expected Decoder layout, got Encoder"),
+        }
+    }
+
+    /// A decoder whose LOGITS GET POST-PROCESSED is still a decoder.
+    ///
+    /// granite divides logits by `logits_scaling` (terminal `Mul` with a
+    /// scalar operand); gemma2/gemma-4 apply `final_logit_softcapping`
+    /// (terminal `TanhSoftCap`); command-r has `logit_scale`. Reading any of
+    /// them as an ENCODER bakes a logits width of `hidden_size`, and the
+    /// argmax kernel then scans `hidden_size` of `vocab_size` logits — 2048
+    /// of granite's 49155 — so greedy decode can only reach low-id tokens and
+    /// emits `" * **P*h*o*t*o*s*y*n*t*h*e*"`. Sampling does not use that
+    /// kernel, so this is invisible to any sampled test.
+    #[test]
+    fn backbone_layout_walks_past_logits_post_ops() {
+        use crate::classified::{ExternKind, OpKind, WeightId};
+        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
+        use crate::quantization::StorageFormat;
+
+        // `embed -> gemm(_, lm_head) -> <post-ops...>` for each shape a real
+        // arch produces. Every one must report Decoder with the Gemm's
+        // hidden-state input as the backbone output.
+        for (name, post) in [
+            ("granite logits_scaling", vec![OpKind::Mul]),
+            ("gemma final_logit_softcapping", vec![OpKind::TanhSoftCap]),
+            ("softcap then scale", vec![OpKind::TanhSoftCap, OpKind::Mul]),
+        ] {
+            let program = layout_test_program(&[&["lm_head", "weight"]]);
+            let mut nodes = vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::Embed,
+                    inputs: vec![FufInput::Extern {
+                        kind: ExternKind::InputIds,
+                        index: None,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::Gemm,
+                    inputs: vec![
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                        FufInput::Weight {
+                            id: WeightId(0),
+                            index: None,
+                            storage: StorageFormat::Dense,
+                        },
+                    ],
+                    outputs: vec![shape_2d()],
+                },
+            ];
+            for (k, op) in post.iter().enumerate() {
+                let id = TileId(2 + k as u32);
+                // A scalar `Mul` carries its constant as a bare Scalar input;
+                // that is what distinguishes it from a tensor*tensor Mul.
+                let mut inputs = vec![FufInput::Tile {
+                    id: TileId(1 + k as u32),
+                    slot: 0,
+                }];
+                if matches!(op, OpKind::Mul) {
+                    inputs.push(FufInput::Scalar(0.125));
+                }
+                nodes.push(FufNode {
+                    id,
+                    op: *op,
+                    inputs,
+                    outputs: vec![shape_2d()],
+                });
+            }
+            let fuf = Fuf { nodes };
+            match backbone_layout(&fuf, &program) {
+                BackboneLayout::Decoder => {}
+                BackboneLayout::Encoder => {
+                    panic!("{name}: a decoder with logits post-ops was read as an ENCODER")
+                }
+            }
+        }
+    }
+
+    /// Encoder layout: FUF ends in something other than
+    /// `gemm(_, lm_head)` (here a plain `Add` — same shape ModernBERT
+    /// produces at the encoder output). `backbone_layout` returns
+    /// `Encoder`; the FUF's terminal is itself the backbone output.
+    #[test]
+    fn backbone_layout_recognizes_encoder_terminator() {
+        use crate::classified::{ExternKind, OpKind};
+        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
+
+        let program = layout_test_program(&[]);
+        let fuf = Fuf {
+            nodes: vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::Embed,
+                    inputs: vec![FufInput::Extern {
+                        kind: ExternKind::InputIds,
+                        index: None,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::Add,
+                    inputs: vec![
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                    ],
+                    outputs: vec![shape_2d()],
+                },
+            ],
+        };
+        assert!(
+            matches!(backbone_layout(&fuf, &program), BackboneLayout::Encoder),
+            "FUF terminating in Add must classify as Encoder",
+        );
+    }
+
+    /// Decoder terminator with a tp>1 AllGather appended after the
+    /// lm_head Gemm. `backbone_layout` walks past the AllGather to
+    /// find the underlying Gemm and reports `Decoder` with the right
+    /// hidden-state input.
+    #[test]
+    fn backbone_layout_walks_past_allgather_to_decoder_gemm() {
+        use crate::classified::{ExternKind, OpKind, WeightId};
+        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
+        use crate::quantization::StorageFormat;
+
+        let program = layout_test_program(&[&["lm_head", "weight"]]);
+        let fuf = Fuf {
+            nodes: vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::Embed,
+                    inputs: vec![FufInput::Extern {
+                        kind: ExternKind::InputIds,
+                        index: None,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::Gemm,
+                    inputs: vec![
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                        FufInput::Weight {
+                            id: WeightId(0),
+                            index: None,
+                            storage: StorageFormat::Dense,
+                        },
+                    ],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(2),
+                    op: OpKind::AllGather,
+                    inputs: vec![FufInput::Tile {
+                        id: TileId(1),
+                        slot: 0,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+            ],
+        };
+        match backbone_layout(&fuf, &program) {
+            BackboneLayout::Decoder => {}
+            BackboneLayout::Encoder => panic!("expected Decoder past AllGather"),
+        }
+    }
+
+    /// Terminal Gemm whose second input is some non-`lm_head` weight
+    /// (e.g. a plain `down_proj`) is NOT a decoder lm_head row —
+    /// classify it as Encoder so the lowering doesn't try to split a
+    /// nonexistent lm_head off.
+    #[test]
+    fn backbone_layout_non_lm_head_gemm_is_encoder() {
+        use crate::classified::{ExternKind, OpKind, WeightId};
+        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
+        use crate::quantization::StorageFormat;
+
+        let program = layout_test_program(&[&["mlp", "down_proj", "weight"]]);
+        let fuf = Fuf {
+            nodes: vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::Embed,
+                    inputs: vec![FufInput::Extern {
+                        kind: ExternKind::InputIds,
+                        index: None,
+                    }],
+                    outputs: vec![shape_2d()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::Gemm,
+                    inputs: vec![
+                        FufInput::Tile {
+                            id: TileId(0),
+                            slot: 0,
+                        },
+                        FufInput::Weight {
+                            id: WeightId(0),
+                            index: None,
+                            storage: StorageFormat::Dense,
+                        },
+                    ],
+                    outputs: vec![shape_2d()],
+                },
+            ],
+        };
+        assert!(
+            matches!(backbone_layout(&fuf, &program), BackboneLayout::Encoder),
+            "Gemm whose 2nd input is not `lm_head` must classify as Encoder",
+        );
+    }
 }

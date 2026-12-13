@@ -17,7 +17,7 @@ pub(crate) enum WeightsEmitMode<'a> {
 /// accessor set is empty and a rowless shim would otherwise gate on
 /// nothing and select anything. A shim with no rows of its own
 /// inherits its canonical's; own rows always win when present.
-pub(in crate::codegen) fn effective_fingerprint_rows<'a>(
+fn effective_fingerprint_rows<'a>(
     mode: &WeightsEmitMode<'_>,
     own: &'a [(String, u32, u32)],
     canonical: Option<&'a [(String, u32, u32)]>,
@@ -1132,4 +1132,95 @@ pub(in crate::codegen) fn emit_weights_struct(
         },
     };
     (tokens, fingerprint_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::arch_configs;
+
+    /// A shim's `load` delegates to its canonical's body — the affine
+    /// bit-widths are baked into THAT body, and the shim's own accessor
+    /// set is empty (a shim lowers no tape). So a rowless shim
+    /// must inherit its canonical's rows or its fingerprint gate is
+    /// vacuous and it selects any affine-compatible checkpoint (the
+    /// gpt-oss b2/b3-attn4 collision: the b2 shim passed selection and
+    /// its delegated bits-2 load died in the element-count assert).
+    /// Own rows win when present; canonicals never inherit.
+    #[test]
+    fn a_rowless_shim_inherits_its_canonicals_affine_rows() {
+        let canonical_rows = vec![
+            (
+                "model.layers.*.mlp.experts.gate_proj.weight".to_string(),
+                2,
+                64,
+            ),
+            ("model.layers.*.mlp.router".to_string(), 8, 64),
+        ];
+        let empty: Vec<(String, u32, u32)> = Vec::new();
+        let canonical_mod = Ident::new("canonical_mod", proc_macro2::Span::call_site());
+        let shim = WeightsEmitMode::Shim {
+            canonical: &canonical_mod,
+        };
+
+        // Rowless shim → the canonical's rows.
+        assert_eq!(
+            effective_fingerprint_rows(&shim, &empty, Some(&canonical_rows)),
+            canonical_rows.as_slice()
+        );
+        // Shim with its own rows keeps them.
+        let own = vec![("model.layers.*.mlp.router".to_string(), 2, 64)];
+        assert_eq!(
+            effective_fingerprint_rows(&shim, &own, Some(&canonical_rows)),
+            own.as_slice()
+        );
+        // A canonical never inherits.
+        assert_eq!(
+            effective_fingerprint_rows(&WeightsEmitMode::Canonical, &empty, Some(&canonical_rows)),
+            empty.as_slice()
+        );
+    }
+
+    /// Every checked-in config of an arch whose body reads a LOCAL rotary table states the local
+    /// class's base itself — the fact `TextGeometry::rope_local_for` takes, never defaulted to the
+    /// global θ. A config that stopped stating it would be a build error; this names it first.
+    #[test]
+    fn every_local_rotary_config_states_its_local_base() {
+        for arch in [
+            "gemma3",
+            "gemma4",
+            "gemma4-moe",
+            "gemma4-assistant",
+            "modernbert",
+        ] {
+            let dir = arch_configs(arch);
+            let mut n = 0;
+            for e in std::fs::read_dir(&dir).expect("arch configs") {
+                let path = e.expect("entry").path();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                if !name.ends_with(".json")
+                    || ["arch.json", "quantizations.json", "weights.json"].contains(&name)
+                    || name.ends_with(".overrides.json")
+                {
+                    continue;
+                }
+                let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+                let Some(model) = crate::config::assert_load_or_refuse_by_name(
+                    &stem,
+                    crate::config::load_file_declared(&path),
+                ) else {
+                    continue;
+                };
+                assert!(
+                    model.text.rope_local.is_some(),
+                    "{arch}/{stem}: no local rotary base stated"
+                );
+                n += 1;
+            }
+            assert!(n > 0, "{arch}: no config checked");
+        }
+    }
 }

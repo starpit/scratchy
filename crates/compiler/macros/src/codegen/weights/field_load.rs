@@ -1827,3 +1827,202 @@ fn no_bundle_loader_reads_a_dim_from_the_config() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `affine_tensors_of` must report the width THE LOAD CALL GETS, so the
+    /// fingerprint cannot assert something the loader won't do. The MoE arm's
+    /// gate is the #202 role; the Gemma router is the one that used to be
+    /// hardcoded.
+    #[test]
+    fn affine_tensors_of_reports_the_width_the_load_call_receives() {
+        let moe = FieldLoad::SharedFusedMoe {
+            prefix: "model.layers.0.mlp".to_string(),
+            num_experts: 8,
+            top_k: 2,
+            moe_intermediate_size: 128,
+            shared_expert_intermediate_size: 0,
+            hidden_size: 128,
+            affine: Some((
+                64,
+                crate::quantization::ExpertBits::Gated {
+                    gate: 4,
+                    up: 4,
+                    down: 4,
+                },
+            )),
+            gate_bits: Some(8),
+        };
+        assert_eq!(
+            affine_tensors_of(&moe),
+            vec![("model.layers.0.mlp.gate.weight".to_string(), 8, 64)],
+            "the router gate must carry `gate_bits` (8), NOT the expert width (4) — they are \
+             different tensors at different widths",
+        );
+
+        // Nemotron-3-Super's 4/2 split bundle: its dense router claims no width, and its
+        // pre-stacked ungated experts are listed each at its own — the only rows that separate
+        // the OptiQ variant from a uniform 4-bit one.
+        let ungated = FieldLoad::SharedFusedMoe {
+            prefix: "backbone.layers.8.mixer".to_string(),
+            num_experts: 512,
+            top_k: 22,
+            moe_intermediate_size: 2688,
+            shared_expert_intermediate_size: 0,
+            hidden_size: 1024,
+            affine: Some((
+                64,
+                crate::quantization::ExpertBits::Ungated { fc1: 4, fc2: 2 },
+            )),
+            gate_bits: None,
+        };
+        assert_eq!(
+            affine_tensors_of(&ungated),
+            vec![
+                (
+                    "backbone.layers.8.mixer.switch_mlp.fc1.weight".to_string(),
+                    4,
+                    64
+                ),
+                (
+                    "backbone.layers.8.mixer.switch_mlp.fc2.weight".to_string(),
+                    2,
+                    64
+                ),
+            ],
+        );
+
+        let router = FieldLoad::GemmaRouter {
+            prefix: "model.layers.0.router".to_string(),
+            num_experts: 128,
+            hidden_size: 2816,
+            affine: Some((64, 8)),
+        };
+        assert_eq!(
+            affine_tensors_of(&router),
+            vec![("model.layers.0.router.proj.weight".to_string(), 8, 64)],
+        );
+        // A dense router (the fp8 26b's `ignore`d `router.proj`, verbatim
+        // bf16) lists NOTHING — no fabricated width row, so the fingerprint's
+        // positive sniff cannot demand `.scales` the checkpoint never ships.
+        let dense_router = FieldLoad::GemmaRouter {
+            prefix: "model.layers.0.router".to_string(),
+            num_experts: 128,
+            hidden_size: 2816,
+            affine: None,
+        };
+        assert_eq!(affine_tensors_of(&dense_router), vec![]);
+
+        let leaf = FieldLoad::LinearAffine {
+            prefix: "model.layers.0.self_attn.q_proj".to_string(),
+            group_size: 64,
+            bits: 4,
+            in_features: 128,
+        };
+        assert_eq!(
+            affine_tensors_of(&leaf),
+            vec![("model.layers.0.self_attn.q_proj.weight".to_string(), 4, 64)],
+        );
+
+        // gpt-oss lists its expert stacks at the EXPERT width. The
+        // b2-attn4/b3-attn4 preset pair agrees on every other fingerprinted
+        // width (attention 4, router 8, embed/lm_head 4), so these rows are
+        // the only discriminator between the two variants — without them the
+        // pair fingerprints identically and the first-consulted variant
+        // claims the other's checkpoint (#316: the b2 variant's 180 packed
+        // cols vs the b3 checkpoint's 270).
+        let gptoss = FieldLoad::GptOssMoe {
+            prefix: "model.layers.0.mlp".to_string(),
+            num_experts: 128,
+            top_k: 4,
+            intermediate_size: 2880,
+            hidden_size: 2880,
+            experts: scratchy_tensors::Codes::affine(3, 64),
+            router: scratchy_tensors::Codes::affine(8, 64),
+        };
+        assert_eq!(
+            affine_tensors_of(&gptoss),
+            vec![
+                ("model.layers.0.mlp.router.weight".to_string(), 8, 64),
+                (
+                    "model.layers.0.mlp.experts.gate_proj.weight".to_string(),
+                    3,
+                    64
+                ),
+                (
+                    "model.layers.0.mlp.experts.up_proj.weight".to_string(),
+                    3,
+                    64
+                ),
+                (
+                    "model.layers.0.mlp.experts.down_proj.weight".to_string(),
+                    3,
+                    64
+                ),
+            ],
+            "the expert stacks must be listed at the expert width (`affine`'s \
+             bits), NOT the router's — they are the only width separating the \
+             attn4-router8 presets from each other",
+        );
+
+        // Nothing is claimed for a dense load.
+        assert!(affine_tensors_of(&FieldLoad::LinearDense("x".into())).is_empty());
+
+        // ⛔ EVERY row names the `.weight` TENSOR, not the role. The runtime
+        // matcher compares patterns against full tensor names, so a row that
+        // stopped at the role would match nothing and the gate would go silently
+        // dead — it fails open, so no test of the widths themselves would notice.
+        for fl in [&moe, &router, &leaf, &gptoss] {
+            for (name, _, _) in affine_tensors_of(fl) {
+                assert!(
+                    name.ends_with(".weight"),
+                    "row `{name}` must name the .weight tensor",
+                );
+            }
+        }
+    }
+
+    /// Compression keeps the table at one row per role when every layer agrees,
+    /// and MUST fall back to concrete per-layer rows when they don't.
+    ///
+    /// ⛔ THE MLX MIXED/DYNAMIC (OptiQ) CASE. Those checkpoints give individual
+    /// layers their own widths through the `per_module` map, so starring the
+    /// layer index would claim layer 0's width for all of them — the exact kind
+    /// of unbacked claim that makes a fingerprint false-reject. No OptiQ
+    /// checkpoint is in tree today, which is why this is covered here rather
+    /// than left to one.
+    #[test]
+    fn compression_stars_a_uniform_role_and_keeps_a_per_layer_one_concrete() {
+        let uniform: Vec<(String, u32, u32)> = (0..3)
+            .map(|l| (format!("model.layers.{l}.self_attn.q_proj.weight"), 4, 64))
+            .collect();
+        assert_eq!(
+            compress_affine_rows(uniform),
+            vec![("model.layers.*.self_attn.q_proj.weight".to_string(), 4, 64)],
+            "a role every layer agrees on collapses to ONE starred row",
+        );
+
+        // Layer 1 is 8-bit (sensitivity-aware quant); 0 and 2 stay 4-bit.
+        let mixed: Vec<(String, u32, u32)> = vec![
+            ("model.layers.0.self_attn.q_proj.weight".to_string(), 4, 64),
+            ("model.layers.1.self_attn.q_proj.weight".to_string(), 8, 64),
+            ("model.layers.2.self_attn.q_proj.weight".to_string(), 4, 64),
+        ];
+        let got = compress_affine_rows(mixed.clone());
+        assert_eq!(
+            got.len(),
+            3,
+            "a role whose width varies by layer must keep every concrete row — starring it \
+             would claim one layer's width for all of them. Got: {got:?}",
+        );
+        for row in &mixed {
+            assert!(got.contains(row), "missing {row:?} from {got:?}");
+        }
+        assert!(
+            !got.iter().any(|(n, _, _)| n.contains('*')),
+            "no starred row may survive per-layer variation",
+        );
+    }
+}

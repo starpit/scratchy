@@ -5168,7 +5168,8 @@ pub const fn selector_lastrow_col(m: usize) -> usize {
 /// ⭐ THE KIND IS A **CONST GENERIC**, not a trait object, not a field, and above all not ambient state.
 ///
 /// This crate is driven by a PROC MACRO that knows the model as literals at expansion time
-/// (`codegen.rs` reads `head_dim`/`n_heads`/rung widths from the config and interpolates them), so the
+/// (the spyre compiler's `bake.rs` reads `head_dim`/`n_heads`/rung widths from the config and
+/// interpolates them), so the
 /// row kind is a COMPILE-TIME CONSTANT of the bundle being emitted. Writing it as a `bool` — worse, as a
 /// `thread_local! { Cell<bool> }` — demoted a constant to a variable, and a runtime variable is exactly
 /// what cannot be guarded at build time. That demotion is why 101 sites could branch on the row COUNT and

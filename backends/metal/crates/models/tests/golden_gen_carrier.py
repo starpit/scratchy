@@ -798,7 +798,7 @@ def build_rotary(head_dim, rotary_dim, max_pos, theta, proportional=False):
 
 
 def resolve_rotary_config(cfg, bounds):
-    """The rotary facts the macro bakes (codegen.rs rotary_load*): theta,
+    """The rotary facts the macro bakes (codegen/weights/weights_struct.rs rotary_load*): theta,
     partial factor, Gemma4 proportional-global, local theta. Returns a
     dict of {name: (head_dim, rotary_dim, max_pos, theta, proportional)}."""
     scalars = {k: v for k, v in cfg.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
@@ -2039,7 +2039,7 @@ def is_tied(arch, cfg):
 
 # ───────────────────────── synthetic checkpoint writer ─────────────────────────
 # Emits `model.safetensors` + `config.json` in HF layout from the SAME
-# tree tensors the oracle just executed, replicating codegen.rs
+# tree tensors the oracle just executed, replicating codegen/weights/prefix.rs
 # `safetensors_prefix` (digit-suffix translation, weight_leaf_renames,
 # layered `model.layers.{l}.{path}`, unlayered `model.{path}`, lm_head
 # top-level, decoder-prefix wrap/replace, packed-split row-wise fusion,
@@ -2377,7 +2377,7 @@ def pos_embed_keys_of(carrier_text):
 def write_vision_checkpoint(out_dir, arch, cfg, manifest, bounds, trees, carrier_text):
     """Vision-tower counterpart of write_checkpoint: same manifest →
     HF-layout safetensors, but through the VISION path rules
-    (codegen.rs safetensors_prefix's is_vision arm):
+    (codegen/weights/prefix.rs safetensors_prefix's is_vision arm):
       - layered keys → `<default_root>.<layered_subpath>.{l}.<leaf>`
       - unlayered keys → `<default_root>.<leaf>`
       - a first segment mapped in `subtrees` replaces the whole prefix
@@ -2727,10 +2727,11 @@ def main():
                 cfg["num_global_key_value_heads"] = 1
         # mrope_section: bands cover the ROTARY half (rotary_dim/2), so
         # a shrunk head_dim/partial factor needs the section rescaled to
-        # the new pair count — the macro's expansion guard (codegen.rs
-        # mrope_section_tokens) refuses a config whose section sums to
-        # anything else. Text decode is unaffected (all bands share the
-        # same 1D positions); only the written config must be consistent.
+        # the new pair count — the emitted FACTS' `MropeOf` bound
+        # (scratchy-ir model_facts.rs) fails the build of a config whose
+        # section sums to anything else. Text decode is unaffected (all
+        # bands share the same 1D positions); only the written config
+        # must be consistent.
         partial = cfg.get("partial_rotary_factor")
         if not isinstance(partial, (int, float)):
             partial = json_path(cfg, "rope_parameters.partial_rotary_factor")
@@ -2906,7 +2907,7 @@ def main():
                 set_leaf(trees, key, layer, init)
     trees = round_to_stored(trees)
     STATE["oracle_quant"] = prepare_quantized(arch, cfg, manifest, bounds, trees, carrier)
-    # codegen.rs `norm_weight_runtime_offset`: an MLX-affine checkpoint of a zero-centred arch
+    # codegen/facts.rs `norm_weight_runtime_offset`: an MLX-affine checkpoint of a zero-centred arch
     # stores its RMSNorm gains sanitized — `mlx_lm.convert` pre-adds the 1.0 — and the compiled
     # variant reads them as stored, so its checkpoint carries the full gain, executed as is.
     if STATE["norm_gain_offset"] and STATE["oracle_quant"] and affine_section(cfg) is not None:

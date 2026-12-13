@@ -165,3 +165,97 @@ fn translate_digit_suffix(seg: &str) -> String {
         seg.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{fuf_of, variant_of};
+
+    /// The three fp8 checkpoints' layer-0 and layer-3 tensors, from their safetensors headers
+    /// (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`): each resolves to fp8 iff the header
+    /// stores it F8_E4M3. A tensor that is a model weight's own reads `storage_format_for_weight`;
+    /// one inside a MoE bundle (a router's projection, an expert's) reads its bundle's format, unless
+    /// an `ignore` entry names its module, the way a target's loader must read each bundle tensor.
+    /// Only a Linear's `.weight` is ever quantized (compressed-tensors `targets: ["Linear"]`).
+    #[test]
+    fn fp8_storage_follows_each_checkpoints_header() {
+        use crate::quantization::{StorageFormat, ignore_entry_matches, storage_format_for_weight};
+        use scratchy_subtile::handoff::{BUNDLE_PREFIX_REWRITES, PER_EXPERT_TENSOR_LEAVES};
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fp8_checkpoint_layer_dtypes.json");
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        // Every expert tensor leaf the fixture holds is one the shared table names.
+        let expert_leaves: Vec<&str> = PER_EXPERT_TENSOR_LEAVES.iter().map(|&(_, l)| l).collect();
+        for (arch, stem) in [
+            ("qwen3-5", "qwen3.8-27b"),
+            ("qwen3-5-moe", "qwen3.6-35b-a3b"),
+            ("gemma4-moe", "gemma-4-26b-a4b-it"),
+        ] {
+            let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
+                .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
+            let ignore = &model.quantization.as_ref().unwrap().modules_to_not_convert;
+            let (program, fuf) = fuf_of(arch, &model);
+            // Each layer-0/3 weight's checkpoint prefix (a bundle's as its tensors sit on disk).
+            let mut weights: Vec<(String, String, StorageFormat)> = Vec::new();
+            for input in fuf.nodes.iter().flat_map(|n| &n.inputs) {
+                if let crate::fuf::FufInput::Weight { id, index, storage } = input
+                    && matches!(index.map(|i| i.0), Some(0 | 3))
+                {
+                    let prefix =
+                        safetensors_prefix(program.weight_naming(), &model.arch, *id, *index);
+                    let prefix = (BUNDLE_PREFIX_REWRITES.iter())
+                        .find_map(|&(from, to)| Some(format!("{}{to}", prefix.strip_suffix(from)?)))
+                        .unwrap_or(prefix);
+                    let dotted = program.weights.path(*id).join(".");
+                    let fmt = storage_format_for_weight(&program, &fuf, *id, *index, &model);
+                    assert_eq!(&fmt, storage, "{stem}: {prefix}'s annotated storage");
+                    weights.push((prefix, dotted, fmt));
+                }
+            }
+            let tensors = fixture["models"][stem]["tensors"].as_object().unwrap();
+            assert!(tensors.len() > 20, "{stem}: the fixture's layers 0 and 3");
+            let mut experts = 0;
+            for (name, dtype) in tensors {
+                // The loader reads HF's `model.language_model.` decoder under ours.
+                let name = name.replace("model.language_model.", "language_model.model.");
+                let (prefix, dotted, fmt) = (weights.iter())
+                    .filter(|(p, ..)| name == *p || name.starts_with(&format!("{p}.")))
+                    .max_by_key(|(p, ..)| p.len())
+                    .unwrap_or_else(|| panic!("{stem}: no model weight loads {name}"));
+                let leaf = name[prefix.len()..].trim_start_matches('.');
+                let fp8 = match leaf {
+                    "" | "weight" => matches!(fmt, StorageFormat::Fp8 { .. }),
+                    sub => {
+                        let Some(sub) = sub.strip_suffix(".weight") else {
+                            assert_eq!(dtype, "BF16", "{stem}: {name} is no Linear's weight");
+                            continue;
+                        };
+                        // An expert's own tensor: `….{e}.<leaf>`, the leaf the shared table names.
+                        let segs: Vec<&str> = sub.split('.').collect();
+                        if let Some(e) = segs.iter().position(|s| s.parse::<u32>().is_ok()) {
+                            let leaf = format!("{}.weight", segs[e + 1..].join("."));
+                            assert!(expert_leaves.contains(&leaf.as_str()), "{stem}: {name}");
+                            experts += 1;
+                        }
+                        let (role, module) = (format!("{dotted}.{sub}"), format!("{prefix}.{sub}"));
+                        matches!(fmt, StorageFormat::Fp8 { .. })
+                            && !(ignore.iter())
+                                .any(|e| ignore_entry_matches(e, &role, || module.clone()))
+                    }
+                };
+                assert_eq!(
+                    fp8,
+                    dtype == "F8_E4M3",
+                    "{stem}: {name} is {dtype}, resolved {fmt:?}"
+                );
+            }
+            // The MoE checkpoints' expert 0, gate, up and down, at both layers.
+            assert_eq!(
+                experts,
+                if arch == "qwen3-5" { 0 } else { 6 },
+                "{stem}'s expert tensors"
+            );
+        }
+    }
+}

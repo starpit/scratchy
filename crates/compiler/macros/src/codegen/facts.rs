@@ -68,7 +68,7 @@ pub(crate) fn norm_weight_runtime_offset(model: &ModelParams) -> f32 {
 /// decoder, a recurrent hybrid's attention layers only (its Mamba / Gated-DeltaNet layers hold
 /// none), no layer of an encoder or a vision tower. The KV pool holds these layers' tensors.
 #[derive(Default)]
-pub struct KvCacheLayers(pub(in crate::codegen) Vec<u32>);
+pub struct KvCacheLayers(Vec<u32>);
 
 impl KvCacheLayers {
     /// The layer index of every `kv_cache[layer]` the unrolled graph names.
@@ -110,7 +110,7 @@ impl KvCacheLayers {
 /// checkpoint). A config that states no scheme stores K and V unscaled. A config that states one
 /// holds its per-layer values only in the checkpoint's tensors, which no build-time path reads, so
 /// its cache stays dense ([`scratchy_ir::DenseReason::StatedKvScales`]), never at an assumed scale.
-pub(in crate::codegen) fn kv_cache_scales(
+fn kv_cache_scales(
     scheme: Option<crate::quantization::KvCacheScheme>,
 ) -> Result<scratchy_forward_compiler::KvCacheScales, scratchy_ir::DenseReason> {
     match scheme {
@@ -1248,3 +1248,622 @@ pub(crate) fn mla_of(fuf: &Fuf, model: &ModelParams) -> Option<scratchy_ir::mode
 /// block draft. The engine's lane cap (`scratchy_serving_engine::spec_decode::BLOCK_LANES`) is
 /// asserted equal where both are in scope (`scratchy_forward_compiler::DFLASH2_BLOCK_LANES`).
 pub const DFLASH2_BLOCK_LANES: u64 = scratchy_forward_compiler::DFLASH2_BLOCK_LANES as u64;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{arch_configs, dsl_of, fuf_of, fuf_of_ast, variant_of};
+    use scratchy_ir::model_facts::raw;
+
+    /// Helper: build a minimal `ModelParams` from raw bound values
+    /// for canonical-params shard tests. Only the fields
+    /// `emit_canonical_params_impl` actually reads are populated;
+    /// everything else gets a sensible default.
+    fn shard_test_model(
+        num_attention_heads: u64,
+        num_key_value_heads: u64,
+        head_dim: u64,
+        intermediate_size: u64,
+    ) -> crate::config::ModelParams {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let mut bounds: BTreeMap<String, u64> = BTreeMap::new();
+        bounds.insert("num_attention_heads".into(), num_attention_heads);
+        bounds.insert("num_key_value_heads".into(), num_key_value_heads);
+        bounds.insert("head_dim".into(), head_dim);
+        bounds.insert("intermediate_size".into(), intermediate_size);
+        bounds.insert("num_hidden_layers".into(), 1);
+        let scalars = BTreeMap::from([("rope_theta".to_string(), 10_000.0)]);
+        let text = crate::config::TextGeometry::of(&bounds, &scalars, &PathBuf::new())
+            .expect("the shard test model states its geometry");
+        crate::config::ModelParams {
+            name: "shard_test".into(),
+            source_stem: "shard-test".into(),
+            source_path: PathBuf::new(),
+            bounds,
+            scalars,
+            layer_sets: Default::default(),
+            quantization: None,
+            lender_quantization: None,
+            tie_word_embeddings: false,
+            architectures: Vec::new(),
+            drafts_for: Vec::new(),
+            drafter_repo_infix: None,
+            checkpoint_prefix: None,
+            head_layers_path: None,
+            published: None,
+            extra_tracked_paths: Vec::new(),
+            rope_scaling: None,
+            rope_scaling_hash: None,
+            mrope_section: None,
+            arch: Default::default(),
+            expert_activation: crate::config::ExpertActivation::Silu,
+            derived: BTreeMap::new(),
+            text,
+        }
+    }
+
+    /// A uniform decoder's KV layers: all of them.
+    fn every_layer(m: &ModelParams) -> KvCacheLayers {
+        let layers = m.text.layers.get() as u32;
+        KvCacheLayers((0..layers).collect())
+    }
+
+    /// ⭐ THE SCALE LAW, over EVERY checked-in config: the fill's `Attention::scale()`
+    /// states main's `attention_scale_for` value BIT FOR BIT. The oracle below is a
+    /// frozen copy of that deleted fn (verified identical to 64fd901475's), and the
+    /// value under test is the REAL fill — `fill_canonical_params` →
+    /// `attention().scale()` — over every `configs/<arch>/<stem>.json` the tree checks
+    /// in, walked from the tree (never a hand list, never a named model). The loop
+    /// also proves the fill's `head_dim > 0 … else 0.0` arm never fires for an
+    /// attention model: the oracle has no 0.0 arm, so a config where it did would
+    /// fail the bit comparison here.
+    #[test]
+    fn the_fill_states_the_frozen_scale_bit_for_bit_over_every_config() {
+        // FROZEN: main's `weight_vocab::attention_scale_for`, transcribed expression
+        // for expression. Priority, by the config key itself: `attention_multiplier`
+        // (a direct override) → `query_pre_attn_scalar.powf(-0.5)` → `1/sqrt(head_dim)`.
+        fn frozen_attention_scale_for(model: &ModelParams) -> f32 {
+            if let Some(s) = model.scalars.get("attention_multiplier") {
+                return *s as f32;
+            }
+            match model.scalars.get("query_pre_attn_scalar") {
+                Some(q) => (*q as f32).powf(-0.5),
+                None => {
+                    let head_dim_f = *model
+                        .bounds
+                        .get("head_dim")
+                        .expect("attention scale: head_dim missing from model config")
+                        as f32;
+                    1.0 / head_dim_f.sqrt()
+                }
+            }
+        }
+        // Every checked-in stem config: walk the arch configs dir, keeping model
+        // stems and dropping the dir's own metadata (arch spec, quantization and
+        // weights manifests, drift fragments). `load_file_declared` is the loader
+        // the build's walk uses for one stem — arch spec and overrides applied, so
+        // what loads here is what a build compiles.
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read the arch configs dir") {
+                let path = entry.expect("config entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "json")
+                    && !matches!(
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some("arch.json") | Some("quantizations.json") | Some("weights.json")
+                    )
+                    && !path.to_string_lossy().ends_with(".overrides.json")
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/arch/configs");
+        let mut paths = Vec::new();
+        walk(&root, &mut paths);
+        paths.sort();
+        let mut stated = 0usize;
+        for path in &paths {
+            // Load-or-refuse: a config shipping a mixed-bit affine quantization
+            // refuses under a backend that can't lower it (asserted by name
+            // inside the helper) and is skipped; otherwise it loads.
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let Some(model) = crate::config::assert_load_or_refuse_by_name(
+                &stem,
+                crate::config::load_file_declared(path),
+            ) else {
+                continue;
+            };
+            let facts = fill_canonical_params(
+                &model,
+                1,
+                None,
+                None,
+                &every_layer(&model),
+                None,
+                crate::target::KvStore::Dense,
+            )
+            .0;
+            // A body with no decoder attention (a vision tower, a drafter head) states
+            // no scale — the law is over the configs that do.
+            let Some(attention) = facts.attention() else {
+                continue;
+            };
+            stated += 1;
+            assert_eq!(
+                attention.scale().get().to_bits(),
+                frozen_attention_scale_for(&model).to_bits(),
+                "{}: the fill states a scale the frozen formula does not",
+                model.source_stem
+            );
+            // And both scale SITES state their law over the REAL filled value.
+            assert_eq!(
+                scratchy_subtile::subtile_ir::AttnScaleSite::InKernel
+                    .scale(attention)
+                    .to_bits(),
+                attention.scale().get().to_bits(),
+                "{}: InKernel states the model's own scale",
+                model.source_stem
+            );
+            assert_eq!(
+                scratchy_subtile::subtile_ir::AttnScaleSite::FoldedIntoWeights
+                    .scale(attention)
+                    .to_bits(),
+                1.0f32.to_bits(),
+                "{}: FoldedIntoWeights states exactly 1.0",
+                model.source_stem
+            );
+        }
+        // ⛔ NOT VACUOUS: the walk must find the tree's attention stems, or the law
+        // above ran over nothing. The stated count is the MEASURED result (the floor
+        // is only the trap for a broken walk).
+        eprintln!(
+            "scale law: {stated} attention configs of {} checked-in stems",
+            paths.len()
+        );
+        assert!(
+            stated >= 100,
+            "the scale law ran over only {stated} attention configs of {} stems — the walk \
+             is wrong, not the tree",
+            paths.len()
+        );
+    }
+
+    /// `emit_canonical_params_impl` at `tp_world_size = 1` is
+    /// identity — bounds flow through unchanged. Pinning this so
+    /// task #7's outer-loop fanout cannot accidentally regress the
+    /// single-rank build (which is every per-arch-crate build under
+    /// `--features cuda` until activation lands).
+    #[test]
+    fn the_generated_impl_states_facts_and_no_derived_const() {
+        // Every const `CanonicalParams` derives from `FACTS` (`model_facts::raw`): a generated impl
+        // that restated one would be a second source beside `FACTS`, overriding the default.
+        const DERIVED: &[&str] = &[
+            "HEAD_DIM",
+            "NUM_Q_HEADS",
+            "NUM_KV_HEADS",
+            "Q_SIZE",
+            "KV_SIZE",
+            "INTERMEDIATE_SIZE",
+            "ATTN_SCALE",
+            "ATTN_SOFTCAP",
+            "SLIDING_WINDOW",
+            "FINAL_LOGIT_SOFTCAPPING",
+            "MROPE_SECTION",
+            "KV_CODEC",
+            "KV_CACHE_LAYERS",
+            "VISION_NUM_HEADS",
+            "VISION_HEAD_DIM",
+            "VISION_Q_SIZE",
+            "VISION_IN_FEATURES",
+            "VISION_ROPE_INTERLEAVED",
+            "VISION_ATTN_SCALE",
+            "VISION_PATCH_GRID_SIDE",
+            "VISION_POOL_KERNEL",
+            "RMS_NORM_EPS",
+            "NORM_WEIGHT_OFFSET",
+            "BLOCK_SIZE",
+            "GLOBAL_BLOCK_SIZE",
+            "GDN_NUM_K_HEADS",
+            "GDN_NUM_V_HEADS",
+            "GDN_HEAD_K_DIM",
+            "GDN_HEAD_V_DIM",
+            "GDN_CONV_KERNEL",
+            "GDN_CONV_DIM",
+            "SPEC_DRAFTS",
+            "DRAFT_CONV_GROUP",
+            "DRAFT_SELECTOR_RANK",
+            "DRAFT_MASK_TOKEN",
+            "TARGET_HIDDEN_WIDTH",
+            "TARGET_ROUTES_EXPERTS",
+            "DRAFT_CAPTURE_SLOTS",
+            "ROT_DIM",
+            "GLOBAL_HEAD_DIM",
+            "NUM_GLOBAL_KV_HEADS",
+            "GLOBAL_ROT_DIM",
+            "GLOBAL_Q_SIZE",
+            "ROPE_PROPORTIONAL",
+            "ROPE_ON_READ",
+            "ACT_DTYPE",
+            "HIDDEN_SIZE",
+            "VOCAB_SIZE",
+            "SCALE_DTYPE",
+        ];
+        let m = shard_test_model(32, 8, 128, 11008);
+        let (facts, mla) = fill_canonical_params(
+            &m,
+            1,
+            None,
+            None,
+            &every_layer(&m),
+            None,
+            crate::target::KvStore::Dense,
+        );
+        let ts = emit_canonical_params_impl(facts, &mla).to_string();
+        assert!(ts.contains("const FACTS"), "the impl states FACTS: {ts}");
+        for name in DERIVED {
+            assert!(
+                !ts.contains(&format!("const {name} :")),
+                "the generated impl restates {name}, which CanonicalParams derives from FACTS: {ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_params_at_tp_eq_1_is_identity() {
+        // Llama-2-7B-ish numbers: 32 q heads, 32 kv heads,
+        // head_dim=128, intermediate=11008.
+        let m = shard_test_model(32, 32, 128, 11008);
+        let facts = fill_canonical_params(
+            &m,
+            1,
+            None,
+            None,
+            &every_layer(&m),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        // Q size = 32 * 128 = 4096; KV size = 32 * 128 = 4096.
+        assert!(
+            raw::num_q_heads(facts) == 32,
+            "tp=1 must keep NUM_Q_HEADS = 32; got {}",
+            raw::num_q_heads(facts)
+        );
+        assert!(
+            raw::num_kv_heads(facts) == 32,
+            "tp=1 must keep NUM_KV_HEADS = 32; got {}",
+            raw::num_kv_heads(facts)
+        );
+        assert!(
+            raw::intermediate_size(facts) == 11008,
+            "tp=1 must keep INTERMEDIATE_SIZE = 11008; got {}",
+            raw::intermediate_size(facts)
+        );
+        assert!(
+            raw::q_size(facts) == 4096,
+            "tp=1 must keep Q_SIZE = 4096; got {}",
+            raw::q_size(facts)
+        );
+    }
+
+    /// `emit_canonical_params_impl` at `tp_world_size = 2` shards
+    /// every column-parallel dim by 2. The kernel-launch sizes that
+    /// flow through `<W as CanonicalParams>::…` constants in the
+    /// emitted `Instruction::eval` body MUST be the per-rank values
+    /// — nothing else in the compiled body is tp-aware.
+    #[test]
+    fn canonical_params_at_tp_eq_2_shards_column_parallel_dims() {
+        let m = shard_test_model(32, 32, 128, 11008);
+        let facts = fill_canonical_params(
+            &m,
+            2,
+            None,
+            None,
+            &every_layer(&m),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        assert!(
+            raw::num_q_heads(facts) == 16,
+            "tp=2 must shard NUM_Q_HEADS to 16; got {}",
+            raw::num_q_heads(facts)
+        );
+        assert!(
+            raw::num_kv_heads(facts) == 16,
+            "tp=2 must shard NUM_KV_HEADS to 16; got {}",
+            raw::num_kv_heads(facts)
+        );
+        assert!(
+            raw::intermediate_size(facts) == 5504,
+            "tp=2 must shard INTERMEDIATE_SIZE to 5504; got {}",
+            raw::intermediate_size(facts)
+        );
+        // Q_SIZE = (32/2) * 128 = 2048
+        assert!(
+            raw::q_size(facts) == 2048,
+            "tp=2 must compute Q_SIZE from sharded heads to 2048; got {}",
+            raw::q_size(facts)
+        );
+        assert!(
+            raw::kv_size(facts) == 2048,
+            "tp=2 must compute KV_SIZE from sharded heads to 2048; got {}",
+            raw::kv_size(facts)
+        );
+        // HEAD_DIM is per-head and never sharded.
+        assert!(
+            raw::head_dim(facts) == 128,
+            "tp=2 must keep HEAD_DIM = 128; got {}",
+            raw::head_dim(facts)
+        );
+    }
+
+    /// `emit_canonical_params_impl` at `tp_world_size = 8` shards
+    /// every column-parallel dim by 8. Pins the floor-divide
+    /// behavior on a value that's the upper bound of the compile-
+    /// time set — the compile() outer-loop fanout in task #7 stops
+    /// at tp=8 by default, so this is the largest case that ever
+    /// reaches emit.
+    #[test]
+    fn canonical_params_at_tp_eq_8_shards_column_parallel_dims() {
+        // Llama-3-8B-ish numbers: 32 q heads, 8 kv heads,
+        // head_dim=128, intermediate=14336.
+        let m = shard_test_model(32, 8, 128, 14336);
+        let facts = fill_canonical_params(
+            &m,
+            8,
+            None,
+            None,
+            &every_layer(&m),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        // 32 / 8 = 4
+        assert!(
+            raw::num_q_heads(facts) == 4,
+            "tp=8 must shard NUM_Q_HEADS to 4; got {}",
+            raw::num_q_heads(facts)
+        );
+        // 8 / 8 = 1
+        assert!(
+            raw::num_kv_heads(facts) == 1,
+            "tp=8 must shard NUM_KV_HEADS to 1; got {}",
+            raw::num_kv_heads(facts)
+        );
+        // 14336 / 8 = 1792
+        assert!(
+            raw::intermediate_size(facts) == 1792,
+            "tp=8 must shard INTERMEDIATE_SIZE to 1792; got {}",
+            raw::intermediate_size(facts)
+        );
+    }
+
+    /// ⭐ THE FLOAT8 STORE'S RULE, ON THE CHECKED-IN CONFIGS — a float8 store of 128-element sticks
+    /// (spyre's) gives granite-3.1-8b-instruct (head_dim 128) a float8 cache and
+    /// granite-3.1-2b-instruct (head_dim 64) a dense one; a dense store gives both dense; metal's
+    /// int8 store gives the 8b int8 as before.
+    #[test]
+    fn a_float8_store_takes_whole_stick_heads_and_leaves_the_rest_dense() {
+        let configs = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/arch/configs/granite");
+        let codec = |stem: &str, store: crate::target::KvStore| {
+            let path = configs.join(format!("{stem}.json"));
+            let model = crate::config::load_file_declared(&path)
+                .unwrap_or_else(|e| panic!("{stem} loads: {e:?}"));
+            fill_canonical_params(&model, 1, None, None, &every_layer(&model), None, store)
+                .0
+                .kv_codec()
+        };
+        let fp8 = crate::target::KvStore::Fp8E4m3(scratchy_ir::Fp8Heads::new(
+            std::num::NonZeroU32::new(128).expect("a stick holds elements"),
+        ));
+        let int8 = crate::target::KvStore::Int8(scratchy_ir::CodedHeads::new(64, 512));
+        assert_eq!(
+            codec("granite-3.1-8b-instruct", fp8),
+            scratchy_ir::KvCodec::Fp8E4m3(scratchy_ir::KvCacheScales::Unscaled)
+        );
+        assert_eq!(
+            codec("granite-3.1-2b-instruct", fp8),
+            scratchy_ir::KvCodec::Dense
+        );
+        assert_eq!(
+            codec("granite-3.1-8b-instruct", crate::target::KvStore::Dense),
+            scratchy_ir::KvCodec::Dense
+        );
+        assert_eq!(
+            codec("granite-3.1-8b-instruct", int8),
+            scratchy_ir::KvCodec::Int8
+        );
+    }
+
+    /// A config that states a `kv_cache_scheme` keeps a dense cache: its scales live only in the
+    /// checkpoint's tensors. One that states none stores K and V unscaled.
+    #[test]
+    fn a_stated_kv_cache_scheme_keeps_the_cache_dense() {
+        use crate::quantization::KvCacheScheme;
+        assert_eq!(
+            kv_cache_scales(Some(KvCacheScheme::Stated)),
+            Err(scratchy_ir::DenseReason::StatedKvScales)
+        );
+        assert_eq!(
+            kv_cache_scales(Some(KvCacheScheme::Absent)),
+            Ok(scratchy_forward_compiler::KvCacheScales::Unscaled)
+        );
+        assert_eq!(
+            kv_cache_scales(None),
+            Ok(scratchy_forward_compiler::KvCacheScales::Unscaled)
+        );
+    }
+
+    /// An fp8 checkpoint's expert banks (Qwen3.6's `moe_block`, Gemma 4's SwitchGLU) lower as
+    /// fp8 expert matmuls, each binding its scale as operand 3, for a target that realizes them
+    /// (`DenseExperts::Lower`); read as dense, their e4m3 bytes would be taken for bf16. A target
+    /// passing `Refuse` (Metal, Spyre) keeps the path it had: the Qwen bank refused, the Gemma one
+    /// the affine fallback.
+    #[test]
+    fn an_fp8_expert_bank_lowers_as_fp8_only_where_its_target_realizes_it() {
+        use crate::to_wavefront::{
+            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
+        };
+        use scratchy_subtile::lower::ExpertWeight;
+        use scratchy_subtile::subtile_ir::SubOp;
+        let prefix = KvPool::at_context(PrefixCapacity::new(
+            std::num::NonZeroU32::new(8192).unwrap(),
+        ));
+        for (arch, stem) in [
+            ("qwen3-5-moe", "qwen3.6-35b-a3b"),
+            ("gemma4-moe", "gemma-4-26b-a4b-it"),
+        ] {
+            let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
+                .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
+            let ast = crate::draft_capture::insert(&dsl_of(arch));
+            let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+            let lower = |experts| {
+                let wp = crate::workload::WorkloadPoint {
+                    num_tokens: 1,
+                    sk_bucket: 256,
+                };
+                let bounds = bounds_for_wp(&model, wp, 1);
+                // #1093: the bridge takes the config params and the typed facts together.
+                let facts = fill_canonical_params(
+                    &model,
+                    1,
+                    None,
+                    None,
+                    &KvCacheLayers::of(&fuf),
+                    None,
+                    crate::target::KvStore::Dense,
+                )
+                .0;
+                let bridge = crate::to_wavefront::BridgeModel {
+                    params: &model,
+                    facts: &facts,
+                };
+                lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, experts)
+            };
+            let lowered = lower(DenseExperts::Lower).expect("the fp8 model lowers");
+            let banks: Vec<_> = (lowered.input.ops.iter())
+                .filter_map(|o| match o.op {
+                    SubOp::ExpertMatmul { weight, .. } => Some((weight, o.inputs.len())),
+                    _ => None,
+                })
+                .collect();
+            assert!(!banks.is_empty(), "{stem}: no expert matmul");
+            for bank in banks {
+                assert_eq!(bank, (ExpertWeight::Fp8Dynamic, 4), "{stem}");
+            }
+            let refused = lower(DenseExperts::Refuse);
+            let kept = (refused.iter().flat_map(|l| &l.input.ops)).all(|o| {
+                !matches!(
+                    o.op,
+                    SubOp::ExpertMatmul {
+                        weight: ExpertWeight::Fp8Dynamic | ExpertWeight::Dense,
+                        ..
+                    }
+                )
+            });
+            assert!(kept, "{stem}: an fp8 expert matmul under Refuse");
+            assert_eq!(
+                refused.is_err(),
+                arch == "qwen3-5-moe",
+                "{stem}: Refuse's path"
+            );
+        }
+    }
+
+    /// A drafter's capture is the compiler's (`draft_capture`), not an arch's, so every decoder
+    /// arch hosts one: a target with no drafter beside it unrolls to the tiles its DSL alone does,
+    /// and one whose drafter reads layer 1 captures that layer and no other.
+    #[test]
+    fn every_decoder_arch_hosts_a_drafter_capture() {
+        use crate::config::LayerSet;
+        use crate::draft_capture::DRAFT_CAPTURE_LAYERS;
+        for (arch, stem) in [
+            ("commandr", "c4ai-command-r-v01"),
+            ("gemma2", "gemma2-27b"),
+            ("gemma3", "gemma-3-12b-it"),
+            ("gemma4", "gemma-4-12b-it"),
+            ("gemma4-moe", "gemma-4-26b-a4b-it"),
+            ("glm4-moe", "glm-4.5-air"),
+            ("gpt-oss", "gpt-oss-20b"),
+            ("granite", "granite-3.0-2b-base"),
+            ("llama", "llama-3.2-1b"),
+            ("mistral", "mistral-7b-instruct-v0.3"),
+            ("mixtral", "mixtral-8x7b-instruct-v0.1"),
+            ("nemotron-h", "nemotron-3-nano-30b-a3b"),
+            ("nemotron-h-latent", "nemotron-3-super-120b-a12b"),
+            ("phi3", "phi-3-5-mini-instruct"),
+            ("qwen2", "qwen2.5-0.5b"),
+            ("qwen2-moe", "slimed-qwen-3"),
+            ("qwen3", "qwen3-0.6b"),
+            ("qwen3-5", "qwen3.5-0.8b"),
+            ("qwen3-5-moe", "qwen3.6-35b-a3b"),
+            ("qwen3-moe", "qwen3-30b-a3b-instruct-2507"),
+        ] {
+            let path = arch_configs(arch).join(format!("{stem}.json"));
+            let mut model = crate::config::load_file_declared(&path).expect("load");
+            let (_, written) = fuf_of_ast(arch, &model, &dsl_of(arch));
+            let (_, compiled) = fuf_of(arch, &model);
+            assert_eq!(
+                format!("{:?}", written.nodes),
+                format!("{:?}", compiled.nodes),
+                "{arch}: a target with no drafter must unroll as its DSL does",
+            );
+            let set = LayerSet::of([1]);
+            model
+                .layer_sets
+                .insert(DRAFT_CAPTURE_LAYERS.to_string(), set);
+            let (_, captured) = fuf_of(arch, &model);
+            let captures = (captured.nodes.iter())
+                .filter(|n| n.op == OpKind::CaptureHidden)
+                .count();
+            assert_eq!(
+                captures, 1,
+                "{arch}: a drafter reading layer 1 captures it alone"
+            );
+        }
+    }
+
+    /// A recurrent hybrid holds KV in its attention layers only: its KV layers are exactly its
+    /// `attention_layers`, a proper subset the pool compacts to (`KV_CACHE_LAYERS`). Layers that
+    /// all hold KV are no subset.
+    #[test]
+    fn a_recurrent_hybrids_kv_layers_are_its_attention_layers() {
+        let preset = "mlx-affine-b4-g64-qembed";
+        for (arch, stem) in [
+            ("nemotron-h", "nemotron-3-nano-30b-a3b"),
+            ("nemotron-h-latent", "nemotron-3-super-120b-a12b"),
+            ("nemotron-h", "nemotron-3-nano-30b-a3b-parity-tiny"),
+            ("nemotron-h", "nemotron-3-nano-30b-a3b-mamba-parity-tiny"),
+        ] {
+            let Some(model) = variant_of(arch, stem, preset) else {
+                continue;
+            };
+            let (_, fuf) = fuf_of(arch, &model);
+            let kv = KvCacheLayers::of(&fuf);
+            let attention: Vec<u32> = model.layer_sets["attention_layers"]
+                .members()
+                .iter()
+                .map(|&l| l as u32)
+                .collect();
+            let layers = model.bounds["num_hidden_layers"] as usize;
+            assert!(!attention.is_empty() && attention.len() < layers, "{stem}");
+            assert_eq!(
+                kv.proper_subset(layers),
+                Some(attention.as_slice()),
+                "{stem}"
+            );
+            assert_eq!(
+                kv.proper_subset(kv.count()),
+                None,
+                "{stem}: every layer holds KV"
+            );
+        }
+    }
+}

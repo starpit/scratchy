@@ -111,7 +111,7 @@ pub fn group_accessors_by_base(accessors: &[WeightAccessor]) -> Vec<AccessorGrou
 /// `"vision_tower.vision_model.encoder.layers.0."` for Gemma3-MM).
 /// `None` for decoder bodies — the function only knows about
 /// `model.layers.0.`.
-pub(in crate::codegen) fn layer_templated_prefix_expr(
+fn layer_templated_prefix_expr(
     layer0_prefix: &str,
     vision_layered_root_with_zero: Option<&str>,
     decoder_layered_root_with_zero: Option<&str>,
@@ -984,7 +984,7 @@ fn gemma_router_affine_ts(affine: Option<(u32, u32)>) -> TokenStream {
 /// The affine bits a layered plan's load call takes: one width, or a fused-MoE bank's
 /// per-projection widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::codegen) enum PlanBits {
+enum PlanBits {
     Width(u32),
     Expert(crate::quantization::ExpertBits),
 }
@@ -1159,7 +1159,7 @@ pub(in crate::codegen) fn emit_group_let(
 /// `DeepSeekV2Moe` falls through to a layered-MoE helper still
 /// emitted inline (only DeepSeek arches use it; not worth a helper
 /// crossing the scratchy-forward-compiler / target-crate seam).
-pub(in crate::codegen) fn emit_layered_load_body(
+fn emit_layered_load_body(
     plan: &FieldLoad,
     n_layers: u32,
     tp_world_size: u8,
@@ -2558,17 +2558,491 @@ pub fn emit_weight_accessors_impl(
     }
 }
 
-// ── Forward fn emission ──────────────────────────────────────────
-//
-// The macro lowers each canonical tape_index's solved FUF into a flat
-// instruction list (a `&[Op]` static slice), emits one per-arch
-// `Op` enum + one per-arch `__interpret` helper, then emits one
-// thin per-tape_index fn per (forward, backbone) × workload-point that:
-// 1. allocates the runtime tile table,
-// 2. runs the alias prelude (zero-copy `View` aliases the lowering
-//    surfaced via `output_alias`),
-// 3. calls `__interpret(&FORWARD_M_<N>, &mut __tiles, …)`,
-// 4. takes ownership of the slot the lowering tagged as final.
-//
-// Buckets that fold onto a canonical share the canonical's body via
-// the bucket table.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weight_vocab::WeightAccessor;
+    use quote::format_ident;
+
+    #[test]
+    fn accessor_methods_compress_layered_fields_to_slice_index() {
+        // Three layers' worth of `input_layernorm_<n>` fields collapse
+        // into ONE `pub fn input_layernorm(&self, layer: u32) ->
+        // &RmsNorm` whose body is a single slice index — no per-layer
+        // arms, no 40-arm match. This is the load-bearing invariant
+        // for the impl Weights compression: 40 arms × 5+ accessors
+        // worth of Rust tokens disappear.
+        let ty: TokenStream = quote! { crate::__gpu::layers::RmsNorm };
+        let accessors = (0u64..3)
+            .map(|n| WeightAccessor {
+                name: format_ident!("input_layernorm_{}", n),
+                rust_type: ty.clone(),
+                kind: crate::weight_vocab::WeightKind::RmsNorm,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(n)))],
+            })
+            .collect::<Vec<_>>();
+        let ts = emit_weights_accessor_methods(&accessors, &ModelDims::default()).to_string();
+        assert!(ts.contains("impl Weights"));
+        assert!(ts.contains("fn input_layernorm"));
+        assert!(ts.contains("layer : u32"));
+        // Single slice index — no match arm bloat. The body is
+        // `unsafe { self.input_layernorm.get_unchecked(layer as usize) }`.
+        assert!(ts.contains("self . input_layernorm . get_unchecked"));
+        assert!(ts.contains("layer as usize"));
+        // No 40-arm match anymore — the per-layer arms are gone.
+        assert!(!ts.contains("match layer"));
+        // No per-layer field references — the data lives in a single
+        // `Vec<T>` field with the base name.
+        assert!(!ts.contains("input_layernorm_0"));
+        assert!(!ts.contains("input_layernorm_1"));
+        assert!(!ts.contains("input_layernorm_2"));
+        // No format-args bloat.
+        assert!(!ts.contains("out of range"));
+        assert!(!ts.contains("panic"));
+    }
+
+    #[test]
+    fn accessor_methods_emit_unit_arm_for_unlayered_fields() {
+        // `embed_tokens` has no trailing layer index; the method
+        // ignores its layer arg and returns the field directly. Same
+        // shape as before the Vec compression — unindexed accessors
+        // never had a match.
+        let accessors = vec![WeightAccessor {
+            name: format_ident!("embed_tokens"),
+            rust_type: quote! { crate::__gpu::layers::Embedding },
+            kind: crate::weight_vocab::WeightKind::Embedding,
+            source_weights: vec![],
+        }];
+        let ts = emit_weights_accessor_methods(&accessors, &ModelDims::default()).to_string();
+        assert!(ts.contains("fn embed_tokens"));
+        // Unindexed accessor's layer arg is `_: u32` — the underscore
+        // prefix on `_layer` was unnecessary chars, dropped along
+        // with per-method `#[cfg]` / `#[inline]` / `#[allow]` attrs.
+        assert!(ts.contains("_ : u32"));
+        assert!(ts.contains("& self . embed_tokens"));
+        // No `match` block for non-layered accessors — the body is
+        // a direct field reference, branchless. No slice index either.
+        assert!(!ts.contains("match layer"));
+        assert!(!ts.contains("get_unchecked"));
+    }
+
+    #[test]
+    #[should_panic(expected = "mixes layered and non-layered")]
+    fn accessor_methods_panic_on_mixed_layered_and_unlayered() {
+        // Pathological: an accessor base with both an indexed and
+        // an un-indexed field. Codegen must refuse — there's no
+        // sensible single method body for the mix, and silently
+        // picking one would mask a solver / Impl bug.
+        let ty: TokenStream = quote! { crate::__gpu::layers::RmsNorm };
+        let accessors = vec![
+            WeightAccessor {
+                name: format_ident!("norm"),
+                rust_type: ty.clone(),
+                kind: crate::weight_vocab::WeightKind::RmsNorm,
+                source_weights: vec![],
+            },
+            WeightAccessor {
+                name: format_ident!("norm_0"),
+                rust_type: ty.clone(),
+                kind: crate::weight_vocab::WeightKind::RmsNorm,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+            },
+        ];
+        let _ = emit_weights_accessor_methods(&accessors, &ModelDims::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "mismatched types")]
+    fn accessor_methods_panic_on_type_disagreement_within_a_base() {
+        // Two layers under the same base claim different `rust_type`s
+        // — codegen invariant violation, not a recoverable case.
+        let accessors = vec![
+            WeightAccessor {
+                name: format_ident!("input_layernorm_0"),
+                rust_type: quote! { crate::__gpu::layers::RmsNorm },
+                kind: crate::weight_vocab::WeightKind::RmsNorm,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+            },
+            WeightAccessor {
+                name: format_ident!("input_layernorm_1"),
+                rust_type: quote! { crate::__gpu::layers::LinearLayer },
+                kind: crate::weight_vocab::WeightKind::Linear,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+            },
+        ];
+        let _ = emit_weights_accessor_methods(&accessors, &ModelDims::default());
+    }
+
+    #[test]
+    fn accessor_methods_empty_input_yields_empty_tokens() {
+        // No accessors → no impl block. (Empty `impl Weights {}`
+        // would be valid Rust but pointless; the codegen elides it.)
+        let ts = emit_weights_accessor_methods(&[], &ModelDims::default()).to_string();
+        assert!(ts.is_empty());
+    }
+
+    // ── group_accessors_by_base / Vec compression invariants ────────
+
+    fn ln_acc(layer: Option<u64>) -> WeightAccessor {
+        let name = match layer {
+            Some(n) => format_ident!("input_layernorm_{}", n),
+            None => format_ident!("input_layernorm"),
+        };
+        WeightAccessor {
+            name,
+            rust_type: quote! { crate::__gpu::layers::RmsNorm },
+            kind: crate::weight_vocab::WeightKind::RmsNorm,
+            // The layer rides the source weight, as `accessor_base_layer`
+            // reads it in production.
+            source_weights: vec![(crate::classified::WeightId(0), layer.map(UnrollIndex))],
+        }
+    }
+
+    #[test]
+    fn group_accessors_layered_collapses_to_one_group() {
+        let accs: Vec<_> = (0u64..4).map(|n| ln_acc(Some(n))).collect();
+        let groups = group_accessors_by_base(&accs);
+        assert_eq!(groups.len(), 1, "all 4 layers share one base group");
+        let g = &groups[0];
+        assert_eq!(g.base, "input_layernorm");
+        assert!(
+            matches!(g.kind, AccessorGroupKind::LayeredContiguous),
+            "all entries are indexed and start at layer 0 → LayeredContiguous"
+        );
+        assert_eq!(g.entries.len(), 4);
+        for (i, (layer_opt, _acc)) in g.entries.iter().enumerate() {
+            assert_eq!(
+                *layer_opt,
+                Some(UnrollIndex(i as u64)),
+                "contiguous layers 0..N"
+            );
+        }
+    }
+
+    #[test]
+    fn group_accessors_unindexed_is_one_entry_with_none() {
+        let accs = vec![WeightAccessor {
+            name: format_ident!("embed_tokens"),
+            rust_type: quote! { crate::__gpu::layers::Embedding },
+            kind: crate::weight_vocab::WeightKind::Embedding,
+            source_weights: vec![],
+        }];
+        let groups = group_accessors_by_base(&accs);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.base, "embed_tokens");
+        assert!(matches!(g.kind, AccessorGroupKind::Unindexed));
+        assert_eq!(g.entries.len(), 1);
+        assert_eq!(g.entries[0].0, None);
+    }
+
+    #[test]
+    fn group_accessors_orders_groups_alphabetically() {
+        // Order matters: a tied `lm_head` references `embed_tokens`,
+        // so `embed_tokens`'s let-binding must precede `lm_head`'s in
+        // the load body. Alphabetical ordering preserves that without
+        // a special sort.
+        let accs = vec![
+            WeightAccessor {
+                name: format_ident!("lm_head"),
+                rust_type: quote! { crate::__gpu::layers::LinearLayer },
+                kind: crate::weight_vocab::WeightKind::Linear,
+                source_weights: vec![],
+            },
+            WeightAccessor {
+                name: format_ident!("embed_tokens"),
+                rust_type: quote! { crate::__gpu::layers::Embedding },
+                kind: crate::weight_vocab::WeightKind::Embedding,
+                source_weights: vec![],
+            },
+            ln_acc(Some(0)),
+            ln_acc(Some(1)),
+        ];
+        let groups = group_accessors_by_base(&accs);
+        let bases: Vec<_> = groups.iter().map(|g| g.base.as_str()).collect();
+        assert_eq!(bases, vec!["embed_tokens", "input_layernorm", "lm_head"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "mixes layered and non-layered")]
+    fn group_accessors_panics_on_mixed_layered_unindexed() {
+        let accs = vec![ln_acc(None), ln_acc(Some(0))];
+        let _ = group_accessors_by_base(&accs);
+    }
+
+    #[test]
+    #[should_panic(expected = "mismatched types")]
+    fn group_accessors_panics_on_type_disagreement() {
+        let accs = vec![
+            WeightAccessor {
+                name: format_ident!("input_layernorm_0"),
+                rust_type: quote! { crate::__gpu::layers::RmsNorm },
+                kind: crate::weight_vocab::WeightKind::RmsNorm,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(0)))],
+            },
+            WeightAccessor {
+                name: format_ident!("input_layernorm_1"),
+                rust_type: quote! { crate::__gpu::layers::LinearLayer },
+                kind: crate::weight_vocab::WeightKind::Linear,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+            },
+        ];
+        let _ = group_accessors_by_base(&accs);
+    }
+
+    #[test]
+    fn group_accessors_sparse_layered_falls_back_to_per_layer_fields() {
+        // Layered group with a gap (layers 0 and 2, missing 1) →
+        // LayeredSparse, not a Vec. Real-world archs hit sparse
+        // layouts (DeepSeek MoE on layers 1..N, future per-window-
+        // size attention overrides), so codegen must accept them
+        // and emit per-layer fields + match-arm accessors.
+        let accs = vec![ln_acc(Some(0)), ln_acc(Some(2))];
+        let groups = group_accessors_by_base(&accs);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert!(matches!(g.kind, AccessorGroupKind::LayeredSparse));
+        // Entries preserve the layer indices the group originally
+        // had — no padding/None at the gap.
+        assert_eq!(
+            g.entries.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec![Some(UnrollIndex(0)), Some(UnrollIndex(2))]
+        );
+    }
+
+    #[test]
+    fn group_accessors_layered_starting_above_zero_is_sparse() {
+        // DeepSeek-V2's `moe` accessor: layer 0 is dense FFN, layers
+        // 1..N are MoE — `moe` only exists for 1..N. The Vec-compressed
+        // path would be off-by-one (Vec[layer as usize] reads layer
+        // L from index L instead of L-1), so non-zero-starting groups
+        // also take the sparse fallback.
+        let accs = vec![ln_acc(Some(1)), ln_acc(Some(2))];
+        let groups = group_accessors_by_base(&accs);
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert!(matches!(g.kind, AccessorGroupKind::LayeredSparse));
+    }
+
+    #[test]
+    fn accessor_methods_emit_match_for_sparse_layered_groups() {
+        // The sparse path emits per-layer fields and a match-arm
+        // accessor that's identical in shape to the legacy
+        // pre-Vec-compression emit. Codegen-issued static rows only
+        // pass layers that exist, so the catch-all is
+        // `unreachable_unchecked`.
+        let accs = vec![
+            WeightAccessor {
+                name: format_ident!("moe_1"),
+                rust_type: quote! { crate::__gpu::layers_moe::DeepSeekV2MoELayer },
+                kind: crate::weight_vocab::WeightKind::DeepSeekMoe,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(1)))],
+            },
+            WeightAccessor {
+                name: format_ident!("moe_2"),
+                rust_type: quote! { crate::__gpu::layers_moe::DeepSeekV2MoELayer },
+                kind: crate::weight_vocab::WeightKind::DeepSeekMoe,
+                source_weights: vec![(crate::classified::WeightId(0), Some(UnrollIndex(2)))],
+            },
+        ];
+        // No typed dims: a DeepSeek MoE bundle is no handle kind, so its accessor returns the
+        // bare layer.
+        let ts = emit_weights_accessor_methods(&accs, &ModelDims::default()).to_string();
+        assert!(ts.contains("fn moe"));
+        assert!(ts.contains("match layer"));
+        // `Literal::u32_unsuffixed` emits the bare integer; the
+        // arm body resolves to it via the inferred match-arm type.
+        assert!(ts.contains("1 => & self . moe_1"));
+        assert!(ts.contains("2 => & self . moe_2"));
+        assert!(ts.contains("unreachable_unchecked"));
+        // Sparse groups don't take the Vec path.
+        assert!(!ts.contains("get_unchecked"));
+    }
+
+    // ── Vec compression: layered prefix templating ──────────────────
+
+    #[test]
+    fn layer_template_replaces_layers_dot_zero_with_runtime_format() {
+        let ts =
+            layer_templated_prefix_expr("model.layers.0.input_layernorm", None, None).to_string();
+        // Routes through the `layer_weight_path` helper so the
+        // emitted load_with body has one fn-call per accessor per
+        // layer instead of the 5-line `format!()` macro expansion.
+        assert!(
+            ts.contains("layer_weight_path"),
+            "expected layer_weight_path call, got: {ts}"
+        );
+        assert!(
+            ts.contains("\"input_layernorm\""),
+            "expected suffix string literal, got: {ts}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "doesn't start with `model.layers.0`")]
+    fn layer_template_rejects_unindexed_prefix() {
+        // `lm_head` and `model.embed_tokens` are unindexed prefixes;
+        // they must never reach the layered template helper. A panic
+        // here surfaces a `default_required_weights` bug instead of
+        // silently emitting a malformed Vec build.
+        let _ = layer_templated_prefix_expr("model.embed_tokens", None, None);
+    }
+
+    #[test]
+    fn emit_layered_load_body_uses_layer_template_for_rmsnorm() {
+        let plan = FieldLoad::RmsNorm("model.layers.0.input_layernorm".to_string(), 1e-5);
+        let ts =
+            emit_layered_load_body(&plan, 32, 1, None, "model.layers", None, false).to_string();
+        // Delegates to the load_layered_rms_norm helper in
+        // scratchy-forward-compiler. The closure / collect / Vec annotation
+        // the loop used to emit per accessor are now owned by the
+        // helper — call sites collapse to one line.
+        assert!(
+            ts.contains("load_layered_rms_norm"),
+            "expected helper call, got: {ts}"
+        );
+        // Threads (gw, n_layers, suffix, eps) — the suffix is the
+        // post-`model.layers.0.` tail, n_layers is the count.
+        assert!(ts.contains("\"input_layernorm\""));
+        assert!(ts.contains("32"));
+        // and bakes the static eps literal.
+        assert!(ts.contains("0.00001"));
+        // No closure / collect machinery on the call site.
+        assert!(!ts.contains(". collect"));
+        assert!(!ts.contains("| layer :"));
+    }
+
+    #[test]
+    fn emit_layered_load_body_binds_locals_for_concat_prefixes() {
+        // The `_concat` helpers take `&[&str]` of suffixes; the
+        // emitter strips each `model.layers.0.` prefix down to the
+        // tail and bakes them as a static `&[…]`. The per-iteration
+        // String binds + as_str refs the previous shape needed are
+        // now owned by `load_layered_linear_dense_concat`.
+        let plan = FieldLoad::LinearConcat(vec![
+            "model.layers.0.self_attn.q_proj".to_string(),
+            "model.layers.0.self_attn.k_proj".to_string(),
+            "model.layers.0.self_attn.v_proj".to_string(),
+        ]);
+        let ts =
+            emit_layered_load_body(&plan, 32, 1, None, "model.layers", None, false).to_string();
+        assert!(
+            ts.contains("load_layered_linear_dense_concat"),
+            "expected helper call, got: {ts}"
+        );
+        assert!(ts.contains("\"self_attn.q_proj\""));
+        assert!(ts.contains("\"self_attn.k_proj\""));
+        assert!(ts.contains("\"self_attn.v_proj\""));
+        // No per-iteration String bind / .as_str() / closure tokens.
+        assert!(!ts.contains("__p_0"));
+        assert!(!ts.contains(". as_str ()"));
+        assert!(!ts.contains("| layer :"));
+    }
+
+    /// At `tp_world_size = 1` every emitted load call must be
+    /// byte-identical to the pre-task-#5 build — the existing tests
+    /// above pin one direction (helper presence + suffix bake), this
+    /// one pins the negative: the `_sharded` variant must NOT appear.
+    /// Defends against a future regression that drops the `tp == 1`
+    /// short-circuit and silently routes the dense build through
+    /// `_sharded` with `world = 1`.
+    #[test]
+    fn emit_layered_load_body_at_tp_eq_1_emits_no_sharded_call() {
+        let plans: &[FieldLoad] = &[
+            FieldLoad::LinearDense("model.layers.0.self_attn.q_proj".to_string()),
+            FieldLoad::LinearDense("model.layers.0.self_attn.o_proj".to_string()),
+            FieldLoad::LinearDense("model.layers.0.input_layernorm".to_string()),
+            FieldLoad::LinearConcat(vec![
+                "model.layers.0.self_attn.q_proj".to_string(),
+                "model.layers.0.self_attn.k_proj".to_string(),
+                "model.layers.0.self_attn.v_proj".to_string(),
+            ]),
+            FieldLoad::Embedding("model.layers.0.embed_tokens".to_string()),
+        ];
+        for plan in plans {
+            let ts =
+                emit_layered_load_body(plan, 32, 1, None, "model.layers", None, false).to_string();
+            assert!(
+                !ts.contains("_sharded"),
+                "tp=1 must never emit a `_sharded` helper call (got: {ts})",
+            );
+            assert!(
+                !ts.contains("tp_rank"),
+                "tp=1 must not reference `tp_rank` (got: {ts})",
+            );
+        }
+    }
+
+    /// At tp>1, layered `LinearDense` accessors route to the sharded
+    /// helper with the right `dim` baked in: column-parallel
+    /// (q/k/v/gate/up) → `dim = 0`; row-parallel (o/down) → `dim = 1`.
+    /// The shard kind comes from the prefix's last segment via
+    /// `tp_lowering::shard_kind_for_dotted_prefix`. A regression that
+    /// flipped the dim or routed q_proj as row-parallel would mismatch
+    /// the FUF's sharded `<W>::*` constants → kernel shape error at
+    /// the first per-rank gemm; this test catches that at codegen time.
+    #[test]
+    fn emit_layered_load_body_at_tp_gt_1_dispatches_by_shard_kind() {
+        // Column-parallel (ShardDim0): q_proj. Expect `dim = 0` lit.
+        let q = FieldLoad::LinearDense("model.layers.0.self_attn.q_proj".to_string());
+        let ts = emit_layered_load_body(&q, 32, 2, None, "model.layers", None, false).to_string();
+        assert!(
+            ts.contains("load_layered_linear_dense_sharded"),
+            "tp=2 q_proj must route to sharded helper (got: {ts})",
+        );
+        assert!(
+            ts.contains("0usize"),
+            "q_proj must be dim=0 column-parallel (got: {ts})",
+        );
+        assert!(ts.contains("tp_rank"));
+
+        // Row-parallel (ShardDim1): o_proj. Expect `dim = 1` lit.
+        let o = FieldLoad::LinearDense("model.layers.0.self_attn.o_proj".to_string());
+        let ts = emit_layered_load_body(&o, 32, 2, None, "model.layers", None, false).to_string();
+        assert!(
+            ts.contains("load_layered_linear_dense_sharded"),
+            "tp=2 o_proj must route to sharded helper (got: {ts})",
+        );
+        assert!(
+            ts.contains("1usize"),
+            "o_proj must be dim=1 row-parallel (got: {ts})",
+        );
+
+        // Replicate (norm, etc.): NO sharded helper, even at tp>1.
+        let n = FieldLoad::LinearDense("model.layers.0.input_layernorm".to_string());
+        let ts = emit_layered_load_body(&n, 32, 2, None, "model.layers", None, false).to_string();
+        assert!(
+            !ts.contains("_sharded"),
+            "Replicate path must not route to sharded helper at tp>1 (got: {ts})",
+        );
+
+        // Concat (always column-parallel). A target that loads concats packed, which has no
+        // tensor-parallel load, routes every concat to the stream-free `_concat_packed`, whatever
+        // the world; any other routes a sharded world to `_concat_sharded`, which bakes the
+        // `world` literal but no `dim` arg (concat-sharded is always dim=0 internally).
+        let c = FieldLoad::LinearConcat(vec![
+            "model.layers.0.mlp.gate_proj".to_string(),
+            "model.layers.0.mlp.up_proj".to_string(),
+        ]);
+        let packed =
+            emit_layered_load_body(&c, 32, 4, None, "model.layers", None, true).to_string();
+        assert!(
+            packed.contains("load_layered_linear_dense_concat_packed")
+                && !packed.contains("_sharded"),
+            "a packed-concat target routes a tp=4 gate_up concat to concat_packed (got: {packed})",
+        );
+        let ts = emit_layered_load_body(&c, 32, 4, None, "model.layers", None, false).to_string();
+        assert!(
+            ts.contains("load_layered_linear_dense_concat_sharded"),
+            "tp=4 gate_up concat must route to concat_sharded (got: {ts})",
+        );
+        // The macro bakes `tp_world_size` as an unsuffixed integer
+        // literal cast to `usize` (e.g. `4 as usize`). Asserting on
+        // the bare `4 as usize` token sequence — the unsuffixed form
+        // is `proc_macro2::Literal::u8_unsuffixed`'s contract.
+        assert!(
+            ts.contains("4 as usize"),
+            "expected `4 as usize` for baked tp_world_size literal (got: {ts})",
+        );
+    }
+}

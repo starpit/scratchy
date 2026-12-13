@@ -13,8 +13,8 @@ pub(in crate::codegen) struct ExpertInputProbe {
     /// `switch_mlp.fc1` (mlx `SwitchMLP`'s own), then the per-expert names a conversion
     /// keeping nvidia's per-expert layout owns (`experts.0.fc1`, `experts.0.up_proj`) —
     /// the same chain `load_expert_projection` resolves. A checkpoint ships exactly one.
-    pub(in crate::codegen) tensors: Vec<String>,
-    pub(in crate::codegen) packed_cols: usize,
+    tensors: Vec<String>,
+    packed_cols: usize,
 }
 
 /// [`ExpertInputProbe`] for the model's last ungated `moe_block`: the experts' width is the op's
@@ -1018,5 +1018,573 @@ pub(in crate::codegen) fn emit_fingerprint_check(
             #rope_theta_check
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::graph::tests::layout_test_program;
+    use crate::fixtures::{arch_configs, config_of, fuf_of, variant_of};
+
+    /// Non-MLA arches (Llama / Qwen / etc.) keep the historical
+    /// `q_proj` leaf — the fp_leaf selection is purely opt-in for
+    /// archs whose manifest declares `q_a_proj`. (The MLA and flat-Q
+    /// MLA variants of this pin left with their deepseek-v3 configs,
+    /// #721.)
+    #[test]
+    fn fp8_block_disambiguation_uses_q_proj_for_non_mla_archs() {
+        let dir = arch_configs("qwen3");
+        let configs = crate::config::load_dir(
+            &dir,
+            &Default::default(),
+            &crate::config::Scope::all(),
+            &crate::target::Shared,
+        )
+        .expect("load qwen3 configs");
+        let manifest =
+            crate::weights_manifest::load_or_empty(&dir).expect("load qwen3 weights manifest");
+        let model = configs
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.quantization.as_ref().map(|qc| &qc.method),
+                    Some(crate::quantization::QuantMethod::Fp8 {
+                        block_size: Some(_),
+                        ..
+                    })
+                )
+            })
+            .expect("at least one Qwen3 FP8-block variant");
+        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        assert!(
+            ts.contains("q_proj.weight_scale_inv"),
+            "non-MLA FP8-block fingerprint should still use q_proj, got:\n{ts}",
+        );
+    }
+
+    /// The `rope_theta` literal a variant's fingerprint gates on, if any.
+    /// Parsed back out of the emitted token stream so the assertion is about
+    /// what the generated code will actually compare, not about our intent.
+    fn emitted_rope_theta(model: &crate::config::ModelParams, arch: &str) -> Option<f64> {
+        let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
+            .expect("load weights manifest");
+        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        // `quote`'s stringification spaces tokens out: `theta - 100000.0`.
+        let tail = ts.split("theta - ").nth(1)?;
+        let lit: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'e')
+            .collect();
+        Some(lit.parse().expect("emitted theta literal parses"))
+    }
+
+    /// ⛔ THE REGRESSION THIS GATE EXISTS FOR. `granite-3.0-2b-instruct` and
+    /// `granite-3.1-2b-instruct` are byte-identical on every other fingerprint
+    /// axis — same hidden/layers/vocab/heads/kv-heads, same (absent) quant
+    /// config, and neither declares `rope_scaling`, so the type and hash checks
+    /// cannot see them apart. They differ ONLY in `rope_theta` (10⁴ vs 5×10⁶),
+    /// which is baked as a literal into each one's `RotaryCache`. Before the
+    /// theta gate, a build carrying both — `model/granite`, or `model/all`,
+    /// which is CI's scope — served whichever `inventory` registered first, and
+    /// a mismatch is silent: shapes agree, the load succeeds, and the model
+    /// emits fluent-looking token soup.
+    #[test]
+    fn granite_3_0_and_3_1_are_separated_by_the_rope_theta_gate() {
+        let v30 = config_of("granite", "granite-3.0-2b-instruct");
+        let v31 = config_of("granite", "granite-3.1-2b-instruct");
+
+        // The premise: they really are indistinguishable without theta.
+        for key in [
+            "hidden_size",
+            "num_hidden_layers",
+            "vocab_size",
+            "num_attention_heads",
+            "num_key_value_heads",
+        ] {
+            assert_eq!(
+                v30.bounds.get(key),
+                v31.bounds.get(key),
+                "premise broken: granite 3.0 and 3.1 2b-instruct differ in {key}, so this test \
+                 is no longer exercising the collision the theta gate was added for",
+            );
+        }
+        assert!(
+            v30.rope_scaling.is_none() && v31.rope_scaling.is_none(),
+            "premise broken: one of these declares rope_scaling, so the pre-existing \
+             rope_scaling checks would already separate them",
+        );
+
+        let t30 = emitted_rope_theta(&v30, "granite").expect("granite 3.0 must gate on rope_theta");
+        let t31 = emitted_rope_theta(&v31, "granite").expect("granite 3.1 must gate on rope_theta");
+        assert_ne!(
+            t30, t31,
+            "granite 3.0 and 3.1 2b-instruct must gate on DIFFERENT rope_theta literals — \
+             equal literals mean both variants accept the other's checkpoint and the \
+             collision is back",
+        );
+    }
+
+    /// A config that omits `rope_theta` computes with its ARCH's default (llama: `LlamaConfig`'s
+    /// 10⁴, `configs/llama/arch.json`), and the gate compares against that value — the one the
+    /// model runs at — never against nothing.
+    #[test]
+    fn a_config_omitting_rope_theta_gates_on_its_arch_default() {
+        let path = arch_configs("llama").join("llama-2-70b.json");
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(
+            raw.get("rope_theta").is_none(),
+            "premise broken: llama-2-70b now states a rope_theta, so it no longer exercises the \
+             arch default — repoint this test at another config that omits it",
+        );
+        let model = config_of("llama", "llama-2-70b");
+        assert_eq!(model.text.rope_theta.get(), 10_000.0);
+        assert_eq!(emitted_rope_theta(&model, "llama"), Some(10_000.0));
+    }
+
+    /// `affine_role_bits` resolved against a variant's own config — the single
+    /// resolver the load calls and the fingerprint table both go through.
+    fn resolved_role_bits(model: &crate::config::ModelParams, role: &str) -> Option<u32> {
+        let program = layout_test_program(&[]);
+        crate::quantization::affine_role_bits(
+            &program,
+            &model.quantization.as_ref().expect("a quant variant").method,
+            role,
+            None,
+        )
+    }
+
+    /// ⛔ THE REGRESSION THIS GATE EXISTS FOR (#202), at the layer that decides
+    /// it. The two in-tree qwen3-5-moe stems are byte-identical on every other
+    /// fingerprint axis — same hidden size, layer count, expert count, vocab, no
+    /// `rope_scaling` and no top-level `rope_theta` — and their real checkpoints
+    /// differ only in the router gates' width, which 3.6 declares through its
+    /// `.overrides.json`. If both resolve the same width, both variants claim
+    /// both checkpoints and the loser dequantizes with the wrong stride.
+    #[test]
+    fn the_two_qwen3_5_moe_stems_resolve_different_gate_widths() {
+        let (Some(v3_5), Some(v3_6)) = (
+            variant_of("qwen3-5-moe", "qwen3.5-35b-a3b", "mlx-affine-b4-g64-qembed"),
+            variant_of("qwen3-5-moe", "qwen3.6-35b-a3b", "mlx-affine-b4-g64-qembed"),
+        ) else {
+            return;
+        };
+
+        // The premise: nothing else can tell them apart.
+        for key in [
+            "hidden_size",
+            "num_hidden_layers",
+            "vocab_size",
+            "num_experts",
+        ] {
+            assert_eq!(
+                v3_5.bounds.get(key),
+                v3_6.bounds.get(key),
+                "premise broken: the two stems now differ in {key}, so this test is no longer \
+                 exercising the collision the width gate was added for",
+            );
+        }
+
+        for role in ["mlp.gate", "mlp.shared_expert_gate"] {
+            assert_eq!(
+                resolved_role_bits(&v3_5, role),
+                Some(4),
+                "3.5 is uniformly 4-bit; {role} must resolve to 4",
+            );
+            assert_eq!(
+                resolved_role_bits(&v3_6, role),
+                Some(8),
+                "3.6 ships {role} at 8-bit — that is what its `.overrides.json` declares, and \
+                 what `affine_tensors_of` puts in the fingerprint table",
+            );
+        }
+    }
+
+    /// Gemma-4-MoE's router is 8-bit while the rest of the checkpoint is 4-bit.
+    /// That width must come from the arch's DECLARED override, so the loader and
+    /// the fingerprint read one value — it used to be hardcoded inside both
+    /// backends' `Gemma4RouterOps::load`, leaving the compiled bit map silently
+    /// disagreeing with the tensor the loader reads.
+    #[test]
+    fn the_gemma4_moe_router_width_comes_from_the_declared_override() {
+        let Some(v) = variant_of("gemma4-moe", "gemma-4-26b-a4b-it", "mlx-affine-b4-g64") else {
+            return;
+        };
+        assert_eq!(
+            resolved_role_bits(&v, "router.proj"),
+            Some(8),
+            "router.proj must resolve to the 8 bits the checkpoint ships; without the declared \
+             override it falls back to the 4-bit section default and the gate rejects \
+             gemma-4-26b-a4b-it-4bit",
+        );
+        assert_eq!(
+            resolved_role_bits(&v, "self_attn.q_proj"),
+            Some(4),
+            "the override must be scoped to the router, not widen the whole model",
+        );
+    }
+
+    /// The emitted body for one Nemotron-H variant, rows as given.
+    fn nemotron_fingerprint(
+        arch: &str,
+        model: &crate::config::ModelParams,
+        rows: &[(String, u32, u32)],
+    ) -> String {
+        let manifest =
+            crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
+        let (program, fuf) = fuf_of(arch, model);
+        let probe = expert_input_probe(&program, &fuf, model);
+        emit_fingerprint_check(model, &manifest, 1, rows, probe.as_ref()).to_string()
+    }
+
+    /// Nemotron-H (plain) and Nemotron-H with LatentMoE report ONE architecture string, so the
+    /// fingerprint must tell them apart by tensors alone — and at EQUAL hidden size, where the
+    /// embedding shape cannot (the two parity-tiny stems: hidden 128, vocab 512 both). The
+    /// experts' input width does: the latent bank's `fc1` packs `moe_latent_size`, the plain
+    /// one's `hidden_size`. Probed at the last MoE layer, at that layer's resolved `fc1` width.
+    #[test]
+    fn the_latent_and_plain_nemotron_moe_probe_different_expert_input_widths() {
+        let preset = "mlx-affine-b4-g64-qembed";
+        let probe = |arch: &str, stem: &str| -> Option<_> {
+            let model = variant_of(arch, stem, preset)?;
+            let (program, fuf) = fuf_of(arch, &model);
+            let last_moe = *model.layer_sets["moe_layers"].members().last().unwrap();
+            let probe = expert_input_probe(&program, &fuf, &model).expect("an ungated bank");
+            assert_eq!(
+                probe.tensors,
+                vec![
+                    format!("backbone.layers.{last_moe}.mixer.switch_mlp.fc1.weight"),
+                    format!("backbone.layers.{last_moe}.mixer.experts.0.fc1.weight"),
+                    format!("backbone.layers.{last_moe}.mixer.experts.0.up_proj.weight"),
+                ],
+                "{stem}: probed at the last MoE layer, in the loaders' spelling order"
+            );
+            Some((model.bounds["hidden_size"], probe.packed_cols))
+        };
+        let (Some((nano_h, nano)), Some((super_h, sup))) = (
+            probe("nemotron-h", "nemotron-3-nano-30b-a3b-parity-tiny"),
+            probe(
+                "nemotron-h-latent",
+                "nemotron-3-super-120b-a12b-parity-tiny",
+            ),
+        ) else {
+            return;
+        };
+        assert_eq!(
+            nano_h, super_h,
+            "premise: the tiny pair shares its hidden size"
+        );
+        assert_eq!(nano, 128 * 4 / 32, "plain: hidden 128 at 4-bit");
+        assert_eq!(
+            sup,
+            64 * 4 / 32,
+            "latent: moe_latent_size 64 at layer 7's 4-bit fc1"
+        );
+
+        // The real checkpoints: Nano-4bit is uniform; Super's last MoE layer (87) is a 4/4 bundle
+        // on the 1024-wide latent.
+        assert_eq!(
+            probe("nemotron-h", "nemotron-3-nano-30b-a3b")
+                .expect("uniform variant loads")
+                .1,
+            2688 * 4 / 32
+        );
+        // Super's own checkpoint is an OptiQ mixed-bit variant: it asserts
+        // under a backend that can lower it, and refuses (skipping) elsewhere.
+        if let Some((_, sup_real)) = probe("nemotron-h-latent", "nemotron-3-super-120b-a12b") {
+            assert_eq!(sup_real, 1024 * 4 / 32);
+        }
+        assert!(
+            variant_of("qwen3-5-moe", "qwen3.5-35b-a3b", preset)
+                .map(|model| {
+                    expert_input_probe(
+                        &layout_test_program(&[]),
+                        &Fuf { nodes: Vec::new() },
+                        &model,
+                    )
+                })
+                .is_none_or(|probe| probe.is_none()),
+            "a gated bank's leaf names live in the loaders; no probe is claimed for it",
+        );
+    }
+
+    /// The Super OptiQ variant's fingerprint as emitted: the format-marker probes read a layer
+    /// that HAS the fingerprint leaf (layer 0 is a Mamba block, so a `layers.0` probe was inert),
+    /// the embedding gate expects the table packed at the per-module map's 4 bits (the map names
+    /// `backbone.embeddings`, not `embed_tokens`), and the experts' input width is checked.
+    #[test]
+    fn the_super_optiq_fingerprint_probes_tensors_the_checkpoint_has() {
+        let arch = "nemotron-h-latent";
+        let Some(model) = variant_of(
+            arch,
+            "nemotron-3-super-120b-a12b",
+            "mlx-affine-b4-g64-qembed",
+        ) else {
+            return;
+        };
+        let first_attn = *model.layer_sets["attention_layers"]
+            .members()
+            .first()
+            .unwrap();
+        let last_attn = *model.layer_sets["attention_layers"]
+            .members()
+            .last()
+            .unwrap();
+        assert_ne!(first_attn, 0, "premise: layer 0 is not an attention block");
+        let q_rows = vec![("backbone.layers.*.mixer.q_proj.weight".to_string(), 4, 64)];
+        let ts = nemotron_fingerprint(arch, &model, &q_rows);
+        let squash = ts.replace(' ', "");
+        assert!(
+            squash.contains(&format!(
+                "\"backbone.layers.{last_attn}.mixer.q_proj.scales\""
+            )),
+            "the group-size probe reads the last attention layer's q_proj: {ts}"
+        );
+        assert!(
+            squash.contains("\"backbone.embeddings.weight\"")
+                && squash.contains(&format!("shape[1]=={}", 4096 * 4 / 32)),
+            "the embedding table is gated packed at 4 bits: {ts}"
+        );
+        assert!(
+            squash.contains("\"backbone.layers.87.mixer.switch_mlp.fc1.weight\"")
+                && squash.contains(&format!("Some(&{})", 1024 * 4 / 32)),
+            "the experts' input width is gated: {ts}"
+        );
+        assert!(
+            squash.contains("\"backbone.layers.87.mixer.experts.0.up_proj.weight\"")
+                && squash.contains("__EXPERT_INPUT_SEEN"),
+            "the width gate falls through to the per-expert spellings (Nemotron-3 Super's MTP \
+             sidecar ships `experts.<e>.up_proj`, no pre-stacked `switch_mlp`): {ts}"
+        );
+        assert!(
+            !squash.contains("ships_affine_row"),
+            "q_proj is affine, so its group-size probe is the positive sniff already"
+        );
+
+        // The dense base rejects an MLX checkpoint by the `.scales` marker, at the FIRST layer
+        // that has the leaf.
+        let dense = config_of(arch, "nemotron-3-super-120b-a12b");
+        let manifest =
+            crate::weights_manifest::load_or_empty(&arch_configs(arch)).expect("manifest");
+        let ts = emit_fingerprint_check(&dense, &manifest, 1, &[], None).to_string();
+        let marker = format!("layers.{first_attn}.");
+        assert!(
+            ts.contains("q_proj.scales") && ts.contains(&marker) && !ts.contains("layers.0."),
+            "no format marker may probe the Mamba layer 0: {ts}"
+        );
+    }
+
+    /// The Nemotron-3 Super head's config is its target's verbatim, so its own block schedule
+    /// restores through its dir's per-stem override, all three facts at once: the target's
+    /// `hybrid_override_pattern` replaced by the checkpoint's `mtp_hybrid_override_pattern`
+    /// (`*E`, an attention layer then a LatentMoE one), the head's layer count as
+    /// `num_hidden_layers` — the schedule's length must equal it while the sets derive, and
+    /// the schema's replacing param reads the same value back from `mtp_num_hidden_layers`,
+    /// so the post-schema comparison KEEPS the derived sets instead of dropping them as
+    /// another model's — and the target's count preserved as `target_num_hidden_layers`
+    /// (the head's KV pool is the target's; the gemma4-assistant override carries its
+    /// target's the same way). Its probe then names the sidecar's own layout: bare
+    /// per-layer names (the worker lends `mtp.*` under them), per-expert spelling included.
+    ///
+    /// The 120B is the head's one target: its lm_head read spans the target's own vocabulary
+    /// (no qwen-style prefix constant), so a second target of a different vocabulary cannot
+    /// share the head arch — the head-facts registration refuses variants that disagree on
+    /// `lm_head_rows` — which is why the parity-tiny (512 tokens) declares no
+    /// `mtp_num_hidden_layers` and compiles no head.
+    #[test]
+    fn the_nemotron_head_restores_its_own_schedule_through_its_override() {
+        let stem = "nemotron-3-super-120b-a12b";
+        let model = crate::config::load_head_file(
+            &arch_configs("nemotron-h-latent").join(format!("{stem}.json")),
+            &arch_configs("nemotron-h-mtp"),
+        )
+        .unwrap_or_else(|e| panic!("load {stem} as a head: {e}"));
+        assert_eq!(model.bounds["num_hidden_layers"], 2);
+        assert_eq!(model.bounds["target_num_hidden_layers"], 88);
+        assert_eq!(
+            model.layer_sets["attention_layers"].members(),
+            &[0u64],
+            "the head's schedule is `*E`"
+        );
+        assert_eq!(model.layer_sets["moe_layers"].members(), &[1u64]);
+        assert!(
+            model.layer_sets["mamba_layers"].members().is_empty()
+                && model.layer_sets["mlp_layers"].members().is_empty()
+        );
+        let (program, fuf) = fuf_of("nemotron-h-mtp", &model);
+        let probe = expert_input_probe(&program, &fuf, &model).expect("an ungated bank");
+        assert_eq!(
+            probe.tensors,
+            vec![
+                "layers.1.mixer.switch_mlp.fc1.weight",
+                "layers.1.mixer.experts.0.fc1.weight",
+                "layers.1.mixer.experts.0.up_proj.weight",
+            ],
+            "the head's MoE layer is layer 1, its tensors bare post-lend"
+        );
+    }
+
+    /// An MLX per-module variant whose fingerprint leaf is DENSE (the experts-only parity map)
+    /// skips the group-size probe, and then must positively see one of its affine tensors packed
+    /// — else a dense checkpoint satisfies its width gate vacuously (`NoVariantMatched` is the
+    /// right answer, not a loader failure).
+    #[test]
+    fn an_experts_only_per_module_variant_sniffs_its_affine_tensors_positively() {
+        let arch = "nemotron-h";
+        let Some(model) = variant_of(
+            arch,
+            "nemotron-3-nano-30b-a3b-parity-tiny",
+            "mlx-affine-b4-g64-qembed",
+        ) else {
+            return;
+        };
+        let expert_rows = vec![(
+            "backbone.layers.1.mixer.switch_mlp.fc1.weight".to_string(),
+            4,
+            64,
+        )];
+        let squash = nemotron_fingerprint(arch, &model, &expert_rows).replace(' ', "");
+        assert!(
+            squash.contains("ships_affine_row(__AFFINE_WIDTHS)"),
+            "{squash}"
+        );
+        assert!(
+            !squash.contains("mixer.q_proj.scales\")"),
+            "no group-size probe: {squash}"
+        );
+    }
+
+    /// The emitted gate calls the runtime helper with the collected rows. A
+    /// variant with no affine tensors emits nothing at all.
+    #[test]
+    fn the_affine_width_gate_is_emitted_from_the_collected_rows() {
+        let model = config_of("llama", "smollm2-135m");
+        let manifest =
+            crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
+
+        let rows = vec![("model.layers.*.mlp.gate.weight".to_string(), 8, 64)];
+        let ts = emit_fingerprint_check(&model, &manifest, 1, &rows, None).to_string();
+        assert!(
+            ts.contains("affine_widths_agree") && ts.contains("model.layers.*.mlp.gate.weight"),
+            "the gate must pass the collected rows to the runtime helper, got:\n{ts}",
+        );
+
+        let ts_none = emit_fingerprint_check(&model, &manifest, 1, &[], None).to_string();
+        assert!(
+            !ts_none.contains("affine_widths_agree"),
+            "a variant with no affine tensors must emit no width gate",
+        );
+    }
+
+    /// The gate reads `hf.rope_theta` through `if let Some(..)`, so a caller
+    /// that supplies nothing stays on the variant's baked value rather than
+    /// being rejected. The cuda worker relies on this for GGUF, whose metadata
+    /// routinely disagrees with the canonical `config.json`.
+    #[test]
+    fn the_theta_gate_is_permissive_when_the_caller_supplies_none() {
+        let model = config_of("llama", "smollm2-135m");
+        let manifest =
+            crate::weights_manifest::load_or_empty(&arch_configs("llama")).expect("load manifest");
+        let ts = emit_fingerprint_check(&model, &manifest, 1, &[], None).to_string();
+        let gate = ts
+            .split("rope_theta")
+            .nth(1)
+            .expect("smollm2-135m must gate on rope_theta");
+        // `if let Some (theta) = hf . rope_theta && ..` — the `Some` binding is
+        // what makes `None` fall through instead of rejecting.
+        assert!(
+            ts.contains("if let Some") && gate.contains("&&"),
+            "the theta gate must be an `if let Some(..) = hf.rope_theta && ..` so a `None` \
+             from the caller falls through, got:\n{ts}",
+        );
+    }
+
+    /// The embed's packed-width literal the emitted fingerprint gates on,
+    /// parsed back out of the token stream (same discipline as
+    /// [`emitted_rope_theta`]: assert on what the generated code compares,
+    /// not on our intent).
+    fn emitted_embed_packed_width(model: &crate::config::ModelParams, arch: &str) -> Option<usize> {
+        let manifest = crate::weights_manifest::load_or_empty(&arch_configs(arch))
+            .expect("load weights manifest");
+        let ts = emit_fingerprint_check(model, &manifest, 1, &[], None).to_string();
+        // `match gw . tensor_shape_any ("model.embed_tokens.weight") { ..
+        // shape [0] == 201088usize && shape [1] == 360usize .. }`
+        // — anchor on `[1]` so the `>= 2usize` rank check can't be
+        // mistaken for the width literal.
+        let tail = ts.split("model.embed_tokens.weight").nth(1)?;
+        let after_idx1 = tail.split("[1]").nth(1)?;
+        let lit: String = after_idx1
+            .chars()
+            .skip_while(|c| *c != '=')
+            .skip_while(|c| *c == '=' || *c == ' ')
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        lit.parse().ok()
+    }
+
+    /// ⛔ gpt-oss's `attn4-router8` presets: the embed's packed width must
+    /// come from the OVERRIDE, not the section default. The b2-attn4 preset
+    /// declares a 2-bit expert default with `embed_tokens: 4`; hidden 2880
+    /// packs to 2880*4/32 = 360 at 4-bit but 2880*2/32 = 180 at the default.
+    /// A regression that ignores the embed override computes the 180 literal
+    /// while the loader dequantizes 4-bit — the fingerprint then
+    /// false-rejects every proper checkpoint (or worse, accepts at the
+    /// wrong width if the shapes happened to agree).
+    #[test]
+    fn gpt_oss_attn4_preset_gates_the_embed_at_the_override_width() {
+        let (Some(proper), Some(plain)) = (
+            variant_of(
+                "gpt-oss",
+                "gpt-oss-120b",
+                "mlx-affine-b2-g64-attn4-router8-qembed",
+            ),
+            variant_of("gpt-oss", "gpt-oss-120b", "mlx-affine-b2-g64-qembed"),
+        ) else {
+            return;
+        };
+
+        // Premise: both variants are the same model at the same group size —
+        // they differ ONLY in the per-role bit map.
+        assert_eq!(
+            proper.bounds.get("hidden_size"),
+            plain.bounds.get("hidden_size"),
+            "premise broken: the two variants disagree on hidden_size",
+        );
+        let proper_m = proper.quantization.as_ref().map(|qc| qc.method.clone());
+        let plain_m = plain.quantization.as_ref().map(|qc| qc.method.clone());
+        let (
+            Some(crate::quantization::QuantMethod::Mlx {
+                codes: proper_codes,
+                bits_overrides: proper_ov,
+                ..
+            }),
+            Some(crate::quantization::QuantMethod::Mlx {
+                codes: plain_codes,
+                bits_overrides: plain_ov,
+                ..
+            }),
+        ) = (proper_m, plain_m)
+        else {
+            panic!("both variants must parse as MLX-affine");
+        };
+        assert_eq!(proper_codes, plain_codes);
+        assert!(
+            plain_ov.is_empty() && !proper_ov.is_empty(),
+            "premise broken: the presets differ in more than their bit map",
+        );
+
+        let proper_w = emitted_embed_packed_width(&proper, "gpt-oss")
+            .expect("the b2-attn4 variant must gate on the embed shape");
+        let plain_w = emitted_embed_packed_width(&plain, "gpt-oss")
+            .expect("the plain b2 variant must gate on the embed shape");
+        assert_eq!(
+            proper_w, 360,
+            "the 4-bit embed override must pack 2880*4/32 = 360, got {proper_w}",
+        );
+        assert_eq!(
+            plain_w, 180,
+            "the plain b2 default must pack 2880*2/32 = 180, got {plain_w}",
+        );
     }
 }
