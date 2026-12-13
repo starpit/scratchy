@@ -1,4 +1,10 @@
 {
+  "__packed_head_splits__": {
+    "self_attn.kv_b_proj": [
+      "self_attn.embed_q",
+      "self_attn.unembed_out"
+    ]
+  },
   "embed_tokens": [
     "vocab_size",
     "hidden_size"

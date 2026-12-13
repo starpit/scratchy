@@ -199,20 +199,23 @@ trait HasSolvedSig {
 /// `fp8-dynamic-per-tensor` hash identical (bounds match), `block` wins canonical alphabetically, the
 /// `dynamic` shim calls `Fp8BlockLinear::load` on a 1D scale, and
 /// the kernel panics during graph capture with `FP8 block scale
-/// must be 2D, got 1D`.
+/// must be 2D, got 1D`. One scale a tensor and one a channel load
+/// through different loaders too, so they hash apart as well.
 fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String {
     match method {
         None => "q:dense".to_string(),
         Some(crate::quantization::QuantMethod::Awq { .. }) => "q:awq".to_string(),
         Some(crate::quantization::QuantMethod::Gptq { .. }) => "q:gptq".to_string(),
         Some(crate::quantization::QuantMethod::Bnb4 { .. }) => "q:bnb4".to_string(),
-        Some(crate::quantization::QuantMethod::Fp8 { block_size, .. }) => {
-            if block_size.is_some() {
-                "q:fp8-block".to_string()
-            } else {
+        Some(crate::quantization::QuantMethod::Fp8 { scales, .. }) => match scales {
+            crate::quantization::Fp8Scales::Block(_) => "q:fp8-block".to_string(),
+            crate::quantization::Fp8Scales::Std(crate::quantization::Fp8RowScales::Channel) => {
                 "q:fp8-std".to_string()
             }
-        }
+            crate::quantization::Fp8Scales::Std(crate::quantization::Fp8RowScales::Tensor) => {
+                "q:fp8-tensor".to_string()
+            }
+        },
         Some(crate::quantization::QuantMethod::Ggml) => "q:ggml".to_string(),
         Some(crate::quantization::QuantMethod::Mlx {
             codes,
@@ -1994,7 +1997,9 @@ fn emit_model_stub_items(fuf: &fuf::Fuf) -> proc_macro2::TokenStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quantization::{BnbQuantType, Fp8ActivationScheme, GptqLayout, QuantMethod};
+    use crate::quantization::{
+        BnbQuantType, Fp8ActivationScheme, Fp8RowScales, Fp8Scales, GptqLayout, QuantMethod,
+    };
 
     /// A head reading its target's KV compiles the rungs up to the first holding its verify rows —
     /// Gemma 4's assistant at 3 rows: 1, 2 and 4 of the default ladder; at 8 rows, through 8 — and
@@ -2018,19 +2023,28 @@ mod tests {
     fn dedup_quant_sig_separates_fp8_block_from_fp8_std() {
         let block = QuantMethod::Fp8 {
             scheme: Fp8ActivationScheme::Dynamic,
-            block_size: Some([128, 128]),
+            scales: Fp8Scales::Block([128, 128]),
         };
         let std_dyn = QuantMethod::Fp8 {
             scheme: Fp8ActivationScheme::Dynamic,
-            block_size: None,
+            scales: Fp8Scales::Std(Fp8RowScales::Tensor),
         };
         let std_static = QuantMethod::Fp8 {
             scheme: Fp8ActivationScheme::Static,
-            block_size: None,
+            scales: Fp8Scales::Std(Fp8RowScales::Tensor),
+        };
+        let channel = QuantMethod::Fp8 {
+            scheme: Fp8ActivationScheme::Dynamic,
+            scales: Fp8Scales::Std(Fp8RowScales::Channel),
         };
         // Block vs std must differ — that's the load-arm split.
         assert_ne!(
             dedup_quant_sig(Some(&block)),
+            dedup_quant_sig(Some(&std_dyn))
+        );
+        // One scale a tensor vs one a channel: different loaders too.
+        assert_ne!(
+            dedup_quant_sig(Some(&channel)),
             dedup_quant_sig(Some(&std_dyn))
         );
         // Within `std`, dynamic vs static can share a canonical:

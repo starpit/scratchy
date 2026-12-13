@@ -18,8 +18,8 @@ lowering. So this writes BOTH, distinguished by suffix:
 
 Run:
 
-    PYTHONPATH=python TRITON_BACKENDS_IN_TREE=1 python3 \
-        third_party/spyre/rust/triton-frontend/tools/gen_ttir_goldens.py [outdir]
+    PYTHONPATH=<triton-spyre>/python TRITON_BACKENDS_IN_TREE=1 python3 \
+        backends/spyre/crates/triton/triton-frontend/tools/gen_ttir_goldens.py [outdir]
 
 Fixtures that FAIL are reported with their exception quoted and a nonzero exit, never
 skipped silently: `bias_add_f32` is expected to fail here (a module global read inside
@@ -32,9 +32,11 @@ import sys
 import traceback
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", ".."))
-_FIX = os.path.join(_ROOT, "third_party", "spyre", "test", "fixtures")
+_FIX = os.path.abspath(os.path.join(_HERE, "..", "..", "test-fixtures"))
 sys.path.insert(0, _FIX)
+# The shipped spyre kernels, after the fixtures: a fixture's name is the fixture's.
+_KERNELS = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "kernels"))
+sys.path.append(_KERNELS)
 
 # The fixtures import torch only for their host-side `inputs()`/`reference()` halves,
 # which this generator never calls. Stub exactly the attributes read at import time so
@@ -139,6 +141,44 @@ def cases():
                     signature=DB.ONE_LAYER_SIGNATURE, constexprs=dce, grid=(1,)))
     out.append(dict(name="decoder_two_layers", fn=DB.decoder_two_layers_fwd,
                     signature=DB.TWO_LAYER_SIGNATURE, constexprs=dce, grid=(1,)))
+    # `kernels/moe.py`'s three programs at the small geometry the Rust cases state
+    # (`tests/common/mod.rs`): the route over each of its keys, and each expert program in
+    # both forms (a gathered program's `SLOTS` the frontend's gather floor).
+    import moe as MOE
+
+    def moe_sig(ptrs, ce):
+        sig = {p: "*fp16" for p in ptrs}
+        sig.update({k: "constexpr" for k in ce})
+        return sig
+
+    route_ptrs = ("router_logits", "router_row", "indices", "scores")
+    for cfgname, keys, scale, norm, expert_scale, last_scale in (
+            ("moe_route_sigmoid_bias", "sigmoid_bias", 1.0, "renorm", 0, 1.8),
+            ("moe_route_softmax", "logits", 0.25, "softmax", 1, 1.0)):
+        ce = dict(TOKENS=1, E=16, TOP_K=8, KEYS=keys, SCALE=scale, NORM=norm,
+                  EXPERT_SCALE=expert_scale, LAST_SCALE=last_scale)
+        out.append(dict(name=cfgname, fn=MOE.moe_route, signature=moe_sig(route_ptrs, ce),
+                        constexprs=ce, grid=(1,)))
+
+    def experts(tokens, **rest):
+        ce = dict(TOKENS=tokens, H=128, I=64, E=16, TOP_K=8)
+        ce.update(rest)
+        return ce
+
+    gate_up = ("x", "indices", "gate", "up", "act")
+    # The persistent gate·up computes every expert over every token: it reads no picks.
+    gate_up_persistent = ("x", "gate", "up", "act")
+    down = ("act", "indices", "scores", "down", "out")
+    for cfgname, fn, ptrs, ce in (
+            ("moe_gate_up_gathered", MOE.moe_gate_up_gathered, gate_up,
+             experts(1, ACT="gelu", STICK=64, SLOTS=8)),
+            ("moe_gate_up_persistent_grouped", MOE.moe_gate_up_persistent, gate_up_persistent,
+             experts(8, ACT="silu", STICK=64, GROUP=4)),
+            ("moe_down_gathered", MOE.moe_down_gathered, down, experts(1, STICK=64, SLOTS=8)),
+            ("moe_down_persistent_grouped", MOE.moe_down_persistent, down,
+             experts(8, STICK=64, GROUP=4))):
+        out.append(dict(name=cfgname, fn=fn, signature=moe_sig(ptrs, ce), constexprs=ce,
+                        grid=(1,)))
     for cfgname, causal in (("attention_flash_noncausal", False),
                             ("attention_flash_causal", True)):
         Z, H, N_CTX = 1, 4, 256

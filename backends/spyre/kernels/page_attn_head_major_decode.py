@@ -120,3 +120,4 @@ def page_attn_head_major_decode_kernel(query, query_row_index, k_pages, v_pages,
     attn = tl.reshape(tile_output / tile_sum[:, :, None], [1, NUM_HEADS * HEAD_SIZE])
     # out.index_copy_(0, query_row_index, attn)
     out_rows.store([row, 0], attn)
+

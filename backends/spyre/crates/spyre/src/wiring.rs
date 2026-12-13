@@ -39,11 +39,13 @@ pub use scratchy_subtile::subtile_ir::SampleTable;
 // and `PagedStep` carries the pair ([`PagedStep::extent`]) — so its literal needs the types in
 // reach through the same prefix every other wiring type uses.
 pub use ktir_superdsc::sdsc_abstract::{
-    ContextPages, HeadWidth, QueryExtent, RotSign, RungCap, RungWidth, SignedSin, SinTable,
+    ContextPages, HeadWidth, QueryExtent, RotSign, RotUnit, RungCap, RungWidth, SignedSin, SinTable,
 };
 // The step's head facts, as the model facts state them — `PagedStep`'s literal names them through
 // this same prefix.
-pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim};
+pub use scratchy_triton_splice::{
+    BlockSize, HeadDim, HeadGeometry, KvHeads, LatentLanes, QueryHeads, RotDim,
+};
 
 /// ⭐ A SIN SOURCE'S TABLE FORM, AS BAKED — [`SinTable`] over the bake's `&'static` sign list (a
 /// signed table's [`SignedSin::baked`], its width and one sign per stick of it), the fourth field
@@ -142,6 +144,90 @@ pub fn switch_glu_down_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer)
     l.expert_down_scales
 }
 
+/// A fused bundle's own tensors, the form a launch stages: a `Result` because a bundle loaded
+/// in another form (MLX-affine) holds no tensor a launch source stages, as [`linear_weight`]'s
+/// is for a linear.
+fn fused_tensors(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<&scratchy_layers::layers_moe::PerTensorFusedMoELayer> {
+    use scratchy_layers::layers_moe::SharedFusedMoELayer as L;
+    match l {
+        L::PerTensor(tensors) => Ok(tensors),
+        L::Affine(_) => {
+            anyhow::bail!("spyre: a fused MoE bundle loaded MLX-affine has no staged tensors")
+        }
+    }
+}
+
+/// A fused bundle's gate bank: an ungated bank holds none.
+fn fused_gate(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<scratchy_layers::layers_moe::ExpertBankTensors> {
+    fused_tensors(l)?
+        .gate
+        .ok_or_else(|| anyhow::anyhow!("spyre: the fused MoE bundle's experts hold no gate"))
+}
+
+/// A bank's scales: a dense bank holds none.
+fn bank_scales(bank: scratchy_layers::layers_moe::ExpertBankTensors) -> anyhow::Result<GpuTensor> {
+    bank.scales()
+        .ok_or_else(|| anyhow::anyhow!("spyre: a dense expert bank holds no scales"))
+}
+
+/// A fused bundle's router's dense `[num_experts, hidden]` projection.
+pub fn fused_router_gate(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    Ok(fused_tensors(l)?.router)
+}
+
+/// A fused bundle's corrected router's `[num_experts]` score correction.
+pub fn fused_router_correction(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    fused_tensors(l)?
+        .correction
+        .ok_or_else(|| anyhow::anyhow!("spyre: the fused MoE bundle holds no score correction"))
+}
+
+/// A fused bundle's experts' gate-projection weights, stacked `[E · out, in]`.
+pub fn fused_gate_w(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    Ok(fused_gate(l)?.weights())
+}
+
+/// A fused bundle's experts' gate-projection scales, stacked `[E · out, 1]`.
+pub fn fused_gate_s(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    bank_scales(fused_gate(l)?)
+}
+
+pub fn fused_up_w(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    Ok(fused_tensors(l)?.up.weights())
+}
+
+pub fn fused_up_s(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    bank_scales(fused_tensors(l)?.up)
+}
+
+pub fn fused_down_w(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    Ok(fused_tensors(l)?.down.weights())
+}
+
+pub fn fused_down_s(
+    l: &scratchy_layers::layers_moe::SharedFusedMoELayer,
+) -> anyhow::Result<GpuTensor> {
+    bank_scales(fused_tensors(l)?.down)
+}
+
 // ── WHAT THE BAKE PLACED ────────────────────────────────────────────────────
 
 /// The bundle's own answers about what it placed.
@@ -157,25 +243,14 @@ pub fn switch_glu_down_s(l: &scratchy_layers::layers_moe::SwitchGluExpertsLayer)
 /// Asked once, here, where the artifact lives.
 #[derive(Clone, Copy, Debug)]
 pub struct BakeFacts {
-    /// The bundle placed `IDENTITY_TID` — the KV cachewr / GQA-replicate matmul-by-identity.
-    pub uses_identity: bool,
     /// granite ScalarMul multipliers; index `i` is const tid `scalarmul_scale_tid(i)`.
     pub scalarmul_scales: &'static [f32],
 }
 
 impl BakeFacts {
-    /// A bundle that placed nothing — the KTIR-emulator path, which has no SuperDSC layout to
-    /// ask. ⛔ NOT A DEFAULT FOR THE CARD PATH: `require_identity` refuses this on decode.
-    pub const NONE: BakeFacts = BakeFacts {
-        uses_identity: false,
-        scalarmul_scales: &[],
-    };
-
     /// Read them off the generated layout.
     pub fn of(layout: &'static bundle::BundleLayout<'static>) -> Self {
-        use crate::lower_subtile_tape_to_superdsc as sd;
         BakeFacts {
-            uses_identity: layout.place_of_tid(sd::IDENTITY_TID).is_some(),
             scalarmul_scales: match &layout.scalarmul_scales {
                 std::borrow::Cow::Borrowed(v) => v,
                 // A generated layout is always `Cow::Borrowed`; the owned arm exists for the
@@ -183,23 +258,6 @@ impl BakeFacts {
                 std::borrow::Cow::Owned(_) => &[],
             },
         }
-    }
-
-    /// ⛔ REFUSE a decode bundle with no identity. Every model with attention references `ident`
-    /// unconditionally (`assemble_attn`'s GQA new_k/new_v replication), so a bundle that did not
-    /// place it runs those matmuls against an UNINITIALISED buffer — silently wrong attention at
-    /// every layer of every step, the "stable but incoherent" class. Not zero-safe, so not a
-    /// default.
-    pub fn require_identity(&self, what: &str) -> Result<(), String> {
-        if self.uses_identity {
-            return Ok(());
-        }
-        Err(format!(
-            "superdsc decode bundle {what} did NOT place IDENTITY_TID, but assemble_attn's GQA \
-             new_k/new_v replication references it unconditionally for every AttnDecode node — \
-             decode would run with an unfilled identity buffer. Refusing to serve: \
-             compute_bundle_layout's has_attn placement gate and this lookup have desynced."
-        ))
     }
 }
 
@@ -644,6 +702,9 @@ impl Geometry {
 ///   `2i < rotated`, INFINITE past it (the pass-through lanes — identity, the
 ///   tail stays unrotated). The exponent's denominator is the FULL hd, not
 ///   `rotated`: that is the class's defining difference.
+/// - `Window` — a rope over a window of each head ([`RopeWindow`]): `freq_i =
+///   θ^(-2i/rotated)` for the window's pairs, every lane outside it passing
+///   through.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RotaryKind {
     /// The base class: full rotary at the class's own head dim and θ.
@@ -663,6 +724,9 @@ pub enum RotaryKind {
         /// pass-through (freq = ∞ ⇒ cos 1, sin 0).
         rotated: u32,
     },
+    /// A rope over a window of each head — multi-head latent attention's: a query head's rope
+    /// part lies after its un-rotated lanes, and the shared key is all window.
+    Window { theta_bits: u32, window: RopeWindow },
 }
 
 impl RotaryKind {
@@ -670,33 +734,131 @@ impl RotaryKind {
     pub const fn head_dim(self) -> u32 {
         match self {
             Self::Default { head_dim, .. } | Self::Proportional { head_dim, .. } => head_dim,
+            Self::Window { window, .. } => window.head(),
         }
     }
 
     /// The class's rope base θ, as bits (see [`Geometry::rope_theta_bits`]).
     pub const fn theta(self) -> f32 {
         match self {
-            Self::Default { theta_bits, .. } | Self::Proportional { theta_bits, .. } => {
-                f32::from_bits(theta_bits)
-            }
+            Self::Default { theta_bits, .. }
+            | Self::Proportional { theta_bits, .. }
+            | Self::Window { theta_bits, .. } => f32::from_bits(theta_bits),
         }
     }
 }
 
-/// The sin table a rope source of class `kind` is staged as, read off the class head dim's rotate
-/// ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`]) by the bake and baked beside the
-/// source ([`Wiring::sin_srcs`]). A head dim with no factored rotate is a build error naming the
-/// model.
+/// ⭐ A ROPE'S WINDOW OF A HEAD — of the `head` lanes one head spans in the table's consumers, the
+/// `rotated` from lane `first` rotate, a `unit` of them at a time: lane `j` of a unit's first half
+/// pairs with lane `j + unit / 2` of it. The window's pairs, its units' in order, are pair `0, 1,
+/// …`, pair `i` at `freq_i = θ^(-2i/rotated)`. A unit of two pairs adjacent lanes `(2i, 2i + 1)`;
+/// a unit of `rotated` lanes is the halves pairing of the window. Every lane outside the window
+/// passes through (cos 1, sin 0).
+///
+/// The one constructor is the law: the window is whole units, lies inside the head, and starts on
+/// the unit grid of a head that is itself whole units — a rope rotates a plane of heads a unit at
+/// a time from its lane 0, so only then are the window's units the rope's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RopeWindow {
+    head: u32,
+    first: u32,
+    rotated: u32,
+    unit: RotUnit,
+}
+
+impl RopeWindow {
+    /// The window of `rotated` lanes from lane `first` of a `head`-lane head, rotating `unit` lanes
+    /// at a time; `None` where the window is not whole units, does not lie inside the head, or is
+    /// off the head's unit grid.
+    pub const fn of(head: u32, first: u32, rotated: RotDim, unit: RotUnit) -> Option<Self> {
+        let (rotated, lanes) = (rotated.get(), unit.get());
+        match first.checked_add(rotated) {
+            Some(end)
+                if end <= head
+                    && rotated.is_multiple_of(lanes)
+                    && first.is_multiple_of(lanes)
+                    && head.is_multiple_of(lanes) =>
+            {
+                Some(Self {
+                    head,
+                    first,
+                    rotated,
+                    unit,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::of`] for a wiring's own literal, its law const-evaluated in the wiring static: a
+    /// window the law refuses fails the build of the model that states it.
+    pub const fn baked(head: u32, first: u32, rotated: u32, unit: u32) -> Self {
+        let Some(unit) = RotUnit::of(unit) else {
+            panic!(
+                "a rope window's rotation unit is neither a head of whole sticks nor a divisor \
+                 of a stick"
+            )
+        };
+        match Self::of(head, first, RotDim::new(rotated), unit) {
+            Some(window) => window,
+            None => panic!(
+                "a rope window is whole rotation units inside its head, on the unit grid of a \
+                 head of whole units"
+            ),
+        }
+    }
+
+    /// The lanes one head spans.
+    pub const fn head(self) -> u32 {
+        self.head
+    }
+
+    /// The head's first rotated lane.
+    pub const fn first(self) -> u32 {
+        self.first
+    }
+
+    /// The rotated lanes, from [`Self::first`].
+    pub const fn rotated(self) -> u32 {
+        self.rotated
+    }
+
+    /// The lanes one rotate-half spans.
+    pub const fn unit(self) -> RotUnit {
+        self.unit
+    }
+
+    /// The window's pairs.
+    pub const fn pairs(self) -> u32 {
+        self.rotated / 2
+    }
+
+    /// The two lanes of a head that hold pair `pair`'s angle (`pair < `[`Self::pairs`]).
+    pub const fn lanes_of(self, pair: u32) -> (u32, u32) {
+        let half = self.unit.get() / 2;
+        let lane = self.first + pair / half * self.unit.get() + pair % half;
+        (lane, lane + half)
+    }
+}
+
+/// The sin table a rope source of class `kind` is staged as, read off the rotate of the class's
+/// rotation unit ([`RotUnit::sin_table`]: the head dim's for a class whose pairs span the head, a
+/// window's own unit) by the bake and baked beside the source ([`Wiring::sin_srcs`]). A unit with
+/// no factored rotate is a build error naming the model.
 pub fn sin_table_of(kind: RotaryKind, model: &str) -> SinTable<Vec<RotSign>> {
-    let hd = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
-        u64::from(kind.head_dim()),
-        model,
-    );
-    match ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        hd,
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    ) {
-        Some(rotate) => rotate.sin_table(),
+    let unit = match kind {
+        RotaryKind::Default { head_dim, .. } | RotaryKind::Proportional { head_dim, .. } => {
+            RotUnit::Head(
+                ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
+                    u64::from(head_dim),
+                    model,
+                ),
+            )
+        }
+        RotaryKind::Window { window, .. } => window.unit(),
+    };
+    match unit.sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16) {
+        Some(table) => table,
         None => panic!(
             "{model}: rotary class head_dim {} has no factored rotate-half form — its half \
              straddles a stick, so no rope can read its table",
@@ -1459,8 +1621,8 @@ pub struct Wiring {
     ///
     /// A decode wiring that reaches this field carries `Decode` BY
     /// CONSTRUCTION: the expansion's mint refuses any decode-slot rung that
-    /// would not mint (untied embedding, no EmbeddedHidden source), so no
-    /// emitted decode wiring exists without the chain.
+    /// would not mint (no EmbeddedHidden source), so no emitted decode wiring
+    /// exists without the chain.
     pub phase: crate::forward_tape::ForwardPhase,
 }
 
@@ -1597,6 +1759,11 @@ pub enum LoadConst {
         rows: u32,
         cols: u32,
     },
+    /// ⭐ A LATENT ATTENTION'S KEY-LANE TABLE — `[query lanes, key lanes]` fp16, a one where a
+    /// head's query lane is that key lane and a zero elsewhere ([`LatentLanes::picks`], the one
+    /// statement of where a head's rope part lies in its query): what the latent attention
+    /// kernels read each head's key query through.
+    KeyLanes { lanes: LatentLanes },
 }
 
 /// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
@@ -1720,6 +1887,21 @@ impl LoadConst {
                 let (bytes, dt) = compiler_buffer_values(contents);
                 (bytes, dt, [rows as usize, cols as usize])
             }
+            // The dense form: row-major, a one where the lane is picked.
+            LoadConst::KeyLanes { lanes } => {
+                let (query, key) = (lanes.query(), lanes.key());
+                let bytes = (0..query)
+                    .flat_map(|lane| (0..key).map(move |key_lane| lanes.picks(lane, key_lane)))
+                    .flat_map(|picked| {
+                        half::f16::from_f32(if picked { 1.0 } else { 0.0 }).to_le_bytes()
+                    })
+                    .collect();
+                (
+                    bytes,
+                    scratchy_tensors::DType::F16,
+                    [query as usize, key as usize],
+                )
+            }
         }
     }
 
@@ -1736,8 +1918,8 @@ impl LoadConst {
             // never the seeds' one-word-per-row class.
             LoadConst::ChainStageTable { .. } => false,
             // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
-            // seeds' spread.
-            LoadConst::CompilerBuffer { .. } => false,
+            // seeds' spread; the key-lane table is laid the same way.
+            LoadConst::CompilerBuffer { .. } | LoadConst::KeyLanes { .. } => false,
         }
     }
 
@@ -1776,6 +1958,14 @@ impl LoadConst {
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
             LoadConst::CompilerBuffer { rows, cols, .. } => {
                 return (card_frame(&bytes, dt, rows, cols), dt, shape);
+            }
+            // The kernels' `[query lanes, key lanes]` operand, in the door's frame.
+            LoadConst::KeyLanes { lanes } => {
+                return (
+                    card_frame(&bytes, dt, lanes.query(), lanes.key()),
+                    dt,
+                    shape,
+                );
             }
         };
         if self.is_uniform_col() {
@@ -2823,8 +3013,8 @@ impl ConstValues {
 /// by hand in `run_prefill_batch` AND in `superdsc_forward_chunk`, and the two
 /// lists drifted — twice, in the same way, both found only on-card:
 ///
-///   * `IDENTITY_TID`: its placement and its `uses_identity` flag were both
-///     fixed, but the only FILL was inside `run_prefill_batch`, which decode
+///   * `IDENTITY_TID`: its placement was fixed, but the only FILL was
+///     inside `run_prefill_batch`, which decode
 ///     never calls. Decode's identity stayed zero-initialised, silently zeroing
 ///     every copy-via-matmul-by-identity op it runs (`new_k`/`new_v` GQA
 ///     replication, kv cachewr).
@@ -2842,7 +3032,7 @@ impl ConstValues {
 /// built for a buffer that does not exist.
 pub fn synthetic_constants(env: &ConstantEnv<'_>) -> Vec<(u32, ConstValues)> {
     use crate::lower_subtile_tape_to_superdsc as sd;
-    use ktir_superdsc::sdsc_abstract::{rope_p_entry, stage_kernel_table};
+    use ktir_superdsc::sdsc_abstract::{stage_kernel_table, stage_rope_p};
     let mut out: Vec<(u32, ConstValues)> = Vec::new();
     // `values` reads the bytes the bundle placed the constant at.
     let mut push = |tid: u32, values: &dyn Fn(u64) -> ConstValues| {
@@ -2898,19 +3088,15 @@ pub fn synthetic_constants(env: &ConstantEnv<'_>) -> Vec<(u32, ConstValues)> {
     });
 
     // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
-    // through the kernel layout. Only a one-stick head's rope reads a table; one table per
-    // class, never a composite.
+    // through the kernel layout (`stage_rope_p`). Only a rope whose rotate moves lanes inside a
+    // stick reads a table — a one-stick head, or a unit inside a stick; one table per class,
+    // never a composite.
     for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
         if hd_c < 2 {
             continue;
         }
         push(sd::rope_p_class_tid(class), &|_| {
-            ConstValues::Owned(
-                stage_kernel_table(hd_c as usize, |inn, o| {
-                    rope_p_entry(hd_c as usize, inn, o) as f32
-                })
-                .into(),
-            )
+            ConstValues::Owned(stage_rope_p(hd_c).into())
         });
     }
 

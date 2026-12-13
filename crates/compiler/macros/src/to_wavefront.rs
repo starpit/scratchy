@@ -265,6 +265,10 @@ struct Builder<'a> {
     m: u32,
     /// Whether a dense expert bank lowers or is refused ([`DenseExperts`]).
     dense_experts: DenseExperts,
+    /// Where the consumer's decode step gets its input row ([`EmbedGather`]).
+    embed_gather: EmbedGather,
+    /// How the consumer's latent attention reaches its tables and caches ([`LatentReads`]).
+    latent_reads: LatentReads,
     /// Modeled prefix length for the KV-cache `Source` rows (structural;
     /// the host eval / GPU player binds the real length at run time).
     prefix_len: u32,
@@ -278,6 +282,17 @@ struct Builder<'a> {
     /// The construct being expanded, while its ops are pushed.
     expanding: Option<ExpansionId>,
     expansions: u32,
+}
+
+/// The sources a `moe_block`'s ops read their bundle's tensors from ([`FusedBundle`]): the
+/// bundle's one source at every field, or each tensor's own. A projection's pair is its weight's
+/// and its scales'.
+struct FusedSources {
+    router: InputRef,
+    correction: InputRef,
+    gate: (InputRef, InputRef),
+    up: (InputRef, InputRef),
+    down: (InputRef, InputRef),
 }
 
 /// The expert half of a MoE block, which every router shares.
@@ -470,6 +485,60 @@ impl<'a> Builder<'a> {
         e
     }
 
+    /// The scales of the float8 weight at `w`: its checkpoint sibling `weight_scale`, one scale
+    /// an output lane (`[1, n]`), a source of its own bound by the weight's `(id, index)`. The
+    /// third input of every op that contracts a float8 weight.
+    fn fp8_scale_source(
+        &mut self,
+        tile: TileId,
+        w: InputRef,
+        n: Extent,
+    ) -> Result<InputRef, BridgeError> {
+        let InputRef::Ext(we) = w else {
+            return Err(BridgeError::UnsupportedWeight {
+                tile,
+                detail: "fp8 weight input is not an external Weight source",
+            });
+        };
+        let SourceBinding::Weight { id, index } = self.bindings[we] else {
+            return Err(BridgeError::UnsupportedWeight {
+                tile,
+                detail: "fp8 weight source is not a Weight binding",
+            });
+        };
+        let ws = self.push_source(Extent::lit(1), n, SourceBinding::WeightScale { id, index });
+        Ok(InputRef::Ext(ws))
+    }
+
+    /// The embedding table `node` (an `Embed`) gathers from, stated as a source
+    /// ([`SourceBinding::EmbedTable`]): its weight's `[vocab, hidden]` as the `[hidden, vocab]`
+    /// kernel those rows are the disk order of.
+    fn embed_table_source(&mut self, tile: TileId, node: &FufNode) -> Result<(), BridgeError> {
+        let id = (node.inputs.iter())
+            .find_map(|inp| match inp {
+                FufInput::Weight { id, .. } => Some(id.0),
+                _ => None,
+            })
+            .ok_or(BridgeError::MalformedOp {
+                tile,
+                op: node.op,
+                detail: "embed has no weight input",
+            })?;
+        let unresolved = |what: &'static str| BridgeError::UnresolvedShape { tile, what };
+        let shape: Shape = (self.inferred.weights)
+            .get(&crate::classified::WeightId(id))
+            .ok_or_else(|| unresolved("embedding table (no inferred shape)"))?
+            .clone();
+        let [vocab, hidden] = shape.as_slice() else {
+            return Err(unresolved("embedding table rank not 2"));
+        };
+        let (Some(rows), Some(cols)) = (self.extent(hidden), self.extent(vocab)) else {
+            return Err(unresolved("embedding table shape has unresolved dim"));
+        };
+        self.push_source(rows, cols, SourceBinding::EmbedTable { id });
+        Ok(())
+    }
+
     /// Resolve a Tile / Weight input to an `InputRef`. Externs and
     /// scalars are op-specific and must be handled by the caller.
     fn resolve(&mut self, tile: TileId, inp: &FufInput) -> Result<InputRef, BridgeError> {
@@ -598,6 +667,22 @@ impl<'a> Builder<'a> {
         (cos, sin)
     }
 
+    /// The sources the latent attention's steps at `layer` read beyond their operands, for a
+    /// consumer that holds them as graph tensors ([`LatentReads::Sources`]): the two rotations'
+    /// tables, shared by every layer ([`Self::cos_sin`]'s memo, one pair where the query's and
+    /// the key's widths are one), and the layer's two pools at the bake's rows. Stated at the
+    /// layer's cache write: a layer writes its cache once.
+    fn latent_sources(&mut self, mla: scratchy_ir::model_facts::Mla, layer: u32) {
+        let key = Extent::lit(mla.rope().get());
+        self.cos_sin(Extent::lit(mla.heads().get() * mla.q_head()), false);
+        self.cos_sin(key, false);
+        let rows = Extent::lit(self.pool_rows);
+        let layer = u64::from(layer);
+        self.push_source(rows, key, SourceBinding::PrefixK { layer });
+        let latent = Extent::lit(mla.latent().get());
+        self.push_source(rows, latent, SourceBinding::PrefixV { layer });
+    }
+
     /// The per-layer prefix-KV source pair at the CALLING CLASS's kv width.
     ///
     /// ⭐ THE WIDTH IS AN ARGUMENT, NOT A MODEL FACT. A hybrid model (gemma-4) has TWO attention
@@ -675,7 +760,7 @@ fn head_blocks(
 }
 
 /// The storage scheme of the per-head weight at `node`'s input `idx`, its blocks `k` rows deep:
-/// dense, or MLX-affine with groups that tile `k`.
+/// dense, float8 with a scale an output lane, or MLX-affine with groups that tile `k`.
 fn head_weight(
     tile: TileId,
     node: &FufNode,
@@ -685,6 +770,13 @@ fn head_weight(
     match node.inputs.get(idx) {
         Some(FufInput::Weight { storage, .. }) => match storage {
             StorageFormat::Dense => Ok(GemmWeight::Dense),
+            // A per-head weight is a packed projection cut apart, and its parts keep the packed
+            // tensor's scale: only one scale for the whole tensor is still every part's.
+            StorageFormat::Fp8 {
+                scales:
+                    crate::quantization::Fp8Scales::Std(crate::quantization::Fp8RowScales::Tensor),
+                ..
+            } => Ok(GemmWeight::Fp8Dynamic),
             StorageFormat::Mlx(codes) if codes.is_affine() => {
                 AffineInt4::mint(codes.bits(), codes.group(), k)
                     .map(|affine| GemmWeight::Affine { affine })
@@ -696,7 +788,8 @@ fn head_weight(
             }
             _ => Err(BridgeError::UnsupportedWeight {
                 tile,
-                detail: "per-head weight: only dense and MLX-affine storage are lowered",
+                detail: "per-head weight: only dense, fp8 with one scale for the whole tensor and \
+                         MLX-affine storage are lowered",
             }),
         },
         _ => Err(BridgeError::MalformedOp {
@@ -753,6 +846,51 @@ fn moe_counts(tile: TileId, experts: u32, k: u32) -> Result<(NumExperts, TopK), 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixCapacity(std::num::NonZeroU32);
 
+/// ⭐ WHAT A CANONICAL'S CONSUMER DOES ITSELF — the facts of a [`lower_decode_to_wavefront`]
+/// caller's target that decide the form a source reaches it in: which expert banks it has
+/// kernels for and how it stages a bundle ([`DenseExperts`]), where its decode step's input
+/// row is gathered ([`EmbedGather`]), and how its latent attention reaches its tables and caches
+/// ([`LatentReads`]). Each is a fact about the consumer, never a target's name, and the bridge
+/// reads them as its input: the sources they decide are stated here, once, and never restated
+/// on a consumer's own copy of the tape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Consumer {
+    pub experts: DenseExperts,
+    pub embed: EmbedGather,
+    pub latent: LatentReads,
+}
+
+/// How a consumer's multi-head latent attention reaches what its three ops (`MlaRopeQ`,
+/// `MlaAppend`, `MlaAttend`) do not name as operands: the rotary tables its two rotations read
+/// and each layer's cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatentReads {
+    /// Through the step: its kernels read the model's rotary table and the cache of the op's
+    /// layer, and the canonical states no source for either.
+    ByStep,
+    /// As tensors of the graph lowered from the canonical, so each is a source of it: the query
+    /// rotation's `cos`/`sin` tables (`[tokens, heads · q_head]`), the shared key's (`[tokens,
+    /// rope]`; one pair where the two widths are one), and each layer's cache as two pools of
+    /// the bake's rows, its keys `[rows, rope]` ([`SourceBinding::PrefixK`]) and its latents
+    /// `[rows, latent]` ([`SourceBinding::PrefixV`]).
+    Sources,
+}
+
+/// Where a consumer's decode step gets its input row (the tape's
+/// [`SourceBinding::EmbeddedHidden`] source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedGather {
+    /// Before the canonical: the row arrives gathered, by a host or by a step of the consumer's
+    /// own that the canonical does not hold. The canonical states no table.
+    BeforeTape,
+    /// In the graph lowered from the canonical: a decode step gathers its row from the model's
+    /// embedding table at the token the step before it drew, so the table is a tensor of that
+    /// graph. A model that ties its word embeddings holds it as its vocabulary projection's
+    /// weight, a source already; a model that does not has it stated as a source of its own
+    /// ([`SourceBinding::EmbedTable`]).
+    InGraph,
+}
+
 /// Whether a [`lower_decode_to_wavefront`] caller's target realizes DENSE expert banks: a fact
 /// about which banks the canonical's consumer has kernels for, never a target's name.
 ///
@@ -766,8 +904,25 @@ pub struct PrefixCapacity(std::num::NonZeroU32);
 pub enum DenseExperts {
     /// The caller's target has no dense expert kernels: refuse a dense bank.
     Refuse,
-    /// The caller's target has dense expert kernels: lower a dense bank.
-    Lower,
+    /// The caller's target has dense expert kernels: lower a dense bank, a `moe_block`'s fused
+    /// bundle reaching its ops as the target stages it ([`FusedBundle`]).
+    Lower(FusedBundle),
+}
+
+/// How a [`DenseExperts::Lower`] consumer stages a `moe_block`'s fused bundle (its router and
+/// experts under one struct weight) when the bank is dense or fp8: a fact of the consumer's
+/// launch ABI, never a target's name. An MLX bank is one source either way: its scales and biases
+/// are no operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusedBundle {
+    /// One buffer: the bundle is ONE source, and each op's kernel reads its tensor off it by the
+    /// op's role.
+    Whole,
+    /// One launch source a tensor: every tensor an op reads is a source of its own
+    /// ([`SourceBinding::BundleTensor`]), as `gemma_moe`'s are for every consumer. A bundle whose
+    /// combine adds a shared expert's term states no operand for it, so it has no such form and is
+    /// refused.
+    PerTensor,
 }
 
 impl PrefixCapacity {
@@ -853,7 +1008,7 @@ pub struct BridgeModel<'a> {
 /// (structural only — the real length binds at run time); its rows are the
 /// `Source` segments' baked size. The decode and prefill bundles of one
 /// model MUST share one pool.
-/// `experts` says whether the caller's target realizes dense expert banks ([`DenseExperts`]).
+/// `consumer` is what the caller's target does itself ([`Consumer`]).
 pub fn lower_decode_to_wavefront(
     fuf: &Fuf,
     inferred: &Inferred,
@@ -861,7 +1016,7 @@ pub fn lower_decode_to_wavefront(
     model: &BridgeModel<'_>,
     pool: KvPool,
     num_tokens: u32,
-    experts: DenseExperts,
+    consumer: Consumer,
 ) -> Result<LoweredDecode, BridgeError> {
     // The config params and the typed facts are ONE model — the bake holds them
     // together, so the bridge takes them together.
@@ -936,7 +1091,9 @@ pub fn lower_decode_to_wavefront(
         prefix: HashMap::new(),
         eps,
         m,
-        dense_experts: experts,
+        dense_experts: consumer.experts,
+        embed_gather: consumer.embed,
+        latent_reads: consumer.latent,
         prefix_len,
         pool_rows,
         op_expansion: Vec::new(),
@@ -1006,10 +1163,18 @@ pub fn lower_decode_to_wavefront(
             // Embed is a host-side row gather, not a megakernel op: the
             // runtime supplies the embedded hidden state, so the embed
             // tile's output is a read-only graph Source.
+            //
+            // ⭐ THE TABLE IS A SOURCE WHERE THE CONSUMER GATHERS IN THE GRAPH
+            // ([`EmbedGather::InGraph`]) and no op's weight is the table: a model whose
+            // vocabulary projection is a second matrix. Stated directly after the row it fills.
             OpKind::Embed => {
                 let cols = bx.out_cols(tile, 0, "embed output")?;
                 let e = bx.push_source(bx.tokens, cols, SourceBinding::EmbeddedHidden);
                 bx.produced.insert((tile.0, 0), Producer::Ext(e));
+                match (bx.embed_gather, bx.model.tie_word_embeddings) {
+                    (EmbedGather::InGraph, false) => bx.embed_table_source(tile, node)?,
+                    (EmbedGather::InGraph, true) | (EmbedGather::BeforeTape, _) => {}
+                }
             }
             // MmEmbedSplice is the multimodal placeholder splice the
             // tp-lowering pass inserts after every Embed to overwrite
@@ -1159,33 +1324,7 @@ pub fn lower_decode_to_wavefront(
                 // reuses the weight's `(id, index)` (worker resolves `{prefix}.weight_scale`), shape `[1,n]`.
                 let inputs = match weight {
                     GemmWeight::Fp8Dynamic => {
-                        let we = match w {
-                            InputRef::Ext(e) => e,
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight input is not an external Weight source",
-                                });
-                            }
-                        };
-                        let (wid, widx) = match &bx.bindings[we] {
-                            SourceBinding::Weight { id, index } => (*id, *index),
-                            _ => {
-                                return Err(BridgeError::UnsupportedWeight {
-                                    tile,
-                                    detail: "fp8 gemm weight source is not a Weight binding",
-                                });
-                            }
-                        };
-                        let ws = bx.push_source(
-                            Extent::lit(1),
-                            n_extent,
-                            SourceBinding::WeightScale {
-                                id: wid,
-                                index: widx,
-                            },
-                        );
-                        vec![act, InputRef::Ext(we), InputRef::Ext(ws)]
+                        vec![act, w, bx.fp8_scale_source(tile, w, n_extent)?]
                     }
                     _ => vec![act, w],
                 };
@@ -1653,24 +1792,20 @@ pub fn lower_decode_to_wavefront(
                     .inputs
                     .iter()
                     .filter(|i| matches!(i, FufInput::Tile { .. }));
-                let expert_x = match tiles.count() {
-                    2 => bx.input_at(tile, 1)?,
-                    _ => x,
+                let latent = tiles.count() == 2;
+                let expert_x = match latent {
+                    true => bx.input_at(tile, 1)?,
+                    false => x,
                 };
                 // The bundle is a STRUCT weight (`mlp[layer]` — router +
                 // experts + optional shared under one base), not a
-                // tensor: it has no inferred shape, so it gets an opaque
-                // 1x1 source carrying only its binding identity.
-                let w = node
+                // tensor: it has no inferred shape of its own.
+                let (bundle_id, bundle_index) = node
                     .inputs
                     .iter()
                     .find_map(|inp| match inp {
                         FufInput::Weight { id, index, .. } => Some((id.0, *index)),
                         _ => None,
-                    })
-                    .map(|(id, index)| {
-                        let one = Extent::lit(1);
-                        InputRef::Ext(bx.push_source(one, one, SourceBinding::Weight { id, index }))
                     })
                     .ok_or(BridgeError::MalformedOp {
                         tile,
@@ -1727,15 +1862,17 @@ pub fn lower_decode_to_wavefront(
                         ExpertWeight::Affine(ExpertQuant::of(*codes))
                     }
                     // Read as dense, an fp8 bank's bytes would be taken for bf16.
-                    (Some(crate::quantization::StorageFormat::Fp8 { .. }), DenseExperts::Lower) => {
-                        ExpertWeight::Fp8Dynamic
-                    }
+                    (
+                        Some(crate::quantization::StorageFormat::Fp8 { .. }),
+                        DenseExperts::Lower(_),
+                    ) => ExpertWeight::Fp8Dynamic,
                     // Nor is a bank in another MLX format (MXFP4) dense: it lowers as the MLX
                     // bank it is, which a target without its kernels refuses in its own lowering.
-                    (Some(crate::quantization::StorageFormat::Mlx(codes)), DenseExperts::Lower) => {
-                        ExpertWeight::Affine(ExpertQuant::of(*codes))
-                    }
-                    (_, DenseExperts::Lower) => ExpertWeight::Dense,
+                    (
+                        Some(crate::quantization::StorageFormat::Mlx(codes)),
+                        DenseExperts::Lower(_),
+                    ) => ExpertWeight::Affine(ExpertQuant::of(*codes)),
+                    (_, DenseExperts::Lower(_)) => ExpertWeight::Dense,
                     (_, DenseExperts::Refuse) => {
                         return Err(BridgeError::NoKernel {
                             tile,
@@ -1761,16 +1898,120 @@ pub fn lower_decode_to_wavefront(
                     }
                     Routing::TopKThenSoftmax => (RouterBundle::Fused, ExpertBundle::Fused),
                 };
-                bx.expand();
-                let logits = SubOp::RouterLogits { experts, router };
-                let lg = bx.push_own(logits, vec![x, w], count.dim());
                 let shared = std::num::NonZeroU32::new(shared_inter)
                     .filter(|_| !matches!(router_flavor, Routing::TopKThenSoftmax));
+                // ⭐ HOW THE BUNDLE'S TENSORS REACH THE BLOCK'S OPS ([`FusedBundle`]). A dense or
+                // fp8 bank's ops state every tensor they read, so a consumer whose launch sources
+                // carry one tensor each gets one source a tensor, as `gemma_moe`'s bundles give
+                // every consumer: the router's projection (FUF `[k, n = E]`), then each expert
+                // projection's stacked on-disk `[E·out, in]` and, for an fp8 bank, its scales
+                // `[E·out, 1]`. Any other bundle is ONE opaque 1x1 source carrying only its
+                // binding identity, which each op's kernel reads its tensor off by the op's role.
+                let per_tensor = matches!(
+                    (weight, bx.dense_experts),
+                    (
+                        ExpertWeight::Dense | ExpertWeight::Fp8Dynamic,
+                        DenseExperts::Lower(FusedBundle::PerTensor),
+                    )
+                );
+                let one = Extent::lit(1);
+                let tensor_src =
+                    |bx: &mut Builder, tensor: BundleTensor, rows: Extent, cols: Extent| {
+                        let (id, index) = (bundle_id, bundle_index);
+                        let binding = SourceBinding::BundleTensor { id, index, tensor };
+                        InputRef::Ext(bx.push_source(rows, cols, binding))
+                    };
+                let sources = match per_tensor {
+                    false => {
+                        let (id, index) = (bundle_id, bundle_index);
+                        let w = bx.push_source(one, one, SourceBinding::Weight { id, index });
+                        let w = InputRef::Ext(w);
+                        FusedSources {
+                            router: w,
+                            correction: w,
+                            gate: (w, w),
+                            up: (w, w),
+                            down: (w, w),
+                        }
+                    }
+                    true => {
+                        // The shared expert's term is one no operand states
+                        // (`SubOp::adds_an_unstated_term`): its tensors have no source to be.
+                        if shared.is_some() {
+                            return Err(BridgeError::UnsupportedWeight {
+                                tile,
+                                detail: "a fused MoE bundle with a shared expert has no source \
+                                         a tensor: the shared expert's term states no operand",
+                            });
+                        }
+                        let cols_of = |bx: &mut Builder, at: usize, what: &'static str| match node
+                            .inputs
+                            .get(at)
+                        {
+                            Some(FufInput::Tile { id, slot }) => {
+                                bx.out_cols(*id, usize::from(*slot), what)
+                            }
+                            _ => Err(BridgeError::MalformedOp {
+                                tile,
+                                op: OpKind::Moe,
+                                detail: "moe_block's rows are no tile's output",
+                            }),
+                        };
+                        let router_in = cols_of(&mut bx, 0, "moe_block router rows")?;
+                        let expert_in = match latent {
+                            true => cols_of(&mut bx, 1, "moe_block expert rows")?,
+                            false => router_in,
+                        };
+                        let out = bx.out_cols(tile, 0, "moe_block output")?;
+                        let router =
+                            tensor_src(&mut bx, BundleTensor::RouterGate, router_in, count);
+                        // A corrected router's score correction, a row of `[1, E]`. Any other
+                        // router reads none: its "correction" is its projection, which no op reads.
+                        let correction = match router_flavor {
+                            Routing::CorrectedSigmoid => {
+                                tensor_src(&mut bx, BundleTensor::RouterCorrection, one, count)
+                            }
+                            Routing::SoftmaxThenTopK | Routing::TopKThenSoftmax => router,
+                        };
+                        // A dense bank binds no scale: its "scale" is its weight, which a dense
+                        // `ExpertMatmul` never reads as an operand.
+                        let mut bank =
+                            |w: BundleTensor, s: BundleTensor, rows_each: Extent, cols: Extent| {
+                                let rows = bx.product(count, rows_each);
+                                let codes = tensor_src(&mut bx, w, rows, cols);
+                                match weight.scale_operand() {
+                                    Some(_) => (codes, tensor_src(&mut bx, s, rows, one)),
+                                    None => (codes, codes),
+                                }
+                            };
+                        use BundleTensor as T;
+                        let gate = match body {
+                            ExpertBody::Gated(_) => {
+                                Some(bank(T::ExpertGateW, T::ExpertGateS, inter, expert_in))
+                            }
+                            ExpertBody::Ungated(_) => None,
+                        };
+                        let up = bank(T::ExpertUpW, T::ExpertUpS, inter, expert_in);
+                        let down = bank(T::ExpertDownW, T::ExpertDownS, out, inter);
+                        // An ungated body reads no gate: its "gate" is its up, which no op reads.
+                        let gate = gate.unwrap_or(up);
+                        FusedSources {
+                            router,
+                            correction,
+                            gate,
+                            up,
+                            down,
+                        }
+                    }
+                };
+                bx.expand();
+                let logits = SubOp::RouterLogits { experts, router };
+                let lg = bx.push_own(logits, vec![x, sources.router], count.dim());
                 let lg = match router_flavor {
                     Routing::SoftmaxThenTopK => bx.push(SubOp::RouteSoftmax, &[lg]),
                     Routing::CorrectedSigmoid => bx.push_op(
                         SubOp::RouteSigmoidBias { router },
-                        vec![InputRef::Op(lg), w],
+                        vec![InputRef::Op(lg), sources.correction],
                     ),
                     Routing::TopKThenSoftmax => lg,
                 };
@@ -1803,10 +2044,14 @@ pub fn lower_decode_to_wavefront(
                     body,
                     shared: SharedExpertBound(shared),
                 };
-                // The fused MoE bundle is ONE source (its affine or fp8 scales resolve by
-                // tensor role at the target, not as separate operands), so both of a
-                // projection's weight operands bind it.
-                let bank = &|_proj: ExpertProj| (w, w);
+                // Each projection's weight and scale sources: the one opaque source for both
+                // where the bundle is one (its scales resolve by tensor role at the target), else
+                // the tensors' own.
+                let bank = &|proj: ExpertProj| match proj {
+                    ExpertProj::Gate => sources.gate,
+                    ExpertProj::Up => sources.up,
+                    ExpertProj::Down => sources.down,
+                };
                 let idx = bx.experts(expert_x, indices, scores, bank, experts);
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
@@ -1891,6 +2136,10 @@ pub fn lower_decode_to_wavefront(
                     op: node.op,
                     detail: "mla_append missing kv_cache extern index",
                 })? as u32;
+                match bx.latent_reads {
+                    LatentReads::Sources => bx.latent_sources(mla, layer),
+                    LatentReads::ByStep => {}
+                }
                 let qi = bx.push_op(SubOp::MlaRopeQ { mla }, vec![q]);
                 let ki = bx.push_op(SubOp::MlaAppend { mla, layer }, vec![latent, k_pe]);
                 bx.produced.insert((tile.0, 0), Producer::Op(qi));
@@ -1921,20 +2170,25 @@ pub fn lower_decode_to_wavefront(
                 result = Some(idx);
             }
             // head_matmul(x, w): a matmul per head, each of the weight's `[heads, k, n_head]`
-            // blocks times the first `k` lanes of its head's part of `x`.
+            // blocks times the first `k` lanes of its head's part of `x`. A float8 weight's
+            // scales are its third input, as a gemm's are.
             OpKind::HeadMatmul => {
                 let x = bx.input_at(tile, 0)?;
                 let w = bx.input_at(tile, 1)?;
                 let (heads, k) = head_blocks(tile, node, &bx.bounds, bx.inferred)?;
                 let n = bx.out_cols(tile, 0, "head_matmul cols")?;
                 let weight = head_weight(tile, node, 1, k)?;
+                let inputs = match weight {
+                    GemmWeight::Fp8Dynamic => vec![x, w, bx.fp8_scale_source(tile, w, n)?],
+                    GemmWeight::Dense | GemmWeight::Affine { .. } => vec![x, w],
+                };
                 let op = SubOp::HeadMatmul {
                     heads: scratchy_ir::model_facts::QueryHeads::new(heads),
                     k,
                     n: n.len(),
                     weight,
                 };
-                let idx = bx.push_own(op, vec![x, w], n.dim());
+                let idx = bx.push_own(op, inputs, n.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -2056,11 +2310,10 @@ pub fn lower_decode_to_wavefront(
                 // then reads rows, pairs and its weight, as `moe_block`'s dense bank does). Under
                 // `Refuse` it keeps the affine fallback above.
                 // An fp8 bank under `Lower` binds its per-channel scales as an affine bank does.
-                let fp8 = matches!(ew.2, crate::quantization::StorageFormat::Fp8 { .. })
-                    && bx.dense_experts == DenseExperts::Lower;
-                let dense = !matches!(ew.2, crate::quantization::StorageFormat::Mlx(_))
-                    && !fp8
-                    && bx.dense_experts == DenseExperts::Lower;
+                let lowers = matches!(bx.dense_experts, DenseExperts::Lower(_));
+                let fp8 = matches!(ew.2, crate::quantization::StorageFormat::Fp8 { .. }) && lowers;
+                let dense =
+                    !matches!(ew.2, crate::quantization::StorageFormat::Mlx(_)) && !fp8 && lowers;
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over
                 // `expert_in`.

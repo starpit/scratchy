@@ -36,6 +36,7 @@ const KNOWN_KEYS: &[&str] = &[
     "reads_target_kv",
     "borrows",
     "top_level_weights",
+    "checkpoint_trailing_layers",
     "scale_dtype",
     "tie_default",
     "bound_defaults",

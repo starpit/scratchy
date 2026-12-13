@@ -156,33 +156,46 @@ fn expert_slab_matches_golden() {
     check_case(&common::expert_slab());
 }
 
-/// The routed experts' gathered form (`kernels/moe.py`'s `moe_gathered`): the fp32 softmax, the
-/// round-form top-k over `tl.where`, three gathers by the computed expert ids, the batched dots.
-/// The golden is real triton-spyre's `make_ir` of the shipped kernel file.
+/// The route (`kernels/moe.py`'s `moe_route`) over the corrected sigmoid: the fp32 rounds of the
+/// round-form top-k over `tl.where`, the picks' sigmoids renormalised and scaled. The golden is
+/// real triton-spyre's `make_ir` of the shipped kernel file.
 #[test]
-fn moe_gathered_matches_golden() {
-    check_case(&common::moe_gathered());
+fn moe_route_sigmoid_bias_matches_golden() {
+    check_case(&common::moe_route_sigmoid_bias());
 }
 
-/// The gathered form at top-2: the selected experts ride one 8-row gather group (Triton's
-/// descriptor-gather floor), the six pad slots scored `-inf` at expert 0.
+/// The route over the logits: the scaled picks' softmax, each scaled by its expert's.
 #[test]
-fn moe_gathered_top2_matches_golden() {
-    check_case(&common::moe_gathered_top2());
+fn moe_route_softmax_matches_golden() {
+    check_case(&common::moe_route_softmax());
 }
 
-/// The routed experts' persistent form (`kernels/moe.py`'s `moe_persistent`) one expert a trip
-/// (`GROUP = 1`): each trip's route row and its three dots into the running sum.
+/// The gate·up program's gathered form (`moe_gate_up_gathered`): two gathers by the computed
+/// expert ids, the batched dots, each token's pairs stored whole as its column block.
 #[test]
-fn moe_persistent_matches_golden() {
-    check_case(&common::moe_persistent());
+fn moe_gate_up_gathered_matches_golden() {
+    check_case(&common::moe_gate_up_gathered());
 }
 
-/// The persistent form four experts a trip (`GROUP = 4`): the trip's route rows against the lane
-/// column, its three batched dots, and the four running sums summed after the walk.
+/// The gate·up program's persistent form four experts a trip (`GROUP = 4`): the trip's batched
+/// dots, the trip's experts over every token stored whole as its column block.
 #[test]
-fn moe_persistent_grouped_matches_golden() {
-    check_case(&common::moe_persistent_grouped());
+fn moe_gate_up_persistent_grouped_matches_golden() {
+    check_case(&common::moe_gate_up_persistent_grouped());
+}
+
+/// The down program's gathered form (`moe_down_gathered`): one gather by the computed expert ids,
+/// the batched dot against the token's column block, the weighted sum over the picks.
+#[test]
+fn moe_down_gathered_matches_golden() {
+    check_case(&common::moe_down_gathered());
+}
+
+/// The down program's persistent form four experts a trip: the trip's rows of the dense route
+/// against the lane column, its batched dot, and the trips' sums summed after the walk.
+#[test]
+fn moe_down_persistent_grouped_matches_golden() {
+    check_case(&common::moe_down_persistent_grouped());
 }
 
 /// The PROMPT MoE kernel (`kernels/moe_prefill.py`): `moe.py`'s router over a token tile,

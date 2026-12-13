@@ -442,6 +442,32 @@ impl<H, K: Dim, N, B, G: Tiles<K>, L> std::ops::Deref for Q3<H, K, N, B, G, L> {
     }
 }
 
+/// A per-head weight `[H, K, N]` with no affine codes (dense, or float8) — `H` blocks of
+/// `[K, N]`, a matmul per head — held as `L`, one linear of every block's rows in order:
+/// `[K, H · N]`, as [`Q3`] holds an MLX-affine one.
+#[repr(transparent)]
+pub struct W3<H, K, N, L> {
+    layer: L,
+    heads: PhantomData<fn() -> H>,
+    shape: PhantomData<fn() -> (K, N)>,
+}
+
+/// As the one linear it is held as: `[K, H · N]`.
+impl<H: Dim, K: Dim, N: Dim, L> Shape2 for W3<H, K, N, L>
+where
+    Mul<H, N>: Dim,
+{
+    type K = K;
+    type N = Mul<H, N>;
+}
+
+impl<H, K, N, L> std::ops::Deref for W3<H, K, N, L> {
+    type Target = L;
+    fn deref(&self) -> &L {
+        &self.layer
+    }
+}
+
 /// A device layer's MLX-affine codes, `(bits, group)`; `None` for a layer of other storage.
 pub trait AffineCodes {
     fn affine_codes(&self) -> Option<(u32, u32)>;
@@ -836,6 +862,27 @@ impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Shaped<L
 impl<K: Dim, N: Dim, B: Bits, G: Tiles<K>, L: Extents<2> + AffineCodes> Mint<L>
     for Q2<K, N, B, G, L>
 {
+    fn mint(layer: L, tensor: &str) -> anyhow::Result<Self> {
+        Self::check(std::slice::from_ref(&layer), tensor, false)?;
+        Ok(Self::wrap(Checked(layer)))
+    }
+}
+
+impl<H: Dim, K: Dim, N: Dim, L: Extents<2>> Shaped<L> for W3<H, K, N, L> {
+    fn check(layers: &[L], tensor: &str, layered: bool) -> anyhow::Result<()> {
+        check_layers(layers, [K::N, H::N * N::N], tensor, layered)
+    }
+
+    fn wrap(Checked(layer): Checked<L>) -> Self {
+        Self {
+            layer,
+            heads: PhantomData,
+            shape: PhantomData,
+        }
+    }
+}
+
+impl<H: Dim, K: Dim, N: Dim, L: Extents<2>> Mint<L> for W3<H, K, N, L> {
     fn mint(layer: L, tensor: &str) -> anyhow::Result<Self> {
         Self::check(std::slice::from_ref(&layer), tensor, false)?;
         Ok(Self::wrap(Checked(layer)))

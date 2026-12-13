@@ -1655,9 +1655,6 @@ impl SpyreWorker {
                     pool_need_bytes / (1024 * 1024),
                     step.host_blocks(),
                 );
-                // What the DECODE bake placed — one call, and its own refusal.
-                let df = scratchy_target_spyre::wiring::BakeFacts::of(&code.layout);
-                df.require_identity(&code.fp).map_err(werr)?;
                 // ⭐ AND THE TAPE IS CHECKED AGAINST THE ARTIFACT, ONCE, HERE. Every tensor the
                 // forward would bind must be one this bundle placed. They come from the same bake
                 // and so agree "by construction" — which is exactly what was also true of the

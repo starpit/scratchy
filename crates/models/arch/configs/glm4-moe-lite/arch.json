@@ -1,5 +1,6 @@
 {
-  "_comment": "GLM's `moe` DSL weight name maps to `mlp` on disk (HF safetensors store the MoE block under `model.layers.{l}.mlp`), and the shared expert lives under `mlp.shared_experts` — PLURAL, unlike Qwen's `mlp.shared_expert` — so the DSL's singular name renames per-leaf. GLM checkpoints ship BF16 RMSNorm gains.",
+  "_comment": "GLM's `moe` DSL weight name maps to `mlp` on disk (HF safetensors store the MoE block under `model.layers.{l}.mlp`), and the shared expert lives under `mlp.shared_experts` — PLURAL, unlike Qwen's `mlp.shared_expert` — so the DSL's singular name renames per-leaf. GLM checkpoints ship BF16 RMSNorm gains. The HF checkpoint stores its multi-token-prediction head as the layer past the decoder's last (`model.layers.47.*` for GLM-4.7-Flash's 47), as many as `num_nextn_predict_layers` states; no variant of this arch reads them (the head is `glm4-moe-lite-mtp`), and an MLX conversion drops them.",
   "weight_leaf_renames": { "moe": "mlp", "mlp.shared_expert": "mlp.shared_experts" },
+  "checkpoint_trailing_layers": "num_nextn_predict_layers",
   "scale_dtype": "bf16"
 }

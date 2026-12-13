@@ -88,7 +88,7 @@ fn spliced_rmsnorm_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -147,7 +147,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         // wiring, not an assertion here: the door refuses below).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -221,7 +221,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
         let scale_ir = rmsnorm_ir(m, c, GainConvention::Scale);
         let scale_layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &scale_ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -287,7 +287,7 @@ fn spliced_silumul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -383,7 +383,7 @@ fn a_column_chunked_silumul_splices_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &chunked,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::latent::GraphFacts::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -486,7 +486,7 @@ fn spliced_elementwise_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::latent::GraphFacts::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -600,7 +600,7 @@ fn spliced_dense_matmul_lowers_through_the_door() {
         // true` is the decode/batched shape).
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -635,6 +635,241 @@ fn spliced_dense_matmul_lowers_through_the_door() {
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
     }
+}
+
+/// The per-head matmul's shapes: glm-4.7-flash's query absorption (each of 20 heads reads the 192
+/// un-rotated lanes of its 256 through its `[192, 512]` kernel) and value decompression (each
+/// reads its 512 latent lanes through its `[512, 256]` kernel), at decode and a prefill rung; and
+/// a small one. (M, HEADS, LANES, K, N a head).
+const HEAD_MATMUL_SHAPES: &[(u32, u32, u32, u32, u32)] = &[
+    (1, 20, 256, 192, 512),
+    (31, 20, 256, 192, 512),
+    (1, 20, 512, 512, 256),
+    (31, 20, 512, 512, 256),
+    (1, 4, 128, 64, 128),
+];
+
+/// ⭐ A MATMUL PER HEAD IS ONE CONTRACTION A HEAD — `kernels/headmatmul.py` through the door: the
+/// name law, and one dense contraction for each head, each over its window of the activation, its
+/// row of the bank of kernel blocks and its window of the output.
+#[test]
+fn spliced_head_matmul_lowers_through_the_door() {
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir(m, heads, lanes, k, n);
+        let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::latent::GraphFacts::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let node = &ir.nodes[0];
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            node, &ir, true,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled {what}: {e}"));
+        assert_eq!(
+            spliced.op_name,
+            format!("headmatmul_s{}", node.id.index()),
+            "op_name ({what})"
+        );
+        let mut sym = 0i64;
+        let emitted = door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| panic!("spliced program lowered ({what}): {}", e.message));
+        let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+        for o in &emitted {
+            for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(
+            funcs,
+            [("batchmatmul".to_string(), heads as usize)]
+                .into_iter()
+                .collect(),
+            "one contraction a head and nothing else ({what})"
+        );
+    }
+}
+
+/// ⭐ A FLOAT8 MATMUL PER HEAD IS STILL ONE CONTRACTION A HEAD — `kernels/headmatmul.py` with its
+/// weight stored as float8 codes and a scale an output lane, through the door: each head's row of
+/// the bank is widened, contracted once and scaled. The device ops it lowers to are printed, a
+/// head's worth the cost of one decode step's absorption or decompression.
+#[test]
+fn spliced_fp8_head_matmul_lowers_through_the_door() {
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("fp8 m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir_of(
+            m,
+            heads,
+            lanes,
+            k,
+            n,
+            scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
+        );
+        let weight_ids: HashSet<u32> = [0u32, 1u32, 2u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::latent::GraphFacts::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, m),
+        )
+        .unwrap_or_else(|e| panic!("layout minted {what}: {e}"));
+        let node = &ir.nodes[0];
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            node, &ir, true,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled {what}: {e}"));
+        let mut sym = 0i64;
+        let emitted = door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| panic!("spliced program lowered ({what}): {}", e.message));
+        let mut funcs = std::collections::BTreeMap::<String, usize>::new();
+        for o in &emitted {
+            for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+                *funcs.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+            }
+        }
+        println!("{what}: {funcs:?}");
+        assert_eq!(
+            funcs.get("batchmatmul"),
+            Some(&(heads as usize)),
+            "one contraction a head ({what}): {funcs:?}"
+        );
+    }
+}
+
+/// ⭐ A HEAD'S LANES AND ITS KERNEL'S WHOLE STICKS — the splice refuses, by name, a head whose
+/// lanes, kernel depth or output lanes are not whole sticks: a window of a stick-major tensor is a
+/// run of whole stick columns.
+#[test]
+fn a_head_matmul_off_whole_sticks_is_refused_by_name() {
+    for (lanes, k, n, names) in [
+        (96u32, 64u32, 128u32, "lanes of the activation"),
+        (128, 96, 128, "kernel depth"),
+        (128, 64, 96, "lanes of the output"),
+    ] {
+        let ir = head_matmul_ir(1, 4, lanes, k, n);
+        let err = match scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir.nodes[0],
+            &ir,
+            true,
+        ) {
+            Ok(_) => panic!("lanes={lanes} k={k} n={n} lowered"),
+            Err(e) => e,
+        };
+        assert!(err.contains(names), "lanes={lanes} k={k} n={n}: {err}");
+    }
+}
+
+/// ⭐ THE PER-HEAD MATMUL COMPUTES EACH HEAD THROUGH ITS OWN KERNEL — the real spliced program
+/// through the production session entry, against a host reference over the weight as the
+/// checkpoint holds it, `[heads·n, k]` (head `h`'s block its rows `h·n ..`). The lanes of a head its kernel
+/// does not read hold values that would show in the result, every head's kernel differs, and no
+/// kernel is square, so a wrong window, a neighbour's block or a transposed read each miss.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn spliced_head_matmul_executes_the_real_program() {
+    let mut failed = Vec::new();
+    for &(m, heads, lanes, k, n) in HEAD_MATMUL_SHAPES {
+        let what = format!("m={m} heads={heads} lanes={lanes} k={k} n={n}");
+        let ir = head_matmul_ir(m, heads, lanes, k, n);
+        // A value in (-1, 1) that repeats along no axis of either tensor.
+        let noise = |i: u32, salt: u32| -> f32 {
+            let x = i
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt)
+                .rotate_left(13);
+            (x.wrapping_mul(2246822519) >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+        };
+        let x: Vec<f32> = (0..m * heads * lanes)
+            .map(|i| {
+                // The lanes past a head's first `k` are not its kernel's: large, so a read of
+                // one moves the result past the tolerance.
+                if i % lanes < k {
+                    noise(i, 1) * 0.25
+                } else {
+                    8.0
+                }
+            })
+            .collect();
+        let w: Vec<f32> = (0..heads * n * k).map(|i| noise(i, 2) * 0.125).collect();
+        let mut want = vec![0.0f32; (m * heads * n) as usize];
+        for r in 0..m {
+            for h in 0..heads {
+                for j in 0..n {
+                    let mut acc = 0.0f32;
+                    for i in 0..k {
+                        acc += x[(r * heads * lanes + h * lanes + i) as usize]
+                            * w[((h * n + j) * k + i) as usize];
+                    }
+                    want[(r * heads * n + h * n + j) as usize] = acc;
+                }
+            }
+        }
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[spliced_node_group(&ir, 0)], &[2u64])],
+            Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("build the one-program session ({what}): {e:?}"));
+        let out = session
+            .run_step(
+                0,
+                vec![
+                    (0, x, vec![m as usize, (heads * lanes) as usize]),
+                    (1, w, vec![(heads * n) as usize, k as usize]),
+                ],
+                &[(2, 0)],
+            )
+            .unwrap_or_else(|e| panic!("run the spliced head matmul ({what}): {e:?}"));
+        let got = &out[&2];
+        let max_abs = max_abs_err(got, &want);
+        if max_abs >= 0.05 {
+            // Where it diverges: each head's worst lane, and the first lanes of head 0's row 0.
+            let per_head: Vec<String> = (0..heads)
+                .map(|h| {
+                    let worst = (0..m)
+                        .flat_map(|r| (0..n).map(move |j| (r * heads * n + h * n + j) as usize))
+                        .map(|at| (got[at] - want[at]).abs())
+                        .fold(0f32, f32::max);
+                    format!("{worst:.3}")
+                })
+                .collect();
+            failed.push(format!(
+                "{what}: max abs err {max_abs}; per head [{}]; head 0 row 0 got {:?} want {:?}",
+                per_head.join(", "),
+                &got[..8],
+                &want[..8]
+            ));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "the per-head matmul diverged from the host reference:\n{}",
+        failed.join("\n")
+    );
 }
 
 /// ⛔ THE GOLDEN IS NOT EXECUTION. The byte-identity gate pins the DESCRIPTOR emission
@@ -1167,7 +1402,7 @@ fn spliced_scalarmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1225,7 +1460,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
     let weight_ids: HashSet<u32> = [0u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::latent::GraphFacts::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1371,9 +1606,54 @@ fn a_prompt_chunks_rope_does_not_grow_with_its_rows() {
 }
 
 /// One spliced rope program through the production session entry, checked against a
-/// host NeoX reference over the worker-staged bytes.
+/// host NeoX reference over the worker-staged bytes: granite's theta 1e7, every head of a position
+/// at that position's angles.
 #[cfg(feature = "spyre-emu")]
 fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
+    let theta = 1e7f32;
+    let ran = run_one_spliced_rope(mq, heads, hd, |p, _head, i| {
+        let inv_freq = theta.powf(-(2.0 * i as f32) / hd as f32);
+        p as f32 * inv_freq
+    });
+    let max_abs = max_abs_f32(&ran.got, &ran.want);
+    assert!(
+        max_abs < 0.05,
+        "the REAL spliced rope program diverged from the host reference (mq={mq} \
+         heads={heads} hd={hd}): max abs err {max_abs}"
+    );
+}
+
+/// What one spliced rope program read and wrote ([`run_one_spliced_rope`]): the plane and its
+/// logical tables as staged, the program's output, and the host reference.
+#[cfg(feature = "spyre-emu")]
+struct SplicedRope {
+    x: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    got: Vec<f32>,
+    want: Vec<f32>,
+}
+
+#[cfg(feature = "spyre-emu")]
+fn max_abs_f32(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0.0, f32::max)
+}
+
+/// One spliced rope program through the production session entry, beside the host reference over
+/// the worker-staged bytes: rotate-half inside every `hd`-wide unit, unit `u` of position `p`
+/// turning its pair `i` by `angle(p, u, i)`. A NeoX rope's unit is its head; a rope that pairs
+/// adjacent lanes has a unit of two, one pair each.
+#[cfg(feature = "spyre-emu")]
+fn run_one_spliced_rope(
+    mq: u32,
+    heads: u32,
+    hd: u32,
+    angle: impl Fn(usize, usize, usize) -> f32,
+) -> SplicedRope {
     use std::borrow::Cow;
 
     // ⛔ PRODUCTION'S PLANE, NOT THE TALL NODE: `rope_ir` states `[mq·heads, hd]`, which the splice reads
@@ -1423,30 +1703,24 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
 
     // The host data, staged EXACTLY as the worker stages it: x token-major
     // `[mq*heads, hd]` (row = position*heads + head), and cos/sin as `spyre_forward`'s
-    // `tile` builds them — `rope_cos_sin(pos, hd, theta)` rows replicated across the
-    // heads of each position (granite's theta 1e7). The f32 reference is NeoX
-    // `x*cos + rotate_half(x)*sin` over the same bytes.
+    // `tile` builds them — each unit's full-width row, both halves equal. The f32 reference
+    // is `x*cos + rotate_half(x)*sin` over the same bytes.
     let tall = (mq * heads) as usize;
     let half = (hd / 2) as usize;
-    let theta = 1e7f32;
     let x: Vec<f32> = (0..tall * hd as usize)
         .map(|i| ((i % 13) as f32) * 0.01 - 0.06)
         .collect();
     let table = |which: usize| -> Vec<f32> {
         let mut buf = vec![0.0f32; tall * hd as usize];
         for p in 0..mq as usize {
-            // `rope_cos_sin`'s own row: full-width, both halves equal.
-            let mut row = vec![0.0f32; hd as usize];
-            for i in 0..half {
-                let inv_freq = theta.powf(-(2.0 * i as f32) / hd as f32);
-                let ang = p as f32 * inv_freq;
-                let (s, c) = ang.sin_cos();
-                row[i] = if which == 0 { c } else { s };
-                row[i + half] = if which == 0 { c } else { s };
-            }
             for h in 0..heads as usize {
                 let off = (p * heads as usize + h) * hd as usize;
-                buf[off..off + hd as usize].copy_from_slice(&row);
+                for i in 0..half {
+                    let (s, c) = angle(p, h, i).sin_cos();
+                    let v = if which == 0 { c } else { s };
+                    buf[off + i] = v;
+                    buf[off + i + half] = v;
+                }
             }
         }
         buf
@@ -1465,14 +1739,11 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
     // ⭐ THE DEVICE FORM OF THE SIN TABLE — the kernel reads `sin'` for a rotate of stick moves
     // (`SIN_SIGNED`), so the session is staged the worker's way: the plain table through its
     // rotate's own `SinTable` (the one law). The host reference above keeps the plain table.
-    let mut sin_device = sin;
-    ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks(hd),
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    )
-    .unwrap_or_else(|| panic!("hd {hd} has a factored rotate"))
-    .sin_table()
-    .sign_heads(&mut sin_device);
+    let mut sin_device = sin.clone();
+    ktir_superdsc::sdsc_abstract::RotUnit::of(hd)
+        .and_then(|unit| unit.sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16))
+        .unwrap_or_else(|| panic!("hd {hd} has a factored rotate"))
+        .sign_heads(&mut sin_device);
 
     let mut session =
         scratchy_target_spyre::runner::SpyreSession::new_multi(&[(&[group], &[2u64])], Vec::new())
@@ -1481,28 +1752,68 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
         .run_step(
             0,
             vec![
-                (0, x, vec![tall, hd as usize]),
-                (1, cos, vec![tall, hd as usize]),
+                (0, x.clone(), vec![tall, hd as usize]),
+                (1, cos.clone(), vec![tall, hd as usize]),
                 (2, sin_device, vec![tall, hd as usize]),
             ],
             &[(3, 0)],
         )
         .unwrap_or_else(|_| panic!("run the spliced rope program (mq={mq} heads={heads} hd={hd})"));
-    let got = &out[&3];
+    let got = out[&3].clone();
     assert_eq!(
         got.len(),
         tall * hd as usize,
         "mq={mq} heads={heads} hd={hd}"
     );
-    let mut max_abs = 0.0f32;
-    for (g, w) in got.iter().zip(&want) {
-        max_abs = max_abs.max((g - w).abs());
+    SplicedRope {
+        x,
+        cos,
+        sin,
+        got,
+        want,
     }
-    assert!(
-        max_abs < 0.05,
-        "the REAL spliced rope program diverged from the host reference (mq={mq} \
-         heads={heads} hd={hd}): max abs err {max_abs}"
-    );
+}
+
+/// ⭐ A ROPE THAT PAIRS ADJACENT LANES, EXECUTED — the rotate of `(x[2i] + i·x[2i+1]) · e^{iθ_i}`,
+/// which is rotate-half at a unit of two lanes: the SAME kernel, told its unit, through the same
+/// session entry. Three planes: a decode's shared 64-lane key, a prompt chunk of it (positions
+/// outnumber its 32 pairs, so the kernel loops over the pairs), and a 576-lane plane no head dim
+/// has. Pair `k` of every 64 lanes turns at its own frequency, and the positions start at one —
+/// position zero turns nothing, and a rotate that turns nothing is every rotate.
+///
+/// THE CONTROL: the same bytes rotated as a one-stick head rotates them (lane `i` with lane
+/// `i + 32`) miss the program's output by several times the gate, so the gate can tell the two.
+#[test]
+#[cfg(feature = "spyre-emu")]
+fn a_rope_of_adjacent_lanes_executes_as_a_unit_of_two() {
+    const GATE: f32 = 5e-3;
+    let angle = |p: usize, pair: usize, _i: usize| {
+        (p + 1) as f32 * 1e6f32.powf(-(2.0 * (pair % 32) as f32) / 64.0)
+    };
+    for (mq, lanes) in [(1u32, 64u32), (64, 64), (4, 576)] {
+        let ran = run_one_spliced_rope(mq, lanes / 2, 2, angle);
+        // The one-stick head's rotate over the same plane and tables.
+        let mut halves = vec![0.0f32; ran.x.len()];
+        for row in 0..ran.x.len() / 64 {
+            for i in 0..32 {
+                let (lo, hi) = (row * 64 + i, row * 64 + i + 32);
+                halves[lo] = ran.x[lo] * ran.cos[lo] - ran.x[hi] * ran.sin[lo];
+                halves[hi] = ran.x[hi] * ran.cos[hi] + ran.x[lo] * ran.sin[hi];
+            }
+        }
+        let control = max_abs_f32(&ran.want, &halves);
+        assert!(
+            control > 4.0 * GATE,
+            "mq={mq} lanes={lanes}: pairing adjacent lanes and pairing halves differ by only \
+             {control}, so this data cannot tell them apart"
+        );
+        let err = max_abs_f32(&ran.got, &ran.want);
+        assert!(
+            err < GATE,
+            "mq={mq} lanes={lanes}: the spliced rope at a unit of two is not the adjacent-lane \
+             rotate: max abs err {err}"
+        );
+    }
 }
 
 /// ⛔ THE BATCHED-DECODE LM-HEAD GATE. A result-width matmul with an ODD vocab at
@@ -1522,7 +1833,7 @@ fn batched_decode_odd_vocab_lm_head_splices() {
 
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::latent::GraphFacts::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -1579,7 +1890,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
         let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1658,7 +1969,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
         // The layout the tape walk computes for this graph.
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
-            &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+            &scratchy_target_spyre::latent::GraphFacts::default(),
             &weight_ids,
             PagedRows::Sequence,
             &[],
@@ -1926,6 +2237,70 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
     }
 }
 
+/// `x[m, heads·lanes]`, head `h` reading its first `k` lanes through its own `[k, n]` kernel into
+/// its `n` lanes of `out[m, heads·n]`, as a one-node [`SubtileIR`]: the tape's `HeadMatmul`, its
+/// weight stated as the tape states it, `[heads·k, n]`.
+fn head_matmul_ir(m: u32, heads: u32, lanes: u32, k: u32, n: u32) -> SubtileIR {
+    head_matmul_ir_of(
+        m,
+        heads,
+        lanes,
+        k,
+        n,
+        scratchy_subtile::lower::GemmWeight::Dense,
+    )
+}
+
+/// [`head_matmul_ir`] with its weight stored as `weight`: the activation (t0) and the weight (t1,
+/// the tape's `[heads·k, n]`), a float8 weight's scales after them (`[1, heads·n]`, one an output
+/// lane), and the output last.
+fn head_matmul_ir_of(
+    m: u32,
+    heads: u32,
+    lanes: u32,
+    k: u32,
+    n: u32,
+    weight: scratchy_subtile::lower::GemmWeight,
+) -> SubtileIR {
+    use scratchy_subtile::lower::GemmWeight;
+    let scales = match weight {
+        GemmWeight::Fp8Dynamic => Some(TensorShape::lit(1, heads * n)),
+        GemmWeight::Dense | GemmWeight::Affine { .. } => None,
+    };
+    let tensors: Vec<TensorShape> = [
+        TensorShape::lit(m, heads * lanes),
+        TensorShape::lit(heads * k, n),
+    ]
+    .into_iter()
+    .chain(scales)
+    .chain([TensorShape::lit(m, heads * n)])
+    .collect();
+    let whole = |t: usize| TensorRegion {
+        tensor: TensorId::from_index(t),
+        region: tensors[t].whole(),
+    };
+    let out = tensors.len() - 1;
+    let node = SubtileNode {
+        id: scratchy_subtile::subtile_ir::SubtileId::from_index(0),
+        op: SubOp::HeadMatmul {
+            heads: scratchy_triton_splice::QueryHeads::new(heads),
+            k,
+            n: heads * n,
+            weight,
+        },
+        inputs: (0..out).map(whole).collect(),
+        output: whole(out),
+    };
+    SubtileIR {
+        dims: Dims::default(),
+        tensors,
+        num_sources: out as u32,
+        nodes: vec![node],
+        result: TensorId::from_index(out),
+        op_output: Vec::new(),
+    }
+}
+
 /// The rope shapes that matter for the delivery scope: granite 2b (hd 64, the lane factor
 /// — one matmul against P — 32 q-heads, 8 kv-heads) and 8b (hd 128, the stick factor — two
 /// half-moves), at decode mq=1 and prefill rungs; and gemma-4 12B's two classes (hd 256
@@ -1959,7 +2334,7 @@ fn spliced_rope_lowers_through_the_door() {
             // The layout the tape walk computes for this graph.
             let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::latent::GraphFacts::default(),
                 &weight_ids,
                 PagedRows::Sequence,
                 &[],
@@ -2008,6 +2383,74 @@ fn spliced_rope_lowers_through_the_door() {
             });
         }
     }
+}
+
+/// ⭐ A ROPE THAT PAIRS ADJACENT LANES IS THE ONE-STICK HEAD'S DEVICE PROGRAM. A rotation unit of
+/// two lowers through the door to the lane factor — `xc`, ONE matmul against the staged P, `rs`,
+/// the add — and over the same plane those four descriptors are the one-stick head's, operand for
+/// operand: the two ropes differ in the bytes of the P table they stage
+/// (`a_class_stages_its_p_over_whole_sticks`) and nowhere in what the device runs. A head whose
+/// half is whole sticks has no such matmul.
+#[test]
+fn a_rope_of_adjacent_lanes_lowers_as_the_lane_factor() {
+    let lower = |mq: u32, heads: u32, hd: u32| {
+        let ir = rope_plane_ir(mq, heads, hd);
+        let weight_ids: HashSet<u32> = [0u32, 1u32, 2u32].into_iter().collect();
+        let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir,
+            &scratchy_target_spyre::latent::GraphFacts::default(),
+            &weight_ids,
+            PagedRows::Sequence,
+            &[],
+            &Default::default(),
+            pair_of_one_request(&ir, mq),
+        )
+        .unwrap_or_else(|e| panic!("layout minted mq={mq} heads={heads} hd={hd}: {e}"));
+        let spliced = scratchy_triton_splice::lower::<ktir_superdsc::collective::TpWorld<1>, _>(
+            &ir.nodes[0],
+            &ir,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("splice compiled mq={mq} heads={heads} hd={hd}: {e}"));
+        let mut sym = 0i64;
+        door_lower(
+            spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program"),
+            &mut sym,
+            Some(&layout),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "spliced program lowered (mq={mq} heads={heads} hd={hd}): {}",
+                e.message
+            )
+        })
+        .into_iter()
+        .map(|o| (o.op_name, o.op))
+        .collect::<Vec<_>>()
+    };
+    // (rows, lanes): a decode's shared key, a prompt chunk of it, and twenty heads of 256 lanes.
+    for (mq, lanes) in [(1u32, 64u32), (64, 64), (4, 5120)] {
+        let adjacent = lower(mq, lanes / 2, 2);
+        let names: Vec<&str> = adjacent.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["rope_xc_o3", "rope_rot_o3", "rope_rs_o3", "rope_out_o3"],
+            "mq={mq} lanes={lanes}: a unit of two is the lane factor's four ops"
+        );
+        assert_eq!(
+            adjacent,
+            lower(mq, lanes / 64, 64),
+            "mq={mq} lanes={lanes}: the device program is the one-stick head's"
+        );
+    }
+    let wide = lower(4, 40, 128);
+    assert!(
+        wide.iter().all(|(n, _)| n != "rope_rot_o3"),
+        "a head whose half is whole sticks rotates by stick moves, with no P matmul"
+    );
 }
 
 /// One rope node as a one-node [`SubtileIR`]: `rotate(x, cos, sin) -> out` over
@@ -2649,6 +3092,7 @@ fn a_sliding_window_attention_lowers_on_the_mask_stack() {
     let step_of = |ir: &scratchy_subtile::subtile_ir::SubtileIR| {
         scratchy_target_spyre::lower_subtile_tape_to_ktir::paged_step_of_ir(
             ir,
+            None,
             s.active_cap(),
             PagedRows::Sequence,
             pair_of_one_request(ir, s.mq),
@@ -2761,7 +3205,7 @@ fn the_pools_page_count_moves_no_synthetic() {
             }
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
-                &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+                &scratchy_target_spyre::latent::GraphFacts::default(),
                 &HashSet::new(),
                 PagedRows::Sequence,
                 &[],
@@ -3288,6 +3732,7 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
     // blocks are the pool's pages REVERSED.
     let step = scratchy_target_spyre::lower_subtile_tape_to_ktir::paged_step_of_ir(
         &ir,
+        None,
         s.active_cap(),
         PagedRows::Sequence,
         pair_of_one_request(&ir, s.mq),
@@ -3607,6 +4052,7 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
 
     let step = scratchy_target_spyre::lower_subtile_tape_to_ktir::paged_step_of_ir(
         &ir,
+        None,
         s.active_cap(),
         PagedRows::Batch,
         batch_pair_of_one_row_each(&ir, s.mq),
@@ -3758,6 +4204,670 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
         max_err < 0.05,
         "the REAL decode batch diverged from the f64 softmax ({at}): max abs err {max_err}"
     );
+}
+
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// THE LATENT ATTENTION GOLDEN
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+
+/// One latent attention step's shape: the attention's query heads and latent rank (a head's rope
+/// part and the lanes ahead of it are [`LatentShape::ROPE`] and [`LatentShape::NOPE`], GLM's), its
+/// query rows, its cache's pages and the rung it walks.
+#[derive(Clone, Copy, Debug)]
+struct LatentShape {
+    heads: u32,
+    latent: u32,
+    mq: u32,
+    pages: u32,
+    rung: ktir_superdsc::ktir_node::ActiveCap,
+}
+
+impl LatentShape {
+    /// A head's un-rotated query lanes, ahead of its rope part.
+    const NOPE: u32 = 192;
+    /// A head's rope part: the cache's key.
+    const ROPE: u32 = 64;
+    /// A head's whole query.
+    const Q: u32 = Self::NOPE + Self::ROPE;
+    /// One page's slots.
+    const P: u32 = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
+
+    fn mla(self) -> scratchy_triton_splice::Mla {
+        use scratchy_triton_splice::{AttnScale, HeadDim, LatentRank, Mla, QueryHeads, RotDim};
+        Mla::new(
+            QueryHeads::new(self.heads),
+            LatentRank::new(self.latent),
+            HeadDim::new(Self::NOPE),
+            RotDim::new(Self::ROPE),
+            HeadDim::new(256),
+            AttnScale::new(0.0625),
+        )
+        .expect("a latent attention")
+    }
+}
+
+/// The two attentions the latent goldens lower: the one the emulator's kernel tests run (four
+/// heads over a latent of two sticks) and glm-4.7-flash's own (twenty heads over a latent of
+/// eight).
+const LATENT_ATTENTIONS: [(u32, u32); 2] = [(4, 128), (20, 512)];
+
+/// The prompt chunks a latent attention lowers at: a prompt's first chunk (no cached prefix), a
+/// later one over the whole cache, a chunk shorter than the descriptor floor of eight rows, and,
+/// at GLM's own attention, a 512-row chunk over a cache of sixteen pages.
+fn latent_prompt_chunks() -> Vec<LatentShape> {
+    use ktir_superdsc::ktir_node::ActiveCap;
+    let mut shapes = Vec::new();
+    for (heads, latent) in LATENT_ATTENTIONS {
+        let at = |mq, pages, rung| LatentShape {
+            heads,
+            latent,
+            mq,
+            pages,
+            rung,
+        };
+        shapes.extend([
+            at(64, 4, ActiveCap::NONE),
+            at(64, 4, ActiveCap::FULL),
+            at(7, 4, ActiveCap::NONE),
+        ]);
+    }
+    shapes.push(LatentShape {
+        heads: 20,
+        latent: 512,
+        mq: 512,
+        pages: 16,
+        rung: ktir_superdsc::ktir_node::ActiveCap::FULL,
+    });
+    shapes
+}
+
+/// The row counts a latent attention's rotations and cache write lower at: every prompt chunk's
+/// ([`latent_prompt_chunks`]) and a decode rung's one row, on the ceiling rung.
+fn latent_row_shapes() -> Vec<LatentShape> {
+    let mut shapes = latent_prompt_chunks();
+    for (heads, latent) in LATENT_ATTENTIONS {
+        shapes.push(LatentShape {
+            heads,
+            latent,
+            mq: 1,
+            pages: 4,
+            rung: ktir_superdsc::ktir_node::ActiveCap::FULL,
+        });
+    }
+    shapes
+}
+
+/// One layer's latent attention as a `lower_region`-bound graph, with the sources the tape's ops
+/// do not name: the rotations' tables, the layer's two pools and the key-lane table.
+struct LatentGraph {
+    ir: SubtileIR,
+    query_tables: scratchy_triton_splice::RotaryTables,
+    key_tables: scratchy_triton_splice::RotaryTables,
+    pools: scratchy_triton_splice::LatentPools,
+    key_lanes: TensorId,
+}
+
+impl LatentGraph {
+    /// The `MlaRopeQ`: the heads' query, rotated.
+    fn rope_q(&self) -> &SubtileNode {
+        &self.ir.nodes[0]
+    }
+
+    /// The `MlaAppend`: the shared key rotated, and the layer's cache written.
+    fn append(&self) -> &SubtileNode {
+        &self.ir.nodes[1]
+    }
+
+    /// The `MlaAttend`.
+    fn attend(&self) -> &SubtileNode {
+        &self.ir.nodes[2]
+    }
+}
+
+/// The three ops the shared tape states for a layer's latent attention, at their own operands
+/// (`MlaRopeQ [q]`, `MlaAppend [latent, k_pe]`, `MlaAttend [q_latent, q', k']`), over four sources
+/// that stand in for the projections ahead of them — and no other: the tape names no table, pool
+/// or key-lane source.
+fn latent_tape(s: LatentShape) -> scratchy_subtile::lower::LoweringInput {
+    use scratchy_subtile::lower::{
+        InputRef::{Ext, Op},
+        LoweringInput, OpDesc,
+    };
+    let mla = s.mla();
+    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
+    LoweringInput {
+        dims: Dims::default(),
+        sources: vec![
+            shape(s.mq, s.heads * LatentShape::Q), // 0: the heads' query
+            shape(s.mq, s.heads * s.latent),       // 1: the latent queries
+            shape(s.mq, s.latent),                 // 2: the latent
+            shape(s.mq, LatentShape::ROPE),        // 3: the shared key
+        ],
+        ops: vec![
+            OpDesc::literal(SubOp::MlaRopeQ { mla }, s.mq, vec![Ext(0)]),
+            OpDesc::literal(
+                SubOp::MlaAppend { mla, layer: 0 },
+                s.mq,
+                vec![Ext(2), Ext(3)],
+            ),
+            OpDesc::literal(
+                SubOp::MlaAttend { mla, layer: 0 },
+                s.mq,
+                vec![Ext(1), Op(0), Op(1)],
+            ),
+        ],
+        result: 2,
+        exported: None,
+    }
+}
+
+/// [`latent_tape`] with the sources its ops do not name after its own, as the shared bridge
+/// states them for a consumer that holds them as graph tensors: the query's tables, the key's,
+/// and the layer's two pools.
+fn latent_tape_with_sources(s: LatentShape) -> scratchy_subtile::lower::LoweringInput {
+    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
+    let q_plane = s.heads * LatentShape::Q;
+    let slots = s.pages * LatentShape::P;
+    let mut input = latent_tape(s);
+    input.sources.extend([
+        shape(s.mq, q_plane),            // 4: the query's cos
+        shape(s.mq, q_plane),            // 5: the query's sin
+        shape(s.mq, LatentShape::ROPE),  // 6: the key's cos
+        shape(s.mq, LatentShape::ROPE),  // 7: the key's sin
+        shape(slots, LatentShape::ROPE), // 8: the key pool
+        shape(slots, s.latent),          // 9: the value pool
+    ]);
+    input
+}
+
+/// [`latent_tape_with_sources`] as a lowered tape: each of those sources under the binding the
+/// bridge states it by.
+fn latent_lowered(s: LatentShape) -> scratchy_subtile::handoff::LoweredDecode {
+    use scratchy_subtile::handoff::SourceBinding as B;
+    let mut tape = scratchy_subtile::fixtures::front_end_lowered(latent_tape_with_sources(s));
+    scratchy_subtile::fixtures::rebind(&mut tape, |bindings| {
+        bindings.truncate(4);
+        bindings.extend([
+            B::Cos { local: false },
+            B::Sin { local: false },
+            B::Cos { local: false },
+            B::Sin { local: false },
+            B::PrefixK { layer: 0 },
+            B::PrefixV { layer: 0 },
+        ]);
+    });
+    tape
+}
+
+/// [`latent_tape_with_sources`]' graph with the key lanes after them. The target names them to
+/// its lowerings.
+fn latent_ir(s: LatentShape) -> LatentGraph {
+    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
+    let mut input = latent_tape_with_sources(s);
+    // 10: the key lanes
+    input.sources.push(shape(LatentShape::Q, LatentShape::ROPE));
+    let ir = scratchy_subtile::subtile_ir::lower_region(
+        &input,
+        std::num::NonZeroU32::new(8192).expect("8192 != 0"),
+    );
+    assert_eq!(ir.nodes.len(), 3, "{s:?}: one node an op");
+    let t = TensorId::from_index;
+    LatentGraph {
+        ir,
+        query_tables: scratchy_triton_splice::RotaryTables {
+            cos: t(4),
+            sin: t(5),
+        },
+        key_tables: scratchy_triton_splice::RotaryTables {
+            cos: t(6),
+            sin: t(7),
+        },
+        pools: scratchy_triton_splice::LatentPools {
+            key: t(8),
+            value: t(9),
+        },
+        key_lanes: t(10),
+    }
+}
+
+/// A one-kernel layout for a latent program with the layer's two pools allocated row-outermost
+/// where the program binds them — by tensor id, as the bake places a model's cache.
+fn latent_layout(
+    k: &ktir_superdsc::ktir_node::KtirNode,
+    pools: scratchy_triton_splice::LatentPools,
+    at: &str,
+) -> ktir_superdsc::placement::BundleLayout {
+    let layout =
+        triton_ktir_superdsc::layout::for_node(k).unwrap_or_else(|e| panic!("{at}: layout: {e:?}"));
+    for pool in [pools.key, pools.value] {
+        let tid = pool.index() as u32;
+        let param = k
+            .bindings
+            .iter()
+            .position(|b| b.get() == tid)
+            .unwrap_or_else(|| panic!("{at}: the program binds pool t{tid}"));
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            k,
+            param,
+            tid,
+            triton_ktir_superdsc::layout::ParamRows::Elements,
+            &layout,
+        )
+        .unwrap_or_else(|e| panic!("{at}: pool t{tid}: {e}"));
+    }
+    layout
+}
+
+/// ⭐ A LATENT ATTENTION WIRES THROUGH ITS GRAPH'S FACTS — the tape as the shared compiler states
+/// it for this target ([`latent_lowered`]: three ops, and the tables and pools they do not name
+/// as sources) is all the target is handed. It reads the sources by their bindings and
+/// mints the key-lane table (`GraphFacts::mint`), and the graph's wiring and layout then lower
+/// every node through those facts: four programs (the query's rotation, the key's rotation and
+/// its cache write, the attention), one paged step over the stated pool, the key-lane table among
+/// the load constants, and the layer's two pools as the graph's KV pools — at a prompt chunk and
+/// at a decode batch. A tape with no latent attention has none to read.
+#[test]
+fn a_latent_attention_wires_through_its_graphs_facts() {
+    use ktir_superdsc::ktir_node::ActiveCap;
+    use scratchy_target_spyre::latent::{GraphFacts, LatentSources};
+    use scratchy_triton_splice::{LatentLanes, LatentPools, RotaryTables};
+    let t = TensorId::from_index;
+    for (heads, latent) in LATENT_ATTENTIONS {
+        for (mq, pages, paged_rows) in [
+            (64, 4, PagedRows::Sequence),
+            (7, 4, PagedRows::Sequence),
+            (4, 64, PagedRows::Batch),
+            (1, 64, PagedRows::Batch),
+        ] {
+            let s = LatentShape {
+                heads,
+                latent,
+                mq,
+                pages,
+                rung: ActiveCap::FULL,
+            };
+            let at = format!("{s:?} {paged_rows:?}");
+            let tape = latent_lowered(s);
+            let sources = LatentSources::of(&tape)
+                .unwrap_or_else(|e| panic!("{at}: the sources, read: {e}"))
+                .unwrap_or_else(|| panic!("{at}: the tape states a latent attention"));
+            assert_eq!(
+                (
+                    sources.query_tables(),
+                    sources.key_tables(),
+                    sources.pools()
+                ),
+                (
+                    RotaryTables {
+                        cos: t(4),
+                        sin: t(5)
+                    },
+                    RotaryTables {
+                        cos: t(6),
+                        sin: t(7)
+                    },
+                    &[LatentPools {
+                        key: t(8),
+                        value: t(9)
+                    }][..],
+                ),
+                "{at}"
+            );
+            let mut ir: SubtileIR = scratchy_subtile::subtile_ir::lower_region(
+                &tape.input,
+                std::num::NonZeroU32::new(8192).expect("8192 != 0"),
+            );
+            let facts = GraphFacts::mint(&tape, &mut ir)
+                .unwrap_or_else(|e| panic!("{at}: the graph's facts: {e}"));
+            let key_lanes = (
+                10,
+                scratchy_target_spyre::wiring::LoadConst::KeyLanes {
+                    lanes: LatentLanes::of(s.mla()).expect("the attention's lanes"),
+                },
+            );
+            assert_eq!(
+                facts.latent.as_ref().map(|l| l.load_const()),
+                Some(key_lanes),
+                "{at}: the key-lane table is the one source minted after the tape's"
+            );
+            assert_eq!(facts.kv_pool_tids(&ir), [8, 9], "{at}");
+            let query_rows = match paged_rows {
+                PagedRows::Sequence => pair_of_one_request(&ir, mq),
+                PagedRows::Batch => batch_pair_of_one_row_each(&ir, mq),
+            };
+            let wiring = scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<
+                ktir_superdsc::collective::TpWorld<1>,
+                _,
+            >(
+                &ir,
+                &facts,
+                &HashSet::new(),
+                ActiveCap::FULL,
+                paged_rows,
+                query_rows,
+            )
+            .unwrap_or_else(|e| panic!("{at}: the wiring: {e}"));
+            assert_eq!(
+                wiring.nodes.len(),
+                4,
+                "{at}: the query's rotation, the key's rotation and its write, the attention"
+            );
+            assert_eq!(wiring.paged.len(), 1, "{at}: one step for the cache");
+            assert_eq!(
+                wiring.paged[0].capacity(),
+                (pages * LatentShape::P) as usize,
+                "{at}: the step is over the stated pool"
+            );
+            assert!(
+                wiring.load_consts.contains(&key_lanes),
+                "{at}: the key-lane table is a load constant: {:?}",
+                wiring.load_consts
+            );
+            compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
+                &ir,
+                &facts,
+                &HashSet::new(),
+                paged_rows,
+                &[],
+                &Default::default(),
+                query_rows,
+            )
+            .unwrap_or_else(|e| panic!("{at}: the layout: {e}"));
+        }
+    }
+    // A tape with no latent attention: nothing read.
+    let plain = scratchy_subtile::fixtures::front_end_lowered(
+        scratchy_subtile::fixtures::one_layer_input_shaped(256, 64, 512, 64),
+    );
+    assert_eq!(LatentSources::of(&plain), Ok(None));
+}
+
+/// ⭐ A LATENT ATTENTION'S TWO ROTATIONS LOWER AS THE LANE FACTOR — `MlaRopeQ` over the heads' whole
+/// query and `MlaAppend`'s over the shared key, each the rotary of a unit of two lanes over its
+/// tables: named `rope_s{id}`, bound `[x, cos, sin, out]`, and through the door the lane factor's
+/// four ops (`a_rope_of_adjacent_lanes_lowers_as_the_lane_factor`), whatever the plane's rows.
+#[test]
+fn a_latent_attentions_rotations_lower_as_the_lane_factor() {
+    for s in latent_row_shapes() {
+        let g = latent_ir(s);
+        for (what, node, x, tables) in [
+            ("query", g.rope_q(), g.rope_q().inputs[0], g.query_tables),
+            ("key", g.append(), g.append().inputs[1], g.key_tables),
+        ] {
+            let at = format!("{s:?} {what}");
+            let spliced = scratchy_triton_splice::lower_latent_rope::<
+                ktir_superdsc::collective::TpWorld<1>,
+                _,
+            >(node, &g.ir, tables, PagedRows::Sequence)
+            .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+            assert_eq!(
+                spliced.op_name,
+                format!("rope_s{}", node.id.index()),
+                "{at}"
+            );
+            let k = spliced
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program");
+            assert_eq!(k.program, ktir_superdsc::ktir_node::Program::Rope, "{at}");
+            let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+            assert_eq!(
+                bound,
+                [
+                    x.tensor.index() as u32,
+                    tables.cos.index() as u32,
+                    tables.sin.index() as u32,
+                    node.output.tensor.index() as u32,
+                ],
+                "{at}"
+            );
+            let layout = triton_ktir_superdsc::layout::for_node(k)
+                .unwrap_or_else(|e| panic!("{at}: layout: {e:?}"));
+            let mut sym = 0i64;
+            let ops = door_lower(k, &mut sym, Some(&layout))
+                .unwrap_or_else(|e| panic!("{at}: the rotation lowers: {}", e.message));
+            let stems: Vec<&str> = ops
+                .iter()
+                .map(|o| {
+                    o.op_name
+                        .rsplit_once("_o")
+                        .map_or(&o.op_name[..], |(s, _)| s)
+                })
+                .collect();
+            assert_eq!(
+                stems,
+                ["rope_xc", "rope_rot", "rope_rs", "rope_out"],
+                "{at}: a unit of two is the lane factor's four ops"
+            );
+        }
+    }
+}
+
+/// ⭐ A LATENT CACHE'S WRITE SPLICES WITH ITS CONTRACT — `MlaAppend`'s scatter of the rotated key
+/// (its own output) and the latent (its first operand) into the layer's two pools: named
+/// `kvwrite_s{id}`, bound `[key, value, key pool, value pool, write rows]` at the latent step's
+/// reserved write rows, and lowered through the door with the pools allocated row-outermost.
+#[test]
+fn a_latent_caches_write_splices_with_its_contract() {
+    for s in latent_row_shapes() {
+        let g = latent_ir(s);
+        let node = g.append();
+        let at = format!("{s:?}");
+        let spliced = scratchy_triton_splice::lower_latent_write::<
+            ktir_superdsc::collective::TpWorld<1>,
+            _,
+        >(node, &g.ir, g.pools)
+        .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+        assert_eq!(
+            spliced.op_name,
+            format!("kvwrite_s{}", node.id.index()),
+            "{at}"
+        );
+        let k = spliced
+            .ktir
+            .as_ref()
+            .expect("spliced op carries its program");
+        assert_eq!(
+            k.program,
+            ktir_superdsc::ktir_node::Program::PagedKvWrite,
+            "{at}"
+        );
+        let tids = scratchy_triton_splice::PagedStepTids::of_class(
+            scratchy_triton_splice::AttnStepKey::latent().class(),
+        );
+        let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+        assert_eq!(
+            bound,
+            [
+                node.output.tensor.index() as u32,
+                node.inputs[0].tensor.index() as u32,
+                g.pools.key.index() as u32,
+                g.pools.value.index() as u32,
+                tids.write_rows,
+            ],
+            "{at}"
+        );
+        let layout = latent_layout(k, g.pools, &at);
+        let mut sym = 0i64;
+        let ops = door_lower(k, &mut sym, Some(&layout))
+            .unwrap_or_else(|e| panic!("{at}: the write lowers: {}", e.message));
+        assert!(!ops.is_empty(), "{at}: the write emitted nothing");
+    }
+}
+
+/// ⭐ THE LATENT ATTENTION SPLICES WITH ITS CONTRACT — `MlaAttend` over its layer's pools at every
+/// prompt chunk: one window named `attn_s{id}`, bound `the_paged_attention_splices_with_its_contract`'s
+/// operands and, after them, the query's other two parts (`[query, query rows, key pool, value
+/// pool, page table, mask, out, key lanes, latent queries]`), and lowered through the door under a layout whose
+/// pools are row-outermost — its body marked for the card's per-trip relaunch exactly when the walk
+/// loops, and with no fold-fused twin. A decode rung's rows are requests, one row included, and
+/// take the batch's kernel (`a_latent_decode_batch_splices_with_its_contract`).
+#[test]
+fn the_latent_attention_splices_with_its_contract() {
+    for s in latent_prompt_chunks() {
+        let g = latent_ir(s);
+        let node = g.attend();
+        let at = format!("{s:?}");
+        let spliced =
+            scratchy_triton_splice::lower_latent_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
+                node,
+                &g.ir,
+                g.pools,
+                g.key_lanes,
+                s.rung,
+                pair_of_one_request(&g.ir, s.mq),
+                PagedRows::Sequence,
+            )
+            .unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+        assert_eq!(spliced.len(), 1, "{at}: one window at one request");
+        let spliced = &spliced[0];
+        assert_eq!(
+            spliced.op_name,
+            format!("attn_s{}", node.id.index()),
+            "{at}"
+        );
+        let k = spliced
+            .ktir
+            .as_ref()
+            .expect("spliced op carries its program");
+        assert_eq!(
+            k.program,
+            ktir_superdsc::ktir_node::Program::PagedAttn,
+            "{at}"
+        );
+        let tids = scratchy_triton_splice::PagedStepTids::of_class(
+            scratchy_triton_splice::AttnStepKey::latent().class(),
+        );
+        let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+        assert_eq!(
+            bound,
+            [
+                g.rope_q().output.tensor.index() as u32,
+                tids.query_rows,
+                g.pools.key.index() as u32,
+                g.pools.value.index() as u32,
+                tids.page_table,
+                tids.mask,
+                node.output.tensor.index() as u32,
+                g.key_lanes.index() as u32,
+                node.inputs[0].tensor.index() as u32,
+            ],
+            "{at}"
+        );
+        assert_eq!(k.mask.map(|m| m.get()), Some(tids.mask), "{at}");
+        let layout = latent_layout(k, g.pools, &at);
+        let mut sym = 0i64;
+        let ops = door_lower(k, &mut sym, Some(&layout))
+            .unwrap_or_else(|e| panic!("{at}: the walk lowers: {}", e.message));
+        assert!(!ops.is_empty(), "{at}: the walk emitted nothing");
+        let walking = ktir_superdsc::emit::loop_fold::flatten(k)
+            .expect("the program flattens")
+            .is_some();
+        assert_eq!(
+            ops.iter().any(|e| e.walk.is_some()),
+            walking,
+            "{at}: the body is marked for the relaunch exactly when the walk loops"
+        );
+        assert!(
+            !scratchy_target_spyre::lower_subtile_tape_to_superdsc::has_fused_twin(&ops),
+            "{at}: the latent attention has a fold-fused twin"
+        );
+    }
+}
+
+/// ⭐ A DECODE BATCH OVER A LATENT CACHE SPLICES WITH ITS CONTRACT — the batched kernel, the one a
+/// served decode step runs: `[query, rep rows, key pool, value pool, chunk pages, chunk masks,
+/// out, key lanes, latent queries]` over the batch's reserved operands and no page table, lowered
+/// through the door, at a batch of four over the whole 64-page cache and on its four-page rung and
+/// a batch of one on the one-page rung. And a cache no bigger than a chunk is refused by name, as
+/// the standard batch is (`a_pool_no_bigger_than_a_chunk_is_refused`).
+#[test]
+fn a_latent_decode_batch_splices_with_its_contract() {
+    use ktir_superdsc::ktir_node::ActiveCap;
+    let lower = |s: LatentShape| {
+        let g = latent_ir(s);
+        let spliced =
+            scratchy_triton_splice::lower_latent_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
+                g.attend(),
+                &g.ir,
+                g.pools,
+                g.key_lanes,
+                s.rung,
+                batch_pair_of_one_row_each(&g.ir, s.mq),
+                PagedRows::Batch,
+            );
+        (g, spliced)
+    };
+    for (heads, latent) in LATENT_ATTENTIONS {
+        let at_rung = |mq, rung| LatentShape {
+            heads,
+            latent,
+            mq,
+            pages: 64,
+            rung,
+        };
+        for s in [
+            at_rung(4, ActiveCap::FULL),
+            at_rung(4, ActiveCap::new(4 * LatentShape::P)),
+            at_rung(1, ActiveCap::new(LatentShape::P)),
+        ] {
+            let at = format!("{s:?}");
+            let (g, spliced) = lower(s);
+            let spliced = spliced.unwrap_or_else(|e| panic!("splice compiled {at}: {e}"));
+            assert_eq!(spliced.len(), 1, "{at}: one batched walk");
+            let node = g.attend();
+            assert_eq!(
+                spliced[0].op_name,
+                format!("attn_s{}", node.id.index()),
+                "{at}"
+            );
+            let k = spliced[0]
+                .ktir
+                .as_ref()
+                .expect("spliced op carries its program");
+            let tids = scratchy_triton_splice::PagedStepTids::of_class(
+                scratchy_triton_splice::AttnStepKey::latent().class(),
+            );
+            let bound: Vec<u32> = k.bindings.iter().map(|b| b.get()).collect();
+            assert_eq!(
+                bound,
+                [
+                    g.rope_q().output.tensor.index() as u32,
+                    tids.rep_rows,
+                    g.pools.key.index() as u32,
+                    g.pools.value.index() as u32,
+                    tids.chunk_pages,
+                    tids.chunk_masks,
+                    node.output.tensor.index() as u32,
+                    g.key_lanes.index() as u32,
+                    node.inputs[0].tensor.index() as u32,
+                ],
+                "{at}"
+            );
+            assert_eq!(k.mask.map(|m| m.get()), Some(tids.chunk_masks), "{at}");
+            let layout = latent_layout(k, g.pools, &at);
+            let mut sym = 0i64;
+            let ops = door_lower(k, &mut sym, Some(&layout))
+                .unwrap_or_else(|e| panic!("{at}: the batched walk lowers: {}", e.message));
+            assert!(!ops.is_empty(), "{at}: the batched walk emitted nothing");
+        }
+        // One request over a four-page cache on its ceiling rung: a chunk would gather all four.
+        let small = LatentShape {
+            heads,
+            latent,
+            mq: 1,
+            pages: 4,
+            rung: ActiveCap::FULL,
+        };
+        let (_, spliced) = lower(small);
+        let Err(e) = spliced else {
+            panic!("{small:?}: a chunk gathering the whole pool must be refused");
+        };
+        assert!(
+            e.contains("and the pool holds 4") && e.contains("per-sequence loop"),
+            "{small:?}: the refusal must name the pool and their loop: {e}"
+        );
+    }
 }
 
 /// ⭐⭐ THE TWO RMSNORM RECOGNIZERS, PINNED TO EACH OTHER. The door recognizes
@@ -4080,7 +5190,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
     let weight_ids: HashSet<u32> = [0u32, 1u32].into_iter().collect();
     let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
         &ir,
-        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+        &scratchy_target_spyre::latent::GraphFacts::default(),
         &weight_ids,
         PagedRows::Sequence,
         &[],
@@ -4166,21 +5276,23 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
     );
 }
 
-/// ⭐ THE ROUTED BLOCK IN LOCKSTEP — `kernels/moe.py` run on each rank's share of a routed-expert
-/// block, the ranks' results summed as the all-reduce sums them, against the block run on one rank.
-/// Every piece is the one the bake takes:
+/// ⭐ THE ROUTED EXPERTS IN LOCKSTEP — `kernels/moe.py`'s expert programs run on each rank's share
+/// of a routed-expert block over the route's picks and scores, the ranks' results summed as the
+/// all-reduce sums them, against the block run on one rank. Every piece is the one the bake takes:
 /// - the split is the analysis's own: [`scratchy_subtile::tensor_parallel::shard`] of the shared
 ///   fixture, at spyre's granule and decode settle;
-/// - each rank's kernel is the one bound at the rank's geometry: the width its gate projection
-///   states, and the form and expert group that geometry takes ([`RoutedBlockGeometry::grouped`]);
+/// - the route reads the logits whole on every rank, so it is one program whatever the world;
+/// - each rank's expert programs are the ones bound at the rank's geometry: the width its gate
+///   projection states, and the form and expert group that geometry takes
+///   ([`MoeProgram::grouped`]);
 /// - each rank's banks are the checkpoint's, cut by the rank's slice law and staged as its kernel
 ///   binds them ([`scratchy_target_spyre::wiring::bank_box`]);
-/// - its compiler buffers are the ones the bake mints
-///   ([`scratchy_target_spyre::routed_block::compiler_buffer_consts`]);
+/// - each program's compiler buffers are the ones the bake mints
+///   ([`scratchy_target_spyre::node_folds::compiler_buffer_consts`]);
 /// - the ranks' results sum by the pairwise tree
 ///   ([`scratchy_subtile::tensor_parallel::pairwise_tree`]).
 ///
-/// [`RoutedBlockGeometry::grouped`]: scratchy_triton_splice::RoutedBlockGeometry::grouped
+/// [`MoeProgram::grouped`]: scratchy_triton_splice::MoeProgram::grouped
 #[cfg(feature = "spyre-emu")]
 mod routed_block_lockstep {
     use scratchy_subtile::fixtures::routed_block_at::{DOWN, GATE, GATE_OP, LOGITS_OP, UP, X};
@@ -4188,9 +5300,12 @@ mod routed_block_lockstep {
     use scratchy_subtile::tensor_parallel::{
         Placement, Rank, SourceShard, TpWorld, World, cut_box, pairwise_tree, ranks, shard,
     };
+    use scratchy_target_spyre::HostBytes;
     use scratchy_target_spyre::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_SPLIT_GRANULE};
+    use scratchy_tensors::DType;
     use scratchy_triton_splice::{
-        ExpertGroup, RoutedBlockGeometry, RoutedOperand, RoutedParameter, RoutedParameters,
+        Bank, ExpertGeometry, ExpertGroup, MoeProgram, PickNorm, Route, RouteGeometry,
+        RoutedOperand, RoutedParameter, RouterRow,
     };
 
     /// A block's rows and shape; each case states its intermediate.
@@ -4200,8 +5315,8 @@ mod routed_block_lockstep {
         hidden: u32,
         experts: u32,
         top_k: u32,
-        /// The kernel entry the block's rows take at this shape.
-        entry: &'static str,
+        /// The form the block's rows take at this shape ([`ExpertGeometry::gathered`]).
+        gathered: bool,
     }
 
     /// One row at top-8 of 16 experts: the one-row decode rung's form.
@@ -4210,7 +5325,7 @@ mod routed_block_lockstep {
         hidden: 128,
         experts: 16,
         top_k: 8,
-        entry: "moe_gathered",
+        gathered: true,
     };
 
     /// Two rows at top-8 of 16 experts: 16 expert blocks moved, no more than the bank holds.
@@ -4225,14 +5340,20 @@ mod routed_block_lockstep {
         hidden: 128,
         experts: 8,
         top_k: 2,
-        entry: "moe_persistent",
+        gathered: false,
     };
 
-    /// The routing's softmax temperature, an input of every geometry here (the fixture states no
-    /// scale op for the bake to read one from), the same on every rank and on the one-rank block.
-    const ROUTE_SCALE: f32 = 0.25;
+    /// The routing, an input of every geometry here (the fixture states no route stage for the
+    /// bake to read one from), the same on every rank and on the one-rank block: a softmax
+    /// temperature, a softmax over the picks, each pick scaled by its expert's scale.
+    const ROUTE: Route = Route {
+        row: RouterRow::ExpertScale,
+        scale: Some(0.25),
+        norm: PickNorm::Softmax,
+        last_scale: None,
+    };
 
-    /// The block's f16 arithmetic rounds through about four steps in sequence, and the ranks' f16
+    /// The block's f16 arithmetic rounds through about five steps in sequence, and the ranks' f16
     /// partials add one more: a few 1e-3 of the output scale. 2e-2 is an order of magnitude over
     /// it, and an order of magnitude under the control's distance (asserted ≥ 10×).
     const TOLERANCE: f32 = 2e-2;
@@ -4278,133 +5399,229 @@ mod routed_block_lockstep {
         }
     }
 
+    fn f16(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|&a| half::f16::from_f32(a).to_le_bytes())
+            .collect()
+    }
+
+    type Weight = (usize, HostBytes, DType, Vec<usize>);
+
+    /// A bank as a rank stages it: the operand, its f16 bytes, and their extents.
+    type Staged = (RoutedOperand, Vec<u8>, Vec<usize>);
+
+    /// The staged `banks`, resident at the tensors their parameters bind.
+    fn resident(banks: &[&Staged], tid: &dyn Fn(RoutedParameter) -> usize) -> Vec<Weight> {
+        banks
+            .iter()
+            .map(|(op, bytes, shape)| {
+                (
+                    tid(RoutedParameter::Operand(*op)),
+                    HostBytes::Owned(bytes.clone()),
+                    DType::F16,
+                    shape.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// ⭐ ONE PROGRAM IN A SESSION OF ITS OWN — its kernel as the bake compiles it, with `weights`
+    /// resident at the tensors its parameters bind ([`scratchy_triton_splice::RoutedParameters`])
+    /// and its compiler buffers as the bake mints them, run once over `sources`. Returns the values
+    /// of `outs`.
+    fn run<T: World, const N: usize>(
+        program: MoeProgram,
+        weights: impl Fn(&dyn Fn(RoutedParameter) -> usize) -> Vec<Weight>,
+        sources: &[(RoutedOperand, Vec<f32>, Vec<usize>)],
+        outs: [(RoutedOperand, usize); N],
+    ) -> [Vec<f32>; N] {
+        let node = program
+            .kernel()
+            .and_then(|k| k.program())
+            .unwrap_or_else(|e| panic!("{program:?}: {e}"));
+        let params = program
+            .parameters()
+            .unwrap_or_else(|e| panic!("{program:?}: {e}"));
+        let tid = |p: RoutedParameter| -> usize {
+            params
+                .bound(&node, p)
+                .unwrap_or_else(|e| panic!("{program:?}: {e}")) as usize
+        };
+        let mut resident = weights(&tid);
+        let consts = scratchy_target_spyre::node_folds::compiler_buffer_consts(program)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let compiler_bound = params
+            .iter()
+            .filter(|p| matches!(p, RoutedParameter::Compiler(_)))
+            .map(&tid);
+        for ((_, k), b) in consts.iter().zip(compiler_bound) {
+            let (bytes, dt, [rows, cols]) = k.build::<T>(None);
+            resident.push((b, HostBytes::Owned(bytes), dt, vec![rows, cols]));
+        }
+        let out_ids: Vec<u64> = outs
+            .iter()
+            .map(|&(o, _)| tid(RoutedParameter::Operand(o)) as u64)
+            .collect();
+        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
+            &[(&[super::ktir_node_group(&node)], &out_ids)],
+            resident,
+        )
+        .unwrap_or_else(|e| panic!("{program:?}'s session: {e}"));
+        let wanted: Vec<(u64, usize)> = out_ids
+            .iter()
+            .zip(&outs)
+            .map(|(&id, &(_, n))| (id, n))
+            .collect();
+        let got = session
+            .run_step(
+                0,
+                sources
+                    .iter()
+                    // A source the program states no operand for, it never reads (the persistent
+                    // gate·up's picks).
+                    .filter(|(o, _, _)| program.operands().contains(o))
+                    .map(|(o, v, shape)| {
+                        (
+                            tid(RoutedParameter::Operand(*o)) as u64,
+                            v.clone(),
+                            shape.clone(),
+                        )
+                    })
+                    .collect(),
+                &wanted,
+            )
+            .unwrap_or_else(|e| panic!("{program:?}'s run: {e}"));
+        std::array::from_fn(|n| got[&out_ids[n]].clone())
+    }
+
     /// Each rank's `[tokens, hidden]` result in world `T`, in rank order.
     fn per_rank<T: World>(b: Block, inter: u32, c: &Checkpoint) -> Vec<Vec<f32>> {
         let input = scratchy_subtile::fixtures::routed_block(b.hidden, inter, b.experts, b.top_k);
         let sf = shard::<T>(&input, SPYRE_SPLIT_GRANULE, SPYRE_DECODE_SETTLE, &[])
             .unwrap_or_else(|e| panic!("{} ranks: the block does not shard: {e:?}", T::RANKS));
-        // The kernel's boundary is the reference's: x and the router's logits in, each read whole
-        // by every rank.
+        // The programs' boundary is the reference's: x and the router's logits in, each read
+        // whole by every rank.
         assert_eq!(sf.placements[LOGITS_OP], Placement::Whole);
         assert_eq!(sf.sources[X], SourceShard::Whole);
         let SubOp::ExpertMatmul { n: inter_local, .. } = sf.local.ops[sf.op_map[GATE_OP]].op else {
             panic!("the gate is an expert projection on every rank");
         };
-        let g = RoutedBlockGeometry {
+        let (t, e, k) = (b.tokens as usize, b.experts as usize, b.top_k as usize);
+        // The route, every rank's the same.
+        let route = MoeProgram::Route(RouteGeometry {
+            tokens: b.tokens,
+            experts: b.experts,
+            top_k: b.top_k,
+            route: ROUTE,
+        });
+        let [picks, scores] = run::<T, 2>(
+            route,
+            |tid| {
+                vec![(
+                    tid(RoutedParameter::Operand(RoutedOperand::RouterRow)),
+                    HostBytes::Owned(f16(&c.scale)),
+                    DType::F16,
+                    vec![1, e],
+                )]
+            },
+            &[
+                (RoutedOperand::RouterLogits, c.logits.clone(), vec![t, e]),
+                (RoutedOperand::Picks, vec![0.0; t * k], vec![t, k]),
+                (RoutedOperand::Scores, vec![0.0; t * k], vec![t, k]),
+            ],
+            [
+                (RoutedOperand::Picks, t * k),
+                (RoutedOperand::Scores, t * k),
+            ],
+        );
+        let g = ExpertGeometry {
             tokens: b.tokens,
             hidden: b.hidden,
             inter: inter_local,
             experts: b.experts,
             top_k: b.top_k,
-            route_scale: ROUTE_SCALE,
-            group: ExpertGroup::ONE,
+            act: scratchy_subtile::subtile_ir::GatedAct::Gelu,
             // The fixture's checkpoint is dense values, every bank of it.
             banks: scratchy_triton_splice::RoutedBanks::DENSE,
-        }
-        .grouped()
-        .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS));
-        let kernel = scratchy_triton_splice::routed_block_kernel(g)
-            .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS));
-        assert_eq!(kernel.spec.kernel, b.entry, "the form {g:?} takes");
+        };
+        assert_eq!(g.gathered(), b.gathered, "the form {g:?} takes");
+        let grouped = |p: MoeProgram| {
+            p.grouped()
+                .unwrap_or_else(|e| panic!("{} ranks: {e}", T::RANKS))
+        };
+        let gate_up = grouped(MoeProgram::GateUp(g, ExpertGroup::ONE));
+        let down = grouped(MoeProgram::Down(g, ExpertGroup::ONE));
         ranks::<T>()
-            .map(|r| on_rank(g, &input.sources, &sf.sources, r, c))
+            .map(|r| {
+                on_rank(
+                    [gate_up, down],
+                    &input.sources,
+                    &sf.sources,
+                    r,
+                    c,
+                    [picks.as_slice(), scores.as_slice()],
+                )
+            })
             .collect()
     }
 
-    /// The block's kernel at `g` on rank `r`: its banks cut by the rank's slice laws and staged as
-    /// the kernel binds them, through the production session entry.
+    /// The expert programs at `g` on rank `r`, over the route's picks and scores: their banks cut
+    /// by the rank's slice laws and staged as the kernels bind them, through the production session
+    /// entry.
     fn on_rank<T: World>(
-        g: RoutedBlockGeometry,
+        [gate_up, down]: [MoeProgram; 2],
         shapes: &[SourceShape],
         shards: &[SourceShard],
         r: Rank<T>,
         c: &Checkpoint,
+        [picks, scores]: [&[f32]; 2],
     ) -> Vec<f32> {
-        use scratchy_target_spyre::HostBytes;
-        use scratchy_tensors::DType;
-        let node = scratchy_triton_splice::routed_block_kernel(g)
-            .and_then(|k| k.program())
-            .unwrap_or_else(|e| panic!("{e}"));
-        let params = RoutedParameters::of(g).unwrap_or_else(|e| panic!("{e}"));
-        let tid = |op: RoutedOperand| -> u64 {
-            u64::from(
-                params
-                    .bound(&node, RoutedParameter::Operand(op))
-                    .unwrap_or_else(|e| panic!("{e}")),
-            )
-        };
-        let f16 = |v: &[f32]| -> Vec<u8> {
-            v.iter()
-                .flat_map(|&a| half::f16::from_f32(a).to_le_bytes())
-                .collect()
-        };
-        let mut weights = Vec::new();
-        for (op, src, full) in [
-            (RoutedOperand::Gate, GATE, &c.gate),
-            (RoutedOperand::Up, UP, &c.up),
-            (RoutedOperand::Down, DOWN, &c.down),
-        ] {
-            let rows = g
-                .bank_rows(op)
-                .unwrap_or_else(|e| panic!("{e}"))
-                .expect("a bank of the block");
+        let (g, group) = gate_up.experts().expect("an expert program");
+        let (t, h, k) = (g.tokens as usize, g.hidden as usize, g.top_k as usize);
+        // Each bank's rows as the rank stages them: the checkpoint's, cut by the rank's slice law.
+        let bank = |op: RoutedOperand, b: Bank, src: usize, full: &[f32]| -> Staged {
+            let rows = g.bank_rows(b).unwrap_or_else(|e| panic!("{e}"));
             let share = shards[src].share_box(shapes[src], r);
             let staged = scratchy_target_spyre::wiring::bank_box(&rows, share)
                 .unwrap_or_else(|e| panic!("rank {}: `{}`: {e:?}", r.get(), op.name()));
             let (sr, sc) = rows.staged_shape();
             let extents = (sr as usize, sc.get() as usize);
-            weights.push((
-                tid(op) as usize,
-                HostBytes::Owned(f16(&cut_box(full, staged, extents))),
-                DType::F16,
+            (
+                op,
+                f16(&cut_box(full, staged, extents)),
                 vec![extents.0, extents.1],
-            ));
-        }
-        weights.push((
-            tid(RoutedOperand::PerExpertScale) as usize,
-            HostBytes::Owned(f16(&c.scale)),
-            DType::F16,
-            vec![1, g.experts as usize],
-        ));
-        let consts = scratchy_target_spyre::routed_block::compiler_buffer_consts(g)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let compiler_bound = params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p, RoutedParameter::Compiler(_)))
-            .map(|(at, _)| node.bindings[at]);
-        for ((_, k), b) in consts.iter().zip(compiler_bound) {
-            let (bytes, dt, [rows, cols]) = k.build::<T>(None);
-            weights.push((
-                b.get() as usize,
-                HostBytes::Owned(bytes),
-                dt,
-                vec![rows, cols],
-            ));
-        }
-        let out = tid(RoutedOperand::Out);
-        let (t, h, e) = (g.tokens as usize, g.hidden as usize, g.experts as usize);
-        let mut session = scratchy_target_spyre::runner::SpyreSession::new_multi(
-            &[(&[super::ktir_node_group(&node)], &[out])],
-            weights,
-        )
-        .unwrap_or_else(|e| panic!("rank {}: the block's session: {e}", r.get()));
-        let got = session
-            .run_step(
-                0,
-                vec![
-                    (tid(RoutedOperand::X), c.x.clone(), vec![t, h]),
-                    (
-                        tid(RoutedOperand::RouterLogits),
-                        c.logits.clone(),
-                        vec![t, e],
-                    ),
-                    (out, vec![0.0; t * h], vec![t, h]),
-                ],
-                &[(out, t * h)],
             )
-            .unwrap_or_else(|e| panic!("rank {}: the block's run: {e}", r.get()));
-        got[&out].clone()
+        };
+        let gate = bank(RoutedOperand::Gate, Bank::Gate, GATE, &c.gate);
+        let up = bank(RoutedOperand::Up, Bank::Up, UP, &c.up);
+        let down_bank = bank(RoutedOperand::Down, Bank::Down, DOWN, &c.down);
+        // Each pair's activations in the frame both expert programs bind them in.
+        let act_frame: Vec<usize> = (g.staged_act(group).unwrap_or_else(|e| panic!("{e}")))
+            .map(|d| d as usize)
+            .to_vec();
+        let act_len: usize = act_frame.iter().product();
+        let [act] = run::<T, 1>(
+            gate_up,
+            |tid| resident(&[&gate, &up], tid),
+            &[
+                (RoutedOperand::X, c.x.clone(), vec![t, h]),
+                (RoutedOperand::Picks, picks.to_vec(), vec![t, k]),
+                (RoutedOperand::Act, vec![0.0; act_len], act_frame.clone()),
+            ],
+            [(RoutedOperand::Act, act_len)],
+        );
+        let [out] = run::<T, 1>(
+            down,
+            |tid| resident(&[&down_bank], tid),
+            &[
+                (RoutedOperand::Act, act, act_frame),
+                (RoutedOperand::Picks, picks.to_vec(), vec![t, k]),
+                (RoutedOperand::Scores, scores.to_vec(), vec![t, k]),
+                (RoutedOperand::Out, vec![0.0; t * h], vec![t, h]),
+            ],
+            [(RoutedOperand::Out, t * h)],
+        );
+        out
     }
 
     /// The largest difference, over the reference's largest magnitude.
@@ -4428,21 +5645,18 @@ mod routed_block_lockstep {
         let control = pairwise_tree(without).swap_remove(0);
         let (err, off) = (worst(&summed, &one), worst(&control, &one));
         println!(
-            "{} {} ranks, intermediate {inter}: worst {err:.3e}, control {off:.3e}",
-            b.entry,
+            "{b:?} {} ranks, intermediate {inter}: worst {err:.3e}, control {off:.3e}",
             T::RANKS
         );
         assert!(
             err < TOLERANCE,
-            "{} at {} ranks, intermediate {inter}: the ranks' sum differs from one rank by \
+            "{b:?} at {} ranks, intermediate {inter}: the ranks' sum differs from one rank by \
              {err:.3e} of the output scale",
-            b.entry,
             T::RANKS
         );
         assert!(
             off > 10.0 * TOLERANCE,
-            "{} at {} ranks, intermediate {inter}: the control is only {off:.3e} away",
-            b.entry,
+            "{b:?} at {} ranks, intermediate {inter}: the control is only {off:.3e} away",
             T::RANKS
         );
     }

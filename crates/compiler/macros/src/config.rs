@@ -2481,6 +2481,7 @@ pub fn load_arch_json(dir: &Path) -> Result<crate::arch_spec::DeclaredArchSpec, 
     spec.borrows = strings("borrows")?;
     spec.target_capture_layers = as_str("target_capture_layers");
     spec.top_level_weights = strings("top_level_weights")?.unwrap_or_default();
+    spec.trailing_layers = as_str("checkpoint_trailing_layers");
     // The facts the bounds read, by the one reader the macros crate's build script shares.
     let facts = crate::hf_config::arch_facts(&json).map_err(|reason| ConfigError::ArchJson {
         path: path.clone(),
@@ -2560,6 +2561,7 @@ const ARCH_JSON_KEYS: &[&str] = &[
     "borrows",
     "target_capture_layers",
     "top_level_weights",
+    "checkpoint_trailing_layers",
     "scale_dtype",
     "tie_default",
     "bound_defaults",

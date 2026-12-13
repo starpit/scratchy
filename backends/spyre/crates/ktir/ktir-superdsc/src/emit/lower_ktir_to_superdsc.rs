@@ -162,6 +162,40 @@ pub struct Region {
     pub band: Option<RowBand>,
 }
 
+/// ⭐ THE HEAD DIM A ROPE PROGRAM STATES — read off its `x` view and first access tile, ONE reading
+/// for the door that lowers the rope at it and for every layout that places the rope's P table at
+/// its class. The tile is a half-head in both forms, and the forms are told apart by the view's
+/// width: a rope whose positions outnumber its heads loops over the heads and views `x` as the
+/// plane it is, `[mq, heads·hd]` — two or more heads, so wider than two tiles — and every other
+/// rope loops over the positions and views it tall, `[rows·heads, hd]`, exactly two tiles wide.
+#[derive(Clone, Copy, Debug)]
+pub enum RopeView {
+    /// `[mq, heads·hd]`: the head dim is twice the tile's columns.
+    Plane { hd: Extent },
+    /// `[rows·heads, hd]`: the head dim is the view's columns.
+    Tall { hd: Extent },
+}
+
+impl RopeView {
+    /// The form `x` — a rope program's first input region — states, with its head dim.
+    pub fn of(x: &Region) -> RopeView {
+        if x.c_len.get() > 0 && x.v_cols.get() > 2 * x.c_len.get() {
+            RopeView::Plane {
+                hd: x.c_len.times(Extent::lit(2)),
+            }
+        } else {
+            RopeView::Tall { hd: x.v_cols }
+        }
+    }
+
+    /// The head dim, whichever form stated it.
+    pub fn hd(self) -> Extent {
+        match self {
+            RopeView::Plane { hd } | RopeView::Tall { hd } => hd,
+        }
+    }
+}
+
 /// ⭐⭐⭐ THE FLUSH ROW BAND — `positions` cores each computing `stride` rows, flush.
 ///
 /// A per-core uniform row corner (`stride·core_id + base`, the form
@@ -2566,6 +2600,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             ins.len(),
         ));
     }
+    // ⭐ ONE ROW OF A SOURCE HELD AS ROWS OF ITS ELEMENTS IS A ROW VECTOR IN A ONE-ROW OP TOO
+    // ([`element_row_modes`]): the modes from here on are the program's, with that operand `Mb`.
+    let element_rows = element_row_modes(&ins, bcast, &out, df, layout);
+    let bcast = element_rows.as_deref().unwrap_or(bcast);
     // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
     // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
     // the whole output's worth of work on a descriptor whose only input is one lane per row. The
@@ -2598,12 +2636,13 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // ⭐ AND A ROW-SPLIT SOURCE'S ROW WINDOW where its spray runs column-wise ([`y_body`]), which
     // addresses every operand at its own row window (a trip's experts' rows of a per-channel scale,
     // each sprayed over the trip's tokens).
-    // ⭐ AND A DENSE OPERAND'S ROW BAND beside a flat broadcast ([`flat_broadcast`]), which that
-    // form addresses as the dense arm does ([`band_corner`]).
+    // ⭐ AND A DENSE OPERAND'S WINDOW beside a flat broadcast ([`flat_broadcast`]) — a band of a
+    // taller view, or a whole-stick column window over every row — which that form addresses as the
+    // dense arm does ([`dense_operand`]).
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
         let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
-            || (x.c_start == 0 && mode.is_none() && flat_broadcast(&ins, bcast, &out, df))
+            || (mode.is_none() && flat_broadcast(&ins, bcast, &out, df))
             || mb_row_at(x, mode, df).is_some()
             || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
             || (x.c_start == 0
@@ -2613,16 +2652,19 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                     YBody::ByColumn | YBody::BySourceRow
                 ))
     };
+    let out_placed = out.r_start == 0
+        && (out.c_start == 0 || mb_sprays_source_rows(name, &ins, bcast, &out, df, layout));
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
-        && (out.c_start != 0
-            || out.r_start != 0
-            || !ins.iter().enumerate().all(corner_free_or_placed))
+        && !(out_placed && ins.iter().enumerate().all(corner_free_or_placed))
     {
+        // The operand no body places: the first input, else the output.
         let (who, corner) = ins
             .iter()
-            .map(|x| (format!("input t{}", x.tid), x))
-            .chain(std::iter::once((format!("the output t{}", out.tid), &out)))
-            .find(|(_, x)| x.c_start != 0 || x.r_start != 0)
+            .enumerate()
+            .filter(|&at| !corner_free_or_placed(at))
+            .map(|(_, x)| (format!("input t{}", x.tid), x))
+            .chain((!out_placed).then(|| (format!("the output t{}", out.tid), &out)))
+            .next()
             .map(|(who, x)| {
                 let corner = if x.c_start != 0 {
                     format!("column corner {}", x.c_start)
@@ -3099,10 +3141,11 @@ fn band_corner(name: &str, rows: u32, x: &Region, df: Df) -> Result<crate::addr:
     })
 }
 
-/// ⭐ A DENSE OPERAND AT AN OP'S SWEEP OF `rows`, as every arm that reads one whole-stick from
-/// column 0 reads it — ONE selection: its whole view ([`is_whole_view`]) read whole, any other
-/// window a band of its taller parent at the band's corner ([`band_corner`], whose law refuses a
-/// band that is not the sweep).
+/// ⭐ A DENSE OPERAND AT AN OP'S SWEEP OF `rows` — ONE selection: its whole view
+/// ([`is_whole_view`]) read whole from column 0, or from a whole-stick column corner as the stick-major
+/// tensor of its own the window over every row is ([`crate::addr::ColWindow`], the dense arm's
+/// column chunk); any other window a band of its taller parent at the band's corner
+/// ([`band_corner`], whose law refuses a band that is not the sweep).
 fn dense_operand<'a, K: crate::sdsc_abstract::KindTag>(
     name: &str,
     h: &'a Stk<K>,
@@ -3110,8 +3153,16 @@ fn dense_operand<'a, K: crate::sdsc_abstract::KindTag>(
     rows: u32,
     df: Df,
 ) -> Result<super::EwOperand<'a>, Error> {
-    Ok(if is_whole_view(x, rows) {
+    Ok(if is_whole_view(x, rows) && x.c_start == 0 {
         In::full(h).ew()
+    } else if is_whole_view(x, rows) {
+        let w =
+            crate::addr::col_window_of(rows, x.v_cols.get(), x.c_start, df).map_err(|message| {
+                Error {
+                    message: format!("{name}: input t{}: {message}", x.tid),
+                }
+            })?;
+        In::col_window(h, w).ew()
     } else {
         In::row_window(h, band_corner(name, rows, x, df)?).ew()
     })
@@ -3432,6 +3483,9 @@ pub fn int_binary<T: crate::collective::Tp>(
 /// `attn.rs`'s softmax reads `In::col(&hm(run_m))` for the per-row max. So the softmax a KTIR producer
 /// spells longhand lowers to the operand modes the fused body was already proving on card.
 ///
+/// ⭐ A DENSE OPERAND IS PLACED AS THE DENSE ARM PLACES IT ([`dense_operand`]), over a handle that
+/// declares its whole view where its corner lies inside it.
+///
 /// ⭐ THE OPERAND'S BUFFER IS ALREADY STICK-WIDE, which is what makes a `[m, 1]` region addressable
 /// as a per-row scalar. [`synth_footprint_bytes`](crate::placement::synth_footprint_bytes) rounds the
 /// INNER extent up to a whole stick at the intermediate's own `df`, so the `[m, 1]` intermediate a
@@ -3512,18 +3566,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
     let lanes = df.elems_per_stick();
-    if ins
-        .iter()
-        .zip(bcast)
-        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
-    {
-        let as_rows: Vec<Option<BcastAxis>> = bcast
-            .iter()
-            .map(|b| match b {
-                Some(BcastAxis::Mb) => Some(BcastAxis::Y(Spray::outer(rows))),
-                other => *other,
-            })
-            .collect();
+    if let Some(as_rows) = mb_rows_as_sprays(ins, bcast, out, df, rows) {
         return elementwise_y_by_column(
             BcastReq {
                 name,
@@ -3718,6 +3761,15 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             // ⭐ AND A WHOLE-AXIS OPERAND STATES ITS STICK-PADDED STORAGE ([`Df::stick_padded`]),
             // the footprint `synth_footprint_bytes` reserved it at — an `[1, 8]` row is one
             // stick, which is what the padded sweep reads. A stick-multiple axis pads to itself.
+            // A column window declares its whole view: its corner lies inside it.
+            None if split.is_none() && x.c_start != 0 => Ok(rb_df(
+                n,
+                x.v_rows.get(),
+                df.stick_padded(x.v_cols.get()).map_err(|message| Error {
+                    message: format!("{what} {name}: input t{}: {message}", x.tid),
+                })?,
+                df,
+            )),
             _ => Ok(rb_df(
                 n,
                 x.v_rows.get(),
@@ -3790,14 +3842,97 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         cols,
         &ew,
         &out_h,
-        // WHOLE-TENSOR: [`elementwise`] refuses a column corner on any operand before routing
+        // WHOLE-TENSOR: [`elementwise`] refuses a column corner on the output before routing
         // here (a broadcast/per-row operand is addressed at its own extent or the buffer base,
-        // neither of which can place a column window), so the offset is 0 by proof, not by
-        // default.
+        // neither of which can place a column window; a dense input's window rides its own
+        // operand, [`dense_operand`]), so the offset is 0 by proof, not by default.
         crate::addr::DevOff::ZERO,
         sym_id_base,
         layout,
     )?])
+}
+
+/// ⭐ ONE ROW OF A SOURCE HELD AS ROWS OF ITS ELEMENTS, READ BY AN OP OF ONE ROW, IS A ROW VECTOR —
+/// the operand modes with each such operand `Mb`, `None` where there is none (the modes are then
+/// the program's own). A one-row op's program states no broadcast: a row sprayed down one row is
+/// itself, so the operand arrives dense. A dense read addresses its source stick-major, where row
+/// `r` of a `[R, C]` source several sticks wide lies one stick a column plane, `R` sticks apart,
+/// and an allocation of rows of elements ([`crate::placement::RowOrder::Elements`]) lays the row's
+/// sticks one after another: the dense read would take other rows' elements. The row-vector read
+/// places the row as the allocation lays it ([`elementwise_by_source_row`]), the body the same
+/// source's spray down several rows runs on. A source one stick wide is the same bytes either
+/// way, and keeps its mode.
+fn element_row_modes(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> Option<Vec<Option<BcastAxis>>> {
+    let stated = |i: usize| bcast.get(i).copied().flatten();
+    let element_row = |(i, x): (usize, &Region)| {
+        stated(i).is_none()
+            && out.r_len.get() == 1
+            && x.r_len.get() == 1
+            && x.v_rows.get() > 1
+            && x.v_cols.get() > df.elems_per_stick()
+            && layout.and_then(|l| l.row_order(x.tid)) == Some(crate::placement::RowOrder::Elements)
+    };
+    ins.iter().enumerate().any(element_row).then(|| {
+        ins.iter()
+            .enumerate()
+            .map(|at| {
+                if element_row(at) {
+                    Some(BcastAxis::Mb)
+                } else {
+                    stated(at.0)
+                }
+            })
+            .collect()
+    })
+}
+
+/// ⭐ A ROW VECTOR THAT IS ONE ROW OF A MULTI-ROW VIEW, AS THE SPRAY IT IS — the modes with every
+/// `Mb` operand an outer spray of `rows` copies, where some operand is such a row beside an
+/// output wider than one stick ([`mb_rows_by_column`]); `None` where none is. The one statement
+/// of the route [`elementwise_broadcast`] takes and the corner guard reads
+/// ([`mb_sprays_source_rows`]).
+fn mb_rows_as_sprays(
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    rows: u32,
+) -> Option<Vec<Option<BcastAxis>>> {
+    (ins.iter().zip(bcast))
+        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
+        .then(|| {
+            bcast
+                .iter()
+                .map(|b| match b {
+                    Some(BcastAxis::Mb) => Some(BcastAxis::Y(Spray::outer(rows))),
+                    other => *other,
+                })
+                .collect()
+        })
+}
+
+/// ⭐ WHETHER A ROW VECTOR'S SPRAY OVER `out` RUNS A SOURCE ROW AT A TIME
+/// ([`elementwise_by_source_row`]) — by the route [`elementwise_broadcast`] takes it
+/// ([`mb_rows_as_sprays`], then [`y_body`]'s choice), so the corner guard ([`elementwise_df`])
+/// admits the output's column window exactly where the body it routes to places it.
+fn mb_sprays_source_rows(
+    name: &str,
+    ins: &[Region],
+    bcast: &[Option<BcastAxis>],
+    out: &Region,
+    df: Df,
+    layout: Option<&BundleLayout>,
+) -> bool {
+    pointwise_rows(name, out).is_ok_and(|rows| {
+        mb_rows_as_sprays(ins, bcast, out, df, rows.get())
+            .is_some_and(|sprays| y_body(ins, &sprays, out, df, layout) == YBody::BySourceRow)
+    })
 }
 
 /// ⭐ ONE ROW OF A ONE-STICK SOURCE, READ AS A ROW VECTOR — its element in the stick-major
@@ -3975,6 +4110,10 @@ fn elementwise_y_by_column<T: crate::collective::Tp>(
 /// output ([`band_corner`], the band addressed at its parent's row pitch):
 ///
 /// `out[b·y + j, c] = dense[b·y + j, c] ∘ src[r_start + b, c]`, one op per `b`, every column.
+///
+/// The output is addressed at its own window: where one run is every row of it, a whole-stick
+/// column window is a stick-major tensor at its corner ([`crate::addr::ColWindow`]) — a head's
+/// lanes of a per-head matmul's output, scaled by the head's row of the bank's scales.
 fn elementwise_by_source_row<T: crate::collective::Tp>(
     req: BcastReq<'_>,
     (y, rows_e): (u32, Extent),
@@ -3993,10 +4132,10 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
     } = req;
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
-    if !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) || out.c_start != 0 {
+    if !rows.is_multiple_of(y) || !cols.is_multiple_of(stick) {
         return err(format!(
             "{what} {name}: a spray of {y} over the `[{rows}, {cols}]` output t{} — the spray of a \
-             source's rows needs whole sprays of rows and whole {stick}-element sticks from column 0",
+             source's rows needs whole sprays of rows and whole {stick}-element sticks",
             out.tid
         ));
     }
@@ -4160,10 +4299,14 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let o = band(out, b);
-        let out_off: crate::addr::OutCorner = if is_whole_view(&o, y) {
-            crate::addr::DevOff::ZERO.into()
-        } else {
-            crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?)
+        let out_off: crate::addr::OutCorner = match (is_whole_view(&o, y), o.c_start) {
+            (true, 0) => crate::addr::DevOff::ZERO.into(),
+            (true, c) => crate::addr::col_window_of(o.v_rows.get(), o.v_cols.get(), c, df)
+                .map_err(|e| Error {
+                    message: format!("{what} {name}: the output t{}: {e}", o.tid),
+                })?
+                .into(),
+            (false, _) => crate::addr::OutCorner::Row(band_corner(name, y, &o, df)?),
         };
         ops.push(assemble_pointwise_broadcast_off_from_tile(
             &match mb {
@@ -6059,20 +6202,7 @@ pub struct RopeAt<'a> {
 pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     a: RopeAt<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let RopeAt {
-        name: _name,
-        x,
-        cos,
-        sin,
-        out,
-        t,
-        mq: rows_e,
-        total: total_e,
-        head: hd_e,
-        sym_id_base,
-        layout,
-    } = a;
-    let (mq, total) = (rows_e.get(), total_e.get());
+    let (t, total) = (a.t, a.total.get());
     // ⭐ THE HEAD WIDTH IS A TYPE — nonzero and a whole number of sticks by construction, so the
     // old `hd == 0` and part-stick cases cannot be written here at all.
     let hdw = crate::sdsc_abstract::HeadWidth::of_whole_sticks(HD);
@@ -6084,7 +6214,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     }
     // ⭐ THE ROPE'S EXTENTS, AS THE PRODUCER DECLARED THEM: its rows, its columns and its head
     // width, and the head count their quotient.
-    let heads = total_e.per(hd_e).get();
+    let heads = a.total.per(a.head).get();
     // ⭐ THE ROTATE, FACTORED — read off `rope_p_entry` by the ONE derivation, at the rope's fp16
     // lanes. A head whose half straddles a stick has no factored form: a build error, by name.
     let lanes = crate::sdsc_abstract::Lanes::FP16;
@@ -6097,6 +6227,108 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
             hdw.sticks()
         ));
     };
+    rope_emit(
+        a,
+        RopeFactors {
+            stick: Some(StickFactor {
+                moves: rotate.stick_moves(),
+                heads,
+                pitch_sticks: hdw.sticks(),
+            }),
+            lane: rotate.lane().map(|lane| LaneFactor {
+                lane,
+                unit: hd,
+                sticks: heads * hdw.sticks(),
+            }),
+        },
+    )
+}
+
+/// RoPE at a rotation unit INSIDE a stick ([`StickUnit`](crate::sdsc_abstract::StickUnit)) — a
+/// rope that pairs adjacent lanes is the unit of two. Sticks stay in place at such a unit, so the
+/// rotate is the lane factor alone
+/// ([`LaneSwap::of_stick_unit`](crate::sdsc_abstract::LaneSwap::of_stick_unit), read off
+/// `rope_p_entry`): the same `xc`, one matmul against the unit's staged P, `rs` and the add that
+/// [`rope_at`] emits for a one-stick head, over a plane of any whole number of sticks.
+pub fn rope_in_stick<T: crate::collective::Tp>(
+    a: RopeAt<'_>,
+    unit: crate::sdsc_abstract::StickUnit,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let t = a.t;
+    // The lane factor contracts the plane's stick-column rows, so the plane is whole sticks.
+    let plane = crate::superdsc_opspec::StickExtent::<crate::superdsc_opspec::Fp16>::of(a.total)
+        .map_err(|e| Error {
+            message: format!(
+                "RopeRotate t{t}: a rope of rotation unit {} rotates whole sticks of lanes: {e}",
+                unit.get()
+            ),
+        })?;
+    let lanes = crate::sdsc_abstract::Lanes::FP16;
+    let Some(lane) = crate::sdsc_abstract::LaneSwap::of_stick_unit(unit, lanes) else {
+        return err(format!(
+            "RopeRotate t{t}: a rotation unit of {} pairs no lanes (`rope_p_entry`), so there is \
+             no rotate to lower",
+            unit.get()
+        ));
+    };
+    rope_emit(
+        a,
+        RopeFactors {
+            stick: None,
+            lane: Some(LaneFactor {
+                lane,
+                unit: unit.get(),
+                sticks: plane.elems() / FP16_ELEMS_PER_STICK,
+            }),
+        },
+    )
+}
+
+/// What a rope's lowering spends of its rotate ([`rope_emit`]).
+struct RopeFactors<'r> {
+    /// The stick factor — `None` for a unit inside a stick, whose sticks stay in place.
+    stick: Option<StickFactor<'r>>,
+    /// The lane factor — `None` for a head whose rotate is stick moves alone.
+    lane: Option<LaneFactor>,
+}
+
+/// A lane factor as the plane spends it: the rotation unit its P class is keyed by
+/// ([`BundleLayout::rope_p_tid`], `rope_p_entry`'s `hd`) and the plane's width in sticks — the
+/// stick-column rows the one matmul contracts per row.
+struct LaneFactor {
+    lane: crate::sdsc_abstract::LaneSwap,
+    unit: u32,
+    sticks: u32,
+}
+
+/// A head's stick factor: its moves, each banded over `heads` heads `pitch_sticks` sticks apart.
+struct StickFactor<'r> {
+    moves: &'r [crate::sdsc_abstract::StickMove],
+    heads: u32,
+    pitch_sticks: u32,
+}
+
+/// The rope's ops from its rotate's factors: `xc`, the stick moves, the lane factor, the add.
+fn rope_emit<T: crate::collective::Tp>(
+    a: RopeAt<'_>,
+    factors: RopeFactors<'_>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let RopeAt {
+        name: _name,
+        x,
+        cos,
+        sin,
+        out,
+        t,
+        mq: rows_e,
+        total: total_e,
+        head: _,
+        sym_id_base,
+        layout,
+    } = a;
+    let RopeFactors { stick, lane } = factors;
+    let (mq, total) = (rows_e.get(), total_e.get());
+    let lanes = crate::sdsc_abstract::Lanes::FP16;
     use SynthRole as R;
     let out_id = PlaceId::Act(t);
     let xc = syn(layout, out_id.synth(R::Xc)); // x · cos
@@ -6112,7 +6344,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     }
     let rows_all = crate::sdsc_abstract::RowCount::of_token_rows(rows_e);
     let cols_all = crate::sdsc_abstract::BlockCols::of_feature_cols(total_e);
-    let mut ops: Vec<EmittedOp<T>> = Vec::with_capacity(rotate.stick_moves().len() + 4);
+    let mut ops: Vec<EmittedOp<T>> = Vec::new();
     // cos/sin are the worker's head-TILED `[mq, total]` tables (`tile_one` replicates the hd-wide row
     // across `total/hd` heads), so a whole-tensor read sees, for every head, its position's angles.
     ops.push(pw2(
@@ -6130,46 +6362,53 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     // A move multiplies its sticks of EVERY head of `x` by the signed table at its OWN output
     // sticks and writes them to the same output sticks of `rs`, every row, every lane in place: the
     // heads are the bands, the head width their pitch.
-    for m in rotate.stick_moves() {
-        ops.push(
-            crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands(
-                &format!("rope_rs_s{}_o{t}", m.dst()),
-                op_func_from_str("multiply"),
-                &[
+    if let Some(StickFactor {
+        moves,
+        heads,
+        pitch_sticks,
+    }) = stick
+    {
+        for m in moves {
+            ops.push(
+                crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands(
+                    &format!("rope_rs_s{}_o{t}", m.dst()),
+                    op_func_from_str("multiply"),
+                    &[
+                        crate::ir::bridge::tiled_op_sdsc_op::BandAt {
+                            name: &x,
+                            stick: m.src(),
+                        },
+                        crate::ir::bridge::tiled_op_sdsc_op::BandAt {
+                            name: &sin,
+                            stick: m.dst(),
+                        },
+                    ],
                     crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                        name: &x,
-                        stick: m.src(),
-                    },
-                    crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                        name: &sin,
+                        name: &rs,
                         stick: m.dst(),
                     },
-                ],
-                crate::ir::bridge::tiled_op_sdsc_op::BandAt {
-                    name: &rs,
-                    stick: m.dst(),
-                },
-                crate::ir::bridge::tiled_op_sdsc_op::StickBands {
-                    rows: mq,
-                    bands: heads,
-                    band_sticks: m.sticks(),
-                    pitch_sticks: hdw.sticks(),
-                    df: Df::Fp16,
-                },
-                sym_id_base,
-                layout,
-            )
-            .map_err(|e| Error { message: e })?,
-        );
+                    crate::ir::bridge::tiled_op_sdsc_op::StickBands {
+                        rows: mq,
+                        bands: heads,
+                        band_sticks: m.sticks(),
+                        pitch_sticks,
+                        df: Df::Fp16,
+                    },
+                    sym_id_base,
+                    layout,
+                )
+                .map_err(|e| Error { message: e })?,
+            );
+        }
     }
     // The lane factor: every stick permutes its lanes the same way, so P's stick-0 block, one
     // `[lanes, lanes]` kernel, serves every stick-column row; K = N = one stick. P carries the
     // sign, so this rope reads the plain table.
-    if let Some(lane) = rotate.lane() {
-        let p_tid = layout.and_then(|l| l.rope_p_tid(hd)).ok_or_else(|| Error {
+    if let Some(LaneFactor { lane, unit, sticks }) = lane {
+        let p_tid = layout.and_then(|l| l.rope_p_tid(unit)).ok_or_else(|| Error {
             message: format!(
-                "RopeRotate t{t}: head_dim {hd}'s rotate moves lanes inside a stick, so it reads a \
-                 staged P table, and BundleLayout.rope_class_hds {:?} holds no class for it \
+                "RopeRotate t{t}: a rotation unit of {unit} moves lanes inside a stick, so it reads \
+                 a staged P table, and BundleLayout.rope_class_hds {:?} holds no class for it \
                  (registry desync — the placement pass and this lowering disagree about which P \
                  table it reads)",
                 layout.map(|l| l.rope_class_hds.clone()).unwrap_or_default(),
@@ -6182,8 +6421,7 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
         }
         let width = lane.width().get();
         let m = MatM::of_stick_column_rows(crate::sdsc_abstract::RowCount::of_stick_column_rows(
-            heads * hdw.sticks(),
-            mq,
+            sticks, mq,
         ));
         ops.push(assemble_matmul_off(
             &format!("rope_rot_o{t}"),
@@ -7197,6 +7435,11 @@ pub fn fill<T: crate::collective::Tp>(
 /// output as those blocks ([`batch_transpose`]), and a one-stick-wide `[b·k, n]` flat frame IS them.
 /// The caller proves which of the two its kernel is; the descriptor here reads blocks.
 ///
+/// The activation and the output may each be a whole-stick column window over every row of its view
+/// ([`BatchSpan::Columns`]): a stick-major tensor of its own at the window's corner, whose batch
+/// slices are the same rows at the same pitch. The forms that state ONE op over the batch name their
+/// operands at the buffer base, so those take whole views only.
+///
 /// An activation in [`BatchFrame::Blocks`] is read the same way, batch `i` the standalone stick-major
 /// `[m, k]` at `i·m·k`. The walk lays a multi-stick activation so before the contraction: a slice of
 /// the flat frame wider than a stick has its sticks `b·m` rows apart, and the card's contraction steps
@@ -7221,12 +7464,13 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     let batch = batch_e.get();
     // The kernel may sit at a row corner — the run of its bank's blocks a walk's trip reads
     // ([`kernel_run`]) — so the operands split with no base-address guard, and each states its
-    // own: the activation and the output are whole views, the kernel a run of whole blocks.
+    // own: the activation and the output their spans, the kernel a run of whole blocks.
     let (ins, out) = split_regions(name, r, layout, 2, &[])?;
     let (a, w) = (ins[0], ins[1]);
-    for (x, role) in [(&a, "activation"), (&out, "output")] {
-        whole_view(name, role, x)?;
-    }
+    // The activation's elements are the contraction's operand format; its output's are values.
+    let a_span = BatchSpan::of(name, "activation", &a, contracted.operand_df())?;
+    let o_span = BatchSpan::of(name, "output", &out, Df::Fp16)?;
+    let (a_cols, o_cols) = (a_span.cols(&a), o_span.cols(&out));
     let stick = Fp16::ELEMS_PER_STICK;
     // The kernel's own block count: under the query-row-major form each KV head's block serves a
     // whole group of query heads, so the kernel holds the fold's kv heads; every other form holds
@@ -7253,21 +7497,20 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
-    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
-    {
+    let (m, k, n) = (a.v_rows.get() / a_batches, a_cols.get(), w.v_cols.get());
+    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), o_cols.get()) != (batch * m, n) {
         return err(format!(
             "{name}: the batched contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` in \
              its flat frames: A t{} `[{}, {}]`, W t{} `[{}, {}]`, O t{} `[{}, {}]` at batch {batch}",
             a.tid,
             a.v_rows.get(),
-            a.v_cols.get(),
+            a_cols.get(),
             w.tid,
             w.r_len.get(),
             w.v_cols.get(),
             out.tid,
             out.v_rows.get(),
-            out.v_cols.get()
+            o_cols.get()
         ));
     }
     let run = kernel_run(name, &w, k)?;
@@ -7294,15 +7537,17 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         } else {
             a.v_rows.per(batch_e)
         },
-        n: out.v_cols,
-        k: a.v_cols,
+        n: o_cols,
+        k: a_cols,
     };
     // ⭐ THE PROMPT TRIP'S FORM, under the plan that holds the walk query-row-major: ONE contraction,
     // the rows split into the plan's chunks and every batch on every core, its kernel the kv head's
     // own block read from HBM at one start — the group of query heads that share a kv head folded
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
     if let BatchFrame::HeadsInner { fold } = activation {
-        whole_view(name, "kernel", &w)?;
+        for (x, role) in [(&a, "activation"), (&w, "kernel"), (&out, "output")] {
+            whole_view(name, role, x)?;
+        }
         if contracted != crate::superdsc_opspec::Contracted::Values {
             return err(format!(
                 "{name}: a query-row-major contraction is of values: its form states f16 operands"
@@ -7348,6 +7593,9 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         && let Some(chunks) = l.lx_division.get().and_then(|d| d.batch_runs(batch))
         && activation == BatchFrame::Flat
     {
+        for (x, role) in [(&a, "activation"), (&out, "output")] {
+            whole_view(name, role, x)?;
+        }
         let w_name = w.name();
         if chunks.get() == 1 {
             whole_view(name, "kernel", &w)?;
@@ -7395,6 +7643,9 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             "{name}: a query-row-major activation has no per-batch rows of its own"
         )),
     };
+    // Each span's first element, at the row pitch its operand is addressed with.
+    let a_base = a_span.base(name, "activation", &a, a_at(0)?.0)?;
+    let o_base = o_span.base(name, "output", &out, rows)?;
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
@@ -7412,7 +7663,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: a_off,
+                    off: a_base + a_off,
                 },
                 RowsOperand {
                     h: &w_h,
@@ -7420,7 +7671,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 },
                 RowsOperand {
                     h: &o_h,
-                    off: i * m * stick,
+                    off: o_base + i * m * stick,
                 },
                 sym_id_base,
                 layout,
@@ -7474,8 +7725,74 @@ fn kernel_run(name: &str, w: &Region, k: u32) -> Result<KernelRun, Error> {
     })
 }
 
-/// A batched contraction's operand is its whole view: its per-batch slices are addressed from the
-/// buffer base, so a window of the view names no batch.
+/// ⭐ WHERE A BATCHED CONTRACTION'S ACTIVATION OR OUTPUT LIES IN ITS VIEW — the whole of it, or a
+/// whole-stick column window over every one of its rows. Such a window is a stick-major tensor of
+/// its own at the window's corner ([`crate::addr::ColWindow`]): its rows are the view's rows at the
+/// view's pitch, so batch `i`'s row slice of it is the slice of the whole view, the corner further
+/// in. A window of the rows names no whole batch, and has no span. The walk's relayout of a
+/// multi-stick activation into its batch blocks reads its source at the same span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchSpan {
+    /// The whole view, at the buffer base.
+    View,
+    /// The columns from this corner, over every row.
+    Columns(crate::addr::ColWindow),
+}
+
+impl BatchSpan {
+    /// The span of `x`, its elements of format `df`.
+    pub(crate) fn of(name: &str, role: &str, x: &Region, df: Df) -> Result<BatchSpan, Error> {
+        if x.r_start != 0 || x.r_len.get() != x.v_rows.get() {
+            return err(format!(
+                "{name}: the batched contraction's {role} t{} is rows [{}, {}) of its `[{}, {}]` \
+                 view — its per-batch slices are rows of the whole view",
+                x.tid,
+                x.r_start,
+                x.r_start + x.r_len.get(),
+                x.v_rows.get(),
+                x.v_cols.get()
+            ));
+        }
+        if x.c_start == 0 && x.c_len.get() == x.v_cols.get() {
+            return Ok(BatchSpan::View);
+        }
+        crate::addr::col_window_of(x.v_rows.get(), x.v_cols.get(), x.c_start, df)
+            .map(BatchSpan::Columns)
+            .map_err(|message| Error {
+                message: format!(
+                    "{name}: the batched contraction's {role} t{}: {message}",
+                    x.tid
+                ),
+            })
+    }
+
+    /// The columns the span holds: the view's, or the window's.
+    pub(crate) fn cols(self, x: &Region) -> Extent {
+        match self {
+            BatchSpan::View => x.v_cols,
+            BatchSpan::Columns(_) => x.c_len,
+        }
+    }
+
+    /// The span's first element from the buffer base, for an operand addressed at `pitch` rows a
+    /// stick: a window is the stick-major tensor its corner names only at its view's own row count.
+    pub(crate) fn base(self, name: &str, role: &str, x: &Region, pitch: u32) -> Result<u32, Error> {
+        match self {
+            BatchSpan::View => Ok(0),
+            BatchSpan::Columns(w) if w.is_stick_major_for(pitch) => Ok(w.dev().into_raw_elems()),
+            BatchSpan::Columns(_) => err(format!(
+                "{name}: the batched contraction's {role} t{} is a column window of its `[{}, {}]` \
+                 view, read at {pitch} rows a stick — the window's sticks lie the view's rows apart",
+                x.tid,
+                x.v_rows.get(),
+                x.v_cols.get()
+            )),
+        }
+    }
+}
+
+/// An operand of a form that names it at the buffer base is its whole view: a window of the view
+/// has no address there.
 fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
     if x.r_start != 0
         || x.c_start != 0
@@ -9515,6 +9832,71 @@ mod elementwise_tests {
         }
     }
 
+    /// ⭐ ONE HEAD OF A PER-HEAD PROJECTION — a contraction of one batch whose activation and
+    /// output are a head's whole-stick column window of `[m, heads·lanes]` and `[m, heads·n]`, its
+    /// kernel the head's block of the bank. A column window over every row is a stick-major tensor
+    /// at its corner, `c · m` elements in: the op reads its `[m, k]` there, writes its `[m, n]`
+    /// there, and reads the bank at the head's block. A corner inside a stick names no such
+    /// tensor, and neither does a window of the rows.
+    #[test]
+    fn a_batch_reads_and_writes_a_column_window_at_its_corner() {
+        let (m, heads, lanes, k, n, h) = (2u32, 20u32, 256u32, 192u32, 512u32, 3u32);
+        let lit = Extent::lit;
+        let window = |r: Region, c_start: u32, width: u32| Region {
+            c_start,
+            c_len: lit(width),
+            c_cover: (c_start, c_start + width),
+            ..r
+        };
+        let kernel = Region {
+            r_start: h * k,
+            r_len: lit(k),
+            r_cover: (h * k, (h + 1) * k),
+            ..reg(6, heads * k, n, false)
+        };
+        let lower = |a: Region| {
+            let mut sym = 0i64;
+            batch_matmul::<crate::collective::TpWorld<1>>(
+                "headmatmul_s0",
+                lit(1),
+                BatchFrame::Flat,
+                &node(a, kernel, window(reg(7, m, heads * n, true), h * n, n)),
+                &mut sym,
+                None,
+            )
+        };
+        let a = reg(5, m, heads * lanes, false);
+        let ops = lower(window(a, h * lanes, k))
+            .unwrap_or_else(|e| panic!("a head's window lowers: {}", e.message));
+        let [op] = &ops[..] else {
+            panic!("one contraction, {} emitted", ops.len());
+        };
+        assert_eq!(
+            bound_at(op, "t5"),
+            h * lanes * m,
+            "the activation's window corner"
+        );
+        assert_eq!(bound_at(op, "t6"), h * k * n, "the head's kernel block");
+        assert_eq!(bound_at(op, "t7"), h * n * m, "the output's window corner");
+        let Err(e) = lower(window(a, h * lanes + 32, k)) else {
+            panic!("a corner inside a stick is no window");
+        };
+        assert!(
+            e.message.contains("not a whole 64-lane stick"),
+            "{}",
+            e.message
+        );
+        let Err(e) = lower(Region {
+            r_start: 1,
+            r_len: lit(1),
+            r_cover: (1, 2),
+            ..window(a, h * lanes, k)
+        }) else {
+            panic!("a window of the rows names no batch");
+        };
+        assert!(e.message.contains("rows [1, 2)"), "{}", e.message);
+    }
+
     /// ⭐⭐ AN INNER SPRAY IS ONE ROW-VECTOR BROADCAST — a decode batch's mask over its query-head
     /// group at granite-3.1-2b's 32-request rung: the walk's first `[256, 64]` chunk tile of a
     /// `[1024, 64]` mask stack, each row repeated 4 times down a `[1024, 64]` score tile. One flat
@@ -9921,11 +10303,18 @@ mod elementwise_tests {
 
     /// A layout holding `t{tid}` as `rows` rows of `cols` fp16 elements, allocated row-outermost
     /// ([`BundleLayout::allocate_row_outermost`]) — a bank's per-channel scales, one expert a row —
-    /// beside the op's dense operand `t5` and output `t7`, the `dense` intermediates they are.
-    fn rows_of_elements(tid: u32, rows: u32, cols: u32, dense: [u32; 2]) -> BundleLayout {
+    /// beside the op's dense operand `t5` and output `t7`, the `dense` and `out` intermediates
+    /// they are.
+    fn rows_of_elements(
+        tid: u32,
+        rows: u32,
+        cols: u32,
+        dense: [u32; 2],
+        out: [u32; 2],
+    ) -> BundleLayout {
         let mut l = BundleLayout::default();
-        for t in [5, 7] {
-            l.synth(crate::place::SynthId::Act(t), &dense);
+        for (t, dims) in [(5, dense), (7, out)] {
+            l.synth(crate::place::SynthId::Act(t), &dims);
         }
         l.ids
             .borrow_mut()
@@ -9959,7 +10348,7 @@ mod elementwise_tests {
             reg(6, 4, 128, false),
             reg(7, 256, 128, true),
         );
-        let l = rows_of_elements(6, 4, 128, [256, 128]);
+        let l = rows_of_elements(6, 4, 128, [256, 128], [256, 128]);
         let mut sym = 0i64;
         let ops = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
@@ -9989,7 +10378,7 @@ mod elementwise_tests {
             reg(6, 1, 128, false),
             reg(7, 256, 128, true),
         );
-        let l = rows_of_elements(6, 1, 128, [256, 128]);
+        let l = rows_of_elements(6, 1, 128, [256, 128], [256, 128]);
         let ops = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
             Elementwise::Mul,
@@ -10009,6 +10398,60 @@ mod elementwise_tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    /// ⭐ A HEAD'S ROW OF A BANK'S SCALES OVER THE HEAD'S LANES OF THE OUTPUT — a per-head matmul's
+    /// scaling: head `h`'s `[m, n]` contraction output times row `h` of the `[heads, n]` scales,
+    /// written to columns `h · n..(h + 1) · n` of the `[m, heads · n]` output. One op: the scales'
+    /// row read as the contiguous run at element `h · n` the allocation lays it at, the output at
+    /// its column window's corner, `h · n · m` elements into the stick-major output. At one row
+    /// the program states no broadcast and the offsets are the same law: read stick-major, the
+    /// row would start at `h · 64`, among other heads' scales.
+    #[test]
+    fn a_row_of_rows_of_elements_scales_a_column_window_of_the_output() {
+        let (heads, n, h) = (20u32, 512u32, 3u32);
+        let lit = crate::extent::Extent::lit;
+        for (m, modes) in [
+            (31u32, &[None, Some(BcastAxis::Mb)][..]),
+            (1, &[None, None][..]),
+            (1, &[][..]),
+        ] {
+            let scales = Region {
+                r_start: h,
+                r_len: lit(1),
+                r_cover: (h, h + 1),
+                ..reg(6, heads, n, false)
+            };
+            let out = Region {
+                c_start: h * n,
+                c_len: lit(n),
+                c_cover: (h * n, (h + 1) * n),
+                ..reg(7, m, heads * n, true)
+            };
+            let r = node(reg(5, m, n, false), scales, out);
+            let l = rows_of_elements(6, heads, n, [m, n], [m, heads * n]);
+            let mut sym = 0i64;
+            let ops = elementwise::<crate::collective::TpWorld<1>>(
+                "headmatmul_s0",
+                Elementwise::Mul,
+                &r,
+                modes,
+                &mut sym,
+                Some(&l),
+            )
+            .unwrap_or_else(|e| {
+                panic!("m={m} {modes:?}: the head's scaling lowers: {}", e.message)
+            });
+            let [op] = &ops[..] else {
+                panic!("m={m} {modes:?}: one op, {} emitted", ops.len());
+            };
+            assert_eq!(
+                (bound_at(op, "t5"), bound_at(op, "t6"), bound_at(op, "t7")),
+                (0, h * n, h * n * m),
+                "m={m} {modes:?}: the contraction's output whole, the head's row of the scales, \
+                 the head's lanes of the output"
+            );
+        }
     }
 
     /// ⛔ THE NEIGHBOURS IT MUST NOT STEAL FROM, AND ITS NEAR-MISS — the same multiply over a
@@ -10040,7 +10483,7 @@ mod elementwise_tests {
             ..reg(6, 4, 128, false)
         };
         let r = node(reg(5, 256, 128, false), narrow, reg(7, 256, 128, true));
-        let l = rows_of_elements(6, 4, 256, [256, 128]);
+        let l = rows_of_elements(6, 4, 256, [256, 128], [256, 128]);
         let Err(e) = elementwise::<crate::collective::TpWorld<1>>(
             "mul_s3",
             Elementwise::Mul,

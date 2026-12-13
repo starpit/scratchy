@@ -11,7 +11,10 @@
 //! symmetric — its transpose is the inverse rotation), which is fluent-but-wrong output, not a crash.
 
 use ktir_superdsc::addr::{Feat, Idx, Nest};
-use ktir_superdsc::sdsc_abstract::{HeadWidth, Lanes, RotSign, RotateHalf, rope_p_entry};
+use ktir_superdsc::sdsc_abstract::{
+    HeadWidth, LaneSwap, Lanes, RotSign, RotUnit, RotateHalf, StickUnit, rope_p_entry, rope_p_side,
+    stage_kernel_table, stage_rope_p,
+};
 use ktir_superdsc::superdsc_opspec::Df;
 
 const STK: u32 = 64;
@@ -140,6 +143,131 @@ fn a_half_that_straddles_a_stick_has_no_factored_form() {
     assert!(!RotateHalf::reads_lane_table(192));
     assert!(RotateHalf::reads_lane_table(64));
     assert!(!RotateHalf::reads_lane_table(128));
+}
+
+/// `x · P` over a plane of `total` lanes at rotation unit `unit`: the contraction whole, no factor.
+fn plane_by_p(unit: u32, x: &[i64]) -> Vec<i64> {
+    let total = x.len();
+    (0..total)
+        .map(|o| {
+            (0..total)
+                .map(|inn| x[inn] * i64::from(rope_p_entry(unit as usize, inn, o)))
+                .sum()
+        })
+        .collect()
+}
+
+/// The lane factor applied to a plane: every stick contracted against P's stick-0 `[lanes, lanes]`
+/// block — the one kernel the lowering's matmul reads for every stick-column row.
+fn plane_by_lane_factor(unit: u32, lane: LaneSwap, x: &[i64]) -> Vec<i64> {
+    let w = lane.width().get() as usize;
+    (0..x.len())
+        .map(|o| {
+            let (s, j) = (o / w, o % w);
+            (0..w)
+                .map(|i| x[s * w + i] * i64::from(rope_p_entry(unit as usize, i, j)))
+                .sum()
+        })
+        .collect()
+}
+
+/// ⭐ A ROTATION UNIT INSIDE A STICK ROTATES BY THE LANE FACTOR ALONE, AT ANY PLANE WIDTH. Every
+/// divisor unit of the stick has the lane factor, and the factor applied stick by stick is `x · P`
+/// over planes of one stick (a shared key), nine (a key beside its latent) and eighty (twenty
+/// heads of 256) — widths no head dim's rotate is asked for.
+#[test]
+fn a_unit_inside_a_stick_is_the_lane_factor_at_every_plane_width() {
+    for unit in [2u32, 4, 8, 16, 32] {
+        let u = StickUnit::try_in_stick(unit).unwrap_or_else(|| panic!("unit {unit} divides"));
+        let lane = LaneSwap::of_stick_unit(u, Lanes::FP16)
+            .unwrap_or_else(|| panic!("unit {unit} moves lanes"));
+        assert!(RotateHalf::reads_lane_table(unit), "unit {unit} reads a P");
+        for sticks in [1u32, 9, 80] {
+            let x: Vec<i64> = (0..sticks * STK).map(|d| i64::from(d) + 1).collect();
+            assert_eq!(
+                plane_by_lane_factor(unit, lane, &x),
+                plane_by_p(unit, &x),
+                "unit {unit}, {sticks} stick(s)"
+            );
+        }
+    }
+}
+
+/// ⭐ A UNIT OF TWO PAIRS ADJACENT LANES — `rot[2i] = -x[2i+1]`, `rot[2i+1] = +x[2i]`, the rotate
+/// of `(x[2i] + i·x[2i+1]) · e^{iθ}` — and that is NOT the one-stick head's rotate: the same lanes
+/// through the head's P pair lane `i` with lane `i + 32`.
+#[test]
+fn a_unit_of_two_pairs_adjacent_lanes() {
+    let x: Vec<i64> = (0..STK).map(|d| i64::from(d) + 1).collect();
+    let halves = plane_by_p(STK, &x);
+    let adjacent = plane_by_p(2, &x);
+    assert_ne!(adjacent, halves, "a unit of two is not the head's rotate");
+    for i in 0..(STK / 2) as usize {
+        assert_eq!(adjacent[2 * i], -x[2 * i + 1], "pair {i}, even lane");
+        assert_eq!(adjacent[2 * i + 1], x[2 * i], "pair {i}, odd lane");
+    }
+}
+
+/// The rotation unit a rope states is read once ([`RotUnit::of`]): whole sticks are a head, a
+/// divisor of the stick is a unit inside it, and nothing else is a unit. A unit inside a stick
+/// reads the plain sin table (its P carries the sign).
+#[test]
+fn a_rotation_unit_is_whole_sticks_or_a_divisor_of_one() {
+    for hd in [64u32, 128, 256, 512] {
+        assert_eq!(
+            RotUnit::of(hd),
+            Some(RotUnit::Head(HeadWidth::of_whole_sticks(hd))),
+            "hd {hd}"
+        );
+    }
+    for unit in [2u32, 4, 8, 16, 32] {
+        let got = RotUnit::of(unit).unwrap_or_else(|| panic!("unit {unit} is a unit"));
+        assert_eq!(
+            Some(got),
+            StickUnit::try_in_stick(unit).map(RotUnit::InStick),
+            "unit {unit}"
+        );
+        assert_eq!(got.get(), unit);
+        let table = got
+            .sin_table(Lanes::FP16)
+            .unwrap_or_else(|| panic!("unit {unit} has a rotate"));
+        assert!(!table.is_signed(), "unit {unit}: the plain table");
+    }
+    for none in [0u32, 1, 3, 6, 24, 48, 96] {
+        assert_eq!(RotUnit::of(none), None, "{none} is no rotation unit");
+    }
+    for not_in_stick in [0u32, 1, 3, 24, 64, 128] {
+        assert!(StickUnit::try_in_stick(not_in_stick).is_none());
+    }
+}
+
+/// THE STAGED P OF A CLASS: a head of whole sticks stages its own `[hd, hd]`, the bytes it always
+/// staged; a unit inside a stick stages ONE stick with every unit of it filled — 64 lanes each
+/// paired once.
+#[test]
+fn a_class_stages_its_p_over_whole_sticks() {
+    for hd in [64u32, 128] {
+        assert_eq!(rope_p_side(hd), hd);
+        assert_eq!(
+            stage_rope_p(hd),
+            stage_kernel_table(hd as usize, |inn, o| f32::from(rope_p_entry(
+                hd as usize,
+                inn,
+                o
+            ))),
+            "hd {hd}"
+        );
+    }
+    for unit in [2u32, 32] {
+        assert_eq!(rope_p_side(unit), STK, "unit {unit}: one stick");
+        let table = stage_rope_p(unit);
+        assert_eq!(table.len(), (STK * STK) as usize);
+        assert_eq!(
+            table.iter().filter(|v| **v != 0.0).count(),
+            STK as usize,
+            "unit {unit}: every lane of the stick is paired once"
+        );
+    }
 }
 
 /// THE BANDS STEP PLANES AND HEADS THROUGH THE TOKEN STREAM, differenced through the nest: in the

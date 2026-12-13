@@ -34,11 +34,28 @@ pub const FP8_HEADS: scratchy_ir::Fp8Heads = match std::num::NonZeroU32::new(
     None => panic!("a float8 stick holds elements"),
 };
 
-/// ⭐ THE EXPERT BANKS SPYRE HAS KERNELS FOR — dense ones: `kernels/moe.py` reads the checkpoint's
-/// own bf16 banks, so every lowering of a forward this target bakes states a dense bank as the
-/// dense bank it is, with no scale operands.
-pub(crate) const EXPERT_BANKS: scratchy_forward_compiler_macro::to_wavefront::DenseExperts =
-    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Lower;
+/// ⭐ WHAT SPYRE DOES ITSELF, the facts every lowering of a forward this target bakes hands the
+/// shared bridge.
+///
+/// Its expert banks: `kernels/moe.py` reads the checkpoint's own bf16 banks, so a dense bank is
+/// stated as the dense bank it is, with no scale operands; and a launch source carries one
+/// staged tensor, so a fused bundle's tensors are each a source of their own.
+///
+/// Its embed row: a decode step's is gathered on the card by the chained head
+/// (`scratchy_subtile::subtile_ir::mint_embed_chain`), out of the model's embedding table, so the
+/// table is a tensor of the lowered graph.
+///
+/// Its latent attention: every pass of its lowering finds a tensor through a graph source, so
+/// the rotations' tables and each layer's pools are sources
+/// (`scratchy_target_spyre::latent::LatentSources` reads them).
+pub(crate) const CONSUMER: scratchy_forward_compiler_macro::to_wavefront::Consumer =
+    scratchy_forward_compiler_macro::to_wavefront::Consumer {
+        experts: scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Lower(
+            scratchy_forward_compiler_macro::to_wavefront::FusedBundle::PerTensor,
+        ),
+        embed: scratchy_forward_compiler_macro::to_wavefront::EmbedGather::InGraph,
+        latent: scratchy_forward_compiler_macro::to_wavefront::LatentReads::Sources,
+    };
 
 impl Spyre {
     /// The emitter a build's KV features name: `kv/dense` (`kv-dense`) named wins over `kv/fp8`

@@ -1,6 +1,7 @@
 {
   "quantizations": [
     "mlx-affine-b4-g64-qembed",
+    "fp8-dynamic-per-tensor",
     {
       "mlx-optiq-3bit": {
         "configs": [

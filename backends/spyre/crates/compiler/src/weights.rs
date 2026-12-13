@@ -13,8 +13,7 @@ use scratchy_forward_compiler_macro::weight_bindings::{
     self, EmbedStorage, MlpPacking, TapeWeights, WeightAbi,
 };
 use scratchy_forward_compiler_macro::weight_vocab::WeightKind;
-use scratchy_subtile::lower::InputRef;
-use scratchy_subtile::subtile_ir::SubOp;
+use scratchy_target_spyre::embed_table::kernel_operands;
 
 /// THE MODEL'S WEIGHT BINDING, from the tape both backends lower.
 ///
@@ -45,7 +44,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
                 std::num::NonZeroU32::new(8192).expect("8192 != 0"),
             )),
             num_tokens,
-            crate::EXPERT_BANKS,
+            crate::CONSUMER,
         )
         .ok()
     });
@@ -135,25 +134,20 @@ pub(crate) struct WeightSource {
 ///
 /// A source's gemm-ness decides its staged orientation, and is read here, from the tape: a
 /// per-channel fp8 `weight_scale` is 2-D on disk and is NOT a gemm operand, so a rank test would
-/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1. A bundle
+/// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1, or when
+/// it is an untied model's embedding table (`SourceBinding::EmbedTable`, the bridge's own
+/// statement of it), which the chained head's gather reads in a kernel's layout
+/// ([`kernel_operands`]). A bundle
 /// tensor's orientation is the tensor's own fact: an expansion op never sits at those positions
 /// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere). The router's
 /// projection is stated as its disk transpose, as every `MatmulTile` weight is, so it is staged by
 /// the same on-disk-`[n,k]`-verbatim + device-width contract; an expert bank is stated in its disk
-/// order and is staged and cut as the rows it is ([`stated_transposed`]).
+/// order and is staged and cut as the rows it is ([`stated_transposed`]), and so is the bank a
+/// `HeadMatmul` reads, its heads' kernel blocks.
 pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
     lowered: &scratchy_subtile::handoff::LoweredDecode<E>,
 ) -> Vec<Option<WeightSource>> {
-    let gemm_operands: std::collections::HashSet<usize> = lowered
-        .input
-        .ops
-        .iter()
-        .filter(|od| matches!(od.op, SubOp::MatmulTile { .. }))
-        .filter_map(|od| match od.inputs.get(1) {
-            Some(InputRef::Ext(e)) => Some(*e),
-            _ => None,
-        })
-        .collect();
+    let gemm_operands = kernel_operands(lowered);
     lowered
         .bindings()
         .iter()
@@ -165,6 +159,7 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
                 SourceBinding::BundleTensor { id, index, tensor } => {
                     (WeightId(*id), *index, false, Some(*tensor))
                 }
+                SourceBinding::EmbedTable { id } => (WeightId(*id), None, false, None),
                 _ => return None,
             };
             Some(WeightSource {
@@ -335,6 +330,41 @@ fn emit_weight_bindings(
                     ));
                 }
             },
+            // A fused bundle's own tensors, each a source of its own (`FusedBundle::PerTensor`).
+            // A source that binds the bundle whole names no tensor to stage.
+            (WeightKind::SharedFusedMoe, false) => match bundle_tensor {
+                Some(BundleTensor::RouterGate) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_router_gate(&#expr)? }
+                }
+                Some(BundleTensor::RouterCorrection) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_router_correction(&#expr)? }
+                }
+                Some(BundleTensor::ExpertGateW) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_gate_w(&#expr)? }
+                }
+                Some(BundleTensor::ExpertGateS) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_gate_s(&#expr)? }
+                }
+                Some(BundleTensor::ExpertUpW) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_up_w(&#expr)? }
+                }
+                Some(BundleTensor::ExpertUpS) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_up_s(&#expr)? }
+                }
+                Some(BundleTensor::ExpertDownW) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_down_w(&#expr)? }
+                }
+                Some(BundleTensor::ExpertDownS) => {
+                    quote! { ::scratchy_target_spyre::wiring::fused_down_s(&#expr)? }
+                }
+                other => {
+                    return Err(format!(
+                        "weight_bindings: SharedFusedMoe field `{name}` binds bundle tensor \
+                         {other:?}, which is no tensor of a fused bundle a source stages — the \
+                         source and the field kind disagree"
+                    ));
+                }
+            },
             (other, _) => {
                 return Err(format!(
                     "weight_bindings: no staged-tensor accessor for weight kind {other:?} (field \
@@ -362,12 +392,13 @@ fn emit_weight_bindings(
 
     // ── The embedding table ──
     //
-    // ⛔ NOT ONE OF THE SOURCES ABOVE. The tape starts at the ALREADY-EMBEDDED
-    // hidden row, so the gather `embed_tokens[token]` is the host's job and the
-    // table binds to no launch source. The worker still needs it, and after
-    // `try_load` it lives in `Weights` (the generated loader took it out of the
-    // weight store), so it cannot be re-read by name from `gw` afterwards — it
-    // has to be handed over from the field.
+    // ⛔ THE HOST'S COPY, WHATEVER THE SOURCES ABOVE BIND. The tape starts at the
+    // ALREADY-EMBEDDED hidden row, so a prompt's gather `embed_tokens[token]` is the
+    // host's job, on every model (a decode's is the card's, out of the launch source
+    // the chained head reads: a tied model's projection, an untied model's table).
+    // The worker needs the table for it, and after `try_load` it lives in `Weights`
+    // (the generated loader took it out of the weight store), so it cannot be re-read
+    // by name from `gw` afterwards — it has to be handed over from the field.
     let embed_field = tw
         .kind_of_field
         .iter()

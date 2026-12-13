@@ -87,7 +87,7 @@ pub fn load_layered_fp8_linear<A: scratchy_tensors::DeviceAllocator>(
     (0..n_layers)
         .map(|layer| {
             let prefix = layer_weight_path_with_root(root, layer, suffix);
-            let weight = gw.take_keep_dtype(&format!("{prefix}.weight"))?;
+            let weight = fp8_weight_rows(gw, &format!("{prefix}.weight"))?;
             let weight_scale = gw.take_keep_dtype(&format!("{prefix}.weight_scale"))?;
             let input_scale = gw.take_keep_dtype(&format!("{prefix}.input_scale")).ok();
             let bias = gw.take_keep_dtype(&format!("{prefix}.bias")).ok();
@@ -102,6 +102,75 @@ pub fn load_layered_fp8_linear<A: scratchy_tensors::DeviceAllocator>(
             ))
         })
         .collect()
+}
+
+/// ⭐ A FLOAT8 PROJECTION'S WEIGHT, HELD AS ITS ROWS: `[channels, k]`, `k` its last axis and every
+/// other axis a channel's. A plain projection (`[n, k]`) is unchanged; a per-head part (`[heads, n,
+/// k]`, as [`scratchy_layers::weights::HeadSplit`] writes it and an MLX conversion ships it) is the
+/// one linear of every head's rows in order that its typed handle (`W3`) declares, as an MLX-affine
+/// one loads. Metadata only: the bytes are the checkpoint's, in its order.
+fn fp8_weight_rows<A: scratchy_tensors::DeviceAllocator>(
+    gw: &mut scratchy_layers::weights::GpuWeights<A>,
+    name: &str,
+) -> Result<scratchy_tensors::GpuTensor> {
+    let weight = gw.take_keep_dtype(name)?;
+    let Some((&k, outer)) = weight.shape().split_last() else {
+        anyhow::bail!("{name} is a scalar, not a projection's weight");
+    };
+    let channels = outer.iter().map(|&axis| axis as usize).product::<usize>();
+    Ok(weight.reshape(&[channels, k as usize]))
+}
+
+/// [`load_layered_fp8_linear`] for a checkpoint whose quantization config holds one scale for each
+/// whole tensor: every layer's projection read by [`fp8_linear_per_tensor`].
+pub fn load_layered_fp8_linear_per_tensor<A: scratchy_tensors::DeviceAllocator>(
+    gw: &mut scratchy_layers::weights::GpuWeights<A>,
+    n_layers: u32,
+    root: &str,
+    suffix: &str,
+    output_dtype: scratchy_tensors::DType,
+) -> Result<Vec<scratchy_layers::layers::Fp8AnyLinear>> {
+    (0..n_layers)
+        .map(|layer| {
+            let prefix = layer_weight_path_with_root(root, layer, suffix);
+            fp8_linear_per_tensor(gw, &prefix, output_dtype)
+                .map(scratchy_layers::layers::Fp8AnyLinear::Std)
+        })
+        .collect()
+}
+
+/// ⭐ ONE FLOAT8 PROJECTION WHOSE CHECKPOINT HOLDS ONE SCALE FOR THE WHOLE TENSOR, as the
+/// [`scratchy_layers::layers::Fp8Linear`] a per-channel checkpoint loads as: that one scale stated
+/// once for each output channel, `[channels, 1]`, in the checkpoint's own format — the row the
+/// forward's scale source reads. A projection's channels are its weight's rows: every element but
+/// the last axis, so a per-head part (`[heads, n, k]`) has `heads · n` of them.
+///
+/// The one-scale form is the build's (its quantization config's); this is where the checkpoint's
+/// header meets it, so a scale of any other count is refused here and nowhere after. Like
+/// [`load_layered_fp8_linear`], the codes and the scale are taken verbatim, never dequantized.
+pub fn fp8_linear_per_tensor<A: scratchy_tensors::DeviceAllocator>(
+    gw: &mut scratchy_layers::weights::GpuWeights<A>,
+    prefix: &str,
+    output_dtype: scratchy_tensors::DType,
+) -> Result<scratchy_layers::layers::Fp8Linear> {
+    let weight = fp8_weight_rows(gw, &format!("{prefix}.weight"))?;
+    let channels = weight.dim(0);
+    let scale_name = format!("{prefix}.weight_scale");
+    let (scale, dtype, shape) = gw.take_to_cpu_bytes(&scale_name)?;
+    anyhow::ensure!(
+        shape.iter().product::<usize>() == 1,
+        "{scale_name} is {shape:?}: the quantization config states one scale for the whole tensor"
+    );
+    let weight_scale = gw.alloc_packed_from_host(&scale.repeat(channels), &[channels, 1], dtype)?;
+    let input_scale = gw.take_keep_dtype(&format!("{prefix}.input_scale")).ok();
+    let bias = gw.take_keep_dtype(&format!("{prefix}.bias")).ok();
+    Ok(scratchy_layers::layers::Fp8Linear {
+        weight,
+        weight_scale,
+        input_scale,
+        bias,
+        output_dtype,
+    })
 }
 
 /// Vision-tower analogue of [`load_layered_rms_norm`]:

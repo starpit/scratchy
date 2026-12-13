@@ -366,8 +366,14 @@ enum FieldLoad {
     /// reads shapes + scale layout from the on-disk tensors so it
     /// handles per-tensor dynamic, per-channel, and online-quant
     /// (BF16 checkpoint) paths from the same arm. `output_dtype`
-    /// is threaded in via the `__fp8_dtype` prelude binding.
-    Fp8Linear { prefixes: Vec<String> },
+    /// is threaded in via the `__fp8_dtype` prelude binding. A
+    /// checkpoint with one scale for each whole tensor loads through
+    /// the `_per_tensor` loaders instead, which state that one scale
+    /// for each output channel.
+    Fp8Linear {
+        prefixes: Vec<String>,
+        scales: crate::quantization::Fp8RowScales,
+    },
     /// FP8 E4M3 blockwise-quantized linear (DeepSeek-V3-style 128×128
     /// block scales). Single prefix (`Fp8BlockLinear::load`) or fused
     /// across several (`Fp8BlockLinear::load_concat` — concat FP8
@@ -449,10 +455,9 @@ enum FieldLoad {
         /// override matches.
         gate_bits: Option<u32>,
     },
-    /// Qwen-MoE-style fused MoE + shared expert. Cuda Dense via
-    /// `SharedFusedMoELayer::load`, MLX-affine int4 via
-    /// `SharedFusedMoELayer::load_affine`. Qwen2-MoE / Qwen3-MoE use
-    /// HF's `experts.{e}.{gate,up,down}_proj` naming.
+    /// Qwen-MoE-style fused MoE + shared expert; its [`BankStorage`] picks
+    /// the loader. Qwen2-MoE / Qwen3-MoE use HF's
+    /// `experts.{e}.{gate,up,down}_proj` naming.
     SharedFusedMoe {
         prefix: String,
         num_experts: usize,
@@ -460,12 +465,7 @@ enum FieldLoad {
         moe_intermediate_size: usize,
         shared_expert_intermediate_size: usize,
         hidden_size: usize,
-        /// `Some((group_size, bits))` when MLX-affine — see
-        /// [`FieldLoad::FusedMoe::affine`].
-        affine: Option<(u32, crate::quantization::ExpertBits)>,
-        /// Router `{prefix}.gate` dequant bit-width — see
-        /// [`FieldLoad::FusedMoe::gate_bits`].
-        gate_bits: Option<u32>,
+        storage: BankStorage,
     },
     /// Gemma-4 router bundle (`GemmaMoe` op, base `router`). Dispatches to
     /// `GemmaRouterLayer::load`. The router's storage is resolved through
@@ -604,24 +604,17 @@ fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
             affine: Some((group_size, bits)),
             gate_bits,
             ..
-        }
-        | FieldLoad::SharedFusedMoe {
+        } => moe_affine_rows(prefix, *group_size, *bits, *gate_bits),
+        FieldLoad::SharedFusedMoe {
             prefix,
-            affine: Some((group_size, bits)),
-            gate_bits,
+            storage:
+                BankStorage::Affine {
+                    group_size,
+                    bits,
+                    gate_bits,
+                },
             ..
-        } => {
-            let mut rows = match gate_bits {
-                Some(b) => one(&format!("{prefix}.gate"), *b, *group_size),
-                None => Vec::new(),
-            };
-            if let crate::quantization::ExpertBits::Ungated { .. } = bits {
-                for (leaf, b) in bits.leaves() {
-                    rows.push((format!("{prefix}.switch_mlp.{leaf}.weight"), b, *group_size));
-                }
-            }
-            rows
-        }
+        } => moe_affine_rows(prefix, *group_size, *bits, *gate_bits),
         FieldLoad::GemmaRouter {
             prefix,
             affine: Some((group_size, bits)),
@@ -658,6 +651,26 @@ fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
         }
         _ => Vec::new(),
     }
+}
+
+/// An MLX-affine MoE bundle's fingerprint rows (see the arm in [`affine_tensors_of`]): its router
+/// gate at `gate_bits` when it has one, and an ungated stack's leaves each at its own width.
+fn moe_affine_rows(
+    prefix: &str,
+    group_size: u32,
+    bits: crate::quantization::ExpertBits,
+    gate_bits: Option<u32>,
+) -> Vec<(String, u32, u32)> {
+    let mut rows = match gate_bits {
+        Some(b) => vec![(format!("{prefix}.gate.weight"), b, group_size)],
+        None => Vec::new(),
+    };
+    if let crate::quantization::ExpertBits::Ungated { .. } = bits {
+        for (leaf, b) in bits.leaves() {
+            rows.push((format!("{prefix}.switch_mlp.{leaf}.weight"), b, group_size));
+        }
+    }
+    rows
 }
 
 /// Collapse exact per-layer affine rows into one row per role wherever every
@@ -743,6 +756,58 @@ struct DeepSeekMoeCfg {
     use_sigmoid: bool,
     n_expert_group: usize,
     topk_group: usize,
+}
+
+/// How a [`FieldLoad::SharedFusedMoe`] bank lies in its checkpoint, one fact
+/// per bank: it picks the loader, and the MLX-affine widths exist only when
+/// the bank is MLX-affine.
+#[derive(Clone, Copy, Debug)]
+enum BankStorage {
+    /// Read as stored, by `SharedFusedMoELayer::load`: dense, or float8 with
+    /// a scale for each channel or each block.
+    Stored,
+    /// Float8 with one scale for each whole tensor, read by
+    /// `SharedFusedMoELayer::load_per_tensor`.
+    Fp8PerTensor,
+    /// MLX-affine, read by `SharedFusedMoELayer::load_affine`: each
+    /// routed-expert projection at its own width in `bits` (see
+    /// [`FieldLoad::FusedMoe::affine`]), the router `{prefix}.gate` at
+    /// `gate_bits` (see [`FieldLoad::FusedMoe::gate_bits`]).
+    Affine {
+        group_size: u32,
+        bits: crate::quantization::ExpertBits,
+        gate_bits: Option<u32>,
+    },
+}
+
+impl BankStorage {
+    /// A bank's storage, from its first source weight's format.
+    fn of(
+        program: &Program,
+        fuf: &Fuf,
+        model: &ModelParams,
+        prefix: &str,
+        accessor: &WeightAccessor,
+    ) -> Self {
+        use crate::quantization::{Fp8RowScales, Fp8Scales, StorageFormat};
+        if let (Some((group_size, bits)), gate_bits) =
+            moe_affine_plan(program, fuf, model, prefix, accessor)
+        {
+            return Self::Affine {
+                group_size,
+                bits,
+                gate_bits,
+            };
+        }
+        let (src, idx) = accessor.source_weights[0];
+        match crate::quantization::storage_format_for_weight(program, fuf, src, idx, model) {
+            StorageFormat::Fp8 {
+                scales: Fp8Scales::Std(Fp8RowScales::Tensor),
+                ..
+            } => Self::Fp8PerTensor,
+            _ => Self::Stored,
+        }
+    }
 }
 
 /// A fused-MoE accessor's affine plan: `(group_size, each routed-expert projection's width)`
@@ -1293,34 +1358,31 @@ fn plan_field_load(
         // per-tensor and blockwise scales within a single
         // MergedColumnParallelLinear — so we read the FIRST source's
         // format and assert the rest agree.
-        let mut block_size: Option<bool> = None;
-        for (wid, _idx) in &accessor.source_weights {
-            let fmt =
-                crate::quantization::storage_format_for_weight(program, fuf, *wid, None, model);
-            let is_block = match fmt {
-                crate::quantization::StorageFormat::Fp8 { block_size, .. } => block_size.is_some(),
-                other => panic!(
-                    "{}",
-                    storage_requirement_error(model, accessor, "FP8", &format!("{other:?}"))
-                ),
-            };
-            match block_size {
-                None => block_size = Some(is_block),
-                Some(prev) => {
-                    if prev != is_block {
-                        panic!(
-                            "accessor `{}` fuses sources with mismatched FP8 layout \
-                             (one block-quant, the other per-tensor/per-channel)",
-                            accessor.name,
-                        );
-                    }
-                }
+        let scales_of = |wid| match crate::quantization::storage_format_for_weight(
+            program, fuf, wid, None, model,
+        ) {
+            crate::quantization::StorageFormat::Fp8 { scales, .. } => scales,
+            other => panic!(
+                "{}",
+                storage_requirement_error(model, accessor, "FP8", &format!("{other:?}"))
+            ),
+        };
+        let layout = scales_of(accessor.source_weights[0].0);
+        for (wid, _idx) in &accessor.source_weights[1..] {
+            let scales = scales_of(*wid);
+            if scales != layout {
+                panic!(
+                    "accessor `{}` fuses sources with mismatched FP8 scales \
+                     ({layout:?} and {scales:?})",
+                    accessor.name,
+                );
             }
         }
-        return if block_size == Some(true) {
-            FieldLoad::Fp8BlockLinear { prefixes }
-        } else {
-            FieldLoad::Fp8Linear { prefixes }
+        return match layout {
+            crate::quantization::Fp8Scales::Block(_) => FieldLoad::Fp8BlockLinear { prefixes },
+            crate::quantization::Fp8Scales::Std(scales) => {
+                FieldLoad::Fp8Linear { prefixes, scales }
+            }
         };
     }
 
@@ -1432,7 +1494,7 @@ fn plan_field_load(
             Some(b) if program.weights.shared_expert_bases().contains(b) => 0,
             _ => shared_expert_intermediate_size,
         };
-        let (affine, gate_bits) = moe_affine_plan(program, fuf, model, &prefix, accessor);
+        let storage = BankStorage::of(program, fuf, model, &prefix, accessor);
         return FieldLoad::SharedFusedMoe {
             prefix,
             num_experts,
@@ -1440,8 +1502,7 @@ fn plan_field_load(
             moe_intermediate_size,
             shared_expert_intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            storage,
         };
     }
 
@@ -2121,6 +2182,33 @@ fn expert_input_probe(
     })
 }
 
+/// ⭐ THE LAYERS A VARIANT'S CHECKPOINT STORES, numbered from 0: its decoder's, then the ones its
+/// arch declares the checkpoint stores past them (`checkpoint_trailing_layers`, arch.json: a
+/// DeepSeek-style prediction head is `layers.{num_hidden_layers}`), as many as its config states
+/// there (none where it states none: an MLX conversion drops the head).
+struct StoredLayers {
+    decoder: u64,
+    trailing: u64,
+}
+
+impl StoredLayers {
+    fn of(model: &ModelParams) -> Self {
+        let trailing = (model.arch.trailing_layers.as_ref())
+            .and_then(|key| model.bounds.get(key).copied())
+            .unwrap_or(0);
+        Self {
+            decoder: model.text.layers.get() as u64,
+            trailing,
+        }
+    }
+
+    /// The first layer index the checkpoint stores no layer at: a tensor there is a larger
+    /// model's.
+    fn one_past(&self) -> u64 {
+        self.decoder + self.trailing
+    }
+}
+
 /// Emit a `fingerprint_matches(gw)` method body — the per-variant
 /// check the arch-level dispatcher uses to auto-detect which
 /// compiled model a runtime `GpuWeights` corresponds to. All values
@@ -2133,8 +2221,9 @@ fn expert_input_probe(
 ///    config.json. Rules out arches with a different width or vocab.
 /// 2. **Last-layer tensor present** (`model.layers.{N-1}.self_attn.q_proj.<suffix>`)
 ///    where `suffix` is `qweight` for AWQ/GPTQ, `weight` for dense.
-/// 3. **Next-layer tensor absent** (same name with layer `N`). Rules
-///    out larger compiled variants with the same suffix.
+/// 3. **Next-layer tensor absent** (same name at the first layer index the
+///    checkpoint stores no layer at, [`StoredLayers`]). Rules out larger
+///    compiled variants with the same suffix.
 /// 4. **Opposite-suffix tensor absent**. Rules out the other
 ///    dense-vs-quant twin (GPTQ vs AWQ share the qweight suffix —
 ///    they're distinguished by check #5).
@@ -2297,7 +2386,10 @@ fn emit_fingerprint_check(
     let fp_leaf_affine = fp_leaf_group.is_some();
     let one_past_tensor = under_root(
         &dec_root,
-        &format!("layers.{num_hidden_layers}.{fp_leaf}.{suffix}"),
+        &format!(
+            "layers.{}.{fp_leaf}.{suffix}",
+            StoredLayers::of(model).one_past()
+        ),
     );
     // The format-marker probes below read `fp_leaf`'s siblings at the FIRST layer that has it:
     // layer 0 on a uniform decoder, the first `attention_layers` member on a hybrid one (layer 0
@@ -2810,7 +2902,7 @@ fn emit_fingerprint_check(
         match model.quantization.as_ref().map(|qc| &qc.method) {
             Some(crate::quantization::QuantMethod::Fp8 {
                 scheme: crate::quantization::Fp8ActivationScheme::Static,
-                block_size: None,
+                scales: crate::quantization::Fp8Scales::Std(_),
             }) => {
                 let input_scale_tensor_owned =
                     under_root(&dec_root, "layers.0.self_attn.q_proj.input_scale");
@@ -2823,7 +2915,7 @@ fn emit_fingerprint_check(
             }
             Some(crate::quantization::QuantMethod::Fp8 {
                 scheme: crate::quantization::Fp8ActivationScheme::Dynamic,
-                block_size: None,
+                scales: crate::quantization::Fp8Scales::Std(_),
             }) => {
                 let input_scale_tensor_owned =
                     under_root(&dec_root, "layers.0.self_attn.q_proj.input_scale");
@@ -2851,7 +2943,7 @@ fn emit_fingerprint_check(
     // expecting a scalar.
     let block_disambiguation: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
         Some(crate::quantization::QuantMethod::Fp8 {
-            block_size: Some(_),
+            scales: crate::quantization::Fp8Scales::Block(_),
             ..
         }) => {
             // MLA archs ship `q_a_proj` instead of `q_proj` — match
@@ -2883,7 +2975,8 @@ fn emit_fingerprint_check(
             }
         }
         Some(crate::quantization::QuantMethod::Fp8 {
-            block_size: None, ..
+            scales: crate::quantization::Fp8Scales::Std(rows),
+            ..
         }) => {
             let inv_tensor = under_root(
                 &dec_root,
@@ -2895,6 +2988,24 @@ fn emit_fingerprint_check(
             );
             let inv_tensor = inv_tensor.as_str();
             let scale_tensor = scale_tensor.as_str();
+            // One scale for the tensor and one a channel load through different
+            // loaders: each variant accepts only its own count of scales.
+            let rows_disambiguation = match rows {
+                crate::quantization::Fp8RowScales::Tensor => quote! {
+                    if let Some((shape, _)) = gw.tensor_info(#scale_tensor)
+                        && shape.iter().product::<usize>() != 1
+                    {
+                        return false;
+                    }
+                },
+                crate::quantization::Fp8RowScales::Channel => quote! {
+                    if let Some((shape, _)) = gw.tensor_info(#scale_tensor)
+                        && shape.iter().product::<usize>() == 1
+                    {
+                        return false;
+                    }
+                },
+            };
             quote! {
                 // Per-tensor variant: reject block checkpoints.
                 if gw.contains(#inv_tensor) {
@@ -2906,6 +3017,7 @@ fn emit_fingerprint_check(
                 {
                     return false;
                 }
+                #rows_disambiguation
             }
         }
         _ => quote! {},
@@ -3154,8 +3266,8 @@ fn emit_weights_struct(
         // FP8 accessors come through `fp8_accessor_type_for`, which
         // post-Fp8AnyLinear-unblocker always returns `Fp8AnyLinear`.
         // The storage-format guard accepts that type for both
-        // per-tensor / per-channel (`block_size: None`) and
-        // blockwise (`block_size: Some(_)`) FP8 storage — the
+        // per-tensor / per-channel (`Fp8Scales::Std`) and
+        // blockwise (`Fp8Scales::Block`) FP8 storage — the
         // Fp8AnyLinear enum dispatches at runtime on the loaded
         // variant.
         let accessor_is_fp8_any = ty.ends_with("::Fp8AnyLinear")
@@ -3576,6 +3688,58 @@ fn emit_weights_struct(
         quote! {
             #(#calls)*
         }
+    };
+    // Per-head packed projections (`__packed_head_splits__`): one split a layer before any
+    // `FieldLoad`, each part named as the manifest derived it lies (`PackedHeads`), its heads and
+    // rows off the model's bounds. The projection is named under the root its parts load under.
+    // A checkpoint that ships the parts has no packed projection, and the split does nothing.
+    let packed_head_splits_prelude: TokenStream = {
+        use crate::weights_manifest::HeadBlock;
+        let layers = model.text.layers.get();
+        let layers_root = under_root(&model.arch.decoder_root(), "layers");
+        let closed = |d: &crate::dim::Dim, packed: &str| -> proc_macro2::Literal {
+            let n = crate::shape::eval_closed_dim(d, &model.bounds).unwrap_or_else(|| {
+                panic!(
+                    "model `{}`: __packed_head_splits__ `{packed}` names `{d:?}`, which did not \
+                     resolve against bounds",
+                    model.source_stem,
+                )
+            });
+            proc_macro2::Literal::usize_unsuffixed(n as usize)
+        };
+        let mut calls: Vec<TokenStream> = Vec::new();
+        for (packed_prefix, packed) in &manifest.packed_head_splits {
+            let heads = closed(&packed.heads, packed_prefix);
+            let packed_parent = packed_prefix.rsplit_once('.').map_or("", |(p, _)| p);
+            let parts: Vec<TokenStream> = (packed.parts.iter())
+                .map(|part| {
+                    let rows = closed(&part.rows, packed_prefix);
+                    let leaf = part
+                        .path
+                        .strip_prefix(&format!("{packed_parent}."))
+                        .unwrap_or(&part.path);
+                    match part.lies {
+                        HeadBlock::Rows => quote! { .rows(#leaf, #rows)? },
+                        HeadBlock::Transposed => quote! { .transposed(#leaf, #rows)? },
+                    }
+                })
+                .collect();
+            calls.push(quote! {
+                for __l in 0..#layers {
+                    let __pp = ::std::format!(
+                        concat!(#layers_root, ".{}.{}"), __l, #packed_prefix,
+                    );
+                    gw.split_per_head(&__pp, #heads)? #(#parts)* .done()?;
+                }
+            });
+        }
+        quote! {
+            #(#calls)*
+        }
+    };
+    let packed_splits_prelude = quote! {
+        #packed_splits_prelude
+        #packed_head_splits_prelude
     };
 
     // `Self { a, b, c }` shorthand — fields are the just-bound
@@ -4363,7 +4527,7 @@ impl ModelDims {
                 // Every kind, by name: a new `WeightKind` is a compile error here, not a panic in
                 // someone's build.
                 match first.kind {
-                    // Held by the shape handles below (`W1`, `W2`, `Q2`, `Q3`).
+                    // Held by the shape handles below (`W1`, `W2`, `W3`, `Q2`, `Q3`).
                     WeightKind::Linear
                     // An fp8 per-channel linear (`Fp8AnyLinear`): `[in, out]` with no affine codes,
                     // so the dense rank-2 handle (`W2`) holds it.
@@ -4431,6 +4595,14 @@ impl ModelDims {
                             let (h, k, n) = (dim(h)?, dim(k)?, dim(n)?);
                             let (b, g) = (format_ident!("B{bits}"), format_ident!("G{group}"));
                             Some(quote!(#w::Q3<#h, #k, #n, #w::#b, #w::#g, #layer>))
+                        }
+                        // The same blocks with no affine codes: a dense linear's, or a float8
+                        // one's.
+                        ([h, k, n], None)
+                            if matches!(first.kind, WeightKind::Linear | WeightKind::Fp8) =>
+                        {
+                            let (h, k, n) = (dim(h)?, dim(k)?, dim(n)?);
+                            Some(quote!(#w::W3<#h, #k, #n, #layer>))
                         }
                         _ => None,
                     })
@@ -5283,12 +5455,22 @@ fn emit_unindexed_let(
                 }
             }
         }
-        FieldLoad::Fp8Linear { prefixes } => {
+        FieldLoad::Fp8Linear { prefixes, scales } => {
+            let (load, load_concat) = match scales {
+                crate::quantization::Fp8RowScales::Channel => (
+                    quote! { crate::__gpu::layers::Fp8Linear::load },
+                    quote! { crate::__gpu::layers::Fp8Linear::load_concat },
+                ),
+                crate::quantization::Fp8RowScales::Tensor => (
+                    quote! { crate::__gpu::layers::Fp8Linear::load_per_tensor },
+                    quote! { crate::__gpu::layers::Fp8Linear::load_concat_per_tensor },
+                ),
+            };
             if prefixes.len() == 1 {
                 let prefix = &prefixes[0];
                 quote! {
                     let #name = crate::__gpu::layers::Fp8AnyLinear::Std(
-                        crate::__gpu::layers::Fp8Linear::load(
+                        #load(
                             gw,
                             #prefix,
                             __fp8_dtype,
@@ -5298,7 +5480,7 @@ fn emit_unindexed_let(
             } else {
                 quote! {
                     let #name = crate::__gpu::layers::Fp8AnyLinear::Std(
-                        crate::__gpu::layers::Fp8Linear::load_concat(
+                        #load_concat(
                             gw,
                             &[ #(#prefixes),* ],
                             __fp8_dtype,
@@ -5545,34 +5727,16 @@ fn emit_unindexed_let(
             moe_intermediate_size,
             shared_expert_intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            storage,
         } => {
             let num_experts = *num_experts;
             let top_k = *top_k;
             let moe_intermediate_size = *moe_intermediate_size;
             let shared_expert_intermediate_size = *shared_expert_intermediate_size;
             let hidden_size = *hidden_size;
-            if let Some((group_size, bits)) = *affine {
-                let gate_bits = gate_bits.unwrap_or(bits.up());
-                let bits = bits.tokens();
+            let stored = |load: TokenStream| {
                 quote! {
-                    let #name = crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
-                        gw,
-                        #prefix,
-                        #num_experts,
-                        #top_k,
-                        #moe_intermediate_size,
-                        #shared_expert_intermediate_size,
-                        #hidden_size,
-                        #group_size,
-                        #bits,
-                        #gate_bits,
-                    )?;
-                }
-            } else {
-                quote! {
-                    let #name = crate::__gpu::layers_moe::SharedFusedMoELayer::load(
+                    let #name = #load(
                         gw,
                         #prefix,
                         #num_experts,
@@ -5583,6 +5747,36 @@ fn emit_unindexed_let(
                         stream,
                     )?;
                 }
+            };
+            match *storage {
+                BankStorage::Affine {
+                    group_size,
+                    bits,
+                    gate_bits,
+                } => {
+                    let gate_bits = gate_bits.unwrap_or(bits.up());
+                    let bits = bits.tokens();
+                    quote! {
+                        let #name = crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
+                            gw,
+                            #prefix,
+                            #num_experts,
+                            #top_k,
+                            #moe_intermediate_size,
+                            #shared_expert_intermediate_size,
+                            #hidden_size,
+                            #group_size,
+                            #bits,
+                            #gate_bits,
+                        )?;
+                    }
+                }
+                BankStorage::Stored => {
+                    stored(quote! { crate::__gpu::layers_moe::SharedFusedMoELayer::load })
+                }
+                BankStorage::Fp8PerTensor => stored(
+                    quote! { crate::__gpu::layers_moe::SharedFusedMoELayer::load_per_tensor },
+                ),
             }
         }
         FieldLoad::GemmaRouter {
@@ -5745,9 +5939,11 @@ fn field_load_affine_bits(plan: &FieldLoad) -> Option<PlanBits> {
         // MoE bundles carry the routed-expert bits in `affine`; the router
         // `gate_bits` is uniform across layers so it stays out of the
         // per-layer gather (the collapsed layer-0 plan supplies it).
-        FieldLoad::FusedMoe { affine, .. } | FieldLoad::SharedFusedMoe { affine, .. } => {
-            affine.map(|(_, b)| PlanBits::Expert(b))
-        }
+        FieldLoad::FusedMoe { affine, .. } => affine.map(|(_, b)| PlanBits::Expert(b)),
+        FieldLoad::SharedFusedMoe {
+            storage: BankStorage::Affine { bits, .. },
+            ..
+        } => Some(PlanBits::Expert(*bits)),
         FieldLoad::GptOssMoe { experts, .. } => experts.map(|c| PlanBits::Width(c.bits())),
         _ => None,
     }
@@ -6260,7 +6456,17 @@ fn emit_layered_load_body(
                 }
             }
         }
-        FieldLoad::Fp8Linear { prefixes } => {
+        FieldLoad::Fp8Linear { prefixes, scales } => {
+            let (load, load_concat) = match scales {
+                crate::quantization::Fp8RowScales::Channel => (
+                    quote! { crate::__gpu::load_layered_fp8_linear },
+                    quote! { crate::__gpu::load_layered_fp8_linear_concat },
+                ),
+                crate::quantization::Fp8RowScales::Tensor => (
+                    quote! { crate::__gpu::load_layered_fp8_linear_per_tensor },
+                    quote! { crate::__gpu::load_layered_fp8_linear_concat_per_tensor },
+                ),
+            };
             if prefixes.len() == 1 {
                 let suffix = layered_suffix(
                     &prefixes[0],
@@ -6268,7 +6474,7 @@ fn emit_layered_load_body(
                     decoder_zero_prefix_ref,
                 );
                 quote! {
-                    crate::__gpu::load_layered_fp8_linear(
+                    #load(
                         gw, #n_lit, #dec_root_lit, #suffix, __fp8_dtype,
                     )?
                 }
@@ -6278,7 +6484,7 @@ fn emit_layered_load_body(
                     .map(|p| layered_suffix(p, vision_zero_prefix_ref, decoder_zero_prefix_ref))
                     .collect();
                 quote! {
-                    crate::__gpu::load_layered_fp8_linear_concat(
+                    #load_concat(
                         gw, #n_lit, #dec_root_lit,
                         &[ #(#suffixes),* ],
                         __fp8_dtype,
@@ -6601,8 +6807,7 @@ fn emit_layered_load_body(
             moe_intermediate_size,
             shared_expert_intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            storage,
         } => {
             let p = layer_templated_prefix_expr(
                 prefix,
@@ -6614,35 +6819,11 @@ fn emit_layered_load_body(
             let moe_intermediate_size = *moe_intermediate_size;
             let shared_expert_intermediate_size = *shared_expert_intermediate_size;
             let hidden_size = *hidden_size;
-            if let Some((group_size, bits)) = *affine {
-                let gate_bits = gate_bits.unwrap_or(bits.up());
-                let bits_expr: TokenStream = match &per_layer_bits_lit {
-                    Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
-                    None => bits.tokens(),
-                };
+            let stored = |load: TokenStream| {
                 quote! {
                     (0u32..#n_lit)
                         .map(|layer: u32| -> ::anyhow::Result<_> {
-                            crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
-                                gw,
-                                &#p,
-                                #num_experts,
-                                #top_k,
-                                #moe_intermediate_size,
-                                #shared_expert_intermediate_size,
-                                #hidden_size,
-                                #group_size,
-                                #bits_expr,
-                                #gate_bits,
-                            )
-                        })
-                        .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
-                }
-            } else {
-                quote! {
-                    (0u32..#n_lit)
-                        .map(|layer: u32| -> ::anyhow::Result<_> {
-                            crate::__gpu::layers_moe::SharedFusedMoELayer::load(
+                            #load(
                                 gw,
                                 &#p,
                                 #num_experts,
@@ -6655,6 +6836,43 @@ fn emit_layered_load_body(
                         })
                         .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
                 }
+            };
+            match *storage {
+                BankStorage::Affine {
+                    group_size,
+                    bits,
+                    gate_bits,
+                } => {
+                    let gate_bits = gate_bits.unwrap_or(bits.up());
+                    let bits_expr: TokenStream = match &per_layer_bits_lit {
+                        Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
+                        None => bits.tokens(),
+                    };
+                    quote! {
+                        (0u32..#n_lit)
+                            .map(|layer: u32| -> ::anyhow::Result<_> {
+                                crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
+                                    gw,
+                                    &#p,
+                                    #num_experts,
+                                    #top_k,
+                                    #moe_intermediate_size,
+                                    #shared_expert_intermediate_size,
+                                    #hidden_size,
+                                    #group_size,
+                                    #bits_expr,
+                                    #gate_bits,
+                                )
+                            })
+                            .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
+                    }
+                }
+                BankStorage::Stored => {
+                    stored(quote! { crate::__gpu::layers_moe::SharedFusedMoELayer::load })
+                }
+                BankStorage::Fp8PerTensor => stored(
+                    quote! { crate::__gpu::layers_moe::SharedFusedMoELayer::load_per_tensor },
+                ),
             }
         }
         FieldLoad::GemmaRouter {
@@ -9682,6 +9900,63 @@ mod tests {
         assert!(!ts.contains("| layer :"));
     }
 
+    /// A float8 projection and a float8 MoE bank load through the loader their scales' layout
+    /// names: one scale for the whole tensor through the `_per_tensor` loaders, one a channel
+    /// through the loaders a per-channel checkpoint has always used.
+    #[test]
+    fn a_float8_load_names_its_scales_layout() {
+        use crate::quantization::Fp8RowScales;
+        let layered = |plan: &FieldLoad| {
+            emit_layered_load_body(plan, 4, 1, None, "model.layers", None, false)
+                .to_string()
+                .replace(' ', "")
+        };
+        let linear = |scales| FieldLoad::Fp8Linear {
+            prefixes: vec!["model.layers.0.self_attn.o_proj".to_string()],
+            scales,
+        };
+        let tensor = layered(&linear(Fp8RowScales::Tensor));
+        assert!(
+            tensor.contains("load_layered_fp8_linear_per_tensor("),
+            "{tensor}"
+        );
+        let channel = layered(&linear(Fp8RowScales::Channel));
+        assert!(channel.contains("load_layered_fp8_linear("), "{channel}");
+
+        let name = syn::Ident::new("o_proj", proc_macro2::Span::call_site());
+        let unindexed = emit_unindexed_let(&name, &linear(Fp8RowScales::Tensor), 1, false)
+            .to_string()
+            .replace(' ', "");
+        assert!(
+            unindexed.contains("Fp8Linear::load_per_tensor("),
+            "{unindexed}"
+        );
+
+        let bank = |storage| FieldLoad::SharedFusedMoe {
+            prefix: "model.layers.0.mlp".to_string(),
+            num_experts: 8,
+            top_k: 2,
+            moe_intermediate_size: 128,
+            shared_expert_intermediate_size: 0,
+            hidden_size: 128,
+            storage,
+        };
+        let tensor = layered(&bank(BankStorage::Fp8PerTensor));
+        assert!(
+            tensor.contains("SharedFusedMoELayer::load_per_tensor("),
+            "{tensor}"
+        );
+        let stored = layered(&bank(BankStorage::Stored));
+        assert!(stored.contains("SharedFusedMoELayer::load("), "{stored}");
+        let unindexed = emit_unindexed_let(&name, &bank(BankStorage::Fp8PerTensor), 1, false)
+            .to_string()
+            .replace(' ', "");
+        assert!(
+            unindexed.contains("SharedFusedMoELayer::load_per_tensor("),
+            "{unindexed}"
+        );
+    }
+
     #[test]
     fn emit_layered_load_body_binds_locals_for_concat_prefixes() {
         // The `_concat` helpers take `&[&str]` of suffixes; the
@@ -9975,7 +10250,8 @@ mod fingerprint_tests {
     #[test]
     fn an_fp8_expert_bank_lowers_as_fp8_only_where_its_target_realizes_it() {
         use crate::to_wavefront::{
-            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
+            Consumer, DenseExperts, EmbedGather, FusedBundle, KvPool, LatentReads, PrefixCapacity,
+            lower_decode_to_wavefront,
         };
         use scratchy_subtile::lower::ExpertWeight;
         use scratchy_subtile::subtile_ir::SubOp;
@@ -10011,9 +10287,15 @@ mod fingerprint_tests {
                     params: &model,
                     facts: &facts,
                 };
-                lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, experts)
+                let consumer = Consumer {
+                    experts,
+                    embed: EmbedGather::BeforeTape,
+                    latent: LatentReads::ByStep,
+                };
+                lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, consumer)
             };
-            let lowered = lower(DenseExperts::Lower).expect("the fp8 model lowers");
+            let lowered =
+                lower(DenseExperts::Lower(FusedBundle::Whole)).expect("the fp8 model lowers");
             let banks: Vec<_> = (lowered.input.ops.iter())
                 .filter_map(|o| match o.op {
                     SubOp::ExpertMatmul { weight, .. } => Some((weight, o.inputs.len())),
@@ -10040,6 +10322,308 @@ mod fingerprint_tests {
                 arch == "qwen3-5-moe",
                 "{stem}: Refuse's path"
             );
+        }
+    }
+
+    /// A float8 checkpoint's per-head matmuls (GLM-4.7-Flash's `embed_q` and `unembed_out`, the
+    /// two halves of its `kv_b_proj`) lower as float8 matmuls, each binding its own weight's
+    /// scales as its third input; read as dense, their e4m3 bytes would be taken for bf16.
+    #[test]
+    fn an_fp8_per_head_weight_lowers_with_its_scales() {
+        use crate::to_wavefront::{
+            Consumer, DenseExperts, EmbedGather, FusedBundle, KvPool, LatentReads, PrefixCapacity,
+            lower_decode_to_wavefront,
+        };
+        use scratchy_subtile::handoff::SourceBinding;
+        use scratchy_subtile::lower::{GemmWeight, InputRef};
+        use scratchy_subtile::subtile_ir::SubOp;
+        let (arch, stem) = ("glm4-moe-lite", "glm-4.7-flash");
+        let model = variant_of(arch, stem, "fp8-dynamic-per-tensor")
+            .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
+        let ast = crate::draft_capture::insert(&dsl_of(arch));
+        let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+        let wp = crate::workload::WorkloadPoint {
+            num_tokens: 1,
+            sk_bucket: 256,
+        };
+        let bounds = bounds_for_wp(&model, wp, 1);
+        let facts = fill_canonical_params(
+            &model,
+            1,
+            fuf_kv_rope(&fuf),
+            mla_of(&fuf, &model),
+            &KvCacheLayers::of(&fuf),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        let bridge = crate::to_wavefront::BridgeModel {
+            params: &model,
+            facts: &facts,
+        };
+        let prefix = KvPool::at_context(PrefixCapacity::new(
+            std::num::NonZeroU32::new(8192).unwrap(),
+        ));
+        let lowered = lower_decode_to_wavefront(
+            &fuf,
+            &inferred,
+            &bounds,
+            &bridge,
+            prefix,
+            1,
+            Consumer {
+                experts: DenseExperts::Lower(FusedBundle::Whole),
+                embed: EmbedGather::BeforeTape,
+                latent: LatentReads::ByStep,
+            },
+        )
+        .expect("the fp8 model lowers");
+        let heads: Vec<_> = (lowered.input.ops.iter())
+            .filter(|o| matches!(o.op, SubOp::HeadMatmul { .. }))
+            .collect();
+        assert!(!heads.is_empty(), "{stem}: no per-head matmul");
+        for o in heads {
+            let SubOp::HeadMatmul { weight, .. } = o.op else {
+                continue;
+            };
+            assert_eq!(weight, GemmWeight::Fp8Dynamic);
+            let [_, InputRef::Ext(w), InputRef::Ext(s)] = o.inputs[..] else {
+                panic!("a float8 per-head matmul's inputs are {:?}", o.inputs);
+            };
+            let bindings = lowered.bindings();
+            let (
+                SourceBinding::Weight { id, index },
+                SourceBinding::WeightScale {
+                    id: of,
+                    index: of_index,
+                },
+            ) = (&bindings[w], &bindings[s])
+            else {
+                panic!("bound {:?} and {:?}", bindings[w], bindings[s]);
+            };
+            assert_eq!(
+                (id, index),
+                (of, of_index),
+                "the scales are the weight's own"
+            );
+        }
+    }
+
+    /// GLM-4.7-Flash's float8 checkpoint (per-tensor scales), lowered at one decode token for
+    /// `consumer`.
+    fn glm_flash_fp8_decode(
+        consumer: crate::to_wavefront::Consumer,
+    ) -> crate::to_wavefront::LoweredDecode {
+        use crate::to_wavefront::{KvPool, PrefixCapacity, lower_decode_to_wavefront};
+        let (arch, stem) = ("glm4-moe-lite", "glm-4.7-flash");
+        let model = variant_of(arch, stem, "fp8-dynamic-per-tensor")
+            .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
+        let ast = crate::draft_capture::insert(&dsl_of(arch));
+        let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+        let wp = crate::workload::WorkloadPoint {
+            num_tokens: 1,
+            sk_bucket: 256,
+        };
+        let bounds = bounds_for_wp(&model, wp, 1);
+        let facts = fill_canonical_params(
+            &model,
+            1,
+            fuf_kv_rope(&fuf),
+            mla_of(&fuf, &model),
+            &KvCacheLayers::of(&fuf),
+            None,
+            crate::target::KvStore::Dense,
+        )
+        .0;
+        let bridge = crate::to_wavefront::BridgeModel {
+            params: &model,
+            facts: &facts,
+        };
+        let prefix = KvPool::at_context(PrefixCapacity::new(
+            std::num::NonZeroU32::new(8192).unwrap(),
+        ));
+        lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, consumer)
+            .expect("the fp8 model lowers")
+    }
+
+    /// A model whose vocabulary projection is a second matrix (GLM-4.7-Flash) has its embedding
+    /// table stated as a source where its consumer gathers a decode step's row in the graph
+    /// (`EmbedGather::InGraph`): one source, at its projection's `[hidden, vocab]`, bound to the
+    /// weight its `Embed` reads, which no op reads. A consumer handed the row gathered states
+    /// none.
+    #[test]
+    fn an_untied_models_embedding_table_is_a_source_where_its_consumer_gathers_in_the_graph() {
+        use crate::to_wavefront::{Consumer, DenseExperts, EmbedGather, FusedBundle, LatentReads};
+        use scratchy_subtile::handoff::SourceBinding;
+        use scratchy_subtile::lower::InputRef;
+        let lower = |embed| {
+            glm_flash_fp8_decode(Consumer {
+                experts: DenseExperts::Lower(FusedBundle::Whole),
+                embed,
+                latent: LatentReads::ByStep,
+            })
+        };
+        let gathered = lower(EmbedGather::BeforeTape);
+        assert_eq!(gathered.embed_table(), None);
+        let in_graph = lower(EmbedGather::InGraph);
+        let table = in_graph.embed_table().expect("the table, stated");
+        assert_eq!(
+            in_graph.bindings()[table.index()],
+            SourceBinding::EmbedTable { id: table.weight() }
+        );
+        let head = (in_graph.input.vocab_table()).expect("the forward ends in a projection");
+        assert_ne!(table.index(), head);
+        let extents = |source: usize| {
+            let shape = in_graph.input.sources[source];
+            [shape.rows.len(), shape.cols.len()]
+        };
+        assert_eq!(extents(table.index()), extents(head));
+        let reads = (in_graph.input.ops.iter())
+            .filter(|o| o.inputs.contains(&InputRef::Ext(table.index())))
+            .count();
+        assert_eq!(reads, 0);
+        // The table is one more source and nothing else of the forward moves.
+        assert_eq!(
+            in_graph.input.sources.len(),
+            gathered.input.sources.len() + 1
+        );
+        assert_eq!(in_graph.input.ops.len(), gathered.input.ops.len());
+    }
+
+    /// A latent attention's ops name neither their rotary tables nor their layer's cache. For a
+    /// consumer that holds those as graph tensors (`LatentReads::Sources`) the bridge states
+    /// them: one `cos`/`sin` pair at the query's `heads · q_head` and one at the shared key's
+    /// `rope`, and for each layer its keys `[rows, rope]` and its latents `[rows, latent]` at the
+    /// pool's rows. A consumer whose steps read them states none, and the ops are the same
+    /// either way.
+    #[test]
+    fn a_latent_attentions_tables_and_caches_are_sources_where_its_consumer_holds_them() {
+        use crate::to_wavefront::{Consumer, DenseExperts, EmbedGather, FusedBundle, LatentReads};
+        use scratchy_subtile::handoff::SourceBinding as B;
+        use scratchy_subtile::subtile_ir::SubOp;
+        let lower = |latent| {
+            glm_flash_fp8_decode(Consumer {
+                experts: DenseExperts::Lower(FusedBundle::Whole),
+                embed: EmbedGather::BeforeTape,
+                latent,
+            })
+        };
+        let by_step = lower(LatentReads::ByStep);
+        let stated = |b: &B| {
+            matches!(
+                b,
+                B::Cos { .. } | B::Sin { .. } | B::PrefixK { .. } | B::PrefixV { .. }
+            )
+        };
+        assert!(!by_step.bindings().iter().any(stated));
+        let sources = lower(LatentReads::Sources);
+        assert_eq!(sources.input.ops.len(), by_step.input.ops.len());
+        let written: Vec<_> = (sources.input.ops.iter())
+            .filter_map(|o| match o.op {
+                SubOp::MlaAppend { mla, layer } => Some((mla, u64::from(layer))),
+                _ => None,
+            })
+            .collect();
+        let &(mla, _) = written.first().expect("the forward writes a latent cache");
+        // Every source of one binding, as `[rows, cols]`, in tape order.
+        let shapes = |want: &dyn Fn(&B) -> bool| -> Vec<[u32; 2]> {
+            (sources.bindings().iter())
+                .zip(&sources.input.sources)
+                .filter(|(b, _)| want(b))
+                .map(|(_, shape)| [shape.rows.len(), shape.cols.len()])
+                .collect()
+        };
+        let (query, key) = (mla.heads().get() * mla.q_head(), mla.rope().get());
+        let mut tables = vec![[1, query], [1, key]];
+        tables.dedup();
+        assert_eq!(shapes(&|b| *b == B::Cos { local: false }), tables);
+        assert_eq!(shapes(&|b| *b == B::Sin { local: false }), tables);
+        for &(_, layer) in &written {
+            assert_eq!(shapes(&|b| *b == B::PrefixK { layer }), [[8192, key]]);
+            assert_eq!(
+                shapes(&|b| *b == B::PrefixV { layer }),
+                [[8192, mla.latent().get()]]
+            );
+        }
+        let pools = (sources.bindings().iter())
+            .filter(|b| matches!(b, B::PrefixK { .. } | B::PrefixV { .. }))
+            .count();
+        assert_eq!(pools, 2 * written.len());
+    }
+
+    /// A float8 checkpoint's fused bundle (GLM-4.7-Flash's `moe_block`: a corrected router and its
+    /// experts under one struct weight) reaches its ops as the consumer stages it
+    /// (`FusedBundle`): one source a tensor, each at its stacked on-disk extents, or the one
+    /// opaque source every op binds.
+    #[test]
+    fn a_fused_bundle_reaches_its_ops_as_its_consumer_stages_it() {
+        use crate::to_wavefront::{Consumer, DenseExperts, EmbedGather, FusedBundle, LatentReads};
+        use scratchy_subtile::handoff::{BundleTensor as T, SourceBinding};
+        use scratchy_subtile::lower::{ExpertWeight, InputRef};
+        use scratchy_subtile::subtile_ir::{ExpertProj, SubOp};
+        // Every bundle operand of the forward's MoE ops: the op's role, then the binding and
+        // `[rows, cols]` of the source it reads.
+        let operands = |bundle: FusedBundle| {
+            let lowered = glm_flash_fp8_decode(Consumer {
+                experts: DenseExperts::Lower(bundle),
+                embed: EmbedGather::BeforeTape,
+                latent: LatentReads::ByStep,
+            });
+            let mut read = Vec::new();
+            for o in &lowered.input.ops {
+                let at: &[(usize, &str)] = match o.op {
+                    SubOp::RouterLogits { .. } => &[(1, "router")],
+                    SubOp::RouteSigmoidBias { .. } => &[(1, "correction")],
+                    SubOp::ExpertMatmul { proj, weight, .. } => {
+                        assert_eq!(weight, ExpertWeight::Fp8Dynamic);
+                        match proj {
+                            ExpertProj::Gate => &[(2, "gate"), (3, "gate scales")],
+                            ExpertProj::Up => &[(2, "up"), (3, "up scales")],
+                            ExpertProj::Down => &[(2, "down"), (3, "down scales")],
+                        }
+                    }
+                    _ => continue,
+                };
+                for &(k, role) in at {
+                    let InputRef::Ext(e) = o.inputs[k] else {
+                        panic!("{role}: operand {k} of {:?} is no source", o.op);
+                    };
+                    let shape = lowered.input.sources[e];
+                    let extents = [shape.rows.len(), shape.cols.len()];
+                    read.push((role, lowered.bindings()[e].clone(), extents));
+                }
+            }
+            read
+        };
+        // 46 routed layers (the first is dense), each reading eight bundle operands.
+        let (experts, hidden, inter) = (64, 2048, 1536);
+        let per_tensor = operands(FusedBundle::PerTensor);
+        assert_eq!(per_tensor.len(), 46 * 8);
+        for (role, binding, extents) in per_tensor {
+            let SourceBinding::BundleTensor { tensor, .. } = binding else {
+                panic!("{role} binds {binding:?}");
+            };
+            let stated = match role {
+                "router" => (T::RouterGate, [hidden, experts]),
+                "correction" => (T::RouterCorrection, [1, experts]),
+                "gate" => (T::ExpertGateW, [experts * inter, hidden]),
+                "gate scales" => (T::ExpertGateS, [experts * inter, 1]),
+                "up" => (T::ExpertUpW, [experts * inter, hidden]),
+                "up scales" => (T::ExpertUpS, [experts * inter, 1]),
+                "down" => (T::ExpertDownW, [experts * hidden, inter]),
+                "down scales" => (T::ExpertDownS, [experts * hidden, 1]),
+                other => panic!("no role {other}"),
+            };
+            assert_eq!((tensor, extents), stated, "{role}");
+        }
+        let whole = operands(FusedBundle::Whole);
+        assert_eq!(whole.len(), 46 * 8);
+        for (role, binding, extents) in whole {
+            assert!(
+                matches!(binding, SourceBinding::Weight { .. }),
+                "{role} binds {binding:?}"
+            );
+            assert_eq!(extents, [1, 1], "{role}");
         }
     }
 
@@ -10108,7 +10692,7 @@ mod fingerprint_tests {
                 matches!(
                     c.quantization.as_ref().map(|qc| &qc.method),
                     Some(crate::quantization::QuantMethod::Fp8 {
-                        block_size: Some(_),
+                        scales: crate::quantization::Fp8Scales::Block(_),
                         ..
                     })
                 )
@@ -10118,6 +10702,32 @@ mod fingerprint_tests {
         assert!(
             ts.contains("q_proj.weight_scale_inv"),
             "non-MLA FP8-block fingerprint should still use q_proj, got:\n{ts}",
+        );
+    }
+
+    /// GLM-4.7-Flash's HF checkpoint stores its prediction head as the layer past its decoder's 47
+    /// (`model.layers.47.*`). The probe that rules out a larger model names the first layer the
+    /// checkpoint stores none at, 48: probing 47 refused the very checkpoint the variant compiles.
+    #[test]
+    fn a_checkpoint_storing_its_head_past_the_decoder_is_probed_past_the_head() {
+        let model = variant_of("glm4-moe-lite", "glm-4.7-flash", "fp8-dynamic-per-tensor")
+            .expect("the fp8 variant loads");
+        let manifest = crate::weights_manifest::load_or_empty(&arch_configs("glm4-moe-lite"))
+            .expect("load the glm4-moe-lite weights manifest");
+        let ts = emit_fingerprint_check(&model, &manifest, 1, &[], None)
+            .to_string()
+            .replace(' ', "");
+        assert!(
+            ts.contains("\"model.layers.46.self_attn.q_a_proj.weight_scale\""),
+            "the decoder's last layer is present: {ts}"
+        );
+        assert!(
+            ts.contains("\"model.layers.48.self_attn.q_a_proj.weight_scale\""),
+            "the probe is past the head: {ts}"
+        );
+        assert!(
+            !ts.contains("model.layers.47."),
+            "the head's layer is no probe: {ts}"
         );
     }
 
@@ -10659,15 +11269,15 @@ mod fingerprint_tests {
             moe_intermediate_size: 128,
             shared_expert_intermediate_size: 0,
             hidden_size: 128,
-            affine: Some((
-                64,
-                crate::quantization::ExpertBits::Gated {
+            storage: BankStorage::Affine {
+                group_size: 64,
+                bits: crate::quantization::ExpertBits::Gated {
                     gate: 4,
                     up: 4,
                     down: 4,
                 },
-            )),
-            gate_bits: Some(8),
+                gate_bits: Some(8),
+            },
         };
         assert_eq!(
             affine_tensors_of(&moe),
@@ -10686,11 +11296,11 @@ mod fingerprint_tests {
             moe_intermediate_size: 2688,
             shared_expert_intermediate_size: 0,
             hidden_size: 1024,
-            affine: Some((
-                64,
-                crate::quantization::ExpertBits::Ungated { fc1: 4, fc2: 2 },
-            )),
-            gate_bits: None,
+            storage: BankStorage::Affine {
+                group_size: 64,
+                bits: crate::quantization::ExpertBits::Ungated { fc1: 4, fc2: 2 },
+                gate_bits: None,
+            },
         };
         assert_eq!(
             affine_tensors_of(&ungated),

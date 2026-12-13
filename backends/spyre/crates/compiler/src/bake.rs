@@ -72,8 +72,10 @@ use scratchy_target_spyre::pool_pages::{
 /// step drew. `mint_embed_chain` builds that gather on the lowered graph; the analysis needs only
 /// the fact, and places the row's all-reduce where it is first read whole when the table splits.
 /// A prefill forward's rows are the prompt's, staged whole by the host, and an untied model's
-/// decode does not chain: both state none. `decode` is the predicate the chain's mint runs under
-/// (a decode rung, never a prefill one), so the two cannot disagree about which bakes chain.
+/// decode gathers from a table of its own that no projection cuts, whole on every rank
+/// ([`scratchy_target_spyre::embed_table::EmbedTable`]): both state none. `decode` is the
+/// predicate the chain's mint runs under (a decode rung, never a prefill one), so the two cannot
+/// disagree about which bakes chain.
 /// ⭐ A RUNG OF THE SHARDED WORLD READS THE DECODE'S STAGED WEIGHTS — one copy per rank, cut by the
 /// decode's slice laws — so a rung whose own analysis cuts a staged source differently would read
 /// the wrong slice. That is a BUILD error, naming the bundle, the binding and both cuts
@@ -113,6 +115,20 @@ type BakeTape = scratchy_subtile::handoff::LoweredDecode<scratchy_subtile::hando
 /// ([`scratchy_subtile::kv_codec::expand_kv_quantize`]); a dense model's tape is the bridge's own,
 /// untouched. Spyre stores no int8 cache (its emitter never selects one), so a model built with one
 /// is a build error by name.
+///
+/// ⭐ A LATENT ATTENTION'S SOURCES ARE THE BRIDGE'S OWN on every rung's tape — its rotary tables
+/// and each layer's pools at the pool the bridge sizes a standard cache at, stated for
+/// [`crate::CONSUMER`] (`LatentReads::Sources`) and read by
+/// [`scratchy_target_spyre::latent::LatentSources::of`].
+///
+/// ⛔ A LATENT ATTENTION'S CACHE IS 16-BIT. The shared expansion rewrites a standard writer's steps
+/// and passes a latent one through, and its pools are 16-bit, so a build that names a float8
+/// cache over a latent attention would bake a 16-bit one under that name: a build error.
+///
+/// ⭐ AN UNTIED MODEL'S EMBEDDING TABLE IS THE BRIDGE'S OWN SOURCE on every rung's tape
+/// (`SourceBinding::EmbedTable`, stated for [`crate::CONSUMER`]), so the index the weight binding
+/// stages it under (`weights::weights_struct`, over the bridge's tape) is the one its decode's
+/// chained head gathers from.
 fn bake_tape(
     stem: &str,
     l: scratchy_forward_compiler_macro::to_wavefront::LoweredDecode,
@@ -127,6 +143,15 @@ fn bake_tape(
     match kv_codec {
         scratchy_ir::KvCodec::Dense => tape,
         scratchy_ir::KvCodec::Fp8E4m3(scales) => {
+            if !matches!(
+                scratchy_target_spyre::latent::LatentSources::of(&tape),
+                Ok(None)
+            ) {
+                panic!(
+                    "[spyre-superdsc] {stem}: a float8 KV cache over a latent attention — spyre \
+                     stores a latent attention's cache 16-bit; name `kv/dense`"
+                );
+            }
             scratchy_subtile::kv_codec::expand_kv_quantize(&tape, scales).unwrap_or_else(|e| {
                 panic!("[spyre-superdsc] {stem}: the float8 KV cache's steps do not expand: {e}")
             })
@@ -208,6 +233,39 @@ fn superdsc_rotary_kind(
             },
         }
     }
+}
+
+/// ⭐ THE ROTARY CLASS OF ONE COS/SIN SOURCE — the value the wiring's tokens spell and the numeric
+/// gate stages rows by. A latent attention's tables are their attention's own
+/// ([`scratchy_target_spyre::latent::LatentSources::rotary_kind`]: the query's a window of each
+/// head, the key's all window) and its tape states no other; every other tape's sources take the
+/// class their `local` flag names ([`superdsc_rotary_kind`]).
+fn superdsc_source_rotary_kind(
+    model: &ModelParams,
+    latent: Option<&scratchy_target_spyre::latent::LatentSources>,
+    source: u32,
+    local: bool,
+) -> scratchy_target_spyre::wiring::RotaryKind {
+    let theta = model.text.rope_theta.get();
+    match latent {
+        Some(latent) => latent
+            .rotary_kind(
+                scratchy_subtile::subtile_ir::TensorId::from_index(source as usize),
+                (theta as f32).to_bits(),
+            )
+            .unwrap_or_else(|e| panic!("[superdsc-wiring] {}: {e}", model.source_stem)),
+        None => superdsc_rotary_kind(model, superdsc_model_head_dim(model), theta, local),
+    }
+}
+
+/// The latent attention's sources of `lwd`, where its tape states one — read once per consumer
+/// of [`superdsc_source_rotary_kind`].
+fn superdsc_latent_sources(
+    model: &ModelParams,
+    lwd: &BakeTape,
+) -> Option<scratchy_target_spyre::latent::LatentSources> {
+    scratchy_target_spyre::latent::LatentSources::of(lwd)
+        .unwrap_or_else(|e| panic!("[superdsc-wiring] {}: {e}", model.source_stem))
 }
 
 /// One decode batch rung as a bake commits it: its request count, its swept extent and its body
@@ -469,6 +527,19 @@ pub(crate) fn load_const_kind_tokens(
                 }
             }
         }
+        // The lanes' own law, const-evaluated in the wiring static (`LatentLanes::baked`).
+        scratchy_target_spyre::wiring::LoadConst::KeyLanes { lanes } => {
+            let [query, key_first, key, value] =
+                [lanes.query(), lanes.key_first(), lanes.key(), lanes.value()]
+                    .map(proc_macro2::Literal::u32_unsuffixed);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::KeyLanes {
+                    lanes: ::scratchy_target_spyre::wiring::LatentLanes::baked(
+                        #query, #key_first, #key, #value,
+                    ),
+                }
+            }
+        }
     }
 }
 
@@ -664,8 +735,9 @@ fn emit_superdsc_wiring(
     // the bake-time numeric gate's prefill probe; the tokens below are its
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
-    let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
+    let latent = superdsc_latent_sources(model, lwd);
+    let rot_kind = |source: u32, local: bool| -> proc_macro2::TokenStream {
+        match superdsc_source_rotary_kind(model, latent.as_ref(), source, local) {
             scratchy_target_spyre::wiring::RotaryKind::Default {
                 head_dim,
                 theta_bits,
@@ -689,6 +761,25 @@ fn emit_superdsc_wiring(
                 quote! {
                     ::scratchy_target_spyre::wiring::RotaryKind::Proportional {
                         head_dim: #hd_lit, theta_bits: #tb, rotated: #r,
+                    }
+                }
+            }
+            // A window is spelled through its own law (`RopeWindow::baked`), const-evaluated in
+            // the wiring static.
+            scratchy_target_spyre::wiring::RotaryKind::Window { theta_bits, window } => {
+                let tb = u32l(theta_bits);
+                let (head, first, rotated, unit) = (
+                    u32l(window.head()),
+                    u32l(window.first()),
+                    u32l(window.rotated()),
+                    u32l(window.unit().get()),
+                );
+                quote! {
+                    ::scratchy_target_spyre::wiring::RotaryKind::Window {
+                        theta_bits: #tb,
+                        window: ::scratchy_target_spyre::wiring::RopeWindow::baked(
+                            #head, #first, #rotated, #unit,
+                        ),
                     }
                 }
             }
@@ -723,8 +814,8 @@ fn emit_superdsc_wiring(
     // `SinTable` (`wiring::sin_table_of`, the one law over `rope_p_entry`), spelled here beside the
     // source so every stager reads it and none derives it. A signed table is spelled through
     // `SignedSin::baked`, whose one-sign-per-stick law is const-evaluated in the wiring static.
-    let sin_table = |local: bool| -> proc_macro2::TokenStream {
-        let kind = superdsc_rotary_kind(model, hd, f64::from(theta), local);
+    let sin_table = |source: u32, local: bool| -> proc_macro2::TokenStream {
+        let kind = superdsc_source_rotary_kind(model, latent.as_ref(), source, local);
         match scratchy_target_spyre::wiring::sin_table_of(kind, &model.source_stem) {
             scratchy_target_spyre::wiring::SinTable::Plain => {
                 quote! { ::scratchy_target_spyre::wiring::SinTable::Plain }
@@ -753,14 +844,14 @@ fn emit_superdsc_wiring(
     let cos_toks: Vec<proc_macro2::TokenStream> = cos_v
         .iter()
         .map(|&(i, w, local)| {
-            let (i, w, k) = (u32l(i), u32l(w), rot_kind(local));
+            let (i, w, k) = (u32l(i), u32l(w), rot_kind(i, local));
             quote! { (#i, #w, #k) }
         })
         .collect();
     let sin_toks: Vec<proc_macro2::TokenStream> = sin_v
         .iter()
         .map(|&(i, w, local)| {
-            let (i, w, k, s) = (u32l(i), u32l(w), rot_kind(local), sin_table(local));
+            let (i, w, k, s) = (u32l(i), u32l(w), rot_kind(i, local), sin_table(i, local));
             quote! { (#i, #w, #k, #s) }
         })
         .collect();
@@ -1023,7 +1114,10 @@ fn emit_superdsc_wiring(
             // ⛔ EXHAUSTIVE, NO CATCH-ALL. A new role must be taught a filler here, at build time.
             match b {
                 // The generated weight loader binds these once, before prepare.
-                SB::Weight { .. } | SB::WeightScale { .. } | SB::BundleTensor { .. } => {}
+                SB::Weight { .. }
+                | SB::WeightScale { .. }
+                | SB::BundleTensor { .. }
+                | SB::EmbedTable { .. } => {}
                 SB::EmbeddedHidden => {
                     // ⭐ THE CHAIN'S RESIDENT EXCUSE — the replaced row's host
                     // filler is gone (the tape's ChainSeed steps replaced the
@@ -3793,10 +3887,10 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
-    /// The routed blocks found in `krg`, their buffers minted, which the emulator's
-    /// numeric gate stages as the bake does.
+    /// The facts `krg`'s nodes do not state (its folds, its latent attention's sources),
+    /// their buffers minted, which the emulator's numeric gate lowers by as the bake does.
     #[cfg(feature = "spyre-emu")]
-    blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
+    graph_facts: scratchy_target_spyre::latent::GraphFacts,
     weight_ids: std::collections::HashSet<u32>,
     gk: scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     /// The pages the ceiling body walks.
@@ -4181,7 +4275,7 @@ pub(crate) fn dump_wavefront_mega(
                 scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(cap),
             ),
             SOLO_DECODE_ROWS,
-            crate::EXPERT_BANKS,
+            crate::CONSUMER,
         )
     };
     let first = lower_at(prefix_len);
@@ -4599,9 +4693,8 @@ pub(crate) fn dump_wavefront_mega(
                          overflowing count is a bake bug, named here at the mint"
                     )
                 });
-                let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
-                let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
-                scratchy_target_spyre::routed_block::plain_router_ops(&mut krg);
+                let mut krg = scratchy_subtile::subtile_ir::lower_region(&lwd.input, knb);
+                scratchy_target_spyre::lower_subtile_tape_to_ktir::plain_router_ops(&mut krg);
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
                 // pad (`sample_pad_vocab`), so the gather's stride-`pad` walk and the
@@ -4611,18 +4704,40 @@ pub(crate) fn dump_wavefront_mega(
                 // widen walk cannot read. Non-admitting tails return None and touch
                 // nothing; every admitting bundle of a tied model reserves the same
                 // widened bytes (the weight-segment parity ledger's law).
-                let tied = model.tie_word_embeddings;
-                let widen = if tied {
-                    scratchy_subtile::subtile_ir::widen_tied_embed_weight(&mut krg)
-                } else {
-                    None
+                // ⭐ AN UNTIED MODEL'S TABLE IS A SOURCE OF ITS OWN (the bridge states it),
+                // widened by the same law on every rung. No projection cuts it, so every rank
+                // holds it whole; a rank's block of one is no table this mint reads.
+                let table = scratchy_target_spyre::embed_table::EmbedTable::of(lwd);
+                let widen = match table {
+                    None => scratchy_subtile::subtile_ir::widen_tied_embed_weight(&mut krg),
+                    Some(table) => {
+                        if let Some(cut) = shards
+                            .and_then(|s| s.get(table.source()))
+                            .filter(|c| {
+                                **c != scratchy_subtile::tensor_parallel::SourceShard::Whole
+                            })
+                        {
+                            panic!(
+                                "[spyre-tp] {base}: an untied model's embedding table t{} is cut \
+                                 {cut:?} across the ranks — the chained head gathers a table of \
+                                 its own whole",
+                                table.source()
+                            );
+                        }
+                        Some(scratchy_subtile::subtile_ir::widen_embed_table(
+                            &mut krg,
+                            table.tensor(),
+                        ))
+                    }
                 };
                 if let Some(w) = &widen {
                     eprintln!(
-                        "[spyre-superdsc] {base}: the tied embed weight widened — vocab {} \
-                         (stated cols {}), reservation grown, FLOPs untouched (the matmul's \
+                        "[spyre-superdsc] {base}: the embedding table t{} widened — vocab {} \
+                         (stated cols {}), reservation grown, FLOPs untouched (a projection's \
                          region stays 0..vocab)",
-                        w.vocab, w.pad_vocab
+                        w.weight.index(),
+                        w.vocab,
+                        w.pad_vocab
                     );
                 }
                 // ⭐⭐⭐ THE TOKEN DRAW'S MINT — EVERY rung this closure bakes: the
@@ -4689,13 +4804,11 @@ pub(crate) fn dump_wavefront_mega(
                     // by-kind find the A-seam refused on: `mint_sample` re-pointed the
                     // rung's result to the idx stick, so `krg.result` IS the device
                     // pick, and the vocab the tables decompose over is the mint's own
-                    // emitted vocab. GATED ADDITIONALLY ON THE TIE (the gather's matrix
-                    // operand is the lm-head's weight source, the embedding matrix IFF
-                    // the model ties): an untied decode rung REFUSES here — the chained
-                    // head is the only decode path, and there is no host-pick arm to
-                    // fall to. Every width mints (the solo rung, every batch-ladder
-                    // rung, the symbolic CB batch alike): the chain is the decode path,
-                    // not a wide-batch extra.
+                    // emitted vocab. THE GATHER'S MATRIX FOLLOWS THE TIE: the lm-head's
+                    // weight source where the model ties (the embedding matrix IFF it
+                    // does), the table's own source where it does not. Every width mints
+                    // (the solo rung, every batch-ladder rung, the symbolic CB batch
+                    // alike): the chain is the decode path, not a wide-batch extra.
                     // ⛔ A PARTIAL ROW IS A CHAIN'S, AND A PREFILL HAS NO CHAIN. A source the
                     // analysis cut as a gathered row's partial sum is filled by the chain's
                     // per-rank gather; a prefill rung stages its rows whole from the host, so the
@@ -4714,15 +4827,6 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                     if !is_prefill {
-                        if !tied {
-                            panic!(
-                                "[spyre-superdsc] {base}: the decode rung's chained head \
-                                 requires a tied embedding head — this model does not tie \
-                                 word embeddings. The chained head is the only decode path \
-                                 (there is no host-pick arm to fall to); the untied \
-                                 admission is not implemented."
-                            );
-                        }
                         let embed_row = lwd.embed_row().index();
                         let pick = krg.result;
                         let chain = scratchy_subtile::subtile_ir::mint_embed_chain(
@@ -4730,6 +4834,12 @@ pub(crate) fn dump_wavefront_mega(
                             scratchy_subtile::subtile_ir::TensorId::from_index(embed_row),
                             pick,
                             mint.vocab,
+                            match table {
+                                None => scratchy_subtile::subtile_ir::ChainTable::Head,
+                                Some(table) => scratchy_subtile::subtile_ir::ChainTable::Source(
+                                    table.tensor(),
+                                ),
+                            },
                         );
                         eprintln!(
                             "[spyre-superdsc] {base}: the chained head minted — the embed row \
@@ -4743,29 +4853,40 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
-                // ⭐ THE ROUTED BLOCKS — each found from its combine in the forward `krg` was
-                // lowered from, and each block kernel's buffers minted as sources. LAST of the
-                // mints: a later source insert would move the minted ids.
-                let mut blocks = scratchy_target_spyre::routed_block::RoutedBlocks::of(&fused, &krg)
-                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
-                blocks
-                    .mint(&mut krg)
-                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
-                let mut groups: Vec<(u32, u32, u32)> = blocks
-                    .geometries()
-                    .map(|g| (g.group.get(), g.experts, g.tokens))
+                // ⭐ THE GRAPH'S FACTS — its latent attention's sources read off the tape, the
+                // fold pass's decisions on its nodes, and every buffer a MoE program's kernel
+                // needs minted as a source. LAST of the mints: a later source insert would move
+                // the minted ids.
+                let graph_facts =
+                    scratchy_target_spyre::latent::GraphFacts::mint(lwd, &mut krg)
+                        .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                let mut programs: Vec<String> = graph_facts
+                    .folds
+                    .moe_runs()
+                    .map(|(_, run)| match run.program() {
+                        scratchy_triton_splice::MoeProgram::Route(g) => {
+                            format!("route of {} over {} row(s)", g.experts, g.tokens)
+                        }
+                        scratchy_triton_splice::MoeProgram::GateUp(g, group) => format!(
+                            "gate-up, {} expert(s) a trip of {} over {} row(s)",
+                            group.get(),
+                            g.experts,
+                            g.tokens
+                        ),
+                        scratchy_triton_splice::MoeProgram::Down(g, group) => format!(
+                            "down, {} expert(s) a trip of {} over {} row(s)",
+                            group.get(),
+                            g.experts,
+                            g.tokens
+                        ),
+                    })
                     .collect();
-                groups.dedup();
-                let groups: Vec<String> = groups
-                    .iter()
-                    .map(|(g, e, t)| format!("{g} expert(s) a trip of {e} over {t} row(s)"))
-                    .collect();
+                let count = programs.len();
+                programs.sort();
+                programs.dedup();
                 eprintln!(
-                    "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed, \
-                     group [{}]",
-                    blocks.count(),
-                    blocks.absorbed_count(),
-                    groups.join("; "),
+                    "[spyre-superdsc] {base}: {count} MoE program(s) [{}]",
+                    programs.join("; "),
                 );
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
@@ -4786,9 +4907,11 @@ pub(crate) fn dump_wavefront_mega(
                         .filter_map(|(i, b)| match b {
                             // The fp8 per-channel weight_scale is a STATIC resident tensor (loaded once,
                             // like a weight) — not a per-step activation — so it joins seg1 (SegRole::Weight).
+                            // An untied model's embedding table is a weight as its projection's is.
                             SourceBinding::Weight { .. }
                             | SourceBinding::WeightScale { .. }
-                            | SourceBinding::BundleTensor { .. } => Some(i as u32),
+                            | SourceBinding::BundleTensor { .. }
+                            | SourceBinding::EmbedTable { .. } => Some(i as u32),
                             _ => None,
                         })
                         .collect()
@@ -4823,7 +4946,7 @@ pub(crate) fn dump_wavefront_mega(
                 .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let gk = match scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<$W, _>(
                     &krg,
-                    &blocks,
+                    &graph_facts,
                     &weight_ids,
                     active_cap,
                     scratchy_target_spyre::paged_step::PagedRows::of_requests(rows_are_requests),
@@ -4867,9 +4990,9 @@ pub(crate) fn dump_wavefront_mega(
                     active_cap,
                     None,
                 );
-                let folded = scratchy_target_spyre::routed_block::FoldedGraph {
+                let folded = scratchy_target_spyre::latent::FoldedGraph {
                     ir: &krg,
-                    blocks: &blocks,
+                    facts: &graph_facts,
                 };
                 let walked = superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                     &tape_rolled,
@@ -4957,7 +5080,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    graph_facts,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 })
             },
@@ -4969,7 +5092,7 @@ pub(crate) fn dump_wavefront_mega(
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
                     #[cfg(feature = "spyre-emu")]
-                    blocks,
+                    graph_facts,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 } = declared;
                 let is_prefill = prefill_mq.is_some();
@@ -5628,8 +5751,7 @@ pub(crate) fn dump_wavefront_mega(
                                         );
                                         let prefill_classes: Option<PrefillRotaryClasses> =
                                             prefill_mq.map(|mq| {
-                                            let hd = superdsc_model_head_dim(model);
-                                            let theta = model.text.rope_theta.get();
+                                            let latent = superdsc_latent_sources(model, lwd);
                                             let mut rotary_cos = Vec::new();
                                             let mut rotary_sin = Vec::new();
                                             for (i, b) in lwd.bindings().iter().enumerate() {
@@ -5642,8 +5764,12 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                     _ => continue,
                                                 };
-                                                let kind =
-                                                    superdsc_rotary_kind(model, hd, theta, local);
+                                                let kind = superdsc_source_rotary_kind(
+                                                    model,
+                                                    latent.as_ref(),
+                                                    i as u32,
+                                                    local,
+                                                );
                                                 let pair = (i as u32, kind);
                                                 if want_cos {
                                                     rotary_cos.push(pair)
@@ -5745,7 +5871,7 @@ pub(crate) fn dump_wavefront_mega(
                                                         active_cap,
                                                         query_rows,
                                                         shards: shards.as_deref(),
-                                                        blocks: &blocks,
+                                                        facts: &graph_facts,
                                                     };
                                                     // The shipped bundle's own pin window, read
                                                     // from its layout, so the twin's programs carry
@@ -6436,7 +6562,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 seqs,
-                crate::EXPERT_BANKS,
+                crate::CONSUMER,
             ) {
                 Ok(lwd_b) => {
                     let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
@@ -6586,7 +6712,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 pl,
-                crate::EXPERT_BANKS,
+                crate::CONSUMER,
             );
             match lowered {
                 Ok(lwd_p) => {
@@ -6734,7 +6860,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 m,
-                crate::EXPERT_BANKS,
+                crate::CONSUMER,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
@@ -6809,7 +6935,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 w * s,
-                crate::EXPERT_BANKS,
+                crate::CONSUMER,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());

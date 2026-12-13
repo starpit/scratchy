@@ -84,14 +84,12 @@ pub enum StorageFormat {
     /// `[N, K]` with a sibling `.weight_scale` (per-tensor `[1]`,
     /// per-channel `[N]` or `[N, 1]`, or per-block `[ceil(N/bn),
     /// ceil(K/bk)]` for blockwise). `scheme` selects how activation
-    /// quantization happens at forward time; `block_size` picks
-    /// per-tensor (`None`) vs. blockwise scales. Matches Python
-    /// vLLM's `Fp8Config` / `Fp8LinearMethod`.
+    /// quantization happens at forward time; `scales` how the weight's
+    /// scales lie over it. Matches Python vLLM's `Fp8Config` /
+    /// `Fp8LinearMethod`.
     Fp8 {
         scheme: Fp8ActivationScheme,
-        /// `Some([bn, bk])` for blockwise (DeepSeek `[128, 128]`);
-        /// `None` for per-tensor / per-channel scales.
-        block_size: Option<[u32; 2]>,
+        scales: Fp8Scales,
     },
     /// GGML/GGUF block-quantized weights. The on-disk per-tensor
     /// dtype (Q4_0, Q4_K, Q8_0, Q6_K, …) is heterogeneous within a
@@ -156,6 +154,29 @@ pub enum Fp8ActivationScheme {
     /// Pre-calibrated per-tensor `input_scale` baked into the
     /// checkpoint (`scaled_fp8_quant_static`).
     Static,
+}
+
+/// How a float8 weight's `weight_scale` lies over it — a fact of the checkpoint's quantization
+/// config, so of the build: a loader is emitted for the one it is, and never reads it off a scale's
+/// element count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp8Scales {
+    /// One scale for a whole row or for the whole tensor ([`Fp8RowScales`]).
+    Std(Fp8RowScales),
+    /// One scale for each `[bn, bk]` block (DeepSeek `[128, 128]`).
+    Block([u32; 2]),
+}
+
+/// A float8 weight's scales when each spans whole rows: one for the tensor, or one for each
+/// output channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp8RowScales {
+    /// One scale for the whole tensor (`weight_scale` of one element) — vLLM's `Fp8Config`
+    /// serialization, compressed-tensors' `strategy: "tensor"`.
+    Tensor,
+    /// One scale for each output channel (`weight_scale` `[N, 1]`) — compressed-tensors'
+    /// `strategy: "channel"`.
+    Channel,
 }
 
 /// GPTQ on-disk layout — decides which tensor names + axis order the
@@ -250,7 +271,7 @@ pub enum QuantMethod {
     },
     Fp8 {
         scheme: Fp8ActivationScheme,
-        block_size: Option<[u32; 2]>,
+        scales: Fp8Scales,
     },
     /// GGML/GGUF block-quantized weights. No knobs at compile time —
     /// per-tensor dtype is read from the GGUF file at load time.
@@ -365,7 +386,16 @@ impl QuantMethod {
                 },
             ) => b1 == b2 && g1 == g2 && s1 == s2,
             (Bnb4 { quant_type: t1, .. }, Bnb4 { quant_type: t2, .. }) => t1 == t2,
-            (Fp8 { scheme: s1, .. }, Fp8 { scheme: s2, .. }) => s1 == s2,
+            (
+                Fp8 {
+                    scheme: s1,
+                    scales: c1,
+                },
+                Fp8 {
+                    scheme: s2,
+                    scales: c2,
+                },
+            ) => s1 == s2 && c1 == c2,
             (Ggml, Ggml) => true,
             (Mlx { codes: c1, .. }, Mlx { codes: c2, .. }) => c1 == c2,
             (Nvfp4 { group_size: g1 }, Nvfp4 { group_size: g2 }) => g1 == g2,
@@ -941,8 +971,20 @@ fn parse_compressed_tensors(
             Some(false) => Fp8ActivationScheme::Static,
             Some(true) | None => Fp8ActivationScheme::Dynamic,
         };
-        let block_size = match weights.get("block_structure") {
-            None | Some(serde_json::Value::Null) => None,
+        let scales = match weights.get("block_structure") {
+            None | Some(serde_json::Value::Null) => {
+                match weights.get("strategy").and_then(|v| v.as_str()) {
+                    None | Some("tensor") => Fp8Scales::Std(Fp8RowScales::Tensor),
+                    Some("channel") => Fp8Scales::Std(Fp8RowScales::Channel),
+                    Some(_) => {
+                        return Err(ParseError::BadField {
+                            field: "config_groups.*.weights.strategy",
+                            reason: "a float8 weight's scales are per tensor, per channel, or per \
+                                     block (with `block_structure`)",
+                        });
+                    }
+                }
+            }
             Some(v) => {
                 let arr = v.as_array().ok_or(ParseError::BadField {
                     field: "config_groups.*.weights.block_structure",
@@ -968,10 +1010,10 @@ fn parse_compressed_tensors(
                         reason: "block dimensions must be > 0",
                     });
                 }
-                Some([bn, bk])
+                Fp8Scales::Block([bn, bk])
             }
         };
-        return Ok(QuantMethod::Fp8 { scheme, block_size });
+        return Ok(QuantMethod::Fp8 { scheme, scales });
     }
 
     Err(ParseError::UnsupportedMethod(format!(
@@ -1035,7 +1077,8 @@ fn parse_bitsandbytes(
 ///   safetensors).
 /// - `weight_block_size`: optional `[bn, bk]` two-element array. Present
 ///   on DeepSeek-style block-quantized checkpoints (typically
-///   `[128, 128]`); absent on per-tensor / per-channel checkpoints.
+///   `[128, 128]`); absent, the checkpoint holds one scale for each
+///   tensor ([`Fp8RowScales::Tensor`]), as `Fp8Config` serializes it.
 ///
 /// Other Python `Fp8Config` fields (`is_checkpoint_fp8_serialized`,
 /// `ignored_layers`) are load-time concerns: the fingerprint + the
@@ -1059,8 +1102,8 @@ fn parse_fp8(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMe
             });
         }
     };
-    let block_size = match obj.get("weight_block_size") {
-        None | Some(serde_json::Value::Null) => None,
+    let scales = match obj.get("weight_block_size") {
+        None | Some(serde_json::Value::Null) => Fp8Scales::Std(Fp8RowScales::Tensor),
         Some(v) => {
             let arr = v.as_array().ok_or(ParseError::BadField {
                 field: "weight_block_size",
@@ -1086,10 +1129,10 @@ fn parse_fp8(obj: &serde_json::Map<String, serde_json::Value>) -> Result<QuantMe
                     reason: "block dimensions must be > 0",
                 });
             }
-            Some([bn, bk])
+            Fp8Scales::Block([bn, bk])
         }
     };
-    Ok(QuantMethod::Fp8 { scheme, block_size })
+    Ok(QuantMethod::Fp8 { scheme, scales })
 }
 
 /// Resolve the storage format of a single weight by matching its
@@ -1814,7 +1857,7 @@ pub fn storage_format_for_weight(
             quant_type,
             blocksize,
         },
-        QuantMethod::Fp8 { scheme, block_size } => StorageFormat::Fp8 { scheme, block_size },
+        QuantMethod::Fp8 { scheme, scales } => StorageFormat::Fp8 { scheme, scales },
         QuantMethod::Ggml => StorageFormat::Ggml,
         // MLX-native: [`mlx_role_codes`]'s law — a per-module (OptiQ) map's membership is
         // authoritative and each weight carries its OWN storage, varying per numbered layer
@@ -2734,7 +2777,7 @@ mod tests {
     #[test]
     fn parses_fp8_dynamic_per_tensor() {
         // Default activation_scheme is "dynamic"; absent
-        // `weight_block_size` → per-tensor.
+        // `weight_block_size` → one scale for each tensor.
         let v = json(
             r#"{
                 "quantization_config": {
@@ -2748,7 +2791,7 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Dynamic,
-                block_size: None,
+                scales: Fp8Scales::Std(Fp8RowScales::Tensor),
             }
         ));
     }
@@ -2769,7 +2812,7 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Static,
-                block_size: None,
+                scales: Fp8Scales::Std(Fp8RowScales::Tensor),
             }
         ));
     }
@@ -2791,7 +2834,7 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Dynamic,
-                block_size: Some([128, 128]),
+                scales: Fp8Scales::Block([128, 128]),
             }
         ));
     }
@@ -2953,7 +2996,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_compressed_tensors_fp8_dynamic_per_tensor() {
+    fn parses_compressed_tensors_fp8_dynamic_per_channel() {
         // RedHatAI / Neural Magic FP8-dynamic shape: `type: "float"`,
         // `num_bits: 8`, `input_activations.dynamic: true`.
         let v = json(
@@ -2987,7 +3030,7 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Dynamic,
-                block_size: None,
+                scales: Fp8Scales::Std(Fp8RowScales::Channel),
             }
         ));
         assert_eq!(qc.modules_to_not_convert, vec!["lm_head".to_string()]);
@@ -3013,7 +3056,7 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Static,
-                block_size: None,
+                scales: Fp8Scales::Std(Fp8RowScales::Tensor),
             }
         ));
     }
@@ -3042,8 +3085,41 @@ mod tests {
             qc.method,
             QuantMethod::Fp8 {
                 scheme: Fp8ActivationScheme::Dynamic,
-                block_size: Some([128, 128]),
+                scales: Fp8Scales::Block([128, 128]),
             }
+        ));
+    }
+
+    #[test]
+    fn compressed_tensors_fp8_scales_follow_the_weights_strategy() {
+        let parse = |strategy: &str| {
+            let v = json(&format!(
+                r#"{{
+                    "quantization_config": {{
+                        "quant_method": "compressed-tensors",
+                        "config_groups": {{
+                            "g": {{"weights": {{"type": "float", "num_bits": 8, "strategy": "{strategy}"}}}}
+                        }}
+                    }}
+                }}"#
+            ));
+            QuantizationConfig::parse(&v).map(|qc| qc.map(|qc| qc.method))
+        };
+        let scales = |strategy| match parse(strategy) {
+            Ok(Some(QuantMethod::Fp8 { scales, .. })) => Some(scales),
+            _ => None,
+        };
+        assert_eq!(scales("tensor"), Some(Fp8Scales::Std(Fp8RowScales::Tensor)));
+        assert_eq!(
+            scales("channel"),
+            Some(Fp8Scales::Std(Fp8RowScales::Channel))
+        );
+        assert!(matches!(
+            parse("group"),
+            Err(ParseError::BadField {
+                field: "config_groups.*.weights.strategy",
+                ..
+            })
         ));
     }
 

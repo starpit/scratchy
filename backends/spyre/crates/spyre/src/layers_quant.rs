@@ -252,6 +252,11 @@ pub trait Fp8LoadOps {
     fn load(weights: &mut GpuWeights, prefix: &str, output_dtype: DType) -> Result<Self>
     where
         Self: Sized;
+    /// [`Self::load`] for a checkpoint whose quantization config holds one scale for each whole
+    /// tensor ([`crate::loaders::fp8_linear_per_tensor`]).
+    fn load_per_tensor(weights: &mut GpuWeights, prefix: &str, output_dtype: DType) -> Result<Self>
+    where
+        Self: Sized;
     fn load_concat(
         weights: &mut GpuWeights,
         prefixes: &[&str],
@@ -307,6 +312,14 @@ impl Fp8LoadOps for Fp8Linear {
             bias,
             output_dtype,
         })
+    }
+
+    fn load_per_tensor(
+        weights: &mut GpuWeights,
+        prefix: &str,
+        output_dtype: DType,
+    ) -> Result<Self> {
+        crate::loaders::fp8_linear_per_tensor(weights, prefix, output_dtype)
     }
 
     fn load_concat(

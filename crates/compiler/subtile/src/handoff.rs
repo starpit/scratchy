@@ -34,9 +34,12 @@ pub struct TileId(pub u32);
 /// own enum and never appears here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BundleTensor {
-    /// Gemma-4 router: the dense `[num_experts, hidden]` projection (`router.proj`,
-    /// dequantized at load when the checkpoint ships it quantized).
+    /// A router's dense `[num_experts, hidden]` projection: Gemma-4's `router.proj` (dequantized
+    /// at load when the checkpoint ships it quantized), a fused bundle's `gate`.
     RouterGate,
+    /// A sigmoid router's `[num_experts]` score correction (a fused bundle's
+    /// `gate.e_score_correction_bias`), added to the sigmoids the top-k orders by.
+    RouterCorrection,
     /// Gemma-4 router: `[num_experts]` per-expert score scale
     /// (`router.per_expert_scale`), gathered after the softmax.
     RouterPerExpertScale,
@@ -95,6 +98,7 @@ impl BundleTensor {
     pub const fn name(self) -> &'static str {
         match self {
             Self::RouterGate => "router_gate",
+            Self::RouterCorrection => "router_correction",
             Self::RouterPerExpertScale => "router_per_expert_scale",
             Self::RouterScale => "router_scale",
             Self::ExpertGateW => "expert_gate_w",
@@ -293,6 +297,16 @@ pub enum SourceBinding {
     /// `embed_tokens[input_id]` before the kernel — embed is a cheap
     /// host lookup, not a megakernel op.
     EmbeddedHidden,
+    /// ⭐ THE EMBEDDING TABLE A DECODE STEP'S INPUT ROW IS GATHERED FROM IN THE GRAPH — the
+    /// weight `id`, at the `[hidden, vocab]` kernel its checkpoint's `[vocab, hidden]` rows are
+    /// the disk order of, as a vocabulary projection's weight is stated. Stated for a consumer
+    /// that gathers the row in the graph lowered from the tape, where the model's vocabulary
+    /// projection is a second matrix: a model that ties the two holds the table as its
+    /// projection's weight. No op of the tape reads it; the tape holds at most one
+    /// ([`EmbedTableSource`]).
+    EmbedTable {
+        id: u32,
+    },
     /// The new token's rotary `cos` / `sin` row `[1, head_dim]` (shared
     /// across layers at one decode position). `local` = the
     /// sliding-class dual-theta rotary (`rotary_local`) on arches that
@@ -370,22 +384,66 @@ pub trait EmbedState: Clone + std::fmt::Debug {}
 impl EmbedState for Option<EmbedRow> {}
 impl EmbedState for EmbedRow {}
 
-/// A tape whose bindings name two embed rows — the bridge mints one per `Embed` op and the host
-/// gathers one row, so a second is never written. Refused at [`LoweredDecode::new`].
+/// A tape whose bindings name one of its embedding's sources twice ([`EmbedSource`]): two embed
+/// rows — the bridge mints one per `Embed` op and the host gathers one row, so a second is never
+/// written — or two embedding tables, where a model has one. Refused at [`LoweredDecode::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TwoEmbedRows {
     pub first: usize,
     pub second: usize,
+    /// Which of the embedding's sources the two both are.
+    pub source: EmbedSource,
+}
+
+/// A source of a tape's embedding: the row it gathers ([`SourceBinding::EmbeddedHidden`]) or the
+/// table the row is gathered from ([`SourceBinding::EmbedTable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedSource {
+    Row,
+    Table,
 }
 
 impl std::fmt::Display for TwoEmbedRows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "sources t{} and t{} are both EmbeddedHidden — the host gathers one row, so the \
-             second is never written",
-            self.first, self.second
-        )
+        let Self {
+            first,
+            second,
+            source,
+        } = self;
+        match source {
+            EmbedSource::Row => write!(
+                f,
+                "sources t{first} and t{second} are both EmbeddedHidden — the host gathers one \
+                 row, so the second is never written"
+            ),
+            EmbedSource::Table => write!(
+                f,
+                "sources t{first} and t{second} are both EmbedTable — a model's embedding table \
+                 is one"
+            ),
+        }
+    }
+}
+
+/// ⭐ THE SOURCE A TAPE STATES ITS EMBEDDING TABLE AT — the one [`SourceBinding::EmbedTable`] of
+/// its bindings, found once by [`LoweredDecode::new`], with the weight it binds. A tape has one
+/// where its consumer gathers a decode step's row in the graph and the model's vocabulary
+/// projection is a second matrix; two is refused at construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedTableSource {
+    index: usize,
+    weight: u32,
+}
+
+impl EmbedTableSource {
+    /// The source index.
+    pub fn index(self) -> usize {
+        self.index
+    }
+
+    /// The model weight the table is (the raw `WeightId` its `Embed` op reads).
+    pub fn weight(self) -> u32 {
+        self.weight
     }
 }
 
@@ -402,6 +460,8 @@ pub struct LoweredDecode<E: EmbedState = Option<EmbedRow>> {
     bindings: Vec<SourceBinding>,
     /// The embed row the bindings name — [`EmbedState`].
     embed: E,
+    /// The embedding table the bindings state, when they state one ([`EmbedTableSource`]).
+    table: Option<EmbedTableSource>,
     /// Parallel to `input.ops`: the FUF `(tile, output slot)` each op's
     /// output realizes, when it realizes one (fusion intermediates
     /// don't). Provenance lets per-target emitters reuse the SAME
@@ -424,8 +484,8 @@ pub struct LoweredDecode<E: EmbedState = Option<EmbedRow>> {
 }
 
 impl LoweredDecode {
-    /// A lowered tape: its roles (the embed row) read off `bindings` here, once. Two embed rows
-    /// are refused ([`TwoEmbedRows`]).
+    /// A lowered tape: its roles (the embed row, and the embedding table where the bindings
+    /// state one) read off `bindings` here, once. Two of either are refused ([`TwoEmbedRows`]).
     pub fn new(
         input: LoweringInput,
         bindings: Vec<SourceBinding>,
@@ -439,13 +499,32 @@ impl LoweredDecode {
             .map(|(i, _)| i);
         let embed = match (rows.next(), rows.next()) {
             (first, None) => first.map(EmbedRow),
-            (Some(first), Some(second)) => return Err(TwoEmbedRows { first, second }),
+            (Some(first), Some(second)) => {
+                return Err(TwoEmbedRows {
+                    first,
+                    second,
+                    source: EmbedSource::Row,
+                });
+            }
             (None, Some(_)) => unreachable!("an iterator yields its first item first"),
         };
+        let mut tables = (bindings.iter().enumerate()).filter_map(|(index, b)| match *b {
+            SourceBinding::EmbedTable { id } => Some(EmbedTableSource { index, weight: id }),
+            _ => None,
+        });
+        let table = tables.next();
+        if let (Some(first), Some(second)) = (table, tables.next()) {
+            return Err(TwoEmbedRows {
+                first: first.index,
+                second: second.index,
+                source: EmbedSource::Table,
+            });
+        }
         Ok(Self {
             input,
             bindings,
             embed,
+            table,
             op_tiles,
             norm_gain_add_tiles,
             op_expansion,
@@ -466,6 +545,7 @@ impl LoweredDecode {
                 input: self.input,
                 bindings: self.bindings,
                 embed: row,
+                table: self.table,
                 op_tiles: self.op_tiles,
                 norm_gain_add_tiles: self.norm_gain_add_tiles,
                 op_expansion: self.op_expansion,
@@ -487,6 +567,11 @@ impl<E: EmbedState> LoweredDecode<E> {
     /// What each source is bound to (parallel to `input.sources`).
     pub fn bindings(&self) -> &[SourceBinding] {
         &self.bindings
+    }
+
+    /// The embedding table the tape states, when it states one ([`EmbedTableSource`]).
+    pub fn embed_table(&self) -> Option<EmbedTableSource> {
+        self.table
     }
 
     /// This tape's bindings and embed row over a rewritten forward — the form every op-rewriting
@@ -511,6 +596,7 @@ impl<E: EmbedState> LoweredDecode<E> {
             input,
             bindings: self.bindings.clone(),
             embed: self.embed.clone(),
+            table: self.table,
             op_tiles,
             norm_gain_add_tiles,
             op_expansion,

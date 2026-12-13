@@ -70,7 +70,13 @@ fn target_model_input(
             bridge_model,
             prefix,
             at.m,
-            crate::to_wavefront::DenseExperts::Lower,
+            crate::to_wavefront::Consumer {
+                experts: crate::to_wavefront::DenseExperts::Lower(
+                    crate::to_wavefront::FusedBundle::Whole,
+                ),
+                embed: crate::to_wavefront::EmbedGather::BeforeTape,
+                latent: crate::to_wavefront::LatentReads::ByStep,
+            },
         ) {
             Ok(lowered) => buckets.push(TargetBucket { point: at, lowered }),
             Err(e) => unlowered.push((at, e.to_string())),

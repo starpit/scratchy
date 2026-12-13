@@ -11,11 +11,15 @@
 //!   `m` axis and whose accumulator is one too, or a splat: each of its `m` rows is the one row's
 //!   product, because a contraction's rows are independent — so it runs over one row;
 //! * a reduce over an axis outside `I`: the reduce of the source, whose result is still a broadcast
-//!   along `I`.
+//!   along `I`;
+//! * a max or a min over an axis of `I` other than the trailing one: each position holds one value
+//!   along it, and the max or min of equal values is that value, so it is the source without the
+//!   axis — a reshape that moves no byte (dropping the trailing axis moves the lanes of every row, a
+//!   relayout, so that reduce stays).
 //!
 //! The op is rewritten in place to its sources' shape, and its original result is redefined as the
 //! broadcast of the new one, so a reader the rules above do not take reads the same value it read
-//! before. A reduce over a broadcast axis itself is not one of them (a sum over it is `n` times its
+//! before. Any other reduce over a broadcast axis is not one of them (a sum over it is `n` times its
 //! source), and reads that broadcast. The broadcasts nothing reads are left for DCE.
 
 use std::collections::HashMap;
@@ -29,6 +33,20 @@ use crate::passes::walk;
 struct Sunk {
     src: Ssa,
     axes: Vec<usize>,
+}
+
+/// Whether a `tt.reduce` combines with a max or a min: over equal values, it is that value.
+fn takes_one(op: &Op) -> bool {
+    op.regions.first().is_some_and(|region| {
+        let mut body = region
+            .ops
+            .iter()
+            .filter(|o| o.kind != OpKind::TtReduceReturn);
+        matches!(
+            (body.next().map(|o| &o.kind), body.next()),
+            (Some(OpKind::ArithMaxnumf | OpKind::ArithMinnumf), None)
+        )
+    })
 }
 
 /// `dims` with every axis of `axes` at extent 1.
@@ -106,6 +124,60 @@ pub fn run(module: &mut Module) -> Result<()> {
         let Some(full) = r_ty.dims().map(<[i64]>::to_vec) else {
             continue;
         };
+        // A max or a min over a leading axis its operand is spread along: the source without
+        // that axis.
+        let taken = match (
+            &op.kind,
+            &op.operands[..],
+            op.attr(&AttrKey::Axis).and_then(Attr::as_int),
+        ) {
+            (OpKind::TtReduce, [x], Some(axis)) if op.results.len() == 1 && takes_one(op) => {
+                usize::try_from(axis)
+                    .ok()
+                    .filter(|&a| a < full.len())
+                    .and_then(|a| {
+                        sunk.get(x)
+                            .filter(|s| s.axes.contains(&a))
+                            .map(|s| (s.clone(), a))
+                    })
+            }
+            _ => None,
+        };
+        if let Some((s, axis)) = taken {
+            let r_ty = r_ty.clone();
+            // The axes the source is still spread along, past the one the reduce drops.
+            let rest: Vec<usize> = s
+                .axes
+                .iter()
+                .filter(|&&a| a != axis)
+                .map(|&a| if a > axis { a - 1 } else { a })
+                .collect();
+            let mut run = Vec::new();
+            if rest.is_empty() {
+                run.push(
+                    Op::new(OpKind::TtReshape)
+                        .with_result(r, r_ty)
+                        .with_operands([s.src]),
+                );
+            } else {
+                let v = module.fresh();
+                let t1 = r_ty.with_dims(at_one(&full, &rest));
+                run.push(
+                    Op::new(OpKind::TtReshape)
+                        .with_result(v, t1.clone())
+                        .with_operands([s.src]),
+                );
+                run.push(
+                    Op::new(OpKind::TtBroadcast)
+                        .with_result(r, r_ty)
+                        .with_operands([v]),
+                );
+                ty.insert(v, t1);
+                sunk.insert(r, Sunk { src: v, axes: rest });
+            }
+            edits.push((path.clone(), run));
+            continue;
+        }
         // The axes the op sinks along, and each operand's role in it.
         let common: Option<Vec<usize>> = if op.kind.is_elementwise() {
             let mut common: Option<Vec<usize>> = None;

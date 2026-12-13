@@ -63,3 +63,38 @@ def reshape_and_cache_head_major_kernel(key, value, k_rows, v_rows, row_index,  
                 row = tl.load(row_index + h * T + t)
                 k_dst.store([row, 0], k_src.load([t, h * HEAD_SIZE]))
                 v_dst.store([row, 0], v_src.load([t, h * HEAD_SIZE]))
+
+
+# THE WRITE ABOVE INTO A LATENT CACHE (multi-head latent attention): one kv head whose key is
+# `K_SIZE` lanes (the token's rotated rope key) and whose value `V_SIZE` (the token's latent) —
+# `key` `[T, K_SIZE]`, `value` `[T, V_SIZE]`, the pools as rows `[NUM_ROWS, K_SIZE]` /
+# `[NUM_ROWS, V_SIZE]`, and ONE `[T]` index: the row each token's pair lands at. The scatter, its
+# floor and the per-row stores under it are the kernel above's.
+@triton.jit
+def latent_cache_kernel(key, value, k_rows, v_rows, row_index,  #
+                        T: tl.constexpr, K_SIZE: tl.constexpr, V_SIZE: tl.constexpr,  #
+                        NUM_ROWS: tl.constexpr):
+    k_dst = tl.make_tensor_descriptor(k_rows, shape=[NUM_ROWS, K_SIZE], strides=[K_SIZE, 1],
+                                      block_shape=[1, K_SIZE])
+    v_dst = tl.make_tensor_descriptor(v_rows, shape=[NUM_ROWS, V_SIZE], strides=[V_SIZE, 1],
+                                      block_shape=[1, V_SIZE])
+    if T >= 8:
+        k_src = tl.make_tensor_descriptor(key, shape=[T, K_SIZE], strides=[K_SIZE, 1],
+                                          block_shape=[T, K_SIZE])
+        v_src = tl.make_tensor_descriptor(value, shape=[T, V_SIZE], strides=[V_SIZE, 1],
+                                          block_shape=[T, V_SIZE])
+        idx_desc = tl.make_tensor_descriptor(row_index, shape=[T], strides=[1], block_shape=[T])
+        idx = idx_desc.load([0])
+        # k_rows.index_copy_(0, idx, key)
+        k_dst.scatter(k_src.load([0, 0]), idx, 0)
+        # v_rows.index_copy_(0, idx, value)
+        v_dst.scatter(v_src.load([0, 0]), idx, 0)
+    else:
+        k_src = tl.make_tensor_descriptor(key, shape=[T, K_SIZE], strides=[K_SIZE, 1],
+                                          block_shape=[1, K_SIZE])
+        v_src = tl.make_tensor_descriptor(value, shape=[T, V_SIZE], strides=[V_SIZE, 1],
+                                          block_shape=[1, V_SIZE])
+        for t in tl.static_range(T):
+            row = tl.load(row_index + t)
+            k_dst.store([row, 0], k_src.load([t, 0]))
+            v_dst.store([row, 0], v_src.load([t, 0]))

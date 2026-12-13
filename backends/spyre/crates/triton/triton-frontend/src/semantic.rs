@@ -19,6 +19,11 @@ use crate::ttir::{
 };
 use crate::{Error, Result};
 
+/// ⭐ THE FEWEST ROWS A DESCRIPTOR GATHER OR SCATTER TAKES — Triton's own assert (`descriptor
+/// gather must have at least 8 rows`), reproduced by [`Semantic::descriptor_gather`]'s index check.
+/// A caller that sizes a kernel's index vector reads it here.
+pub const DESCRIPTOR_INDIRECT_MIN_ROWS: u32 = 8;
+
 /// A language-level value: either an IR value or a compile-time constant.
 ///
 /// Triton's `constexpr` and `tensor` distinction, which decides whether an operation
@@ -1708,11 +1713,12 @@ impl Semantic {
                 ));
             }
         }
-        if xshape[0] < 8 {
+        if xshape[0] < i64::from(DESCRIPTOR_INDIRECT_MIN_ROWS) {
             return Err(Error::new(
                 format!(
-                    "`.{name}` needs at least 8 indices, got {}. Triton asserts this \
-                     (`descriptor {name} must have at least 8 rows`).",
+                    "`.{name}` needs at least {DESCRIPTOR_INDIRECT_MIN_ROWS} indices, got {}. \
+                     Triton asserts this (`descriptor {name} must have at least \
+                     {DESCRIPTOR_INDIRECT_MIN_ROWS} rows`).",
                     xshape[0]
                 ),
                 0,

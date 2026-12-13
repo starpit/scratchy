@@ -23,6 +23,9 @@
 //!   %d = tt.dot %a, %t, %zero
 //! ```
 //!
+//! A contraction of one row has nothing to spread the scale along: its row `%e'` is the output's
+//! shape already, and the product reads it as it is.
+//!
 //! Every interior value (`%p`, each reshape, `%t`) has the one reader the chain gives it, since the
 //! rewrite removes it; a chain that does not close is left as it is.
 
@@ -95,8 +98,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         let order = def
             .get(&dot.operands[1])
             .and_then(|t| t.attr(&AttrKey::Order).cloned());
-        let [t, dw, e, b] =
-            ["kernel", "unscaled", "scale_row", "scale_rows"].map(|h| module.fresh_named(h));
+        let [t, dw, e] = ["kernel", "unscaled", "scale_row"].map(|h| module.fresh_named(h));
         let mut trans = Op::new(OpKind::TtTrans)
             .with_result(t, tty)
             .with_operands([m.w]);
@@ -106,23 +108,29 @@ pub fn run(module: &mut Module) -> Result<()> {
         let mut contraction = dot.clone();
         contraction.results = vec![dw];
         contraction.operands[1] = t;
-        edits.push((
-            path.clone(),
-            vec![
-                trans,
-                contraction,
-                Op::new(OpKind::TtExpandDims)
-                    .with_result(e, tensor(row))
-                    .with_operands([m.s])
-                    .with_attr(AttrKey::Axis, Attr::Int(rank - 2)),
-                Op::new(OpKind::TtBroadcast)
-                    .with_result(b, tensor(dims))
-                    .with_operands([e]),
-                Op::new(OpKind::ArithMulf)
-                    .with_result(d, dty)
-                    .with_operands([dw, b]),
-            ],
-        ));
+        // The scale's row, spread along the output's rows where it has more than one.
+        let spread = (row != dims).then(|| {
+            let b = module.fresh_named("scale_rows");
+            Op::new(OpKind::TtBroadcast)
+                .with_result(b, tensor(dims.clone()))
+                .with_operands([e])
+        });
+        let scale = spread.as_ref().map_or(e, |b| b.results[0]);
+        let mut ops = vec![
+            trans,
+            contraction,
+            Op::new(OpKind::TtExpandDims)
+                .with_result(e, tensor(row))
+                .with_operands([m.s])
+                .with_attr(AttrKey::Axis, Attr::Int(rank - 2)),
+        ];
+        ops.extend(spread);
+        ops.push(
+            Op::new(OpKind::ArithMulf)
+                .with_result(d, dty)
+                .with_operands([dw, scale]),
+        );
+        edits.push((path.clone(), ops));
         for v in m.interior {
             if let Some(p) = at.get(&v) {
                 edits.push((p.clone(), Vec::new()));
@@ -321,6 +329,35 @@ module {{
             "the spread along k goes with it"
         );
         assert_eq!(count(&m, "tt.broadcast"), 1);
+    }
+
+    /// One row: the scale's row is the output's shape, so nothing spreads it — a spread from a
+    /// shape to itself is a `tt.broadcast` the lowering refuses.
+    #[test]
+    fn a_contraction_of_one_row_reads_the_scale_row_as_it_is() {
+        let (_, m) = run_on(&kernel(&format!(
+            "{SCALED}
+    %a1 = arith.constant dense<1.000000e+00> : tensor<8x1x64xf16>
+    %zero1 = arith.constant dense<0.000000e+00> : tensor<8x1x128xf16>
+    %d = tt.dot %a1, %t, %zero1 : tensor<8x1x128xf16>"
+        )));
+        let ops = ops(&m);
+        let at = |k: OpKind| ops.iter().position(|o| o.kind == k).unwrap();
+        let (dot, expand, mul) = (
+            &ops[at(OpKind::TtDot)],
+            &ops[at(OpKind::TtExpandDims)],
+            &ops[at(OpKind::ArithMulf)],
+        );
+        assert_eq!(expand.attr(&AttrKey::Axis).and_then(Attr::as_int), Some(1));
+        assert_eq!(
+            expand.result_type().and_then(IrType::dims),
+            Some(&[8, 1, 128][..]),
+            "the scale's row is the one-row output's shape"
+        );
+        assert_eq!(mul.operands, vec![dot.results[0], expand.results[0]]);
+        assert_eq!(count(&m, "tt.broadcast"), 0, "nothing spreads it");
+        assert_eq!(count(&m, "tt.reshape"), 0);
+        assert_eq!(count(&m, "arith.mulf"), 1);
     }
 
     #[test]

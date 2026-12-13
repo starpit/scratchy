@@ -21,6 +21,7 @@
 //! and stacking expert weights.
 
 pub use scratchy_layers::layers_moe::*;
+use scratchy_tensors::bundle_roles::{BundleRole, ExpertNaming, PER_EXPERT_INFIX};
 
 // ---------------------------------------------------------------------------
 // FusedMoELayer (enum: Affine on a GPU — not built here)
@@ -104,6 +105,21 @@ pub trait SharedFusedMoEOps {
     where
         Self: Sized;
 
+    /// [`Self::load`] for a float8 bank whose checkpoint holds one scale for each expert's whole
+    /// projection, as its quantization config states.
+    fn load_per_tensor(
+        gw: &mut crate::weights::GpuWeights,
+        prefix: &str,
+        num_experts: usize,
+        top_k: usize,
+        moe_intermediate_size: usize,
+        shared_expert_intermediate_size: usize,
+        hidden_size: usize,
+        stream: crate::LoadStream,
+    ) -> anyhow::Result<Self>
+    where
+        Self: Sized;
+
     fn load_affine(
         gw: &mut crate::weights::GpuWeights,
         prefix: &str,
@@ -120,20 +136,158 @@ pub trait SharedFusedMoEOps {
         Self: Sized;
 }
 
+/// The router's projection and a corrected router's score correction, under the bundle's prefix:
+/// the bundle table's leaves.
+const ROUTER: &str = scratchy_tensors::bundle_roles::const_leaf(BundleRole::Router);
+const CORRECTION: &str = scratchy_tensors::bundle_roles::const_leaf(BundleRole::Correction);
+
+/// The leaf each expert's own copy of the projection `role` takes in an HF checkpoint
+/// (`gate_proj`, `up_proj`, `down_proj`: [`ExpertNaming::Qwen`]'s), for a `const` item: a role
+/// that is no projection fails the build there.
+const fn expert_leaf(role: BundleRole) -> &'static str {
+    match ExpertNaming::Qwen.per_expert(role) {
+        Some(leaf) => leaf,
+        None => panic!("no projection of an expert bank"),
+    }
+}
+const GATE: &str = expert_leaf(BundleRole::Gate);
+const UP: &str = expert_leaf(BundleRole::Up);
+const DOWN: &str = expert_leaf(BundleRole::Down);
+
+/// How a float8 bank's checkpoint holds each expert projection's `weight_scale` — the build's fact
+/// (the loader the forward names, from the quantization config), never read off a scale's count.
+#[derive(Clone, Copy)]
+enum ScaleRows {
+    /// `[out, 1]`: one scale for each channel.
+    Channel,
+    /// One scale for the expert's whole projection.
+    Tensor,
+}
+
+impl ScaleRows {
+    /// One projection's `weight_scale` as one scale a channel, `out` of them, in the checkpoint's
+    /// own bytes: a channel's as they are, a tensor's one scale as every channel's. The header is
+    /// held to the build's form here, where the checkpoint meets it.
+    fn per_channel(
+        self,
+        name: &str,
+        bytes: Vec<u8>,
+        shape: &[usize],
+        out: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let scales = shape.iter().product::<usize>();
+        match self {
+            Self::Channel => {
+                anyhow::ensure!(
+                    scales == out,
+                    "{name} is {shape:?}: the quantization config states one scale for each of \
+                     its {out} channels"
+                );
+                Ok(bytes)
+            }
+            Self::Tensor => {
+                anyhow::ensure!(
+                    scales == 1,
+                    "{name} is {shape:?}: the quantization config states one scale for the \
+                     whole tensor"
+                );
+                Ok(bytes.repeat(out))
+            }
+        }
+    }
+}
+
+/// ⭐ ONE PROJECTION OF EVERY EXPERT, STACKED EXPERT-MAJOR — each expert's own tensor
+/// (`{experts_at}.{e}.{leaf}.weight`, `[out, in]`), in the order of the experts, as the
+/// `[experts · out, in]` bank the forward's source states. The bank's format is the first
+/// expert's, read off its header, and every other expert's is held to it: 16-bit weights as they
+/// are, or e4m3 codes as they are (one byte each) with every channel's `weight_scale`.
+fn stack_expert_bank(
+    gw: &mut crate::weights::GpuWeights,
+    experts_at: &str,
+    leaf: &str,
+    experts: usize,
+    rows: ScaleRows,
+) -> anyhow::Result<ExpertBankTensors> {
+    use scratchy_tensors::DType;
+    let first = format!("{experts_at}.0.{leaf}.weight");
+    let (shape, dtype) = gw
+        .tensor_info(&first)
+        .map(|(s, d)| (s.to_vec(), d))
+        .ok_or_else(|| anyhow::anyhow!("weight not found: {first}"))?;
+    let [out, input] = shape[..] else {
+        anyhow::bail!("{first} is {shape:?}: an expert's projection is a matrix");
+    };
+    let fp8 = dtype == DType::Fp8E4m3;
+    anyhow::ensure!(
+        fp8 || dtype.size_bytes() == 2,
+        "{first} is {dtype:?}: an expert bank is 16-bit or e4m3"
+    );
+    let mut weights = Vec::with_capacity(experts * out * input * dtype.size_bytes());
+    let mut scales: Option<(DType, Vec<u8>)> = None;
+    for e in 0..experts {
+        let name = format!("{experts_at}.{e}.{leaf}.weight");
+        let (bytes, dt, sh) = gw.take_to_cpu_bytes(&name)?;
+        anyhow::ensure!(
+            dt == dtype && sh == shape,
+            "{name} is {dt:?} {sh:?}, the bank's first expert {dtype:?} {shape:?}"
+        );
+        weights.extend_from_slice(&bytes);
+        if fp8 {
+            let name = format!("{name}_scale");
+            let (bytes, dt, sh) = gw.take_to_cpu_bytes(&name)?;
+            let (of, all) = scales.get_or_insert((dt, Vec::new()));
+            anyhow::ensure!(
+                *of == dt && dt.size_bytes() == 2,
+                "{name} is {dt:?}: a bank's scales are one 16-bit format"
+            );
+            all.extend_from_slice(&rows.per_channel(&name, bytes, &sh, out)?);
+        }
+    }
+    let weights = gw.alloc_packed_from_host(&weights, &[experts * out, input], dtype)?;
+    Ok(match scales {
+        Some((dt, scales)) => ExpertBankTensors::Fp8 {
+            codes: weights,
+            scales: gw.alloc_packed_from_host(&scales, &[experts * out, 1], dt)?,
+        },
+        None => ExpertBankTensors::Dense(weights),
+    })
+}
+
 impl SharedFusedMoEOps for SharedFusedMoELayer {
-    /// Macro-emitted load entry for Dense BF16 Qwen-MoE checkpoints (spyre).
+    /// ⭐ A FUSED BUNDLE'S OWN TENSORS, ONE A LAUNCH SOURCE ([`PerTensorFusedMoELayer`]) — the HF
+    /// layout, each expert's projections tensors of their own: the router's dense projection
+    /// `{prefix}.gate.weight` as it is, a corrected router's `{prefix}.gate.e_score_correction_bias`
+    /// where the checkpoint holds one, and each projection's bank stacked expert-major
+    /// ([`stack_expert_bank`]) in the checkpoint's own format. The forward's typed field checks
+    /// every role's extents against its own where this returns (`scratchy_tensors::typed::Wb`'s
+    /// mint), so nothing here holds a shape to the config.
     #[allow(clippy::too_many_arguments)]
     fn load(
-        _gw: &mut crate::weights::GpuWeights,
-        _prefix: &str,
-        _num_experts: usize,
+        gw: &mut crate::weights::GpuWeights,
+        prefix: &str,
+        num_experts: usize,
         _top_k: usize,
         _moe_intermediate_size: usize,
         _shared_expert_intermediate_size: usize,
         _hidden_size: usize,
         _stream: crate::LoadStream,
     ) -> anyhow::Result<Self> {
-        anyhow::bail!("scratchy-target-spyre: SharedFusedMoELayer load not yet implemented")
+        stored_bundle(gw, prefix, num_experts, ScaleRows::Channel)
+    }
+
+    /// [`Self::load`]'s bundle, its float8 banks' scales one for each expert's whole projection.
+    fn load_per_tensor(
+        gw: &mut crate::weights::GpuWeights,
+        prefix: &str,
+        num_experts: usize,
+        _top_k: usize,
+        _moe_intermediate_size: usize,
+        _shared_expert_intermediate_size: usize,
+        _hidden_size: usize,
+        _stream: crate::LoadStream,
+    ) -> anyhow::Result<Self> {
+        stored_bundle(gw, prefix, num_experts, ScaleRows::Tensor)
     }
 
     /// Macro-emitted load entry for MLX-affine int4 Qwen-MoE checkpoints (spyre).
@@ -152,6 +306,40 @@ impl SharedFusedMoEOps for SharedFusedMoELayer {
     ) -> anyhow::Result<Self> {
         anyhow::bail!("scratchy-target-spyre: SharedFusedMoELayer affine load not yet implemented")
     }
+}
+
+/// The bundle [`SharedFusedMoEOps::load`] and [`SharedFusedMoEOps::load_per_tensor`] read: the
+/// router's projection, a corrected router's score correction where the checkpoint holds one, and
+/// each projection's bank ([`stack_expert_bank`]), a float8 bank's scales as `rows` states them.
+fn stored_bundle(
+    gw: &mut crate::weights::GpuWeights,
+    prefix: &str,
+    num_experts: usize,
+    rows: ScaleRows,
+) -> anyhow::Result<SharedFusedMoELayer> {
+    let router = gw.take_keep_dtype(&format!("{prefix}.{ROUTER}.weight"))?;
+    let correction = format!("{prefix}.{CORRECTION}");
+    let correction = match gw.contains(&correction) {
+        true => Some(gw.take_keep_dtype(&correction)?),
+        false => None,
+    };
+    let experts_at = format!("{prefix}.{PER_EXPERT_INFIX}");
+    // An ungated bank's experts hold no gate.
+    let gate = format!("{experts_at}.0.{GATE}.weight");
+    let gate = match gw.contains(&gate) {
+        true => Some(stack_expert_bank(gw, &experts_at, GATE, num_experts, rows)?),
+        false => None,
+    };
+    Ok(SharedFusedMoELayer::PerTensor(Box::new(
+        PerTensorFusedMoELayer {
+            router,
+            correction,
+            gate,
+            up: stack_expert_bank(gw, &experts_at, UP, num_experts, rows)?,
+            down: stack_expert_bank(gw, &experts_at, DOWN, num_experts, rows)?,
+            num_experts,
+        },
+    )))
 }
 
 // ---------------------------------------------------------------------------

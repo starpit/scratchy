@@ -234,68 +234,160 @@ pub fn expert_slab() -> Case {
     )
 }
 
-/// `kernels/moe.py`'s signature, both entries: the token rows and router logits, the three staged
-/// expert pools, the per-expert scale, the output, then the geometry.
-const MOE: &[(&str, &str)] = &[
-    ("x", "*fp16"),
-    ("router_logits", "*fp16"),
-    ("gate", "*fp16"),
-    ("up", "*fp16"),
-    ("down", "*fp16"),
-    ("per_expert_scale", "*fp16"),
-    ("out", "*fp16"),
-    ("TOKENS", "constexpr"),
-    ("H", "constexpr"),
-    ("I", "constexpr"),
-    ("E", "constexpr"),
-    ("TOP_K", "constexpr"),
-    ("ROUTE_SCALE", "constexpr"),
-    ("STICK", "constexpr"),
-];
-
-/// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
-/// Triton's gather floor), `tokens` tokens. The contractions meet triton-spyre's dot floor
-/// (`M >= 4, N >= 64, K >= 64`). The persistent entry takes one more constexpr after [`MOE`]'s,
-/// `GROUP`, the experts it walks a trip; the gathered entry has none.
-fn moe_case(name: &str, kernel: &str, tokens: i128, top_k: i128, group: Option<i128>) -> Case {
-    let sig: Vec<(&str, &str)> = MOE
+/// `kernels/moe.py`'s three programs at their emulator tests' small geometry (`H = 128`, `I = 64`,
+/// `E = 16`, top-8, Triton's gather floor), `tokens` tokens. The contractions meet triton-spyre's
+/// dot floor (`M >= 4, N >= 64, K >= 64`).
+fn moe_case(name: &str, kernel: &str, ptrs: &[&str], constexprs: Vec<(&str, Val)>) -> Case {
+    let sig: Vec<(&str, &str)> = ptrs
         .iter()
-        .copied()
-        .chain(group.map(|_| ("GROUP", "constexpr")))
+        .map(|p| (*p, "*fp16"))
+        .chain(constexprs.iter().map(|(k, _)| (*k, "constexpr")))
         .collect();
-    let constexprs: Vec<(&str, Val)> = [
+    build(name, "spyre/moe", kernel, &sig, &constexprs)
+}
+
+/// The route's entry, `moe_route`: `[TOKENS, E]` logits in, the picks and their scores out.
+fn moe_route_case(
+    name: &str,
+    keys: &str,
+    scale: f64,
+    norm: &str,
+    expert_scale: i128,
+    last_scale: f64,
+) -> Case {
+    let sig: Vec<(&str, &str)> = [
+        ("router_logits", "*fp16"),
+        ("router_row", "*fp16"),
+        ("indices", "*fp16"),
+        ("scores", "*fp16"),
+    ]
+    .into_iter()
+    .chain(
+        [
+            "TOKENS",
+            "E",
+            "TOP_K",
+            "KEYS",
+            "SCALE",
+            "NORM",
+            "EXPERT_SCALE",
+            "LAST_SCALE",
+        ]
+        .map(|k| (k, "constexpr")),
+    )
+    .collect();
+    let constexprs = [
+        ("TOKENS", Val::Int(1)),
+        ("E", Val::Int(16)),
+        ("TOP_K", Val::Int(8)),
+        ("KEYS", Val::Str(keys.to_string())),
+        ("SCALE", Val::Float(scale)),
+        ("NORM", Val::Str(norm.to_string())),
+        ("EXPERT_SCALE", Val::Int(expert_scale)),
+        ("LAST_SCALE", Val::Float(last_scale)),
+    ];
+    build(name, "spyre/moe", "moe_route", &sig, &constexprs)
+}
+
+/// The corrected-sigmoid route: picks by sigmoid plus bias, renormalised, scaled by 1.8.
+pub fn moe_route_sigmoid_bias() -> Case {
+    moe_route_case(
+        "moe_route_sigmoid_bias",
+        "sigmoid_bias",
+        1.0,
+        "renorm",
+        0,
+        1.8,
+    )
+}
+
+/// The scaled-softmax route: the logits scaled by 0.25, a softmax over the picks, each scaled by
+/// its expert's.
+pub fn moe_route_softmax() -> Case {
+    moe_route_case("moe_route_softmax", "logits", 0.25, "softmax", 1, 1.0)
+}
+
+/// An expert program's constexprs: the geometry at `tokens` tokens, then `rest`.
+fn moe_experts(tokens: i128, rest: Vec<(&'static str, Val)>) -> Vec<(&'static str, Val)> {
+    [
         ("TOKENS", Val::Int(tokens)),
         ("H", Val::Int(128)),
         ("I", Val::Int(64)),
         ("E", Val::Int(16)),
-        ("TOP_K", Val::Int(top_k)),
-        ("ROUTE_SCALE", Val::Float(0.25)),
-        ("STICK", Val::Int(64)),
+        ("TOP_K", Val::Int(8)),
     ]
     .into_iter()
-    .chain(group.map(|g| ("GROUP", Val::Int(g))))
-    .collect();
-    build(name, "spyre/moe", kernel, &sig, &constexprs)
+    .chain(rest)
+    .collect()
 }
 
-/// The gathered entry point at one token.
-pub fn moe_gathered() -> Case {
-    moe_case("moe_gathered", "moe_gathered", 1, 8, None)
+/// A gathered expert program's constexprs past the geometry: the device's stick and its pick slots
+/// (the top-8 at whole groups of a gather's rows).
+fn moe_gathered(rest: Vec<(&'static str, Val)>) -> Vec<(&'static str, Val)> {
+    use triton_frontend::semantic::DESCRIPTOR_INDIRECT_MIN_ROWS;
+    rest.into_iter()
+        .chain([
+            ("STICK", Val::Int(64)),
+            (
+                "SLOTS",
+                Val::Int(i128::from(
+                    8u32.next_multiple_of(DESCRIPTOR_INDIRECT_MIN_ROWS),
+                )),
+            ),
+        ])
+        .collect()
 }
 
-/// The gathered entry point at one token and top-2, below Triton's 8-row gather floor.
-pub fn moe_gathered_top2() -> Case {
-    moe_case("moe_gathered_top2", "moe_gathered", 1, 2, None)
+const MOE_GATE_UP: &[&str] = &["x", "indices", "gate", "up", "act"];
+/// The persistent gate·up computes every expert over every token: it reads no picks.
+const MOE_GATE_UP_PERSISTENT: &[&str] = &["x", "gate", "up", "act"];
+const MOE_DOWN: &[&str] = &["act", "indices", "scores", "down", "out"];
+
+/// The gate·up program's gathered form at one token, gelu experts.
+pub fn moe_gate_up_gathered() -> Case {
+    moe_case(
+        "moe_gate_up_gathered",
+        "moe_gate_up_gathered",
+        MOE_GATE_UP,
+        moe_experts(1, moe_gathered(vec![("ACT", Val::Str("gelu".to_string()))])),
+    )
 }
 
-/// The persistent entry point at eight tokens, one expert a trip.
-pub fn moe_persistent() -> Case {
-    moe_case("moe_persistent", "moe_persistent", 8, 8, Some(1))
+/// The gate·up program's persistent form at eight tokens, four experts a trip, silu experts.
+pub fn moe_gate_up_persistent_grouped() -> Case {
+    moe_case(
+        "moe_gate_up_persistent_grouped",
+        "moe_gate_up_persistent",
+        MOE_GATE_UP_PERSISTENT,
+        moe_experts(
+            8,
+            vec![
+                ("ACT", Val::Str("silu".to_string())),
+                ("STICK", Val::Int(64)),
+                ("GROUP", Val::Int(4)),
+            ],
+        ),
+    )
 }
 
-/// The persistent entry point at eight tokens, four experts a trip: the grouped walk.
-pub fn moe_persistent_grouped() -> Case {
-    moe_case("moe_persistent_grouped", "moe_persistent", 8, 8, Some(4))
+/// The down program's gathered form at one token.
+pub fn moe_down_gathered() -> Case {
+    moe_case(
+        "moe_down_gathered",
+        "moe_down_gathered",
+        MOE_DOWN,
+        moe_experts(1, moe_gathered(vec![])),
+    )
+}
+
+/// The down program's persistent form at eight tokens, four experts a trip.
+pub fn moe_down_persistent_grouped() -> Case {
+    moe_case(
+        "moe_down_persistent_grouped",
+        "moe_down_persistent",
+        MOE_DOWN,
+        moe_experts(8, vec![("STICK", Val::Int(64)), ("GROUP", Val::Int(4))]),
+    )
 }
 
 /// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.

@@ -26,6 +26,8 @@ pub use scratchy_spyre_bundle as bundle_code;
 /// Where a launched op reads and writes KV: the shim launch loop's per-op, per-page offset
 /// arithmetic, lifted out of C++. No SDK dependency and no feature gate — it is arithmetic, so it
 /// builds and is tested on any host, including one with no Spyre toolchain.
+/// The embedding table of a model whose decode head is a second matrix.
+pub mod embed_table;
 pub mod fold_plan;
 pub mod ir;
 /// THE MODEL-GEOMETRY DOOR — all that is left of KTIR → SuperDSC on this side, and it is NOT the
@@ -41,9 +43,13 @@ pub mod ir;
 /// configs cannot live in a leaf crate, and it cannot arrive as data either, because the point is that
 /// the values become `const` parameters.
 pub mod ktir_superdsc_door;
+/// A latent attention's sources, and the facts of a graph its nodes do not state.
+pub mod latent;
 /// SubtileIR → KTIR: the producer half. One KTIR program per node, and no descriptors.
 pub mod lower_subtile_tape_to_ktir;
 pub mod lower_subtile_tape_to_superdsc;
+/// The shared fold pass's decisions on Spyre's nodes: which steps run inside another's program.
+pub mod node_folds;
 mod op_abi;
 /// The receive-window cut of every collective of a graph, by its seat in the graph's launch tape.
 pub mod window_cuts;
@@ -85,7 +91,6 @@ pub mod forward_tape;
 pub mod host_buf;
 pub mod manifest;
 pub mod paged_step;
-pub mod routed_block;
 /// The compiler record a spliced kernel's staged buffers are generated from.
 pub use triton_ktir;
 /// ⭐ THE POOL-PAGES LAW — how many pages of KV pool a card's budget holds: the budget over
@@ -147,8 +152,9 @@ pub mod rotary;
 // Re-export the `load_layered_*` free fns at the crate root so the macro's
 // `crate::__gpu::load_layered_*` calls resolve (mirrors every other target's lib.rs).
 pub use loaders::{
-    load_layered_embedding, load_layered_fp8_linear, load_layered_layer_norm,
-    load_layered_layer_norm_vision, load_layered_linear_affine_dequant_as_dense,
+    load_layered_embedding, load_layered_fp8_linear, load_layered_fp8_linear_per_tensor,
+    load_layered_layer_norm, load_layered_layer_norm_vision,
+    load_layered_linear_affine_dequant_as_dense,
     load_layered_linear_affine_dequant_concat_as_dense, load_layered_linear_affine_quant,
     load_layered_linear_dense, load_layered_linear_dense_concat_packed,
     load_layered_linear_dense_vision, load_layered_linear_nvfp4_quant,

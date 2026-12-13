@@ -612,9 +612,9 @@ pub fn fold_constant_int_to_float(m: &mut Module) -> bool {
 /// `truncf`'s type, when the `truncf` states no rounding mode: MLIR's `TruncFSIToFPToSIToFP` and
 /// `TruncFUIToFPToUIToFP` canonicalization patterns (`ArithCanonicalization.td`).
 ///
-/// MEASURED in `moe_persistent_grouped`: the group's lane ids are
-/// `tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)`, which the raw states as a `sitofp`
-/// to f32 and a `truncf` to f16, and the golden as one `sitofp` to f16. The `truncf` is rewritten in
+/// MEASURED in the persistent MoE programs' grouped walk (`kernels/moe.py`): the group's lane ids
+/// are `tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)`, which the raw states as a
+/// `sitofp` to f32 and a `truncf` to f16, and the golden as one `sitofp` to f16. The `truncf` is rewritten in
 /// place, keeping its result value. The cast it read is left to `dce` in the same fixed point when
 /// nothing else reads it.
 pub fn fold_truncf_of_int_to_float(m: &mut Module) -> bool {
@@ -1447,9 +1447,9 @@ const UNARY_ELEMENTWISE: &[&str] = &[
 /// `MoveBroadcastAfterElementwisePattern` (`lib/Dialect/Triton/Transforms/ReorderBroadcast.cpp`),
 /// at its unary form.
 ///
-/// MEASURED: `kernels/moe.py`'s gathered index — `tl.broadcast_to(indices[:, None], ...)
-/// .to(tl.float32)` — is `arith.extf` over the `tt.broadcast` in the raw, and the golden casts the
-/// `[SLOTS, 1]` column first and broadcasts the cast.
+/// MEASURED: `kernels/moe.py`'s gathered index — `tl.broadcast_to(tl.reshape(entries, [N, 1]),
+/// ...).to(tl.float32)` — is `arith.extf` over the `tt.broadcast` in the raw, and the golden casts
+/// the `[N, 1]` column first and broadcasts the cast.
 pub fn move_broadcast_after_elementwise(m: &mut Module) -> bool {
     let mut changed = false;
     let mut minted: Vec<ValueInfo> = Vec::new();

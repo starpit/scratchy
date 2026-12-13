@@ -2116,8 +2116,8 @@ pub fn shard_lowered<T: World, E: crate::handoff::EmbedState>(
 }
 
 /// ⭐ ONE STAGED COPY, ONE CUT. Every bundle of a sharded world reads the weights the world stages
-/// ONCE per rank, so a staged source (a weight, its scale, a bundle tensor) that two forwards both
-/// bind must be cut alike by both analyses. `first` and `second` pair each forward's source
+/// ONCE per rank, so a staged source (a weight, its scale, a bundle tensor, an embedding table)
+/// that two forwards both bind must be cut alike by both analyses. `first` and `second` pair each forward's source
 /// bindings with its slice laws ([`ShardedForward::sources`]); the first staged binding they cut
 /// apart is refused, naming the binding and both cuts. A per-step input (a gathered row, a prompt's
 /// rows, a cache) is each bundle's own and is not compared.
@@ -2133,7 +2133,10 @@ pub fn staged_cut_apart<'a>(
         .filter(|(b, _)| {
             matches!(
                 b,
-                B::Weight { .. } | B::WeightScale { .. } | B::BundleTensor { .. }
+                B::Weight { .. }
+                    | B::WeightScale { .. }
+                    | B::BundleTensor { .. }
+                    | B::EmbedTable { .. }
             )
         })
         .find_map(|(b, &cut)| {
@@ -3582,8 +3585,9 @@ mod tests {
     /// staged by the host.
     fn chained_head_over_a_split_table(vocab: u32, token: u32) {
         use crate::subtile_ir::{
-            ChainBlock, Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion, chain_l_row,
-            chain_l_seed, chain_s_row, chain_s_seed, chain_slab_entries, mint_embed_chain,
+            ChainBlock, ChainTable, Range, Region, SubtileId, SubtileNode, TensorId, TensorRegion,
+            chain_l_row, chain_l_seed, chain_s_row, chain_s_seed, chain_slab_entries,
+            mint_embed_chain,
         };
         type W = TpWorld<2>;
         let (input, gather) = tied_head_input(vocab);
@@ -3620,7 +3624,13 @@ mod tests {
             SourceShard::ColBlocks { block } => block.get(),
             other => panic!("the table is cut by columns, not {other:?}"),
         };
-        let mint = mint_embed_chain(&mut g, TensorId::from_index(gather.row), pick, vocab);
+        let mint = mint_embed_chain(
+            &mut g,
+            TensorId::from_index(gather.row),
+            pick,
+            vocab,
+            ChainTable::Head,
+        );
         assert_eq!(mint.block, lc, "the gather reads this rank's block");
         let SubOp::EmbedRowGather { .. } = g.nodes[0].op else {
             panic!("the chain's gather is the forward's first op")

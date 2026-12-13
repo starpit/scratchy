@@ -1,45 +1,100 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `kernels/moe.py`'s two entry points as the splice binds them ([`routed_block_kernel`]), from
-//! Triton source to SuperDSC through the whole-function door, their banks allocated as the bake
-//! allocates them ([`allocate_routed_block_banks`]).
+//! `kernels/moe.py`'s entry points as the splice binds them ([`MoeProgram::kernel`]), from Triton
+//! source to SuperDSC through the whole-function door, their banks allocated as the bake allocates
+//! them ([`scratchy_triton_splice::allocate_moe_banks`]).
 
+use scratchy_subtile::subtile_ir::GatedAct;
 use scratchy_triton_splice::{
-    ExpertGroup, RoutedBanks, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
+    ExpertGeometry, ExpertGroup, MoeProgram, PickNorm, Route, RouteGeometry, RoutedBanks,
+    RouterRow, lower_moe_program_alone,
 };
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
 
 /// The emulator tests' small geometry, with whole-stick expert lanes, at `tokens` rows.
-fn small(tokens: u32) -> RoutedBlockGeometry {
-    RoutedBlockGeometry {
+fn small(tokens: u32) -> ExpertGeometry {
+    ExpertGeometry {
         tokens,
         hidden: 128,
         inter: 64,
         experts: 64,
         top_k: 8,
-        route_scale: 0.25,
-        group: ExpertGroup::ONE,
+        act: GatedAct::Gelu,
         banks: RoutedBanks::DENSE,
     }
 }
 
 /// gemma-4-26b-a4b's own (`configs/gemma4-moe/gemma-4-26b-a4b-it.json`: hidden 2816, moe
-/// intermediate 704, 128 experts, top-8), at `tokens` rows.
-fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
-    RoutedBlockGeometry {
+/// intermediate 704, 128 experts, top-8, gelu experts), at `tokens` rows.
+fn gemma_4_26b(tokens: u32) -> ExpertGeometry {
+    ExpertGeometry {
         tokens,
         hidden: 2816,
         inter: 704,
         experts: 128,
         top_k: 8,
-        route_scale: 0.25,
-        group: ExpertGroup::ONE,
+        act: GatedAct::Gelu,
         banks: RoutedBanks::DENSE,
     }
 }
 
-fn lowered(g: RoutedBlockGeometry) -> Result<Vec<Op>, String> {
-    lower_routed_block_alone(g).map(|(ops, _)| ops)
+/// glm-4.7-flash's own (`configs/glm4-moe-lite/glm-4.7-flash.json`: hidden 2048, moe intermediate
+/// 1536, 64 experts, top-4, silu experts), at `tokens` rows.
+fn glm_4_7_flash(tokens: u32) -> ExpertGeometry {
+    ExpertGeometry {
+        tokens,
+        hidden: 2048,
+        inter: 1536,
+        experts: 64,
+        top_k: 4,
+        act: GatedAct::Silu,
+        banks: RoutedBanks::DENSE,
+    }
+}
+
+/// gemma-4's route: the gathered logits scaled, a softmax over the picks, each pick scaled by its
+/// expert's scale.
+const GEMMA_ROUTE: Route = Route {
+    row: RouterRow::ExpertScale,
+    scale: Some(0.25),
+    norm: PickNorm::Softmax,
+    last_scale: None,
+};
+
+/// glm-4.7-flash's route: picks by the corrected sigmoid, their sigmoids renormalised by their sum
+/// and scaled by 1.8.
+const GLM_ROUTE: Route = Route {
+    row: RouterRow::SigmoidBias,
+    scale: None,
+    norm: PickNorm::BySum,
+    last_scale: Some(1.8),
+};
+
+fn route(tokens: u32, experts: u32, top_k: u32, route: Route) -> MoeProgram {
+    MoeProgram::Route(RouteGeometry {
+        tokens,
+        experts,
+        top_k,
+        route,
+    })
+}
+
+/// Both expert programs of `g`, at one expert a trip.
+fn experts(g: ExpertGeometry) -> [MoeProgram; 2] {
+    [
+        MoeProgram::GateUp(g, ExpertGroup::ONE),
+        MoeProgram::Down(g, ExpertGroup::ONE),
+    ]
+}
+
+fn lowered(p: MoeProgram) -> Result<Vec<Op>, String> {
+    lower_moe_program_alone(p).map(|(ops, _)| ops)
+}
+
+fn entry(p: MoeProgram) -> String {
+    p.kernel()
+        .map(|k| k.spec.kernel)
+        .unwrap_or_else(|e| panic!("{p:?}: {e}"))
 }
 
 /// Each device op's descriptor count, the price's first term.
@@ -53,49 +108,75 @@ fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
     h
 }
 
+/// Every program of `programs` that fails to lower, or lowers to nothing, named.
+fn unlowered(programs: impl IntoIterator<Item = MoeProgram>) -> Vec<String> {
+    programs
+        .into_iter()
+        .filter_map(|p| match lowered(p) {
+            Ok(ops) if !ops.is_empty() => None,
+            Ok(_) => Some(format!("{p:?}: no ops")),
+            Err(e) => Some(format!("{p:?}: {e}")),
+        })
+        .collect()
+}
+
 /// gemma-4-26b's expert group at each persistent row count its prefill rungs bake: of the groups
-/// that divide the cores and the experts, the one whose whole block the device runs soonest, the
-/// fewer trips on a tie ([`RoutedBlockGeometry::grouped`]). The picks below 512 rows win by under
-/// 1.5% (16 over 8 at 64 rows, 8 over 16 at 128, 8 over 4 at 256), inside the device rates' own fit
-/// error: this test moves with a firmer measurement of those rates, never the rates with it. At 512
-/// rows four experts a trip hold every value of the trip on-chip once each result is written over
-/// the operand it reads last ([`ktir_superdsc::placement::ResultPlacement`]), and win over two by 3%.
+/// that divide the cores and the experts, the one whose gate·up and down together the device runs
+/// soonest, the fewer trips on a tie ([`ExpertGeometry::walk`]) — one group, both programs'. Main's
+/// one fused walk took 8 experts a trip at 128 rows, its win over 16 under 1.5%, inside the device
+/// rates' own fit error; the two programs' walk takes 16 there. This test moves with a firmer
+/// measurement of the device rates, never the rates with it.
 #[test]
-fn gemma_4_26b_groups_its_experts_by_the_blocks_device_time() {
-    let grouped: Vec<(u32, u32)> = [64, 128, 256, 512]
+fn gemma_4_26b_groups_its_experts_by_each_programs_device_time() {
+    let grouped: Vec<(u32, u32, u32)> = [64, 128, 256, 512]
         .into_iter()
         .map(|tokens| {
-            let g = gemma_4_26b(tokens)
-                .grouped()
-                .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
-            (tokens, g.group.get())
+            let [gate_up, down] = experts(gemma_4_26b(tokens)).map(|p| {
+                p.grouped()
+                    .ok()
+                    .and_then(MoeProgram::experts)
+                    .map_or(0, |(_, group)| group.get())
+            });
+            (tokens, gate_up, down)
         })
         .collect();
     assert_eq!(
         grouped,
-        [(64, 16), (128, 8), (256, 8), (512, 4)],
-        "gemma-4-26b's (rows, experts a trip)"
+        [(64, 16, 16), (128, 16, 16), (256, 8, 8), (512, 4, 4)],
+        "gemma-4-26b's (rows, gate·up experts a trip, down experts a trip)"
     );
 }
 
+/// Every entry of `kernels/moe.py` lowers at the small geometry, in the form its token count
+/// takes: one token the gathered expert programs, a whole stick of them the persistent.
 #[test]
-fn the_gathered_entry_point_lowers_to_superdsc() {
-    let ops = lowered(small(1)).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
-    let h = histogram(&ops);
-    eprintln!("moe_gathered: {} descriptors {h:?}", ops.len());
-    assert!(!ops.is_empty(), "moe_gathered emitted no ops");
+fn every_entry_point_lowers_to_superdsc() {
+    for (p, want) in [
+        (route(1, 64, 8, GEMMA_ROUTE), "moe_route"),
+        (route(1, 64, 8, GLM_ROUTE), "moe_route"),
+        (route(64, 64, 8, GLM_ROUTE), "moe_route"),
+        (experts(small(1))[0], "moe_gate_up_gathered"),
+        (experts(small(1))[1], "moe_down_gathered"),
+        (experts(small(64))[0], "moe_gate_up_persistent"),
+        (experts(small(64))[1], "moe_down_persistent"),
+    ] {
+        assert_eq!(entry(p), want, "{p:?}");
+        let ops = lowered(p).unwrap_or_else(|e| panic!("{want}: {e}"));
+        eprintln!("{want}: {} ops {:?}", ops.len(), histogram(&ops));
+        assert!(!ops.is_empty(), "{want} emitted no ops");
+    }
 }
 
-/// Every bank fp8 (`ExpertWeight::Fp8Dynamic`): the small geometry.
-fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
+/// Every bank fp8 (`ExpertWeight::Fp8Dynamic`).
+fn fp8(g: ExpertGeometry) -> ExpertGeometry {
     use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
-    RoutedBlockGeometry {
+    ExpertGeometry {
         banks: RoutedBanks {
             gate: Fp8Dynamic,
             up: Fp8Dynamic,
             down: Fp8Dynamic,
         },
-        ..small(tokens)
+        ..g
     }
 }
 
@@ -106,8 +187,8 @@ fn small_fp8(tokens: u32) -> RoutedBlockGeometry {
 fn an_fp8_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
     use triton_frontend::codegen::ArgSpec;
     use triton_frontend::ttir::{FloatKind, GroupScaled};
-    let g = small_fp8(1);
-    let k = routed_block_kernel(g).unwrap_or_else(|e| panic!("{e}"));
+    let g = fp8(small(1));
+    let [gate_up, down] = experts(g).map(|p| p.kernel().unwrap_or_else(|e| panic!("{e}")));
     let scaled = |group: u32| {
         ArgSpec::Scaled(GroupScaled {
             codes: FloatKind::F8E4M3FN,
@@ -116,16 +197,21 @@ fn an_fp8_bank_is_taken_as_codes_with_a_scale_per_output_channel() {
             activations: triton_frontend::ttir::Activations::DynamicPerRow,
         })
     };
-    for (p, want) in [
-        ("gate", scaled(g.hidden)),
-        ("up", scaled(g.hidden)),
-        (
-            "down",
-            scaled(g.bound_inter().unwrap_or_else(|e| panic!("{e}"))),
-        ),
-        ("x", ArgSpec::parse("*fp16").expect("a signature spelling")),
+    let f16 = ArgSpec::parse("*fp16").expect("a signature spelling");
+    let bound = g.bound_inter().unwrap_or_else(|e| panic!("{e}"));
+    for (k, p, want) in [
+        (&gate_up, "gate", scaled(g.hidden)),
+        (&gate_up, "up", scaled(g.hidden)),
+        (&gate_up, "x", f16.clone()),
+        (&down, "down", scaled(bound)),
+        (&down, "act", f16),
     ] {
-        assert_eq!(k.spec.signature.get(p), Some(&want), "`{p}`");
+        assert_eq!(
+            k.spec.signature.get(p),
+            Some(&want),
+            "{}'s `{p}`",
+            k.spec.kernel
+        );
     }
 }
 
@@ -141,51 +227,46 @@ fn contracts_codes(what: &str, ops: &[Op]) {
     );
 }
 
-/// Both entry points lower to SuperDSC with fp8 banks, contracting codes.
+/// Every program of `programs` lowered, each contracting codes ([`contracts_codes`]); those that
+/// fail to lower, or lower to nothing, named.
+fn uncoded(programs: impl IntoIterator<Item = MoeProgram>) -> Vec<String> {
+    programs
+        .into_iter()
+        .filter_map(|p| match lowered(p) {
+            Ok(ops) if !ops.is_empty() => {
+                contracts_codes(&format!("{p:?}"), &ops);
+                None
+            }
+            Ok(_) => Some(format!("{p:?}: no ops")),
+            Err(e) => Some(format!("{p:?}: {e}")),
+        })
+        .collect()
+}
+
+/// Both forms of both expert programs lower with fp8 banks, contracting codes.
 #[test]
-fn both_entry_points_lower_with_fp8_banks() {
-    for tokens in [1, 64] {
-        let ops = lowered(small_fp8(tokens))
-            .unwrap_or_else(|e| panic!("moe.py at {tokens} rows, fp8 banks: {e}"));
-        contracts_codes(&format!("moe.py at {tokens} rows"), &ops);
-    }
+fn both_forms_lower_with_fp8_banks() {
+    let failed = uncoded([1, 64].into_iter().flat_map(|t| experts(fp8(small(t)))));
+    assert!(failed.is_empty(), "fp8 banks:\n{}", failed.join("\n"));
 }
 
 /// The persistent form with fp8 banks at gemma-4-26b's geometry, at every experts-a-trip the
 /// reference's fit admits ([`ExpertGroup::new`]) — the groups the bake prices
-/// ([`RoutedBlockGeometry::grouped`]): a trip reads `GROUP` experts' codes and their scales as one
-/// window of each bank.
+/// ([`MoeProgram::grouped`]): a trip reads `GROUP` experts' codes and their scales as one window
+/// of each bank.
 #[test]
 fn the_persistent_form_lowers_fp8_banks_at_every_group() {
-    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
-    let at = RoutedBlockGeometry {
-        banks: RoutedBanks {
-            gate: Fp8Dynamic,
-            up: Fp8Dynamic,
-            down: Fp8Dynamic,
-        },
-        ..gemma_4_26b(64)
-    };
+    let g = fp8(gemma_4_26b(64));
     let cores = ktir_superdsc::device_gen::BUILD_CORES;
-    let failed: Vec<String> = std::iter::once(ExpertGroup::ONE)
-        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, at.experts, cores)))
-        .filter_map(|group| {
-            let g = RoutedBlockGeometry { group, ..at };
-            match lowered(g) {
-                Ok(ops) if !ops.is_empty() => {
-                    contracts_codes(&format!("{} a trip", group.get()), &ops);
-                    None
-                }
-                Ok(_) => Some(format!("{} a trip: no ops", group.get())),
-                Err(e) => Some(format!("{} a trip: {e}", group.get())),
-            }
-        })
+    let groups: Vec<ExpertGroup> = std::iter::once(ExpertGroup::ONE)
+        .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, g.experts, cores)))
         .collect();
-    assert!(
-        failed.is_empty(),
-        "fp8 routed block:\n{}",
-        failed.join("\n")
+    let failed = uncoded(
+        groups
+            .iter()
+            .flat_map(|&group| [MoeProgram::GateUp(g, group), MoeProgram::Down(g, group)]),
     );
+    assert!(failed.is_empty(), "fp8 experts:\n{}", failed.join("\n"));
 }
 
 /// ⭐ A BLOCK OF CODES GROUPS AT LEAST AS WIDE AS ITS bf16 TWIN, AND RUNS SOONER — at every
@@ -198,27 +279,20 @@ fn the_persistent_form_lowers_fp8_banks_at_every_group() {
 /// rows, and the fp8 block took one expert a trip there — 3342 ops a block against 1202.
 #[test]
 fn an_fp8_block_groups_at_least_as_wide_as_its_bf16_twin_and_runs_sooner() {
-    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
     for tokens in [64u32, 128, 256, 512] {
         let bf16 = gemma_4_26b(tokens);
-        let fp8 = RoutedBlockGeometry {
-            banks: RoutedBanks {
-                gate: Fp8Dynamic,
-                up: Fp8Dynamic,
-                down: Fp8Dynamic,
-            },
-            ..bf16
-        };
-        let at = |g: RoutedBlockGeometry| {
-            let g = g
-                .grouped()
+        let at = |g: ExpertGeometry| {
+            let group = g
+                .walk()
                 .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
-            let t = g
-                .device_time()
-                .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
-            (g.group.get(), t)
+            let [gate_up, down] =
+                [MoeProgram::GateUp(g, group), MoeProgram::Down(g, group)].map(|p| {
+                    p.device_time()
+                        .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {p:?}: {e}"))
+                });
+            (group.get(), gate_up + down)
         };
-        let ((wb, tb), (wf, tf)) = (at(bf16), at(fp8));
+        let ((wb, tb), (wf, tf)) = (at(bf16), at(fp8(bf16)));
         assert!(
             wf >= wb,
             "{tokens} rows: the fp8 block's {wf} experts a trip against its bf16 twin's {wb}"
@@ -230,55 +304,41 @@ fn an_fp8_block_groups_at_least_as_wide_as_its_bf16_twin_and_runs_sooner() {
     }
 }
 
-/// The fp8 block at gemma-4-26b's geometry at every row count a decode or a prefill chunk bakes
-/// below the persistent form's: several tokens' rows, each quantized on its own.
+/// Both fp8 expert programs at gemma-4-26b's geometry at every row count a decode or a prefill
+/// chunk bakes below the persistent form's: several tokens' rows, each quantized on its own.
 #[test]
 fn the_fp8_block_lowers_at_several_rows() {
-    use scratchy_subtile::lower::ExpertWeight::Fp8Dynamic;
-    let failed: Vec<String> = (2..=16)
-        .filter_map(|tokens| {
-            let g = RoutedBlockGeometry {
-                banks: RoutedBanks {
-                    gate: Fp8Dynamic,
-                    up: Fp8Dynamic,
-                    down: Fp8Dynamic,
-                },
-                ..gemma_4_26b(tokens)
-            };
-            match lowered(g) {
-                Ok(ops) => {
-                    contracts_codes(&format!("{tokens} rows"), &ops);
-                    None
-                }
-                Err(e) => Some(format!("{tokens} rows: {e}")),
-            }
+    let failed = uncoded((2..=16).flat_map(|tokens| experts(fp8(gemma_4_26b(tokens)))));
+    assert!(failed.is_empty(), "fp8 experts:\n{}", failed.join("\n"));
+}
+
+#[test]
+fn the_gathered_form_lowers_at_gemma_4_26b_geometry() {
+    for p in experts(gemma_4_26b(1)) {
+        let ops = lowered(p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+        eprintln!(
+            "{} at gemma-4-26b: {} descriptors {:?}",
+            entry(p),
+            ops.len(),
+            histogram(&ops)
+        );
+        assert!(!ops.is_empty());
+    }
+}
+
+/// Each call of a program's lowering: its function and whether it reads through an index.
+fn calls(p: MoeProgram) -> Vec<(String, bool)> {
+    let ops = lowered(p).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+    ops.iter()
+        .flat_map(|o| {
+            o.dsc().dscs_.dsc().computeOp_.iter().map(|c| {
+                (
+                    c.opFuncName.to_string(),
+                    !c.indirectAccessIndexLabeledDs.is_empty(),
+                )
+            })
         })
-        .collect();
-    assert!(
-        failed.is_empty(),
-        "fp8 routed block:\n{}",
-        failed.join("\n")
-    );
-}
-
-#[test]
-fn the_persistent_entry_point_lowers_to_superdsc() {
-    // The persistent form runs past the gathered form's tokens (R:1155), at a whole stick of them:
-    // its route is stored expert-major through a transpose, which the device states over whole
-    // sticks of both extents.
-    let ops = lowered(small(64)).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
-    assert!(!ops.is_empty(), "moe_persistent emitted no ops");
-}
-
-#[test]
-fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
-    let ops = lowered(gemma_4_26b(1)).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
-    eprintln!(
-        "moe_gathered at gemma-4-26b: {} descriptors {:?}",
-        ops.len(),
-        histogram(&ops)
-    );
-    assert!(!ops.is_empty());
+        .collect()
 }
 
 /// ⭐ THE GATHERED FORM READS ITS EXPERTS WHERE THEY LIE — each token's gate, up and down are one
@@ -287,64 +347,44 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
 #[test]
 fn the_gathered_form_reads_its_experts_where_they_lie() {
     for tokens in [1usize, 2, 4, 8, 16] {
-        let ops = lowered(gemma_4_26b(tokens as u32))
-            .unwrap_or_else(|e| panic!("moe_gathered at {tokens} tokens: {e}"));
-        let calls: Vec<(String, bool)> = ops
-            .iter()
-            .flat_map(|o| {
-                o.dsc().dscs_.dsc().computeOp_.iter().map(|c| {
-                    (
-                        c.opFuncName.to_string(),
-                        !c.indirectAccessIndexLabeledDs.is_empty(),
-                    )
-                })
-            })
-            .collect();
-        let count = |func: &str, indirect: bool| {
-            calls
-                .iter()
-                .filter(|(f, i)| f == func && *i == indirect)
-                .count()
-        };
-        assert_eq!(
-            (count("batchmatmul", true), count("batchmatmul", false)),
-            (3 * tokens, 0),
-            "{tokens} tokens: one gathered contraction a projection a token: {calls:?}"
-        );
-        assert_eq!(
-            count("identity", true),
-            0,
-            "{tokens} tokens: a selected expert's block copied out of its bank: {calls:?}"
-        );
-        // Gate, up and down gather by the same experts at the same column blocks, so a token
-        // states its index twice and no more: the experts themselves, and the widened rows all
-        // three contractions read.
-        assert_eq!(
-            count("fp32toint32", false),
-            2 * tokens,
-            "{tokens} tokens: one widened index a token, read by all three contractions: {calls:?}"
-        );
+        for (p, projections) in experts(gemma_4_26b(tokens as u32)).into_iter().zip([2, 1]) {
+            let calls = calls(p);
+            let count = |func: &str, indirect: bool| {
+                calls
+                    .iter()
+                    .filter(|(f, i)| f == func && *i == indirect)
+                    .count()
+            };
+            let name = entry(p);
+            assert_eq!(
+                (count("batchmatmul", true), count("batchmatmul", false)),
+                (projections * tokens, 0),
+                "{name}, {tokens} tokens: one gathered contraction a projection a token: {calls:?}"
+            );
+            assert_eq!(
+                count("identity", true),
+                0,
+                "{name}, {tokens} tokens: a selected expert's block copied out of its bank: \
+                 {calls:?}"
+            );
+        }
     }
 }
 
 /// ⭐ A TOKEN'S ROW IS SPRAYED IN MOVES THAT DO NOT GROW WITH ITS WIDTH. Past one token the row is
 /// one row of the multi-row `x`, its sticks a row-block apart: it is copied out whole and sprayed
-/// from the copy, never moved a stick at a time — so the copies of a batch are the same at any
-/// hidden width the down blocks split alike (2816 and 1536 are 44 and 24 sticks, both read in 4
-/// column blocks).
+/// from the copy, never moved a stick at a time — so the gate·up program's copies of a batch are
+/// the same at any hidden width.
 #[test]
 fn a_tokens_spray_does_not_grow_with_the_hidden_width() {
     let copies = |hidden: u32| {
-        let ops = lowered(RoutedBlockGeometry {
+        let [gate_up, _] = experts(ExpertGeometry {
             hidden,
             ..gemma_4_26b(4)
-        })
-        .unwrap_or_else(|e| panic!("moe_gathered at hidden {hidden}: {e}"));
-        ops.iter()
-            .flat_map(|o| o.dsc().dscs_.dsc().computeOp_.iter())
-            .filter(|c| {
-                c.opFuncName.to_string() == "identity" && c.indirectAccessIndexLabeledDs.is_empty()
-            })
+        });
+        calls(gate_up)
+            .iter()
+            .filter(|(f, indirect)| f == "identity" && !indirect)
             .count()
     };
     assert_eq!(
@@ -355,10 +395,11 @@ fn a_tokens_spray_does_not_grow_with_the_hidden_width() {
 }
 
 /// Each gathered contraction's `[entries, 1, n]` result, in program order.
-fn contractions(g: RoutedBlockGeometry) -> Vec<Vec<i64>> {
-    let node = routed_block_kernel(g)
+fn contractions(p: MoeProgram) -> Vec<Vec<i64>> {
+    let node = p
+        .kernel()
         .and_then(|k| k.program())
-        .unwrap_or_else(|e| panic!("routed block: {e}"));
+        .unwrap_or_else(|e| panic!("{p:?}: {e}"));
     node.func
         .ops_deep()
         .into_iter()
@@ -367,15 +408,23 @@ fn contractions(g: RoutedBlockGeometry) -> Vec<Vec<i64>> {
         .collect()
 }
 
-/// ⭐ A GATHERED BLOCK IS READ IN THE COLUMN BLOCKS THE CORES HOLD — at gemma-4-26b the block binds
-/// its intermediate at 768 (704 is 11 sticks, no division 8 entries leave room for; 768 is 12), so
-/// one token's 8 gate and up blocks `[2816, 768]` are 32 `[2816, 192]` column blocks and its 8 down
-/// blocks `[768, 2816]` (44 sticks) 32 `[768, 704]`. Both forms bind the same 768.
+/// Both expert programs' gathered contractions, gate·up's then down's.
+fn both_contractions(g: ExpertGeometry) -> [Vec<Vec<i64>>; 2] {
+    experts(g).map(contractions)
+}
+
+/// ⭐ A GATHERED BLOCK IS READ IN THE COLUMN BLOCKS THE CORES HOLD — at gemma-4-26b the experts
+/// bind their intermediate at 768 (704 is 11 sticks, no division 8 entries leave room for; 768 is
+/// 12), so one token's 8 gate and up blocks `[2816, 768]` are 32 `[2816, 192]` column blocks and
+/// its 8 down blocks `[768, 2816]` (44 sticks) 32 `[768, 704]`. Both forms bind the same 768.
 #[test]
 fn a_gathered_down_block_is_read_in_column_blocks() {
     assert_eq!(
-        contractions(gemma_4_26b(1)),
-        [vec![32, 1, 192], vec![32, 1, 192], vec![32, 1, 704]]
+        both_contractions(gemma_4_26b(1)),
+        [
+            vec![vec![32, 1, 192], vec![32, 1, 192]],
+            vec![vec![32, 1, 704]]
+        ]
     );
     for tokens in [1, 16, 17, 64] {
         assert_eq!(
@@ -391,56 +440,112 @@ fn a_gathered_down_block_is_read_in_column_blocks() {
 #[test]
 fn an_intermediate_the_cores_divide_binds_as_it_is() {
     assert_eq!(small(1).bound_inter(), Ok(64));
-    let g = RoutedBlockGeometry {
+    let g = ExpertGeometry {
         inter: 768,
         ..gemma_4_26b(1)
     };
     assert_eq!(g.bound_inter(), Ok(768));
     assert_eq!(
-        contractions(g),
-        [vec![32, 1, 192], vec![32, 1, 192], vec![32, 1, 704]]
+        both_contractions(g),
+        [
+            vec![vec![32, 1, 192], vec![32, 1, 192]],
+            vec![vec![32, 1, 704]]
+        ]
     );
 }
 
 /// The near-miss: the widened index carries `E·s` rows through fp16, exact only up to 2^11, so
-/// 1024 experts read in 4 column blocks (4096 rows) leave every contraction whole — and the block,
-/// whose gate the bound width would read no differently, binds at its own 704.
+/// 1024 experts read in 4 column blocks (4096 rows) leave every contraction whole — and the
+/// experts, whose gate the bound width would read no differently, bind at their own 704.
 #[test]
 fn a_gathered_block_past_fp16_exact_rows_is_read_whole() {
-    let g = RoutedBlockGeometry {
+    let g = ExpertGeometry {
         experts: 1024,
         ..gemma_4_26b(1)
     };
     assert_eq!(g.bound_inter(), Ok(704));
     assert_eq!(
-        contractions(g),
-        [vec![8, 1, 704], vec![8, 1, 704], vec![8, 1, 2816]]
+        both_contractions(g),
+        [
+            vec![vec![8, 1, 704], vec![8, 1, 704]],
+            vec![vec![8, 1, 2816]]
+        ]
     );
 }
 
 /// Every decode batch and prompt chunk the bake's ladder asks for lowers in the form its token
-/// count takes (`RoutedBlockGeometry`'s form by the expert bytes it moves): the gathered form one
-/// token after another; the persistent form past it, its route transposed through the padded copy.
+/// count takes (by the expert bytes it moves, [`ExpertGeometry::gathered`]), each expert program
+/// at the group it picks, and the route at every batch.
 #[test]
 fn every_batch_lowers_at_gemma_4_26b_geometry() {
-    let failed: Vec<String> = [2, 4, 8, 16, 25, 32, 35, 64, 71, 80, 88, 96, 112, 128]
-        .into_iter()
-        .filter_map(|tokens| match lowered(gemma_4_26b(tokens)) {
-            Ok(ops) if !ops.is_empty() => None,
-            Ok(_) => Some(format!("{tokens} tokens: no ops")),
-            Err(e) => Some(format!("{tokens} tokens: {e}")),
-        })
-        .collect();
-    assert!(failed.is_empty(), "routed block:\n{}", failed.join("\n"));
+    let mut failed = Vec::new();
+    let mut programs = Vec::new();
+    for tokens in [1, 2, 4, 8, 16, 25, 32, 35, 64, 71, 80, 88, 96, 112, 128] {
+        programs.push(route(tokens, 128, 8, GEMMA_ROUTE));
+        for p in experts(gemma_4_26b(tokens)) {
+            match p.grouped() {
+                Ok(p) => programs.push(p),
+                Err(e) => failed.push(format!("{p:?}: its group: {e}")),
+            }
+        }
+    }
+    failed.extend(unlowered(programs));
+    assert!(failed.is_empty(), "gemma-4-26b:\n{}", failed.join("\n"));
 }
 
+/// A route that states neither a normalization nor a scale, a softmax over sigmoid picks, and a
+/// renorm over scaled logits lower too: each is a constexpr of the one entry.
 #[test]
-fn the_persistent_entry_point_lowers_at_gemma_4_26b_geometry() {
-    let ops = lowered(gemma_4_26b(64)).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
-    eprintln!(
-        "moe_persistent at gemma-4-26b: {} descriptors {:?}",
-        ops.len(),
-        histogram(&ops)
-    );
-    assert!(!ops.is_empty());
+fn every_route_the_tape_states_lowers() {
+    let mut routes = Vec::new();
+    for row in [RouterRow::SigmoidBias, RouterRow::ExpertScale] {
+        for norm in [PickNorm::Unstated, PickNorm::Softmax, PickNorm::BySum] {
+            for (scale, last_scale) in [(None, None), (Some(0.25), Some(1.8))] {
+                routes.push(Route {
+                    row,
+                    scale,
+                    norm,
+                    last_scale,
+                });
+            }
+        }
+    }
+    let failed = unlowered(routes.into_iter().map(|r| route(1, 64, 8, r)));
+    assert!(failed.is_empty(), "routes:\n{}", failed.join("\n"));
+}
+
+/// An activation no entry of `kernels/moe.py` computes is refused by name, never bound to another's
+/// entry: none computes gpt-oss's SwiGLU.
+#[test]
+fn an_activation_no_entry_computes_is_refused() {
+    for p in experts(ExpertGeometry {
+        act: GatedAct::SwigluOai,
+        ..glm_4_7_flash(1)
+    }) {
+        let refusal = p.kernel().err().unwrap_or_default();
+        assert!(
+            refusal.contains("has no entry computing"),
+            "{p:?}: {refusal:?}"
+        );
+    }
+}
+
+/// Every decode batch and prompt chunk glm-4.7-flash's ladder asks for lowers in the form its
+/// token count takes: the gathered expert programs up to 16 tokens (4 picks each of 64 experts),
+/// the persistent past it, each at the group it picks; and its route at every batch.
+#[test]
+fn every_batch_lowers_at_glm_4_7_flash_geometry() {
+    let mut failed = Vec::new();
+    let mut programs = Vec::new();
+    for tokens in [1, 2, 4, 8, 16, 17, 32, 64, 128, 256, 512] {
+        programs.push(route(tokens, 64, 4, GLM_ROUTE));
+        for p in experts(glm_4_7_flash(tokens)) {
+            match p.grouped() {
+                Ok(p) => programs.push(p),
+                Err(e) => failed.push(format!("{p:?}: its group: {e}")),
+            }
+        }
+    }
+    failed.extend(unlowered(programs));
+    assert!(failed.is_empty(), "glm-4.7-flash:\n{}", failed.join("\n"));
 }

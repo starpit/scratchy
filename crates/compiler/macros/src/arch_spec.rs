@@ -117,6 +117,11 @@ pub struct DeclaredArchSpec {
     pub target_capture_layers: Option<String>,
     /// Weights at the checkpoint's top level beside the decoder root, as `lm_head` is.
     pub top_level_weights: Vec<String>,
+    /// The config key that states how many layers the arch's checkpoint stores past its decoder's
+    /// last, numbered on from it (`checkpoint_trailing_layers`: a DeepSeek-style prediction head,
+    /// `layers.{num_hidden_layers}.*`), which no variant of the arch reads. `None`: its checkpoint
+    /// stores none.
+    pub trailing_layers: Option<String>,
     pub tie_default: Option<bool>,
     pub bound_defaults: Vec<(String, u64)>,
     /// Float-valued analogue of `bound_defaults` for arch-constant

@@ -335,11 +335,67 @@ pub struct AffineSharedFusedMoELayer {
 }
 
 // ---------------------------------------------------------------------------
-// SharedFusedMoELayer (enum: Affine)
+// PerTensorFusedMoELayer (a fused bundle's own tensors, each staged as stored)
+// ---------------------------------------------------------------------------
+
+/// One projection of every routed expert, stacked expert-major as its checkpoint stores it:
+/// `[experts · out, in]`.
+#[derive(Clone, Copy)]
+pub enum ExpertBankTensors {
+    /// 16-bit weights.
+    Dense(GpuTensor),
+    /// e4m3 codes and their scales, one a row (`[experts · out, 1]`).
+    Fp8 { codes: GpuTensor, scales: GpuTensor },
+}
+
+impl ExpertBankTensors {
+    /// The bank's weights: a dense bank's own, an fp8 bank's codes.
+    pub fn weights(&self) -> GpuTensor {
+        match *self {
+            Self::Dense(w) | Self::Fp8 { codes: w, .. } => w,
+        }
+    }
+
+    /// The bank's scales: `None` for a dense bank, which has none.
+    pub fn scales(&self) -> Option<GpuTensor> {
+        match *self {
+            Self::Dense(_) => None,
+            Self::Fp8 { scales, .. } => Some(scales),
+        }
+    }
+
+    /// `[experts, in, out]`, read off the weights' `[experts · out, in]`.
+    fn extents(&self, experts: usize) -> Option<Vec<usize>> {
+        match *self.weights().shape() {
+            [rows, input] if experts != 0 && (rows as usize).is_multiple_of(experts) => {
+                Some(vec![experts, input as usize, rows as usize / experts])
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A fused MoE bundle as its checkpoint's own tensors, each in the format it is stored in: what a
+/// target whose launch sources carry one tensor each loads. It holds no shared expert.
+pub struct PerTensorFusedMoELayer {
+    /// The router's dense `[num_experts, hidden]` projection.
+    pub router: GpuTensor,
+    /// A corrected router's `[num_experts]` score correction; `None` for a router without one.
+    pub correction: Option<GpuTensor>,
+    /// The gate projections; `None` for an ungated bank.
+    pub gate: Option<ExpertBankTensors>,
+    pub up: ExpertBankTensors,
+    pub down: ExpertBankTensors,
+    pub num_experts: usize,
+}
+
+// ---------------------------------------------------------------------------
+// SharedFusedMoELayer (enum: Affine, or the checkpoint's own tensors)
 // ---------------------------------------------------------------------------
 
 pub enum SharedFusedMoELayer {
     Affine(Box<AffineSharedFusedMoELayer>),
+    PerTensor(Box<PerTensorFusedMoELayer>),
 }
 
 // ---------------------------------------------------------------------------
@@ -533,11 +589,29 @@ impl scratchy_tensors::typed::RoleExtents for FusedMoELayer {
     }
 }
 
+impl PerTensorFusedMoELayer {
+    /// Its router's, its score correction's and its banks' roles: no shared expert's.
+    fn extents_at(&self, role: BundleRole) -> Option<Vec<usize>> {
+        match role {
+            BundleRole::Router => transposed(&self.router),
+            BundleRole::Correction => self.correction.map(|t| vec![t.numel()]),
+            BundleRole::Gate => self.gate.and_then(|b| b.extents(self.num_experts)),
+            BundleRole::Up => self.up.extents(self.num_experts),
+            BundleRole::Down => self.down.extents(self.num_experts),
+            _ => None,
+        }
+    }
+}
+
 /// A routed MoE beside a shared expert: the routed bank's roles, the score correction, and the
-/// shared expert's gate and up (its fused gate+up's halves), down and sigmoid gate.
+/// shared expert's gate and up (its fused gate+up's halves), down and sigmoid gate. Its own
+/// tensors' bundle ([`PerTensorFusedMoELayer`]) answers for itself.
 impl scratchy_tensors::typed::RoleExtents for SharedFusedMoELayer {
     fn role_extents(&self, role: BundleRole) -> Option<Vec<usize>> {
-        let Self::Affine(l) = self;
+        let l = match self {
+            Self::Affine(l) => l,
+            Self::PerTensor(l) => return l.extents_at(role),
+        };
         if let Some(routed) = l.routed.routed_role(role) {
             return routed;
         }

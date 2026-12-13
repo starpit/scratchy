@@ -666,6 +666,40 @@ fn whole_block(
     }
 }
 
+/// ⭐ A COLUMN WINDOW IS ONE BLOCK COPY — `SliceCols`' `[offset, offset + cols)` of each row of its
+/// operand, placed as the output: `blockcopy.py`'s one identity over the window's run of stick
+/// columns, which stick-major storage holds contiguous. The window and both widths are whole
+/// sticks by the copy's own law ([`scratchy_triton_splice::lower_block_copy`]), which names the
+/// one that is not.
+fn slice_cols<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    offset: u32,
+    cols: u32,
+) -> NodeLowering<T> {
+    use scratchy_subtile::subtile_ir::{Range, Region, TensorRegion};
+    let x = node.inputs[0];
+    let window = TensorRegion {
+        tensor: x.tensor,
+        region: Region {
+            rows: x.region.rows,
+            cols: Range::new(x.region.cols.start + offset, Extent::lit(cols)),
+        },
+    };
+    let stored = |t: TensorId| ir.tensors[t.index()].cols.len();
+    match scratchy_triton_splice::lower_block_copy(
+        node,
+        window,
+        stored(x.tensor),
+        node.output,
+        stored(node.output.tensor),
+        &format!("slicecols_s{}", node.id.index()),
+    ) {
+        Ok(e) => NodeLowering::Ops(vec![e]),
+        Err(reason) => NodeLowering::Unhandled(reason),
+    }
+}
+
 /// ⭐ WHAT AN EXCHANGE SENDS — a collective's first exchange its node's own operand; every later
 /// one (an all-reduce's round past 0) the running sum entering it, the node's output, which the
 /// round before wrote. The emitter's consumes and the bake's emulator gate both read it here.
@@ -1092,6 +1126,25 @@ impl WeightFolds {
         Self::seated(ir, crate::window_cuts::WindowCuts::of_launch_tape(ir))
     }
 
+    /// `node` with every operand that is a read-through output ([`read_through_sources`]) bound
+    /// to the bytes it reads through to — the node itself where it has none.
+    fn bound<'n, F: RopeForm>(
+        &self,
+        node: &'n SubtileNode<F>,
+    ) -> std::borrow::Cow<'n, SubtileNode<F>> {
+        let sources = &self.read_through_source;
+        if !node.inputs.iter().any(|r| sources.contains_key(&r.tensor)) {
+            return std::borrow::Cow::Borrowed(node);
+        }
+        let mut owned = node.clone();
+        for r in &mut owned.inputs {
+            if let Some(&src) = sources.get(&r.tensor) {
+                r.tensor = src;
+            }
+        }
+        std::borrow::Cow::Owned(owned)
+    }
+
     fn seated<F: RopeForm>(
         ir: &SubtileIR<F>,
         cuts: Result<crate::window_cuts::WindowCuts, String>,
@@ -1171,52 +1224,72 @@ pub(crate) fn read_through_sources<F: RopeForm>(
     source
 }
 
-/// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED BLOCKS: a step a block absorbed lowers nothing of
-/// its own, the combine that drives a block lowers the block's one program
-/// ([`scratchy_triton_splice::lower_routed_block`]), and every other node is [`lower_one_node`]'s.
+/// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the route's kernel takes
+/// the router logits in (the reference's boundary), so the two router ops ahead of it lower as
+/// what each op's own definition says it is: `RouterNorm` is `rmsnorm(x, router.scale)`, an RMS
+/// norm at the `Scale` gain (gemma's `(1 + w)` does not apply to it), and `RouterLogits` is
+/// `x · W_router` against its `[hidden, experts]` projection, a matmul `experts` wide. Its weight is
+/// dense: its two operands state no scale (an fp8 weight states one), and spyre has no affine row.
+/// Every other node keeps its op. Run on the graph before any lowering reads it, so nothing past
+/// here sees a router op.
+pub fn plain_router_ops<F: RopeForm>(ir: &mut SubtileIR<F>) {
+    for n in &mut ir.nodes {
+        let plain = match n.op {
+            SubOp::RouterNorm { eps, .. } => SubOp::RmsNorm {
+                eps,
+                gain: scratchy_subtile::subtile_ir::GainConvention::Scale,
+            },
+            SubOp::RouterLogits { experts, .. } => SubOp::MatmulTile {
+                n: experts.get(),
+                weight: scratchy_subtile::lower::GemmWeight::Dense,
+            },
+            _ => continue,
+        };
+        n.op = plain;
+    }
+}
+
+/// ⭐ ONE NODE OF THE WALK, UNDER THE GRAPH'S FACTS: the driver of a MoE block's program lowers
+/// that program ([`crate::node_folds::MoeRun::lower`]), a step a fold absorbed lowers nothing of
+/// its own, a fold's driver lowers as the fused program it drives
+/// ([`crate::node_folds::NodeFolds::run_as`]), a latent attention's step lowers over its graph's
+/// sources ([`crate::latent::LatentGraph::lower`]), and every other node is [`lower_one_node`]'s.
 pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     folds: &WeightFolds,
-    blocks: &crate::routed_block::RoutedBlocks,
+    facts: &crate::latent::GraphFacts,
     active_cap: ActiveCap,
     rows_are_requests: bool,
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> NodeLowering<T> {
-    if blocks.absorbs(node.id) {
-        return NodeLowering::Ops(Vec::new());
-    }
-    let Some(block) = blocks.driven_by(node.id) else {
-        return lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows);
-    };
-    let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
-        let g = block.geometry;
-        let minted = blocks
-            .minted(node.id)
-            .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
-        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, &block.nodes)?;
-        let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
-            ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
+    if let Some(run) = facts.folds.moe(node.id) {
+        return match run.lower(format!("moe_s{}", node.id.index())) {
+            Ok(v) => NodeLowering::Ops(v),
+            Err(e) => NodeLowering::Unhandled(e),
         };
-        let compiler_buffers: Vec<ktir_superdsc::ktir_node::BufferId> = minted
-            .compiler_buffers
-            .iter()
-            .copied()
-            .map(buffer)
-            .collect();
-        scratchy_triton_splice::lower_routed_block(
-            format!("moe_s{}", node.id.index()),
-            g,
-            scratchy_triton_splice::RoutedBlockOperands {
-                tensors,
-                compiler_buffers: &compiler_buffers,
-            },
-        )
-    })();
-    match lowered {
-        Ok(v) => NodeLowering::Ops(v),
-        Err(e) => NodeLowering::Unhandled(e),
     }
+    let Some(run) = facts.folds.run_as(node) else {
+        return NodeLowering::Ops(Vec::new());
+    };
+    let node: &SubtileNode<F> = &run;
+    if let Some(latent) = &facts.latent {
+        // A reader of a read-through output binds its operand, as every node's does.
+        let bound = folds.bound(node);
+        let node: &SubtileNode<F> = &bound;
+        let paged_rows = scratchy_triton_splice::PagedRows::of_requests(rows_are_requests);
+        if let Some(lowered) = latent.lower(node, ir, active_cap, paged_rows, query_rows) {
+            return match lowered {
+                Ok(ops) => NodeLowering::Ops(ops),
+                Err(why) => NodeLowering::Unhandled(format!(
+                    "{} t{}: {why}",
+                    node.op.name(),
+                    node.output.tensor.index()
+                )),
+            };
+        }
+    }
+    lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows)
 }
 
 /// Lower ONE [`SubtileNode`] to its SuperDSC op(s) — the single source of the the
@@ -1260,24 +1333,8 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // tid at, so the descriptor half does not move.
     // A reshape that changes no extent is the same case ([`read_through_nodes`]): its output is its
     // operand's bytes, in its operand's layout, so a reader keeps its region and binds the operand.
-    let fold_sources = &folds.read_through_source;
-    let rewritten;
-    let node: &SubtileNode<F> = if node
-        .inputs
-        .iter()
-        .any(|r| fold_sources.contains_key(&r.tensor))
-    {
-        let mut owned = node.clone();
-        for r in &mut owned.inputs {
-            if let Some(&src) = fold_sources.get(&r.tensor) {
-                r.tensor = src;
-            }
-        }
-        rewritten = owned;
-        &rewritten
-    } else {
-        node
-    };
+    let bound = folds.bound(node);
+    let node: &SubtileNode<F> = &bound;
     let lowered = match &node.op {
         // The rest of the arch vocabulary. It reaches this emitter because the SHARED
         // front end expresses every op instead of asserting the unsupported ones away
@@ -1296,12 +1353,23 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         | SubOp::GatedDeltaNet
         | SubOp::Mamba2 { .. }
         | SubOp::ExpertAct { .. }
-        | SubOp::Mean
-        | SubOp::SliceCols { .. }
-        | SubOp::MlaRopeQ { .. }
-        | SubOp::MlaAppend { .. }
-        | SubOp::HeadMatmul { .. }
-        | SubOp::MlaAttend { .. } => Unhandled(format!("{:?} has no SuperDSC kernel", node.op)),
+        | SubOp::Mean => Unhandled(format!("{:?} has no SuperDSC kernel", node.op)),
+        // A latent attention's steps lower over their graph's sources
+        // ([`crate::latent::LatentGraph::lower`], [`lower_walked_node`]'s arm): the ops name none.
+        SubOp::MlaRopeQ { .. } | SubOp::MlaAppend { .. } | SubOp::MlaAttend { .. } => Unhandled(
+            "a latent attention's step lowers over its graph's latent sources, and this walk \
+             holds none"
+                .to_string(),
+        ),
+        SubOp::SliceCols { offset, cols } => slice_cols(node, ir, *offset, *cols),
+        // ⭐ A MATMUL PER HEAD — `kernels/headmatmul.py`: one windowed contraction a head, over
+        // its lanes of the activation, its block of the one kernel and its lanes of the output.
+        SubOp::HeadMatmul { .. } => {
+            match scratchy_triton_splice::lower(node, ir, rows_are_requests) {
+                Ok(e) => Ops(vec![e]),
+                Err(reason) => Unhandled(reason),
+            }
+        }
         // ⭐ THE ALL-REDUCE'S CONSUMES. The exchange itself is not a program — the bundle's CB
         // pipeline sends this rank's running sum into its round's partner's window and waits for
         // the partner's before the round's consume launches (`bundle::collective::cb_pipeline`).
@@ -1325,12 +1393,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // fixed list the registry's `@expansion` section states — a new expansion op
         // is E0004 here until it gets its own routing or refusal, exactly as before.
         //
-        // The remaining router rows are the biased routers — the rest of the
-        // Phase-2b worklist, refused BY NAME rather than silently substituted
-        // with a nearest-primitive guess.
+        // The biased routers. A route's program absorbs its corrected-sigmoid keys (the fold
+        // pass's `Route` row, [`crate::node_folds::SPYRE_FUSIONS`]), so one that reaches here
+        // stands in no route `kernels/moe.py` computes; no entry computes `RouteBias`. Each is
+        // refused BY NAME rather than silently substituted with a nearest-primitive guess.
         SubOp::RouteSigmoidBias { .. } | SubOp::RouteBias { .. } => Unhandled(format!(
-            "{:?} t{} needs the Phase-2b router rows — substituting a nearest primitive \
-             would run a different function and report success",
+            "{:?} t{} stands in no route `kernels/moe.py` computes — substituting a \
+             nearest primitive would run a different function and report success",
             node.op,
             node.output.tensor.index() as u32,
         )),
@@ -1341,7 +1410,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // the one path that exists.
         SubOp::RouterNorm { .. } | SubOp::RouterLogits { .. } => Unhandled(format!(
             "{:?} t{} reached the walk as a router op — the bake states it as the plain op it is \
-             (`routed_block::plain_router_ops`) before any lowering reads the graph",
+             ([`plain_router_ops`]) before any lowering reads the graph",
             node.op,
             node.output.tensor.index() as u32,
         )),
@@ -1634,7 +1703,7 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let bundle_layout = compute_bundle_layout::<T, F>(
         ir,
         // The unrolled lowering walks node by node: it folds nothing.
-        &crate::routed_block::RoutedBlocks::default(),
+        &crate::latent::GraphFacts::default(),
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &[],
@@ -1855,11 +1924,11 @@ pub struct BundleWiring {
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
     /// ⭐ THE BANKS STAGED IN A FRAME OTHER THAN THEIR TENSOR'S — `(tid, rows)` for every routed
-    /// block's bank whose staged frame ([`scratchy_triton_splice::BankRows::staged_frame`]) is not
-    /// its tensor's `[rows, cols]` ([`crate::routed_block::RoutedBlocks::banks`], the placement's
-    /// reading): a bank whose kernel binds rows its checkpoint does not state, or one whose kernel
-    /// reads its tensor's elements in another frame (a per-channel scale column read an expert a
-    /// row). The worker stages each expert's stated rows inside its staged ones, the rest zero,
+    /// block's or per-head matmul's bank whose staged frame
+    /// ([`scratchy_triton_splice::BankRows::staged_frame`]) is not its host `[rows, cols]`
+    /// ([`Self::tensor_shapes`]; [`banks_of_ir`], the placement's reading): a bank whose kernel
+    /// binds rows its checkpoint does not state, or one whose kernel reads its tensor's elements
+    /// in another frame (a per-channel scale column read an expert a row). The worker stages each expert's stated rows inside its staged ones, the rest zero,
     /// at the staged frame the placement frames it in.
     pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
 }
@@ -1985,17 +2054,161 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
     Ok(pairs)
 }
 
+/// ⭐ EVERY KERNEL WEIGHT'S HOST PAIR — the matmuls' operands ([`gemm_weight_host_pairs`]) and an
+/// untied model's embedding table, at the `[hidden, vocab]` its checkpoint holds
+/// ([`crate::embed_table::EmbedTable::kernel`]): the chained head's gather reads the table in a
+/// kernel's layout, and no matmul reads it (the table's own law), so the fact is the graph's
+/// ([`crate::latent::GraphFacts::table`]) on every rung — a prompt chunk's graph holds no gather
+/// and stages the same weight.
+pub(crate) fn kernel_host_pairs<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
+) -> Result<std::collections::BTreeMap<u32, (u32, u32)>, SuperDscError> {
+    let mut pairs = gemm_weight_host_pairs(ir)?;
+    pairs.extend(
+        facts
+            .table
+            .as_ref()
+            .map(crate::embed_table::EmbedTable::kernel),
+    );
+    Ok(pairs)
+}
+
+/// ⭐ THE BANK EACH PER-HEAD MATMUL READS — per weight a `HeadMatmul` reads, the bank of kernel
+/// blocks its heads' kernels are ([`scratchy_triton_splice::HeadKernelGeometry::bank`]), and per
+/// `weight_scale` one reads as its third operand, that bank's scales
+/// ([`scratchy_triton_splice::BankRows::channels`]).
+///
+/// The tape states the weight as its blocks, `[heads · k, n / heads]`, and the checkpoint holds
+/// each block `[n / heads, k]`, one head after another (`[heads, out, in]`, the `[out, in]` every
+/// projection's weight is stored in). Those bytes are a bank's rows: head `h`'s row its `[k, n /
+/// heads]` kernel block in disk order. So the weight is allocated, reserved, staged and read as
+/// every bank of kernel blocks is — a MoE program's expert bank the other — and
+/// `kernels/headmatmul.py` reads a row a head.
+///
+/// A weight read at any region but its whole stated blocks, by two per-head matmuls that disagree
+/// on its bank, or by a plain matmul too, is refused; so is a scale that is not one value per
+/// output channel.
+pub(crate) fn head_banks<F: RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Result<std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows>, SuperDscError> {
+    let mut banks: std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows> =
+        std::collections::BTreeMap::new();
+    let mut hold = |tid: u32, what: &str, bank: scratchy_triton_splice::BankRows| match banks
+        .insert(tid, bank)
+    {
+        Some(held) if held != bank => Err(SuperDscError(format!(
+            "head kernel {what} t{tid}: one per-head matmul reads it as {held:?} and another \
+             as {bank:?}"
+        ))),
+        _ => Ok(()),
+    };
+    for node in &ir.nodes {
+        let SubOp::HeadMatmul {
+            heads, k, n: out, ..
+        } = node.op
+        else {
+            continue;
+        };
+        let weight = &node.inputs[1];
+        let w = weight.tensor.index() as u32;
+        let head = scratchy_triton_splice::HeadKernelGeometry::of(
+            heads,
+            node.inputs[0].region.cols.len(),
+            k,
+            out,
+        )
+        .map_err(|e| SuperDscError(format!("head kernel t{w}: {e}")))?;
+        let stated = ir.tensors[weight.tensor.index()];
+        let blocks = (head.heads() * k, out / head.heads());
+        if (stated.rows.len(), stated.cols.len()) != blocks || weight.region != stated.whole() {
+            return Err(SuperDscError(format!(
+                "head kernel t{w}: its {} heads' `[{k}, {}]` blocks are `[{}, {}]`, read whole, \
+                 and the weight is stated `[{}, {}]` and read at {:?}",
+                head.heads(),
+                blocks.1,
+                blocks.0,
+                blocks.1,
+                stated.rows.len(),
+                stated.cols.len(),
+                weight.region
+            )));
+        }
+        let bank = head
+            .bank()
+            .map_err(|e| SuperDscError(format!("head kernel t{w}: {e}")))?;
+        hold(w, "weight", bank)?;
+        if let Some(scale) = node.inputs.get(2) {
+            let s = scale.tensor.index() as u32;
+            let t = ir.tensors[scale.tensor.index()];
+            let channels = bank.channels();
+            if u64::from(t.rows.len()) * u64::from(t.cols.len()) != channels.staged_elems()
+                || scale.region != t.whole()
+            {
+                return Err(SuperDscError(format!(
+                    "head kernel t{w}: its scales t{s} are `[{}, {}]`, read at {:?}, and its {} \
+                     heads' output channels are {} — one scale a channel, read whole",
+                    t.rows.len(),
+                    t.cols.len(),
+                    scale.region,
+                    head.heads(),
+                    channels.staged_elems()
+                )));
+            }
+            hold(s, "scales", channels)?;
+        }
+    }
+    let kernels = gemm_weight_host_pairs(ir)?;
+    if let Some(w) = banks.keys().find(|w| kernels.contains_key(w)) {
+        return Err(SuperDscError(format!(
+            "head kernel t{w}: a matmul reads it as its `[k, n]` kernel and a per-head matmul as \
+             its heads' bank — one weight is staged one way"
+        )));
+    }
+    Ok(banks)
+}
+
+/// ⭐ EVERY BANK OF THE GRAPH — each tensor a kernel reads as rows of a bank, with those rows: a
+/// MoE program's expert banks and their scales ([`crate::node_folds::NodeFolds::banks`]),
+/// and a per-head matmul's weight and its scales ([`head_banks`]). The one table the placement
+/// reserves a bank by and the wiring stages it by.
+pub(crate) fn banks_of_ir<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
+) -> Result<std::collections::BTreeMap<u32, scratchy_triton_splice::BankRows>, SuperDscError> {
+    let mut banks = facts.folds.banks(ir).map_err(SuperDscError)?;
+    for (tid, bank) in head_banks(ir)? {
+        if banks.insert(tid, bank).is_some() {
+            return Err(SuperDscError(format!(
+                "t{tid}: a MoE program reads it as a bank and a per-head matmul as its heads' — \
+                 one tensor is one bank"
+            )));
+        }
+    }
+    Ok(banks)
+}
+
 /// The wiring's `tensor_shapes` — every tensor's HOST pair: the stated shape, with every
 /// gemm weight's entry replaced by the union of its matmul consumers' view regions
-/// ([`gemm_weight_host_pairs`]' law).
+/// ([`gemm_weight_host_pairs`]' law), an untied model's embedding table's by the pair its
+/// checkpoint holds ([`kernel_host_pairs`]), and every per-head matmul's weight and scales by the frame
+/// their checkpoint bytes are held in ([`head_banks`],
+/// [`scratchy_triton_splice::BankRows::tensor_frame`]): the tape states a per-head weight as its
+/// heads' `[k, n]` kernel blocks and its scales as a row, in kernel order as it states every
+/// projection, and the checkpoint holds each head's `[n, k]` rows and a scale a row of them.
 pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
+    facts: &crate::latent::GraphFacts,
 ) -> Result<Vec<(u32, u32)>, SuperDscError> {
     let mut shapes: Vec<(u32, u32)> = (ir.tensors.iter())
         .map(|t| (t.rows.len(), t.cols.len()))
         .collect();
-    for (&w, &(rows, cols)) in &gemm_weight_host_pairs(ir)? {
+    for (&w, &(rows, cols)) in &kernel_host_pairs(ir, facts)? {
         shapes[w as usize] = (rows, cols);
+    }
+    for (&tid, bank) in &head_banks(ir)? {
+        let [rows, cols] = bank.tensor_frame();
+        shapes[tid as usize] = (rows, cols);
     }
     Ok(shapes)
 }
@@ -2013,8 +2226,12 @@ pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
 /// itself, never a division of the graph's rows), proven against the graph it describes by its
 /// witness ([`scratchy_triton_splice::GraphExtent::of`]): the pair's held product IS the
 /// attention's `mq` rows.
+///
+/// A latent attention's step is its graph's ([`crate::latent::LatentGraph::step`]): its ops name
+/// no cache operand to read a pool off.
 pub fn paged_step_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
+    latent: Option<&crate::latent::LatentGraph>,
     active_cap: ActiveCap,
     paged_rows: scratchy_triton_splice::PagedRows,
     query_rows: scratchy_triton_splice::GraphExtent,
@@ -2047,24 +2264,18 @@ pub fn paged_step_of_ir<F: RopeForm>(
                     n.output.tensor.index()
                 ))
             })?;
-            let rows = ir.tensors[cache.tensor.index()].rows.len();
-            let Some(cache_slots) =
-                std::num::NonZeroU32::new(rows).filter(|r| r.get().is_multiple_of(slots))
-            else {
-                return Err(SuperDscError(format!(
-                    "AttnDecode t{}: its K cache holds {rows} slots, not a whole number of \
-                     {slots}-slot pages",
-                    n.output.tensor.index()
-                )));
-            };
-            // The kernel's view of the pools — the cache's whole pages — and, until the step is
-            // placed over the bake's pool, the pool it holds (the pool law off the card).
-            let view = ktir_superdsc::sdsc_abstract::ContextPages::of_slots(cache_slots);
-            let pages = crate::pool_pages::PoolPages::of_nonzero(view.nonzero());
-            // The attention's query rows ARE the pair's product — its witness proved it.
-            let mq = query_rows.graph_rows().get();
+            let step = paged_step_over(
+                ir.tensors[cache.tensor.index()].rows.len(),
+                g,
+                mask.window(),
+                crate::wiring::AttnClass::of_index(class),
+                active_cap,
+                paged_rows,
+                query_rows,
+            )
+            .map_err(|e| SuperDscError(format!("AttnDecode t{}: {e}", n.output.tensor.index())))?;
             if let Some(prev) = &out.first()
-                && (prev.pages, prev.page_slots) != (pages, slots)
+                && (prev.pages, prev.page_slots) != (step.pages, slots)
             {
                 return Err(SuperDscError(format!(
                     "the graph's attention classes disagree about the pool (class 0 holds {} \
@@ -2072,37 +2283,10 @@ pub fn paged_step_of_ir<F: RopeForm>(
                      layer",
                     prev.pages.get(),
                     prev.page_slots,
-                    pages.get(),
+                    step.pages.get(),
                     slots
                 )));
             }
-            let walk = std::num::NonZeroU32::new(scratchy_triton_splice::walk_pages(
-                view.get(),
-                mq,
-                query_rows.per_request().get(),
-                active_cap,
-                mask.window(),
-            ))
-            .map(scratchy_triton_splice::WalkBlocks::new)
-            .ok_or_else(|| {
-                SuperDscError(format!(
-                    "AttnDecode t{}: its rung walks no page of its {}-page view",
-                    n.output.tensor.index(),
-                    view.get()
-                ))
-            })?;
-            // The step's tids are its class's (`PagedStep::tids`): the class is stated once.
-            let step = crate::wiring::PagedStep {
-                view,
-                pages,
-                page_slots: slots,
-                heads: g,
-                walk,
-                paged_rows,
-                extent: query_rows.extent(),
-                window: mask.window(),
-                class: crate::wiring::AttnClass::of_index(class),
-            };
             match &step_of_class {
                 Some(prev) if prev != &step => {
                     return Err(SuperDscError(format!(
@@ -2118,7 +2302,66 @@ pub fn paged_step_of_ir<F: RopeForm>(
             out.push(step);
         }
     }
+    if let Some(latent) = latent {
+        out.push(
+            latent
+                .step(ir, active_cap, paged_rows, query_rows)
+                .map_err(SuperDscError)?,
+        );
+    }
     Ok(out)
+}
+
+/// ⭐ ONE CLASS'S PAGED STEP OVER A CACHE OF `cache_slots` SLOTS — the kernel's view of the pools
+/// (the cache's whole pages), the pool a step not yet placed holds (the pool law off the card), the
+/// rung's walk of it (`scratchy_triton_splice::walk_pages`, the splice's own law, at the op's
+/// `window`) and the class's head geometry and tables. The one statement a standard attention's
+/// step ([`paged_step_of_ir`]) and a latent one's ([`crate::latent::LatentGraph::step`]) share.
+/// Refused where the cache is not whole pages or the rung walks none.
+pub(crate) fn paged_step_over(
+    cache_slots: u32,
+    heads: crate::wiring::HeadGeometry,
+    window: Option<std::num::NonZeroU32>,
+    class: crate::wiring::AttnClass,
+    active_cap: ActiveCap,
+    paged_rows: scratchy_triton_splice::PagedRows,
+    query_rows: scratchy_triton_splice::GraphExtent,
+) -> Result<crate::wiring::PagedStep, String> {
+    let slots = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
+    let Some(cache_slots) =
+        std::num::NonZeroU32::new(cache_slots).filter(|r| r.get().is_multiple_of(slots))
+    else {
+        return Err(format!(
+            "its K cache holds {cache_slots} slots, not a whole number of {slots}-slot pages"
+        ));
+    };
+    // The kernel's view of the pools — the cache's whole pages — and, until the step is placed
+    // over the bake's pool, the pool it holds (the pool law off the card).
+    let view = ktir_superdsc::sdsc_abstract::ContextPages::of_slots(cache_slots);
+    let pages = crate::pool_pages::PoolPages::of_nonzero(view.nonzero());
+    // The attention's query rows ARE the pair's product — its witness proved it.
+    let mq = query_rows.graph_rows().get();
+    let walk = std::num::NonZeroU32::new(scratchy_triton_splice::walk_pages(
+        view.get(),
+        mq,
+        query_rows.per_request().get(),
+        active_cap,
+        window,
+    ))
+    .map(scratchy_triton_splice::WalkBlocks::new)
+    .ok_or_else(|| format!("its rung walks no page of its {}-page view", view.get()))?;
+    // The step's tids are its class's (`PagedStep::tids`): the class is stated once.
+    Ok(crate::wiring::PagedStep {
+        view,
+        pages,
+        page_slots: slots,
+        heads,
+        walk,
+        paged_rows,
+        extent: query_rows.extent(),
+        window,
+        class,
+    })
 }
 
 /// Lower `ir` for its WIRING alone — the same per-node arms a bake runs, read for the parameter
@@ -2133,9 +2376,9 @@ pub fn paged_step_of_ir<F: RopeForm>(
 /// wiring pass that threads `None` does not get placement-independent answers, it gets no answers.
 pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
-    // The routed blocks: their minted buffers are load constants the
-    // wiring lists ([`load_consts_of_ir`]).
-    blocks: &crate::routed_block::RoutedBlocks,
+    // The graph's facts: the MoE programs' minted buffers and the latent attention's key-lane
+    // table are load constants the wiring lists ([`load_consts_of_ir`]).
+    facts: &crate::latent::GraphFacts,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     paged_rows: scratchy_triton_splice::PagedRows,
@@ -2158,7 +2401,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let classes = crate::lower_subtile_tape_to_superdsc::KernelTableClasses::of(ir);
     let registries = WiringRegistries {
         scalarmul_scales: crate::lower_subtile_tape_to_superdsc::bundle_registry::<T, F>(
-            ir, blocks, paged_rows, query_rows,
+            ir, facts, paged_rows, query_rows,
         )?,
         // Same rule as the placement pass's own field: the fold list the worker applies to
         // staged bytes at load, keyed by weight tid (the `SubtileId` half is a placement-pass
@@ -2209,7 +2452,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     node,
                     ir,
                     &folds,
-                    blocks,
+                    facts,
                     ActiveCap::FULL,
                     paged_rows == scratchy_triton_splice::PagedRows::Batch,
                     query_rows,
@@ -2308,8 +2551,14 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE HOST PAIRS, NOT THE STATED SHAPES: every gemm weight's entry is the
     // union of its matmul consumers' view regions (the widen keeps the tied embed
     // weight's STATED cols at the pad while the host stages the real vocab region).
-    let tensor_shapes: Vec<(u32, u32)> = tensor_shapes_of_ir(ir)?;
-    let paged = paged_step_of_ir(ir, active_cap, paged_rows, query_rows)?;
+    let tensor_shapes: Vec<(u32, u32)> = tensor_shapes_of_ir(ir, facts)?;
+    let paged = paged_step_of_ir(
+        ir,
+        facts.latent.as_ref(),
+        active_cap,
+        paged_rows,
+        query_rows,
+    )?;
     let attn_mask = match (masks.first().copied(), paged.as_slice()) {
         (Some((_, cap)), [p, ..]) => {
             // The step's three sources are RESERVED tids (their shapes are the paged step's own
@@ -2379,7 +2628,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE LOAD-CONST LIST AND THE SEAT, derived with the merged arrangement facts in hand —
     // the one derivations, so the wiring's ids, arrangements and the layout's placements cannot
     // disagree (the `weight_copies` one-mint law).
-    let load_consts = load_consts_of_ir(ir, &staggered, blocks)?;
+    let load_consts = load_consts_of_ir(ir, &staggered, facts)?;
     let sample_seat = sample_seat_of_ir(ir)?;
     // ⭐ THE CHAIN FACT, off the same minted nodes — after `load_consts` so
     // the one-node law's error propagates before the first-wins read.
@@ -2406,6 +2655,15 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
         }
     }
+    // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by: each bank whose
+    // kernel binds a frame its host bytes are not held in.
+    let bank_pads = banks_of_ir(ir, facts)?
+        .into_iter()
+        .filter(|(tid, rows)| {
+            let (r, c) = tensor_shapes[*tid as usize];
+            rows.staged_frame() != [r, c]
+        })
+        .collect();
     Ok(BundleWiring {
         nodes,
         num_sources: ir.num_sources,
@@ -2430,16 +2688,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
-        // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
-        bank_pads: blocks
-            .banks(ir)
-            .map_err(SuperDscError)?
-            .into_iter()
-            .filter(|(tid, rows)| {
-                let t = &ir.tensors[*tid as usize];
-                rows.staged_frame() != [t.rows.len(), t.cols.len()]
-            })
-            .collect(),
+        bank_pads,
     })
 }
 
@@ -2465,9 +2714,10 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
-    // The routed blocks, whose kernels' buffers were minted as sources
-    // ([`crate::routed_block::RoutedBlocks::mint`]).
-    blocks: &crate::routed_block::RoutedBlocks,
+    // The graph's facts: the MoE programs' kernels' buffers
+    // ([`crate::node_folds::NodeFolds::mint`]) and the latent attention's key-lane table
+    // ([`crate::latent::LatentGraph::mint`]) were minted as sources.
+    facts: &crate::latent::GraphFacts,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
     // ⭐ THE SAMPLER'S MINT — its operand tables (built by the shared
     // `sample_staged_table` derivation the kind names; the UNIFORM tables
@@ -2595,7 +2845,8 @@ pub fn load_consts_of_ir<F: RopeForm>(
     };
     let mut consts = sample;
     consts.extend(chain);
-    consts.extend(blocks.load_consts().iter().copied());
+    consts.extend(facts.folds.load_consts().iter().copied());
+    consts.extend(facts.latent.iter().map(|latent| latent.load_const()));
     Ok(consts)
 }
 
@@ -2923,7 +3174,7 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
 /// shim's host re-tile, built SOLELY from the same tile witness the per-core address takes, so the
 /// two cannot diverge. Every kernel weight the manifest stages takes it — a dense projection's, and
 /// a bank of kernel blocks' (the dense `[k, rows·n]` kernel its bytes are).
-fn kernel_retile(
+pub(crate) fn kernel_retile(
     w_tid: u32,
     in_k: u32,
     out_n: u32,
@@ -3034,14 +3285,17 @@ fn bank_retile(
 }
 
 /// The bytes a re-tile stages: `prod(device_size) · word_length`.
-fn retile_bytes(desc: &RetileDescriptor) -> u64 {
+pub(crate) fn retile_bytes(desc: &RetileDescriptor) -> u64 {
     desc.device_size.iter().product::<u64>() * u64::from(desc.word_length)
 }
 
 /// ⛔ THE RESERVATION LAW — a kernel weight's slot holds at least the bytes its re-tile stages
 /// ([`retile_bytes`]); over-reservation is the safe direction, under-reservation aliases the next
 /// placement. `Err` names which way it broke.
-fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result<(), &'static str> {
+pub(crate) fn slot_holds(
+    slot: Option<&TensorPlacement>,
+    desc: &RetileDescriptor,
+) -> Result<(), &'static str> {
     match slot {
         None => Err("the bake reserved no placement for the weight"),
         Some(p) if p.size < retile_bytes(desc) => {
@@ -3060,8 +3314,8 @@ fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result
 /// weights) for the executor's per-iteration address advance.
 pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    // The graph, and the routed-experts blocks found in it.
-    graph: crate::routed_block::FoldedGraph<'_, F>,
+    // The graph, and the facts minted over it (its folds, its latent attention).
+    graph: crate::latent::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     // Swept KV extent for the decode attention (paged-attn ladder rung); FULL ⇒ full cap (byte-identical).
     // The driver calls this once per rung with a different `active_cap`; every rung shares the SAME
@@ -3074,15 +3328,16 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // The model the graph is of: whose dims table its programs' declared dims are numbered by.
     model: ModelName<'_>,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
-    let crate::routed_block::FoldedGraph { ir, blocks } = graph;
+    let crate::latent::FoldedGraph { ir, facts } = graph;
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
     let folds = WeightFolds::launched_by(ir, tape);
     // ⭐ THE GEMM WEIGHTS' HOST PAIRS — the union of each weight's matmul consumers'
     // view regions, computed ONCE here: the wiring's `tensor_shapes` and the
     // three-width-laws check's worker law both read this map, so the host pair
-    // cannot drift between them (see [`gemm_weight_host_pairs`]' law).
-    let host_pairs = gemm_weight_host_pairs(ir)?;
+    // cannot drift between them (see [`gemm_weight_host_pairs`]' law) — an untied model's
+    // embedding table among them ([`kernel_host_pairs`]).
+    let host_pairs = kernel_host_pairs(ir, facts)?;
     // ⛔ THE `set_rows_are_requests` / `RestoreRar` DANCE IS DELETED. It pushed the row KIND into a
     // thread-local for the duration of one bundle's lowering, with a `Drop` guard to restore it, purely
     // so the matmul splitter would not need the fact in its signature. That made the kind ambient: no
@@ -3105,7 +3360,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // tape, same `ComputeInput::External::per_layer` the walk below reads — collected once, here.
     // ONE MAP PER ATTENTION CLASS: a class-split roll's loops carry different-length per-layer
     // tables, and the layout needs to know which class a tensor belongs to before it can pack.
-    let per_layer_ext = per_layer_external_tids(tape);
+    let per_layer_ext = per_layer_external_tids(tape, ir, facts)?;
     // ⭐ AND THE BODY'S PER-LAYER TWINS, each placed at its representative's bytes.
     let twins = per_layer_output_twins(tape, ir);
     // The layout's budget passes (spill/bank) take the per-loop maps directly: the spill reasons
@@ -3113,7 +3368,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // boundaries to know which (class, iteration) launches must stay in one bank.
     let mut bundle_layout = compute_bundle_layout::<T, F>(
         ir,
-        blocks,
+        facts,
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &per_layer_ext,
@@ -3372,6 +3627,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // `out` = output cols). fp8 W8A8 weights are collected too (the fp8 payload, its
                 // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
                 // the KSPLIT branch (out > 16384) never fires for them.
+                // A per-head matmul's weight is no row of this manifest: it is a bank of kernel
+                // blocks ([`head_banks`]), re-tiled with every bank the layout allocated (below).
                 match n.op.gemm_weight_input() {
                     Some(1)
                         if matches!(n.op, SubOp::MatmulTile { .. })
@@ -3466,6 +3723,21 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                                 .or_insert_with(|| pl.iter().map(|t| t.index() as u32).collect());
                         }
                     }
+                    // A latent attention's pools of THIS class: the pre-pass filed their tables
+                    // (its ops name a cache by layer, so no operand carries one), and the body
+                    // that names them owns them.
+                    if let Some(latent) = &facts.latent
+                        && iters > 1
+                        && per_layer_out.len() as u32 == iters
+                    {
+                        for (pool, layers) in latent
+                            .per_layer_pools(ir, per_layer_out)
+                            .map_err(SuperDscError)?
+                        {
+                            body_representatives[bi].push(pool);
+                            per_layer.entry(pool).or_insert(layers);
+                        }
+                    }
                     // RESIDENT kct per-layer registration (kill-the-restickify residency): the score reads a
                     // per-layer RESIDENT Kᵀ kernel `kct_resident_tid(k_id)`. It's neither an External nor a node
                     // output, so the loops above never add it — insert it manually: map each layer's
@@ -3491,12 +3763,17 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                             .or_insert(kct_tids);
                     }
                     // ⭐ THE CLASS'S LAYER IDS, from its OWN writer table: the body's KV writer (a
-                    // RopeAppend or a KvAppend — "a layer is named by its KV writer") carries `per_layer_out`
+                    // RopeAppend, a KvAppend or a latent cache's MlaAppend — "a layer is named by its KV writer") carries `per_layer_out`
                     // naming this class's rope nodes; `layer_index()` on each gives the ABSOLUTE
                     // layer id per class-relative iteration. This is the only source of the true
                     // order, and it is the tape's own. FIRST matching table wins.
                     if bodies[bi].layer_ids.is_empty()
-                        && matches!(n.op, SubOp::RopeAppend { .. } | SubOp::KvAppend { .. })
+                        && matches!(
+                            n.op,
+                            SubOp::RopeAppend { .. }
+                                | SubOp::KvAppend { .. }
+                                | SubOp::MlaAppend { .. }
+                        )
                         && per_layer_out.len() as u32 == iters
                     {
                         bodies[bi].layer_ids = per_layer_out
@@ -3528,7 +3805,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     n,
                     ir,
                     &folds,
-                    blocks,
+                    facts,
                     active_cap,
                     rows_are_requests,
                     query_rows,
@@ -3636,12 +3913,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // throwaways because only the layout is wanted; the descriptors are dropped.
     // The declare pass walks prefix → EVERY body → suffix, the same order the tape walk
     // declared them in, so every synthetic's first-one-wins offset is fixed identically.
-    let pools = crate::lower_subtile_tape_to_superdsc::kv_pool_tids(ir);
+    let pools = facts.kv_pool_tids(ir);
     let body_op_lists: Vec<&Vec<EmittedOp<T>>> = bodies.iter().map(|b| &b.ops).collect();
     // ⭐ THE PROGRAMS THE DECLARE PASS LOWERS, bundle by bundle in its order — the one walk the
     // declare pass and the bundles' scratchpad probe below both take. An emulator bake leaves the
     // KV cache to the emulator — the KTIR's own buffers
-    // ([`crate::lower_subtile_tape_to_superdsc::kv_pool_tids`], placed on a card bake only) — so a
+    // ([`crate::latent::GraphFacts::kv_pool_tids`], placed on a card bake only) — so a
     // program binding it has no card plan to declare into there. A card bake declares every program.
     let declared: Vec<Vec<(&EmittedOp<T>, &ktir_superdsc::ktir_node::KtirNode)>> =
         std::iter::once(&prefix)
@@ -3810,6 +4087,14 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         )
         .declare(&bundle_layout);
     }
+    // An untied model's embedding table is a kernel weight no matmul of the graph reads: the
+    // chained head's gather reads it in the vocabulary projection's own layout, `[k = hidden, n =
+    // vocab]` at the same unconditional device width, so it is one more row of the manifest, on
+    // every rung (the staged buffer is one per model).
+    if let Some(table) = &facts.table {
+        let (tid, (hidden, vocab)) = table.kernel();
+        kernel0.push((tid, hidden, DeviceWidth::for_pointwise(vocab).get()));
+    }
     // Device re-tile manifest: each matmul kernel weight (layer 0) + its per-layer
     // copies → a RetileDescriptor built SOLELY from the DeviceTileLayout witness (the
     // SAME source per_core_addr uses for the stride), so the shim's host re-tile and the
@@ -3871,7 +4156,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             // inputs, so no copy tid can be in the map.
             if !host_pairs.contains_key(w_tid) {
                 return Err(SuperDscError(format!(
-                    "reroll-superdsc: gemm weight t{w_tid} was collected from a MatmulTile \
+                    "reroll-superdsc: gemm weight t{w_tid} was collected from a matmul \
                      but the host-pair walk finds no consumer for it — the collection and \
                      the walk disagree, and the host pair law has no region to read"
                 )));
@@ -4282,7 +4567,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         }
     }
     let kv_request_stride = bundle_layout.kv_request_stride_bytes;
-    let kv_pools = crate::lower_subtile_tape_to_superdsc::kv_pools(ir)?;
+    let kv_pools = crate::lower_subtile_tape_to_superdsc::kv_pools(ir, facts)?;
     Ok(RolledSuperDsc {
         prefix,
         bodies,
@@ -4544,7 +4829,7 @@ mod attn_scale_weight_fold_tests {
     /// granite's decode attention chain and its refusals, as one fixture with switches, built
     /// through `lower_region` — the ONLY construction that can mint the Tiled stage's
     /// `KvCacheLayout`/`KvCacheProducer`/`SoftmaxStateId` witnesses, and the SAME one the macro's
-    /// KTIR path builds the real graph with (`fuse_silu_mul` + `lower_region`; the head-tiling
+    /// KTIR path builds the real graph with (`lower_region`; the head-tiling
     /// rewrites are other targets' passes and never run here, so the ropes and the attention are
     /// WHOLE ops — the shape the recognizer's whole-region matches are pinned to).
     ///

@@ -221,6 +221,26 @@ pub fn matmul_row(weight: &GemmWeight) -> TritonKernelRow {
     }
 }
 
+/// `SubOp::HeadMatmul`'s weight schemes: a contraction a head, each against its own row of the
+/// bank of kernel blocks the heads' weights are (`headmatmul.py`). A whole-function body: the walk
+/// reads a head's row as it reads a row of any bank of kernel blocks. ONE kernel for every scheme
+/// the bank is stored in — the scheme is the type of the kernel's weight parameter
+/// ([`HeadKernelGeometry::weight_spec`]), never kernel text.
+pub fn head_matmul_row(weight: &GemmWeight) -> TritonKernelRow {
+    match weight {
+        GemmWeight::Dense | GemmWeight::Fp8Dynamic => TritonKernelRow::Spliced {
+            src: include_str!("../../../../kernels/headmatmul.py"),
+            file: "headmatmul.py",
+            entry: "head_matmul_fwd",
+            program: Program::Walk,
+        },
+        GemmWeight::Affine { .. } => TritonKernelRow::Refused(
+            "the affine weight scheme: the wavefront lowering skips affine presets before a \
+             tape is lowered, so no node of this shape is constructed on the spyre path",
+        ),
+    }
+}
+
 /// `SubOp::Elementwise`'s kinds. The kinds the DDL has no primitive for are enumerated
 /// with the same names the consumer's own refusal uses, so wiring one in fails at E0004
 /// until a producer-side decomposition lands.
@@ -305,9 +325,9 @@ pub fn lmlast_row() -> TritonKernelRow {
     }
 }
 
-/// THE BLOCK COPY — an all-gather consume's leg (`blockcopy.py`), placed by
-/// [`lower_block_copy`], which the spyre emitter's collective arm calls; no `SubOp` reaches it
-/// through [`row`].
+/// THE BLOCK COPY — an all-gather consume's leg and a `SliceCols`' column window
+/// (`blockcopy.py`), placed by [`lower_block_copy`], which the spyre emitter's own arms call; no
+/// `SubOp` reaches it through [`row`].
 pub fn blockcopy_row() -> TritonKernelRow {
     // The row's `entry` is the whole-block copy; a copy whose rows leave a tail is
     // `BLOCKCOPY_TAIL_ENTRY`, the same file's other entry (`blockcopy.py` says why there are two).
@@ -330,6 +350,7 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
     match op {
         SubOp::RmsNorm { gain, .. } => rmsnorm_row(*gain),
         SubOp::MatmulTile { weight, .. } => matmul_row(weight),
+        SubOp::HeadMatmul { weight, .. } => head_matmul_row(weight),
         SubOp::Elementwise(kind) => elementwise_row(*kind),
         SubOp::SiluMul => TritonKernelRow::Spliced {
             src: include_str!("../../../../kernels/silumul.py"),
@@ -456,7 +477,6 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
         | SubOp::SliceCols { .. }
         | SubOp::MlaRopeQ { .. }
         | SubOp::MlaAppend { .. }
-        | SubOp::HeadMatmul { .. }
         | SubOp::MlaAttend { .. }
         // ⛔ AND THE 2b EXPANSION KINDS, named here instead of `expansion_ops!()`: the
         // 2a routing above made the macro's patterns for THOSE kinds unreachable
@@ -639,6 +659,9 @@ impl GraphExtent {
             let spent = match &node.op {
                 SubOp::AttnDecode { .. } => {
                     Some(("AttnDecode query rows", node.output.region.rows.len()))
+                }
+                SubOp::MlaAttend { .. } => {
+                    Some(("MlaAttend query rows", node.output.region.rows.len()))
                 }
                 SubOp::MatmulTile { .. }
                     if is_prefill_lm_head_tail(node, ir, rows_are_requests) =>
@@ -1454,6 +1477,13 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             GemmWeight::Fp8Dynamic => 3,
             GemmWeight::Affine { .. } => 2,
         },
+        // `[x, W]`, the heads' bank one operand — and its scales a third where its scheme
+        // stores it group-scaled, as a `MatmulTile`'s.
+        SubOp::HeadMatmul { weight, .. } => match weight {
+            GemmWeight::Dense => 2,
+            GemmWeight::Fp8Dynamic => 3,
+            GemmWeight::Affine { .. } => 2,
+        },
         SubOp::Elementwise(EwKind::Silu | EwKind::Gelu) => 1,
         SubOp::Elementwise(_) => 2,
         SubOp::ScalarMul { .. } => 1,
@@ -1494,9 +1524,7 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             node.inputs.len()
         ));
     }
-    let BoundSpec { spec, ints } = kernel_spec(node, ir, file, entry)?;
-    let m = compile_kernel(src, &spec, &grid(node, ir)?)?;
-    let mut k = mint(node, &m, program, default_bindings(node))?;
+    let (BoundSpec { spec, ints }, m, mut k) = bound_kernel(node, ir, src, file, entry, program)?;
     k.values = Some(declared_values(src, &spec, &ints, &m)?);
     let name = format!("{}_s{}", program_stem(node, program), node.id.index());
     let mut e = EmittedOp::bare(name);
@@ -1853,7 +1881,7 @@ pub use ktir_superdsc::sdsc_abstract::{
 /// The shared head facts every paged kernel's geometry states — re-exported so the leg and the tests
 /// mint them from the same crate the splice reads them from.
 pub use scratchy_ir::model_facts::{
-    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim,
+    AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, LatentRank, Mla, QueryHeads, RotDim,
 };
 
 /// An int32 stick (spyre-inference's `INT32_ELEMS_PER_STICK`) — the baked generation's flit in
@@ -2146,6 +2174,7 @@ pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
         .iter()
         .find_map(|n| match &n.op {
             SubOp::AttnDecode { attention, .. } => Some(AttnStepKey::classes(attention)),
+            SubOp::MlaAttend { .. } => Some(vec![AttnStepKey::latent()]),
             _ => None,
         })
         .unwrap_or_default()
@@ -2195,6 +2224,16 @@ impl AttnStepKey {
             ))
             .map(|mask| AttnStepKey::of_attention(&mask, attention))
             .collect()
+    }
+
+    /// The key a latent cache's attention states (`MlaAttend`, and `MlaAppend` its writer): causal,
+    /// over the cache's one kv head, and its model's one class.
+    pub fn latent() -> AttnStepKey {
+        AttnStepKey {
+            window: None,
+            kv_heads: scratchy_ir::model_facts::KvHeads::new(1),
+            class: 0,
+        }
     }
 
     /// The op's window, `None` for a causal one.
@@ -2248,6 +2287,31 @@ pub fn batched_decode_row() -> TritonKernelRow {
     }
 }
 
+/// THE ATTENTION FAMILY's prompt-chunk kernel over a latent cache —
+/// `page_attn_head_major_prefill.py`'s `page_attn_latent_prefill_kernel`: the prefill kernel at one
+/// kv head whose key and value differ in width and whose score reads both (a multi-head latent
+/// attention, absorbed).
+pub fn latent_attn_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/page_attn_head_major_prefill.py"),
+        file: "page_attn_head_major_prefill.py",
+        entry: "page_attn_latent_prefill_kernel",
+        program: Program::PagedAttn,
+    }
+}
+
+/// THE ATTENTION FAMILY's batched decode kernel over a latent cache —
+/// `batched_decode_head_major.py`'s `batched_decode_latent_kernel`: [`latent_attn_row`]'s
+/// attention for a decode rung whose rows are separate sequences.
+pub fn latent_batched_decode_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/batched_decode_head_major.py"),
+        file: "batched_decode_head_major.py",
+        entry: "batched_decode_latent_kernel",
+        program: Program::PagedAttn,
+    }
+}
+
 /// The paged KV write's row — `reshape_and_cache_head_major.py`, spyre-inference's
 /// `reshape_and_cache_head_major_kernel`: the scatter half of a KV writer (`RopeAppend`), its own
 /// program.
@@ -2256,6 +2320,17 @@ pub fn kv_write_row() -> TritonKernelRow {
         src: include_str!("../../../../kernels/reshape_and_cache_head_major.py"),
         file: "reshape_and_cache_head_major.py",
         entry: "reshape_and_cache_head_major_kernel",
+        program: Program::PagedKvWrite,
+    }
+}
+
+/// The paged write into a latent cache — `reshape_and_cache_head_major.py`'s `latent_cache_kernel`:
+/// [`kv_write_row`]'s scatter at one kv head whose key and value differ in width.
+pub fn latent_cache_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/reshape_and_cache_head_major.py"),
+        file: "reshape_and_cache_head_major.py",
+        entry: "latent_cache_kernel",
         program: Program::PagedKvWrite,
     }
 }
@@ -2858,9 +2933,8 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         // (torch-spyre#4033), and their per-sequence LOOP — one launch a sequence — serves that step
         // instead. We have no per-sequence loop: one rung is one launch, so the only honest answer
         // is this refusal, by name. It needs a pool of at most `CORES` pages to fire, i.e. a context
-        // of at most `CORES · SchedulerBlockTokens::REFERENCE` positions, and the one config in scope that small
-        // (tinyllama-1.1b, 2048) bakes no spyre decode at all (its head is untied). PORTING their
-        // loop is what admits such a pool.
+        // of at most `CORES · SchedulerBlockTokens::REFERENCE` positions (the one config in scope that small is
+        // tinyllama-1.1b, 2048). PORTING their loop is what admits such a pool.
         let chunking = BatchChunking::of(mq, blocks, g.kv_heads(), g.q_width(), g.head_dim());
         if !chunk_fits_pool(&chunking, pools.pages()) {
             return Err(format!(
@@ -2934,16 +3008,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     let windows = if batch || decode {
         1
     } else {
-        let s = query_rows.requests().get();
-        if s > ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
-            return Err(format!(
-                "triton splice: AttnDecode t{}: a packed prefill of {s} window(s) — the reserved \
-                 tid space holds {} (PAGED_MAX_WINDOWS); the bake's packed table outgrew it",
-                node.output.tensor.index(),
-                ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS,
-            ));
-        }
-        s
+        packed_windows(
+            &format!("AttnDecode t{}", node.output.tensor.index()),
+            query_rows,
+        )?
     };
     // ⭐ THE BINDINGS ARE THE WINDOW'S WHOLE REACH. A window's activation-segment operands are
     // EXACTLY its three per-request tables (`query_row_index`, `page_index_table`, `mask_stack`)
@@ -2953,14 +3021,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // KV, and the decode-only `kv_row_pool` stays the step's own (decode never packs). A new
     // activation-segment operand added here is a new table the host must stage per window — it
     // does not ride for free.
-    let KtirNode {
-        func,
-        program,
-        values,
-        ..
-    } = positional;
-    let mut out = Vec::with_capacity(windows as usize);
-    for r in 0..windows {
+    window_family(positional, node.id.index(), windows, |r| {
         // ⭐ THE WINDOW FAMILY AT THE OP'S OWN CLASS — the query row index is the graph's own rows
         // (shared), the page table and mask stack are the class's own ([`paged_window_of_class`],
         // the one law the wiring's mask-family check also reads).
@@ -2976,10 +3037,52 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             bindings.push(BufferId::new(tids.kv_row_pool));
         }
         bindings.extend([window(WindowTable::Mask), t(&node.output)]);
+        (bindings, window(WindowTable::Mask))
+    })
+}
+
+/// A packed prefill's window count — its pair's request capacity, refused by name past the
+/// reserved tid space ([`ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS`]): the bake's packed
+/// table outgrew what the region holds, a bake bug, never a wrap onto another region's tids. `at`
+/// names the attention.
+fn packed_windows(
+    at: &str,
+    query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+) -> Result<u32, String> {
+    let s = query_rows.requests().get();
+    if s > ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
+        return Err(format!(
+            "triton splice: {at}: a packed prefill of {s} window(s) — the reserved tid space \
+             holds {} (PAGED_MAX_WINDOWS); the bake's packed table outgrew it",
+            ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS,
+        ));
+    }
+    Ok(s)
+}
+
+/// ⭐ THE WINDOW FAMILY'S OPS — the one compiled module `positional` restated once a window:
+/// window `r` is named `attn_s{id}` (`_w{r}` past the first) over `window(r)`'s bindings and reads
+/// `window(r)`'s mask. Refused, by the window's name, where the kernel's parameter list and a
+/// window's bindings disagree in length.
+fn window_family<T: ktir_superdsc::collective::Tp>(
+    positional: KtirNode,
+    id: usize,
+    windows: u32,
+    window: impl Fn(u32) -> (Vec<BufferId>, BufferId),
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let KtirNode {
+        func,
+        program,
+        values,
+        ..
+    } = positional;
+    let mut out = Vec::with_capacity(windows as usize);
+    for r in 0..windows {
+        let (bindings, mask) = window(r);
         let name = if r == 0 {
-            format!("attn_s{}", node.id.index())
+            format!("attn_s{id}")
         } else {
-            format!("attn_s{}_w{}", node.id.index(), r)
+            format!("attn_s{id}_w{r}")
         };
         if func.arguments.len() != bindings.len() {
             return Err(format!(
@@ -2996,7 +3099,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             },
             program,
             bindings,
-            mask: Some(window(WindowTable::Mask)),
+            mask: Some(mask),
             node_out_tid: None,
             answer_rows: None,
             values: values.clone(),
@@ -3010,19 +3113,377 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     Ok(out)
 }
 
-/// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
-/// routed block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
-/// projection's width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant —
-/// and the experts the persistent form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
+/// The rotation unit `MlaRopeQ` and `MlaAppend` state: their op pairs lanes `(2i, 2i + 1)`, a
+/// rotate-half over two lanes.
+pub const LATENT_ROPE_UNIT: HeadDim = HeadDim::new(2);
+
+/// ⭐ THE UNIT `op` ROTATES BY — a rope's own head dim (`SubOp::rope_head_dim`), a latent
+/// attention's two rotations' unit of two lanes; `None` for an op that rotates nothing. The one
+/// reader of the fact for the rope table classes a bundle stages.
+pub fn rotation_unit<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> Option<HeadDim> {
+    match op {
+        SubOp::MlaRopeQ { .. } | SubOp::MlaAppend { .. } => Some(LATENT_ROPE_UNIT),
+        _ => op.rope_head_dim(),
+    }
+}
+
+/// ⭐ A ROTATION'S TABLES — the `cos` and `sin` sources a rotary's rows read, a row a token. A
+/// latent attention's tape states none on its ops (their positions are the forward's), so the
+/// target states the sources and names them here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotaryTables {
+    pub cos: scratchy_subtile::subtile_ir::TensorId,
+    pub sin: scratchy_subtile::subtile_ir::TensorId,
+}
+
+/// ⭐ ONE LAYER'S LATENT CACHE — its key pool (each token's rotated rope key) and its value pool
+/// (each token's latent): the layer's paged pools at one kv head, a token's cached row
+/// `[latent | rotated key]` held once across the two. The tape names a layer's cache by the
+/// layer alone, so the target names the pools here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentPools {
+    pub key: scratchy_subtile::subtile_ir::TensorId,
+    pub value: scratchy_subtile::subtile_ir::TensorId,
+}
+
+/// A latent cache's two pools, verified one cache: the key pool `[slots, key]` and the value pool
+/// `[slots, value]` over the same whole number of pages ([`pool_pages`]).
+struct LatentCache {
+    pages: std::num::NonZeroU32,
+    view: ContextPages,
+}
+
+impl LatentCache {
+    /// The sole constructor — both pools stated, both verified one cache.
+    fn of<F: scratchy_subtile::subtile_ir::RopeForm>(
+        ir: &SubtileIR<F>,
+        pools: LatentPools,
+        lanes: LatentLanes,
+        at: &str,
+    ) -> Result<Self, String> {
+        let whole_of = |t: scratchy_subtile::subtile_ir::TensorId| {
+            scratchy_subtile::subtile_ir::TensorRegion {
+                tensor: t,
+                region: ir.tensors[t.index()].whole(),
+            }
+        };
+        let pages = pool_pages(ir, &whole_of(pools.key), lanes.key(), "latent key")?;
+        let v_pages = pool_pages(ir, &whole_of(pools.value), lanes.value(), "latent value")?;
+        if v_pages != pages {
+            return Err(format!(
+                "triton splice: {at}: the key pool is {pages} page(s) and the value pool \
+                 {v_pages} — they are one cache's and must state the same page count"
+            ));
+        }
+        // ⭐ THE KERNELS' VIEW IS THE CACHE'S OWN PAGES: a latent attention's ops state no context,
+        // and its pools are the context's (the bake's pool law), so the write, the attention and
+        // the wiring's step all read the view off the key pool's rows.
+        let slots = positive(
+            ir.tensors[pools.key.index()].rows.len(),
+            "the latent cache's slots",
+        )?;
+        Ok(Self {
+            pages,
+            view: ContextPages::of_slots(slots),
+        })
+    }
+
+    /// The verified page count.
+    fn pages(&self) -> u32 {
+        self.pages.get()
+    }
+
+    /// The pages every kernel over this cache views.
+    fn view(&self) -> ContextPages {
+        self.view
+    }
+}
+
+/// ⭐ A LATENT ATTENTION'S ROTATION — `MlaRopeQ` (each head's rope part of the query) and the
+/// rotation `MlaAppend` states (the shared key's): the op pairs lanes `(2i, 2i + 1)`, which is the
+/// rotary `rope.py` computes at a rotation unit of two lanes ([`LATENT_ROPE_UNIT`], [`rope_unit`])
+/// over the node's whole plane against `tables` — whose rows are the identity (cos 1, sin 0) on
+/// every lane the op leaves unrotated. Lowered as that rotary is: the node restated as a
+/// `RopeRotate` of the unit over `[x, cos, sin]`, its output the node's own.
+pub fn lower_latent_rope<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    tables: RotaryTables,
+    paged_rows: PagedRows,
+) -> Result<EmittedOp<T>, String> {
+    let x = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaRopeQ { .. }, [q]) => q,
+        (SubOp::MlaAppend { .. }, [_, k_pe]) => k_pe,
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_rope called on {} t{} with {} inputs — a latent \
+                 attention's rotation is an MlaRopeQ `[q]` or an MlaAppend `[latent, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    // A table's rows are the rotated plane's own window; its columns are the whole plane's.
+    let table =
+        |t: scratchy_subtile::subtile_ir::TensorId| scratchy_subtile::subtile_ir::TensorRegion {
+            tensor: t,
+            region: scratchy_subtile::subtile_ir::Region {
+                rows: x.region.rows,
+                cols: ir.tensors[t.index()].whole().cols,
+            },
+        };
+    let rotate = SubtileNode {
+        id: node.id,
+        op: SubOp::RopeRotate {
+            head_dim: LATENT_ROPE_UNIT,
+            _form: std::marker::PhantomData,
+        },
+        inputs: vec![*x, table(tables.cos), table(tables.sin)],
+        output: node.output,
+    };
+    lower_one(&rotate, ir, paged_rows == PagedRows::Batch)
+}
+
+/// ⭐ A LATENT CACHE'S WRITE — the paged write `MlaAppend` states beside its rotation: the rotated
+/// key (the node's own output) and the latent (its first operand) scattered into the layer's
+/// `pools` ([`latent_cache_kernel`], `[key, value, k_rows, v_rows, row_index]`), the write rows its
+/// reader's step's ([`AttnStepKey::latent`]). The pools hold the model's 16-bit values
+/// ([`kv_pool_format`]).
+pub fn lower_latent_write<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    pools: LatentPools,
+) -> Result<EmittedOp<T>, String> {
+    let (latent, value) = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaAppend { mla, .. }, [latent, _]) => (*mla, latent),
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_write called on {} t{} with {} inputs — a latent \
+                 cache's writer is an MlaAppend `[latent, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    let key = &node.output;
+    let lanes = LatentLanes::of(latent)?;
+    let at = format!("MlaAppend t{}", node.output.tensor.index());
+    let rows = key.region.rows.len();
+    whole(ir, key, rows, lanes.key(), "latent cache's key")?;
+    whole(ir, value, rows, lanes.value(), "latent cache's value")?;
+    let cache = LatentCache::of(ir, pools, lanes, &at)?;
+    let positional = latent_cache_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+        Some(declared_extent(key.region.rows.extent())),
+        LatentCacheGeometry {
+            rows: TokenRows::new(positive(rows, "the latent cache write's token rows")?),
+            latent,
+            block: SchedulerBlockTokens::REFERENCE,
+            pages: cache.view(),
+        },
+    )?
+    .program_declared()?;
+    let pool = |t: scratchy_subtile::subtile_ir::TensorId| BufferId::new(t.index() as u32);
+    let bindings = vec![
+        BufferId::new(key.tensor.index() as u32),
+        BufferId::new(value.tensor.index() as u32),
+        pool(pools.key),
+        pool(pools.value),
+        BufferId::new(PagedStepTids::of_class(AttnStepKey::latent().class()).write_rows),
+    ];
+    let name = format!("kvwrite_s{}", node.id.index());
+    let k = rebind(positional, name.clone(), bindings, None)?;
+    let mut e = EmittedOp::bare(name);
+    e.ktir = Some(k);
+    Ok(e)
+}
+
+/// ⭐ A LATENT CACHE'S ATTENTION — `MlaAttend` over its layer's `pools`: the latent kernel for this
+/// node's rows — the prompt-chunk kernel for one sequence's rows, the batched decode kernel for a
+/// decode rung's requests (one request included, as every decode rung is baked) — at the cache's
+/// step ([`AttnStepKey::latent`], [`LatentLanes::step`]) and the rung's walk ([`walk_pages_at`]). Its
+/// operands are [`lower_attn`]'s, each at [`lower_attn`]'s position, with the query's other two
+/// parts after them — `[query, …, out, key_lanes, query_v]`: the heads' whole rotated query (the
+/// node's second operand), the table that reads each head's key part out of it (`key_lanes`,
+/// [`LatentLanes::picks`]), and the latent queries (its first). A packed prefill is the window
+/// family [`lower_attn`]'s is.
+pub fn lower_latent_attn<
+    T: ktir_superdsc::collective::Tp,
+    F: scratchy_subtile::subtile_ir::RopeForm,
+>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    pools: LatentPools,
+    key_lanes: scratchy_subtile::subtile_ir::TensorId,
+    active_cap: ktir_superdsc::ktir_node::ActiveCap,
+    query_rows: GraphExtent,
+    paged_rows: PagedRows,
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let batch = paged_rows == PagedRows::Batch;
+    let (latent, q_latent, q) = match (&node.op, &node.inputs[..]) {
+        (SubOp::MlaAttend { mla, .. }, [q_latent, q, _]) => (*mla, q_latent, q),
+        (op, inputs) => {
+            return Err(format!(
+                "triton splice: lower_latent_attn called on {} t{} with {} inputs — a latent \
+                 cache's attention is an MlaAttend `[q_latent, q, k_pe]`",
+                op.name(),
+                node.output.tensor.index(),
+                inputs.len()
+            ));
+        }
+    };
+    let at = format!("MlaAttend t{}", node.output.tensor.index());
+    let lanes = LatentLanes::of(latent)?;
+    let heads = latent.heads().get();
+    let query_rows = query_rows.extent();
+    let mq = query_rows.graph_rows().get();
+    let cache = LatentCache::of(ir, pools, lanes, &at)?;
+    let view = cache.view();
+    whole(ir, q, mq, heads * lanes.query(), "query")?;
+    whole(ir, q_latent, mq, heads * lanes.value(), "latent query")?;
+    whole(
+        ir,
+        &node.output,
+        mq,
+        heads * lanes.value(),
+        "attention output",
+    )?;
+    let picks = &ir.tensors[key_lanes.index()];
+    if (picks.rows.len(), picks.cols.len()) != (lanes.query(), lanes.key()) {
+        return Err(format!(
+            "triton splice: {at}: its key lanes t{} are [{}, {}], and a head's {} query lanes pick \
+             its {} key lanes through a [{}, {}] table",
+            key_lanes.index(),
+            picks.rows.len(),
+            picks.cols.len(),
+            lanes.query(),
+            lanes.key(),
+            lanes.query(),
+            lanes.key()
+        ));
+    }
+    // The walk's extent is [`lower_attn`]'s: one request's rows for a prompt chunk, the graph's
+    // rows for the batched kernel. A latent attention is causal.
+    let rows_e = declared_extent(node.output.region.rows.extent());
+    let blocks_e = walk_pages_at(
+        view.get(),
+        if batch {
+            rows_e
+        } else {
+            AttnExtents::per_request_of(rows_e, query_rows)
+        },
+        query_rows.per_request().get(),
+        active_cap,
+        None,
+    );
+    let blocks = WalkBlocks::new(positive(blocks_e.get(), "the attention's walked pages")?);
+    let class = AttnStepKey::latent().class();
+    let tids = PagedStepTids::of_class(class);
+    let dims = AttnExtents {
+        rows: Some(rows_e),
+        per_request: (query_rows.requests().get() == 1).then_some(rows_e),
+        blocks: Some(blocks_e),
+        ..AttnExtents::NONE
+    };
+    let t =
+        |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
+    let pool = |t: scratchy_subtile::subtile_ir::TensorId| BufferId::new(t.index() as u32);
+    if batch {
+        // [`lower_attn`]'s eligibility, at this cache: a chunk gathering the whole pool faults the
+        // card, and this port has no per-sequence loop to serve that step.
+        let chunking = lanes.chunking(mq, blocks, latent.heads());
+        if !chunk_fits_pool(&chunking, cache.pages()) {
+            return Err(format!(
+                "triton splice: {at}: a {mq}-sequence decode walking {} block(s) gathers {} \
+                 page(s) a chunk, and the pool holds {} — a gather of the whole pool faults the \
+                 card, so spyre-inference serves this step with its per-sequence loop, one launch \
+                 a sequence, which this port does not have",
+                blocks.get(),
+                chunking.entries(),
+                cache.pages()
+            ));
+        }
+        let positional = latent_batched_decode_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+            dims,
+            LatentBatchedDecodeGeometry {
+                rows: TokenRows::new(query_rows.graph_rows().rows()),
+                latent,
+                block: SchedulerBlockTokens::REFERENCE,
+                pages: view,
+                chunking,
+            },
+        )?
+        .program_declared()?;
+        let name = format!("attn_s{}", node.id.index());
+        let k = rebind(
+            positional,
+            name.clone(),
+            vec![
+                t(q),
+                BufferId::new(tids.rep_rows),
+                pool(pools.key),
+                pool(pools.value),
+                BufferId::new(tids.chunk_pages),
+                BufferId::new(tids.chunk_masks),
+                t(&node.output),
+                pool(key_lanes),
+                t(q_latent),
+            ],
+            Some(BufferId::new(tids.chunk_masks)),
+        )?;
+        let mut e = EmittedOp::bare(name);
+        e.ktir = Some(k);
+        return Ok(vec![e]);
+    }
+    let positional = latent_attn_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(
+        dims,
+        LatentAttnGeometry {
+            padded_query_len: TokenRows::new(query_rows.per_request().rows()),
+            rows: TokenRows::new(query_rows.graph_rows().rows()),
+            latent,
+            block: SchedulerBlockTokens::REFERENCE,
+            pages: view,
+            blocks,
+        },
+    )?
+    .program_declared()?;
+    let windows = packed_windows(&at, query_rows)?;
+    window_family(positional, node.id.index(), windows, |r| {
+        let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
+        let bindings = vec![
+            t(q),
+            window(WindowTable::QueryRows),
+            pool(pools.key),
+            pool(pools.value),
+            window(WindowTable::PageTable),
+            window(WindowTable::Mask),
+            t(&node.output),
+            pool(key_lanes),
+            t(q_latent),
+        ];
+        (bindings, window(WindowTable::Mask))
+    })
+}
+
+/// ⭐ A ROUTED BLOCK'S EXPERT HALF — every constexpr its two expert programs take
+/// (`kernels/moe.py`'s `moe_gate_up_*` and `moe_down_*`), each the fact the block's own steps state:
+/// its rows (`tokens`), the combine's `hidden`, the gate projection's width (`inter`), the sort's
+/// `experts` and `top_k`, the gate's activation (`act`), and how each bank is stored (`banks`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RoutedBlockGeometry {
+pub struct ExpertGeometry {
     pub tokens: u32,
     pub hidden: u32,
     pub inter: u32,
     pub experts: u32,
     pub top_k: u32,
-    pub route_scale: f32,
-    pub group: ExpertGroup,
+    pub act: scratchy_subtile::subtile_ir::GatedAct,
     /// How each bank is stored: its projection's own weight type, per weight.
     pub banks: RoutedBanks,
 }
@@ -3063,17 +3524,294 @@ pub enum Bank {
     Down,
 }
 
-/// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `moe_persistent`'s `GROUP`, the
-/// reference's `tile_size=group` (R:574), each expert of the trip on its own group of cores with the
-/// rows over the cores the group leaves (`work_div {G, T}`, R:561-578). Minted only where the
-/// reference's own fit holds (`_expert_group_fits`, R:191-202): the group is at most the cores and
-/// divides them and the experts (R:200, no short last trip). How a trip's rows divide over the cores
-/// the group leaves is the ladder's to state, over the batched contraction the trip lowers to.
+/// ⭐ A ROUTE'S GEOMETRY — every constexpr `moe_route` takes: the logits' rows (`tokens`), the
+/// router's `experts`, the picks (`top_k`), and the steps between the logits and the scores
+/// (`route`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteGeometry {
+    pub tokens: u32,
+    pub experts: u32,
+    pub top_k: u32,
+    pub route: Route,
+}
+
+/// ⭐ THE STEPS A ROUTE COMPUTES — the shared `Route` fold's shape (`FusedShape::Route`), each
+/// stage the tape's own step where it states one: the router row its steps read (`row`, which
+/// also says what orders the picks), a `RouteScale` on the gathered scores (`scale`), their
+/// normalization (`norm`), and a last `RouteScale` (`last_scale`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Route {
+    pub row: RouterRow,
+    pub scale: Option<f32>,
+    pub norm: PickNorm,
+    pub last_scale: Option<f32>,
+}
+
+/// ⭐ THE ONE `[1, experts]` ROW A ROUTE READS, AND THE STEP THAT READS IT — `moe_route`'s
+/// `router_row`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterRow {
+    /// `RouteSigmoidBias`'s correction bias: the picks are ordered by each logit's sigmoid plus
+    /// its expert's bias, and gather the sigmoids.
+    SigmoidBias,
+    /// `RouteExpertScale`'s per-expert scale: the picks are ordered by the logits and gather them,
+    /// and each pick's weight is scaled by its expert's.
+    ExpertScale,
+}
+
+/// How a route normalizes its picks' scores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickNorm {
+    /// The picks' scores as gathered.
+    Unstated,
+    /// `RouteSoftmax` over the picks.
+    Softmax,
+    /// `RouteRenorm`: the picks' scores divided by their sum.
+    BySum,
+}
+
+/// ⭐ ONE OF A ROUTED BLOCK'S THREE PROGRAMS — each a fold of the shared pass, at the geometry its
+/// steps state: the route (`moe_route`), the gate·up activation (`moe_gate_up_*`) and the
+/// down·combine (`moe_down_*`), each expert program with the experts its persistent form walks a
+/// trip ([`MoeProgram::grouped`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoeProgram {
+    Route(RouteGeometry),
+    GateUp(ExpertGeometry, ExpertGroup),
+    Down(ExpertGeometry, ExpertGroup),
+}
+
+impl MoeProgram {
+    /// The program's kernel parameters the graph states — which, never where: their order is the
+    /// compiled kernel's own ([`RoutedParameters`]). The persistent gate·up computes every expert
+    /// over every token ([`ExpertGeometry::staged_act`]), so it reads no picks.
+    pub fn operands(self) -> &'static [RoutedOperand] {
+        use RoutedOperand as O;
+        match self {
+            MoeProgram::Route(_) => &[O::RouterLogits, O::RouterRow, O::Picks, O::Scores],
+            MoeProgram::GateUp(g, _) if g.gathered() => &[O::X, O::Picks, O::Gate, O::Up, O::Act],
+            MoeProgram::GateUp(..) => &[O::X, O::Gate, O::Up, O::Act],
+            MoeProgram::Down(..) => &[O::Act, O::Picks, O::Scores, O::Down, O::Out],
+        }
+    }
+
+    /// The expert half an expert program computes; `None` for the route.
+    pub const fn experts(self) -> Option<(ExpertGeometry, ExpertGroup)> {
+        match self {
+            MoeProgram::Route(_) => None,
+            MoeProgram::GateUp(g, group) | MoeProgram::Down(g, group) => Some((g, group)),
+        }
+    }
+
+    /// This program at `group` experts a trip; the route walks no experts.
+    pub const fn at_group(self, group: ExpertGroup) -> MoeProgram {
+        match self {
+            MoeProgram::Route(_) => self,
+            MoeProgram::GateUp(g, _) => MoeProgram::GateUp(g, group),
+            MoeProgram::Down(g, _) => MoeProgram::Down(g, group),
+        }
+    }
+
+    /// ⭐ THE PROGRAM AT ITS TRIP WIDTH — an expert program at its geometry's walk
+    /// ([`ExpertGeometry::walk`]), the one both expert programs take; the route walks no experts.
+    pub fn grouped(self) -> Result<MoeProgram, String> {
+        match self.experts() {
+            None => Ok(self),
+            Some((g, _)) => Ok(self.at_group(g.walk()?)),
+        }
+    }
+
+    /// The device time of the program at this geometry ([`ktir_superdsc::emit::device_time`]),
+    /// lowered on its own as the bake lowers it ([`lower_moe_program_alone`]): its scratchpad plan
+    /// has pinned what it keeps, so the plan adds nothing on top.
+    pub fn device_time(self) -> Result<ktir_core::ddl_binds::DeviceTime, String> {
+        let (ops, layout) = lower_moe_program_alone(self)?;
+        Ok(ktir_superdsc::emit::device_time(
+            &ops,
+            &layout,
+            &std::collections::BTreeSet::new(),
+        ))
+    }
+
+    /// ⭐ THE PROGRAM'S KERNEL — `moe.py`'s entry for it, by form, its pointers in the kernel's
+    /// order and its constexprs off the geometry, an expert program's intermediate bound at
+    /// [`ExpertGeometry::bound_inter`].
+    pub fn kernel(self) -> Result<PagedKernel, String> {
+        match self.experts() {
+            None => self.kernel_at(0),
+            Some((g, _)) => self.kernel_at(g.bound_inter()?),
+        }
+    }
+
+    /// [`Self::kernel`] with an expert program's intermediate bound at `inter`.
+    fn kernel_at(self, inter: u32) -> Result<PagedKernel, String> {
+        use scratchy_subtile::subtile_ir::GatedAct;
+        let (entry, constexprs) = match self {
+            MoeProgram::Route(r) => {
+                let route = r.route;
+                let (keys, expert_scale) = match route.row {
+                    RouterRow::SigmoidBias => ("sigmoid_bias", 0),
+                    RouterRow::ExpertScale => ("logits", 1),
+                };
+                let norm = match route.norm {
+                    PickNorm::Unstated => "none",
+                    PickNorm::Softmax => "softmax",
+                    PickNorm::BySum => "renorm",
+                };
+                // A stage the tape states no `RouteScale` for scales by 1, which the kernel
+                // leaves out.
+                let scale = |s: Option<f32>| Bound::Float(f64::from(s.unwrap_or(1.0)));
+                (
+                    "moe_route",
+                    vec![
+                        ("TOKENS", int(r.tokens)),
+                        ("E", int(r.experts)),
+                        ("TOP_K", int(r.top_k)),
+                        ("KEYS", Bound::Str(keys)),
+                        ("SCALE", scale(route.scale)),
+                        ("NORM", Bound::Str(norm)),
+                        ("EXPERT_SCALE", int(expert_scale)),
+                        ("LAST_SCALE", scale(route.last_scale)),
+                    ],
+                )
+            }
+            MoeProgram::GateUp(g, group) | MoeProgram::Down(g, group) => {
+                let gate_up = matches!(self, MoeProgram::GateUp(..));
+                let entry = match (gate_up, g.gathered()) {
+                    (true, true) => "moe_gate_up_gathered",
+                    (true, false) => "moe_gate_up_persistent",
+                    (false, true) => "moe_down_gathered",
+                    (false, false) => "moe_down_persistent",
+                };
+                let mut constexprs = vec![
+                    ("TOKENS", int(g.tokens)),
+                    ("H", int(g.hidden)),
+                    ("I", int(inter)),
+                    ("E", int(g.experts)),
+                    ("TOP_K", int(g.top_k)),
+                ];
+                if gate_up {
+                    let act = match g.act {
+                        GatedAct::Silu => "silu",
+                        GatedAct::Gelu => "gelu",
+                        GatedAct::SwigluOai => {
+                            return Err(format!(
+                                "the experts at {g:?}: `kernels/moe.py` has no entry computing \
+                                 {:?} experts",
+                                g.act
+                            ));
+                        }
+                    };
+                    constexprs.push(("ACT", Bound::Str(act)));
+                }
+                // The device's fp16 stick — the reference's `spyre_moe_stick`.
+                constexprs.push((
+                    "STICK",
+                    int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
+                ));
+                // The gathered form's pick slots ([`ExpertGeometry::staged_act`]); the walk's trip
+                // width, the persistent form's: the gathered form walks no experts.
+                if g.gathered() {
+                    constexprs.push(("SLOTS", int(g.slots()?)));
+                } else {
+                    constexprs.push(("GROUP", int(group.get())));
+                }
+                (entry, constexprs)
+            }
+        };
+        let row = TritonKernelRow::Spliced {
+            src: include_str!("../../../../kernels/moe.py"),
+            file: "moe.py",
+            entry,
+            program: Program::Walk,
+        };
+        let mut pointers = Vec::new();
+        for &op in self.operands() {
+            pointers.push((op.name(), self.operand_spec(inter, op)?));
+        }
+        paged_kernel(row, pointers, constexprs)
+    }
+
+    /// ⭐ HOW THE PROGRAM'S KERNEL TAKES `op` — at its storage type: an f16 operand as `*fp16`, an
+    /// fp8 bank ([`ExpertWeight::Fp8Dynamic`](scratchy_subtile::lower::ExpertWeight::Fp8Dynamic))
+    /// as its e4m3 codes with one scale per output channel, each channel one run of its
+    /// projection's contraction width along the expert's row (`[n, k]` out-major: a run of `k`).
+    fn operand_spec(self, inter: u32, op: RoutedOperand) -> Result<ArgSpec, String> {
+        use scratchy_subtile::lower::ExpertWeight;
+        let (Some(b), Some((g, _))) = (op.bank(), self.experts()) else {
+            return fixed("*fp16");
+        };
+        match g.banks.of(b) {
+            ExpertWeight::Dense => fixed("*fp16"),
+            ExpertWeight::Fp8Dynamic => {
+                let (k, _) = g.block_of(b, inter).ok_or_else(|| {
+                    format!("the block at {g:?}: `{}` binds an empty block", op.name())
+                })?;
+                // The checkpoint's own statement of the layer: per-channel e4m3 weights, its input
+                // quantized per token at e4m3 (`input_activations: dynamic, token`).
+                Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                    codes: FloatKind::F8E4M3FN,
+                    value: FloatKind::F16,
+                    group: k,
+                    activations: triton_frontend::ttir::Activations::DynamicPerRow,
+                }))
+            }
+            w @ ExpertWeight::Affine(_) => Err(format!(
+                "the experts' `{}` bank is stored {w:?}, a format moe.py's banks are not \
+                 stated in",
+                op.name()
+            )),
+        }
+    }
+
+    /// ⭐ THE FORMAT THE PROGRAM'S KERNEL STATES FOR ITS PARAMETER `p` — read off the parameter's
+    /// stated type ([`Self::operand_spec`], the statement its kernel compiles from): a pointer at
+    /// its element, a group-scaled bank's codes at their float and its scales at theirs. The
+    /// format a stated operand's buffer is sized at, as every spliced kernel's operands are
+    /// ([`operand_dfs`]). A buffer the kernel's compiler appends states no operand type.
+    pub fn parameter_df(self, p: RoutedParameter) -> Result<Df, String> {
+        use triton_frontend::ttir::Type;
+        let inter = match self.experts() {
+            None => 0,
+            Some((g, _)) => g.bound_inter()?,
+        };
+        let (op, scale) = match p {
+            RoutedParameter::Operand(op) => (op, false),
+            RoutedParameter::Scale(op) => (op, true),
+            RoutedParameter::Compiler(b) => {
+                return Err(format!(
+                    "{self:?}: the compiler's buffer {b:?} is no stated operand"
+                ));
+            }
+        };
+        match (self.operand_spec(inter, op)?, scale) {
+            (ArgSpec::Ptr(t) | ArgSpec::Scalar(t), false) => df_of_stated_type(op.name(), &t),
+            (ArgSpec::Scaled(s), false) => df_of_stated_type(op.name(), &Type::Float(s.codes)),
+            (ArgSpec::Scaled(s), true) => df_of_stated_type(op.name(), &Type::Float(s.value)),
+            (spec, _) => Err(format!(
+                "{self:?}: `{}` is stated {spec:?}, which lays out no {p:?}",
+                op.name()
+            )),
+        }
+    }
+
+    /// The parameters of the program's kernel ([`Self::kernel`]).
+    pub fn parameters(self) -> Result<RoutedParameters, String> {
+        RoutedParameters::compiled(&self.kernel()?)
+    }
+}
+
+/// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `GROUP`, the reference's
+/// `tile_size=group`, each expert of the trip on its own group of cores with the rows over the cores
+/// the group leaves. Minted only where the reference's own fit holds: the group is at most the
+/// cores and divides them and the experts (no short last trip). How a trip's rows divide over the
+/// cores the group leaves is the ladder's to state, over the batched contraction the trip lowers
+/// to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertGroup(std::num::NonZeroU32);
 
 impl ExpertGroup {
-    /// One expert a trip (R:582-590): every geometry admits it.
+    /// One expert a trip: every geometry admits it.
     pub const ONE: ExpertGroup = ExpertGroup(std::num::NonZeroU32::MIN);
 
     /// `group` experts a trip of `experts` on `cores` cores — `None` where the group exceeds the
@@ -3094,15 +3832,25 @@ impl ExpertGroup {
     }
 }
 
-/// One of the block's kernel parameters the graph states.
+/// One of the routed programs' kernel parameters the graph states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedOperand {
+    /// The block's token rows: the `ExpertSort`'s operand 0.
     X,
+    /// The router's logits: the route's key step's operand 0, or the argsort's.
     RouterLogits,
+    /// The route's `[1, experts]` row ([`RouterRow`]).
+    RouterRow,
+    /// The picks: `RouteTopK`'s output.
+    Picks,
+    /// The picks' scores: the route's last score stage's output.
+    Scores,
     Gate,
     Up,
     Down,
-    PerExpertScale,
+    /// Each pair's activations: `ExpertGatedAct`'s output.
+    Act,
+    /// The block's output: `ExpertCombine`'s.
     Out,
 }
 
@@ -3112,10 +3860,13 @@ impl RoutedOperand {
         match self {
             RoutedOperand::X => "x",
             RoutedOperand::RouterLogits => "router_logits",
+            RoutedOperand::RouterRow => "router_row",
+            RoutedOperand::Picks => "indices",
+            RoutedOperand::Scores => "scores",
             RoutedOperand::Gate => "gate",
             RoutedOperand::Up => "up",
             RoutedOperand::Down => "down",
-            RoutedOperand::PerExpertScale => "per_expert_scale",
+            RoutedOperand::Act => "act",
             RoutedOperand::Out => "out",
         }
     }
@@ -3128,102 +3879,102 @@ impl RoutedOperand {
             RoutedOperand::Down => Some(Bank::Down),
             RoutedOperand::X
             | RoutedOperand::RouterLogits
-            | RoutedOperand::PerExpertScale
+            | RoutedOperand::RouterRow
+            | RoutedOperand::Picks
+            | RoutedOperand::Scores
+            | RoutedOperand::Act
             | RoutedOperand::Out => None,
         }
     }
 }
 
-/// The block's kernel parameters the graph states. Their order is the compiled kernel's own
+/// Every parameter an entry of `kernels/moe.py` states, as the operand it is. Which of them a
+/// program states is its own ([`MoeProgram::operands`]); their order is the compiled kernel's own
 /// ([`RoutedParameters`]).
-pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
+pub const ROUTED_OPERANDS: [RoutedOperand; 10] = {
     use RoutedOperand as O;
     [
         O::X,
         O::RouterLogits,
+        O::RouterRow,
+        O::Picks,
+        O::Scores,
         O::Gate,
         O::Up,
         O::Down,
-        O::PerExpertScale,
+        O::Act,
         O::Out,
     ]
 };
 
-/// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
-/// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), and as a contraction's kernel
-/// (`moe_persistent`'s `g_tiles`/`u_tiles`/`d_tiles`), so each bank is allocated as rows of the
-/// projection's kernel blocks ([`RoutedBlockGeometry::bank_block`]).
-pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
-    [RoutedOperand::Gate, RoutedOperand::Up, RoutedOperand::Down];
+/// ⭐ AN EXPERT HALF WALKED AT ONE TRIP WIDTH, WITH WHAT THE DEVICE TAKES TO RUN IT — its gate·up
+/// and down programs' device times summed, what the walk's picker weighs
+/// ([`ExpertGeometry::walk`]). Its two mints are the two kinds of width, and what each returns where
+/// the ladder does not lower a program says whose failure that is: one expert a trip is the
+/// programs themselves, so [`PricedWalk::one`] returns their refusal; a wider trip is one way of
+/// several to walk them, so [`PricedWalk::wider`] has no refusal to return — a width the ladder does
+/// not lower either program at is no walk, and the picker cannot hand one up as the half's.
+struct PricedWalk {
+    group: ExpertGroup,
+    trips: u32,
+    time: ktir_core::ddl_binds::DeviceTime,
+}
 
-impl RoutedBlockGeometry {
-    /// ⭐ THE FORM BY THE EXPERT BYTES IT MOVES — the block streams its experts' weights, and
-    /// nothing else it moves comes near them. The persistent form (`moe_persistent`) contracts
-    /// against every expert's block where the bank holds it: `experts` blocks, each read once. The
-    /// gathered form (`moe_gathered`, one token after another in one program, as the reference's
-    /// `_gathered_tokens` loops its gathered kernel inside one compiled region) contracts each
-    /// token against its `top_k` selected blocks where the bank holds them (the walk lowers the
-    /// gather its contraction reads as the contraction's own indexed kernel read): `tokens ·
-    /// top_k` blocks, each read once. The block takes the gathered form while it moves no more.
-    fn gathered(&self) -> bool {
+impl PricedWalk {
+    /// Both programs of `g` at `group`, priced.
+    fn priced(g: ExpertGeometry, group: ExpertGroup) -> Result<PricedWalk, String> {
+        let time = MoeProgram::GateUp(g, group).device_time()?
+            + MoeProgram::Down(g, group).device_time()?;
+        Ok(PricedWalk {
+            group,
+            trips: g.experts / group.get(),
+            time,
+        })
+    }
+
+    /// The half one expert a trip, which must lower.
+    fn one(g: ExpertGeometry) -> Result<PricedWalk, String> {
+        PricedWalk::priced(g, ExpertGroup::ONE)
+    }
+
+    /// The half at a wider trip — `None` where the ladder lowers either program there not at all
+    /// (a trip's rows, the tokens times the group, past what a core's scratchpad holds).
+    fn wider(g: ExpertGeometry, group: ExpertGroup) -> Option<PricedWalk> {
+        PricedWalk::priced(g, group).ok()
+    }
+
+    /// What the picker orders by: the sooner half, then the fewer trips.
+    fn score(&self) -> (ktir_core::ddl_binds::DeviceTime, u32) {
+        (self.time, self.trips)
+    }
+}
+
+impl ExpertGeometry {
+    /// ⭐ THE FORM BY THE EXPERT BYTES IT MOVES — an expert program streams its experts' weights,
+    /// and nothing else it moves comes near them. The persistent form contracts against every
+    /// expert's block where the bank holds it: `experts` blocks, each read once. The gathered form
+    /// (one token after another in one program) contracts each token against its `top_k` selected
+    /// blocks where the bank holds them: `tokens · top_k` blocks, each read once. Both expert
+    /// programs take the gathered form while it moves no more.
+    pub fn gathered(&self) -> bool {
         u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
     }
 
-    /// ⭐ THE TRIP WIDTH, BY THE BLOCK'S DEVICE TIME — of every group the reference's fit admits
-    /// ([`ExpertGroup`]: one expert a trip, and each divisor of the cores that divides the experts),
-    /// the persistent walk takes the one whose whole block, lowered as the bake lowers it, the device
-    /// runs soonest ([`Self::device_time`]); on a tie, the fewest trips. A cost that is the same at
-    /// every group drops out of the comparison by itself. The gathered form walks no experts: one.
-    pub fn grouped(self) -> Result<RoutedBlockGeometry, String> {
-        let one = RoutedBlockGeometry {
-            group: ExpertGroup::ONE,
-            ..self
-        };
-        if self.gathered() {
-            return Ok(one);
-        }
-        let cores = ktir_superdsc::device_gen::BUILD_CORES;
-        let mut best: Option<((ktir_core::ddl_binds::DeviceTime, u32), RoutedBlockGeometry)> = None;
-        for group in std::iter::once(ExpertGroup::ONE)
-            .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)))
-        {
-            let at = RoutedBlockGeometry { group, ..self };
-            let trips = self.experts / group.get();
-            let score = (at.device_time()?, trips);
-            if best.as_ref().is_none_or(|(b, _)| score < *b) {
-                best = Some((score, at));
-            }
-        }
-        Ok(best.map_or(one, |(_, at)| at))
-    }
-
-    /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
-    /// lowered on its own as the bake lowers it ([`lower_routed_block_alone`]): its scratchpad plan
-    /// has pinned what it keeps, so the plan adds nothing on top.
-    pub fn device_time(self) -> Result<ktir_core::ddl_binds::DeviceTime, String> {
-        let (ops, layout) = lower_routed_block_alone(self)?;
-        Ok(ktir_superdsc::emit::device_time(
-            &ops,
-            &layout,
-            &std::collections::BTreeSet::new(),
-        ))
-    }
-
-    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter` at whole sticks of the gate
-    /// bank's format ([`ktir_core::ddl_binds::stick_padded`]: a kernel row is stick-blocked on it;
-    /// columns past `inter` are zero weights), or the wider width a
-    /// gathered contraction of the gate bank splits over the cores at
-    /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered kernel bound there reads
-    /// its gate in more entries than at `inter` (its column blocks: the split pass's own claim,
-    /// never restated here). The entries are the rows the gathered kernel's own gathers of the gate
-    /// bank state. Both forms bind it, for both read the one bank: the gate and up blocks' columns
-    /// past `inter` and the down blocks' rows past it are zero weights, inert to every contraction
-    /// they enter (a pad column's gate and up are 0, `gelu(0) · 0 = 0`, and `0 · w` adds 0 to the
-    /// down).
+    /// ⭐ THE INTERMEDIATE THE EXPERT PROGRAMS ARE BOUND AT — the model's `inter` at whole sticks
+    /// of the gate bank's format ([`ktir_core::ddl_binds::stick_padded`]: a kernel row is
+    /// stick-blocked on it; columns past `inter` are zero weights), or the wider width a gathered
+    /// contraction of the gate bank splits over the cores at
+    /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered gate·up program bound
+    /// there reads its gate in more entries than at `inter` (its column blocks: the split pass's
+    /// own claim, never restated here). Both programs bind it, for both read the one width of
+    /// activations: the gate and up blocks' columns past `inter` and the down blocks' rows past it
+    /// are zero weights, inert to every contraction they enter (a pad column's gate and up are 0,
+    /// `act(0) · 0 = 0` whatever the activation, and `0 · w` adds 0 to the down).
     pub fn bound_inter(&self) -> Result<u32, String> {
         let gate_rows = |inter: u32| {
-            let gathered = RoutedBlockGeometry { tokens: 1, ..*self };
-            let k = routed_block_kernel_at(gathered, inter)?;
+            let gathered = ExpertGeometry { tokens: 1, ..*self };
+            let program = MoeProgram::GateUp(gathered, ExpertGroup::ONE);
+            let k = program.kernel_at(inter)?;
             let module = compile_kernel(k.src, &k.spec, &[1])?;
             let at = RoutedParameters::compiled(&k)?.operand(RoutedOperand::Gate)?;
             gathered_rows(&module, at)
@@ -3232,7 +3983,7 @@ impl RoutedBlockGeometry {
         let width = ktir_core::ddl_binds::gathered_column_width(entries, self.inter, word)
             .ok_or_else(|| {
                 format!(
-                    "the block at {self:?}: a gathered contraction of {entries} entries over a \
+                    "the experts at {self:?}: a gathered contraction of {entries} entries over a \
                      {}-wide gate binds at no whole-stick width",
                     self.inter
                 )
@@ -3240,57 +3991,111 @@ impl RoutedBlockGeometry {
         // The narrowest width the gate bank holds: the model's `inter` at whole sticks of the
         // bank's own format, the storage its axis occupies — a kernel row is stick-blocked on it.
         let whole = ktir_core::ddl_binds::stick_padded(self.inter, word)
-            .ok_or_else(|| format!("the block at {self:?} states an empty intermediate"))?;
+            .ok_or_else(|| format!("the experts at {self:?} state an empty intermediate"))?;
         if width == whole || gate_rows(width)?.0 <= entries {
             return Ok(whole);
         }
         Ok(width)
     }
 
-    /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
+    /// ⭐ THE WALK'S TRIP WIDTH, BY THE EXPERT HALF'S DEVICE TIME — of every group the reference's
+    /// fit admits ([`ExpertGroup`]: one expert a trip, and each divisor of the cores that divides
+    /// the experts), the persistent form takes the one its gate·up and down together run soonest
+    /// at, each lowered as the bake lowers it ([`MoeProgram::device_time`]); on a tie, the fewest
+    /// trips. ONE group for both programs: the activations between them are laid out by it
+    /// ([`Self::staged_act`]). The gathered form walks no experts: one.
+    pub fn walk(&self) -> Result<ExpertGroup, String> {
+        if self.gathered() {
+            return Ok(ExpertGroup::ONE);
+        }
+        let cores = ktir_superdsc::device_gen::BUILD_CORES;
+        let mut best = PricedWalk::one(*self)?;
+        for walk in (2..=cores)
+            .filter_map(|w| ExpertGroup::new(w, self.experts, cores))
+            .filter_map(|group| PricedWalk::wider(*self, group))
+        {
+            if walk.score() < best.score() {
+                best = walk;
+            }
+        }
+        Ok(best.group)
+    }
+
+    /// ⭐ A GATHERED PROGRAM'S PICK SLOTS — `top_k` at whole groups of a descriptor gather's rows
+    /// ([`triton_frontend::semantic::DESCRIPTOR_INDIRECT_MIN_ROWS`]): the gather takes each
+    /// token's experts in one, a pad slot expert 0 at weight 0.
+    pub fn slots(&self) -> Result<u32, String> {
+        self.top_k
+            .checked_next_multiple_of(triton_frontend::semantic::DESCRIPTOR_INDIRECT_MIN_ROWS)
+            .ok_or_else(|| format!("the experts at {self:?}: the pick slots pass a u32"))
+    }
+
+    /// ⭐ THE ACTIVATIONS' ROWS AS THE EXPERT PROGRAMS BIND THEM, by their form
+    /// ([`Self::gathered`]) and walk, each `bound` wide ([`Self::bound_inter`]), the columns past
+    /// the stated `inter` the zeros the padded banks make:
+    /// - gathered, each token's pairs, one column block a token, `[slots, tokens · bound]`
+    ///   ([`Self::slots`]): block `t`'s row `s` token `t`'s slot `s`'s — the gate·up stores a
+    ///   token's whole, and the down contracts against it where it lies;
+    /// - persistent, each expert's over every token — the form computes every expert over every
+    ///   token, and its down weighs each by the token's pick — a trip's `group` experts one column
+    ///   block, `[group · tokens, (experts / group) · bound]`: block `c`'s row `j · tokens + t`
+    ///   expert `c · group + j`'s over token `t`. A tensor is stick-major, so a column block over
+    ///   every row is a tensor of its own, whose row slices are the trip's experts — the frame a
+    ///   batched contraction reads and writes ([`ktir_superdsc`]'s `BatchSpan`).
+    ///
+    /// The `ExpertGatedAct` output the tape states is `[tokens, top_k · inter]`; its buffer holds
+    /// these.
+    pub fn staged_act(&self, group: ExpertGroup) -> Result<[u32; 2], String> {
+        let bound = self.bound_inter()?;
+        let frame = if self.gathered() {
+            let slots = self.slots()?;
+            self.tokens.checked_mul(bound).map(|cols| [slots, cols])
+        } else {
+            let trips = self.experts / group.get();
+            group
+                .get()
+                .checked_mul(self.tokens)
+                .zip(trips.checked_mul(bound))
+                .map(|(rows, cols)| [rows, cols])
+        };
+        frame.ok_or_else(|| format!("the experts at {self:?}: the activations' frame passes a u32"))
+    }
+
+    /// The `[k, n]` kernel block one expert's row of the bank `b` holds — its projection's
     /// contraction, `x · Wᵀ` over `W [n, k]` at the bound intermediate ([`Self::bound_inter`]).
-    /// `None` for an operand that is no bank.
     pub fn bank_block(
         &self,
-        op: RoutedOperand,
+        b: Bank,
     ) -> Result<Option<(std::num::NonZeroU32, std::num::NonZeroU32)>, String> {
-        Ok(self.block_at(op, self.bound_inter()?))
+        Ok(self.block_of(b, self.bound_inter()?))
     }
 
     /// ⭐ EACH BANK'S ROWS, AS THE CHECKPOINT STATES THEM AND AS THE KERNEL BINDS THEM — one
     /// expert's `[n, k]` disk rows at the stated intermediate and at the bound one
-    /// ([`Self::bank_block`]), `experts` of them. `None` for an operand that is no bank.
-    pub fn bank_rows(&self, op: RoutedOperand) -> Result<Option<BankRows>, String> {
+    /// ([`Self::bank_block`]), `experts` of them.
+    pub fn bank_rows(&self, b: Bank) -> Result<BankRows, String> {
         let bound = self.bound_inter()?;
-        let disk = |b: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>| b.map(|(k, n)| [n, k]);
+        let disk =
+            |blk: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>| blk.map(|(k, n)| [n, k]);
         let experts = std::num::NonZeroU32::new(self.experts);
         let (Some(experts), Some(stated), Some(staged)) = (
             experts,
-            disk(self.block_at(op, self.inter)),
-            disk(self.block_at(op, bound)),
+            disk(self.block_of(b, self.inter)),
+            disk(self.block_of(b, bound)),
         ) else {
-            return Ok(None);
+            return Err(format!("the experts at {self:?} state an empty {b:?} bank"));
         };
-        BankRows::new(experts, stated, staged).map(Some).ok_or_else(|| {
+        BankRows::new(experts, stated, staged).ok_or_else(|| {
             format!(
-                "the block at {self:?}: `{}` binds {staged:?} rows an expert, narrower than its \
-                 stated {stated:?} or past a u32 of rows over its {experts} experts",
-                op.name()
+                "the experts at {self:?}: the {b:?} bank binds {staged:?} rows an expert, \
+                 narrower than its stated {stated:?} or past a u32 of rows over its {experts} \
+                 experts"
             )
         })
     }
 
     /// The one block law: the gate and up `[hidden, inter]`, the down `[inter, hidden]`, as `[k, n]`
-    /// at the intermediate `inter`.
-    fn block_at(
-        &self,
-        op: RoutedOperand,
-        inter: u32,
-    ) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
-        self.block_of(op.bank()?, inter)
-    }
-
-    /// [`Self::block_at`] of the bank `b`; `None` where an extent is empty.
+    /// at the intermediate `inter`; `None` where an extent is empty.
     fn block_of(
         &self,
         b: Bank,
@@ -3305,7 +4110,7 @@ impl RoutedBlockGeometry {
 }
 
 /// ⭐ A BANK'S ROWS: `experts` groups of one expert's `[rows, cols]` disk rows, `stated` as the
-/// checkpoint holds them and `staged` as the kernel binds them ([`RoutedBlockGeometry::bank_rows`]).
+/// checkpoint holds them and `staged` as the kernel binds them ([`ExpertGeometry::bank_rows`]).
 /// The staged rows widen the stated ones with zeros — the zero pad the bound intermediate takes, inert
 /// through the block's activation and its down contraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3417,8 +4222,8 @@ impl BankRows {
     }
 
     /// The whole bank's [`BankRows::stated_shape`] as a frame's `[rows, cols]` — its tensor's
-    /// elements, in their order, framed as the bank reads them: a routed block's bank is minted
-    /// only over a tensor that is these rows ([`RoutedBlockGeometry::bank_rows`]'s reader).
+    /// elements, in their order, framed as the bank reads them: an expert bank is minted
+    /// only over a tensor that is these rows ([`ExpertGeometry::bank_rows`]'s reader).
     pub fn stated_frame(&self) -> [u32; 2] {
         self.frame(self.stated)
     }
@@ -3427,6 +4232,15 @@ impl BankRows {
     /// staging writes it in.
     pub fn staged_frame(&self) -> [u32; 2] {
         self.frame(self.staged)
+    }
+
+    /// The `[rows, cols]` its tensor holds the bank's stated elements in ([`BankForm`]): the
+    /// stated frame itself, or the one column of a value per channel.
+    pub fn tensor_frame(&self) -> [u32; 2] {
+        match self.form {
+            BankForm::Rows => self.stated_frame(),
+            BankForm::Channels => [self.experts.get() * self.stated[1].get(), 1],
+        }
     }
 
     /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.
@@ -3464,213 +4278,7 @@ fn gathered_rows(module: &triton_ktir::ir::Module, at: usize) -> Result<(u32, u6
     }
 }
 
-/// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry, by token count, its
-/// pointers in the kernel's order and its constexprs off the geometry.
-pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String> {
-    routed_block_kernel_at(g, g.bound_inter()?)
-}
-
-/// ⭐ HOW THE BLOCK'S KERNEL TAKES `op` — at its storage type: an f16 operand as `*fp16`, an fp8
-/// bank ([`ExpertWeight::Fp8Dynamic`](scratchy_subtile::lower::ExpertWeight::Fp8Dynamic)) as its
-/// e4m3 codes with one scale per output channel, each channel one run of its projection's
-/// contraction width along the expert's row (`[n, k]` out-major: a run of `k`).
-fn routed_operand_spec(
-    g: RoutedBlockGeometry,
-    inter: u32,
-    op: RoutedOperand,
-) -> Result<ArgSpec, String> {
-    use scratchy_subtile::lower::ExpertWeight;
-    let Some(b) = op.bank() else {
-        return fixed("*fp16");
-    };
-    match g.banks.of(b) {
-        ExpertWeight::Dense => fixed("*fp16"),
-        ExpertWeight::Fp8Dynamic => {
-            let (k, _) = g.block_of(b, inter).ok_or_else(|| {
-                format!("the block at {g:?}: `{}` binds an empty block", op.name())
-            })?;
-            // The checkpoint's own statement of the layer: per-channel e4m3 weights, its input
-            // quantized per token at e4m3 (`input_activations: dynamic, token`).
-            Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
-                codes: FloatKind::F8E4M3FN,
-                value: FloatKind::F16,
-                group: k,
-                activations: triton_frontend::ttir::Activations::DynamicPerRow,
-            }))
-        }
-        w @ ExpertWeight::Affine(_) => Err(format!(
-            "the routed block's `{}` bank is stored {w:?}, a format moe.py's banks are not stated in",
-            op.name()
-        )),
-    }
-}
-
-/// ⭐ THE FORMAT THE BLOCK'S KERNEL STATES FOR ITS PARAMETER `p` — read off the parameter's stated
-/// type ([`routed_operand_spec`], the statement its kernel compiles from): a pointer at its
-/// element, a group-scaled bank's codes at their float and its scales at theirs. The format a
-/// stated operand's buffer is sized at, as every spliced kernel's operands are
-/// ([`operand_dfs`]). A buffer the kernel's compiler appends states no operand type.
-pub fn routed_parameter_df(g: RoutedBlockGeometry, p: RoutedParameter) -> Result<Df, String> {
-    use triton_frontend::ttir::Type;
-    let inter = g.bound_inter()?;
-    let (op, scale) = match p {
-        RoutedParameter::Operand(op) => (op, false),
-        RoutedParameter::Scale(op) => (op, true),
-        RoutedParameter::Compiler(b) => {
-            return Err(format!(
-                "the block at {g:?}: the compiler's buffer {b:?} is no stated operand"
-            ));
-        }
-    };
-    match (routed_operand_spec(g, inter, op)?, scale) {
-        (ArgSpec::Ptr(t) | ArgSpec::Scalar(t), false) => df_of_stated_type(op.name(), &t),
-        (ArgSpec::Scaled(s), false) => df_of_stated_type(op.name(), &Type::Float(s.codes)),
-        (ArgSpec::Scaled(s), true) => df_of_stated_type(op.name(), &Type::Float(s.value)),
-        (spec, _) => Err(format!(
-            "the block at {g:?}: `{}` is stated {spec:?}, which lays out no {p:?}",
-            op.name()
-        )),
-    }
-}
-
-/// [`routed_block_kernel`] with its intermediate bound at `inter`.
-fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
-    let row = TritonKernelRow::Spliced {
-        src: include_str!("../../../../kernels/moe.py"),
-        file: "moe.py",
-        entry: if g.gathered() {
-            "moe_gathered"
-        } else {
-            "moe_persistent"
-        },
-        program: Program::Walk,
-    };
-    let mut pointers = Vec::new();
-    for p in ROUTED_BLOCK_OPERANDS {
-        pointers.push((p.name(), routed_operand_spec(g, inter, p)?));
-    }
-    let mut constexprs = vec![
-        ("TOKENS", int(g.tokens)),
-        ("H", int(g.hidden)),
-        ("I", int(inter)),
-        ("E", int(g.experts)),
-        ("TOP_K", int(g.top_k)),
-        ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
-        // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
-        (
-            "STICK",
-            int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
-        ),
-    ];
-    // The walk's trip width, the persistent entry's alone: the gathered form walks no experts.
-    if !g.gathered() {
-        constexprs.push(("GROUP", int(g.group.get())));
-    }
-    paged_kernel(row, pointers, constexprs)
-}
-
-/// ⭐ THE BLOCK'S BANKS ALLOCATED ROW-OUTERMOST — each parameter the kernel `node` gathers whole
-/// rows of, at the tensor `tid_of` names for it, at the format the kernel's own parameter states:
-/// - a bank's codes ([`ROUTED_BLOCK_ROW_GATHERED`]) as rows of kernel blocks, each row one
-///   expert's `[k, n]` kernel block ([`RoutedBlockGeometry::bank_block`]) — a row gathered whole,
-///   a row read as a contraction's kernel;
-/// - a bank's scales ([`RoutedParameter::Scale`]) as rows of their elements, each row one
-///   expert's scales ([`BankRows::channels`]) — a row gathered whole, a row read as the row
-///   vector its contraction's output is scaled by.
-pub fn allocate_routed_block_banks(
-    node: &KtirNode,
-    g: RoutedBlockGeometry,
-    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
-    layout: &ktir_superdsc::placement::BundleLayout,
-) -> Result<(), String> {
-    allocate_routed_block_banks_at(node, g, g.bound_inter()?, tid_of, layout)
-}
-
-/// [`allocate_routed_block_banks`] with the intermediate bound at `inter`.
-fn allocate_routed_block_banks_at(
-    node: &KtirNode,
-    g: RoutedBlockGeometry,
-    inter: u32,
-    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
-    layout: &ktir_superdsc::placement::BundleLayout,
-) -> Result<(), String> {
-    use triton_ktir_superdsc::layout::ParamRows;
-    let params = RoutedParameters::compiled(&routed_block_kernel_at(g, inter)?)?;
-    for (at, p) in params.iter().enumerate() {
-        let rows = match p {
-            RoutedParameter::Operand(op) if ROUTED_BLOCK_ROW_GATHERED.contains(&op) => {
-                let Some((k, n)) = g.block_at(op, inter) else {
-                    return Err(format!(
-                        "{}: `{}` is not a stated bank of the block at {g:?}",
-                        node.func.name,
-                        op.name()
-                    ));
-                };
-                // A bank whose contraction quantizes its activations per row is contracted as
-                // codes, so its rows are held as the codes it reads in place.
-                match routed_operand_spec(g, inter, op)? {
-                    ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
-                        activations: triton_frontend::ttir::Activations::DynamicPerRow,
-                        ..
-                    }) => ParamRows::CodeBlocks { k, n },
-                    _ => ParamRows::KernelBlocks { k, n },
-                }
-            }
-            RoutedParameter::Scale(_) => ParamRows::Elements,
-            RoutedParameter::Operand(_) | RoutedParameter::Compiler(_) => continue,
-        };
-        triton_ktir_superdsc::layout::allocate_param_row_outermost(
-            node,
-            at,
-            tid_of(p)?,
-            rows,
-            layout,
-        )?;
-    }
-    Ok(())
-}
-
-/// ⭐ THE BLOCK LOWERED ON ITS OWN — `g`'s kernel from Triton source to SuperDSC as the bake lowers
-/// every program, under the scratchpad plan
-/// ([`ktir_superdsc::emit::whole_function::lower_planned`]), into a layout of its own regions with
-/// its banks allocated as the bake allocates them ([`allocate_routed_block_banks`]), after the
-/// bake's arrangement propagation over the same program. The block's program states no collective,
-/// so it lowers in a world of one.
-pub fn lower_routed_block_alone(
-    g: RoutedBlockGeometry,
-) -> Result<
-    (
-        Vec<EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
-        ktir_superdsc::placement::BundleLayout,
-    ),
-    String,
-> {
-    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
-    let inter = g.bound_inter()?;
-    let k = routed_block_kernel_at(g, inter)?;
-    let node = k.program()?;
-    let params = RoutedParameters::compiled(&k)?;
-    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
-        .map_err(|e| format!("arrangement: {}", e.message))?;
-    let flat =
-        ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
-    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
-    let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
-    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
-        .map_err(|e| format!("layout: {e}"))?;
-    allocate_routed_block_banks_at(&node, g, inter, |p| params.bound(&node, p), &layout)?;
-    let mut sym = 0i64;
-    let ops = ktir_superdsc::emit::whole_function::lower_planned(
-        &node,
-        Some(&layout),
-        &mut sym,
-        &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
-    )
-    .map_err(|e| format!("door: {}", e.message))?;
-    Ok((ops, layout))
-}
-
-/// What one parameter of the block's compiled kernel binds ([`RoutedParameters`]).
+/// What one parameter of a routed program's compiled kernel binds ([`RoutedParameters`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedParameter {
     /// A stated operand ([`RoutedOperand`]) — a group-scaled bank by its codes.
@@ -3682,20 +4290,15 @@ pub enum RoutedParameter {
     Compiler(triton_ktir::ir::CompilerBuffer),
 }
 
-/// ⭐ THE BLOCK'S KERNEL PARAMETERS, IN ORDER — the compiled kernel's own statement of them
+/// ⭐ A ROUTED PROGRAM'S KERNEL PARAMETERS, IN ORDER — the compiled kernel's own statement of them
 /// ([`triton_ktir::ir::Module::parameters`]), each kernel argument named as the operand its
-/// parameter is. Every binder of the block reads a parameter's position here, never by counting
+/// parameter is. Every binder of the program reads a parameter's position here, never by counting
 /// the operands before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutedParameters(Vec<RoutedParameter>);
 
 impl RoutedParameters {
-    /// The parameters of the block's kernel at `g` ([`routed_block_kernel`]).
-    pub fn of(g: RoutedBlockGeometry) -> Result<RoutedParameters, String> {
-        Self::compiled(&routed_block_kernel(g)?)
-    }
-
-    /// The parameters of the block's kernel `k`, as it compiles.
+    /// The parameters of the kernel `k`, as it compiles.
     fn compiled(k: &PagedKernel) -> Result<RoutedParameters, String> {
         use triton_frontend::ttir::KernelArg;
         use triton_ktir::ir::Parameter;
@@ -3710,7 +4313,7 @@ impl RoutedParameters {
                 .get(ix.0 as usize)
                 .map(|p| p.name.as_str())
                 .ok_or_else(|| format!("{} states no parameter {}", k.spec.kernel, ix.0))?;
-            ROUTED_BLOCK_OPERANDS
+            ROUTED_OPERANDS
                 .into_iter()
                 .find(|o| o.name() == name)
                 .ok_or_else(|| format!("`{name}` of {} is no stated operand", k.spec.kernel))
@@ -3742,7 +4345,7 @@ impl RoutedParameters {
         self.0
             .iter()
             .position(|&q| q == p)
-            .ok_or_else(|| format!("the block's kernel states no parameter {p:?}"))
+            .ok_or_else(|| format!("the program's kernel states no parameter {p:?}"))
     }
 
     /// The position of the stated operand `op`.
@@ -3750,7 +4353,7 @@ impl RoutedParameters {
         self.position(RoutedParameter::Operand(op))
     }
 
-    /// The tensor `node` — the block's kernel, compiled — binds at the parameter `p`.
+    /// The tensor `node` — the program's kernel, compiled — binds at the parameter `p`.
     pub fn bound(&self, node: &KtirNode, p: RoutedParameter) -> Result<u32, String> {
         let at = self.position(p)?;
         node.bindings
@@ -3760,110 +4363,183 @@ impl RoutedParameters {
     }
 }
 
-/// The routed block's operands, each the graph tensor its step states — the block's input (the
-/// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
-/// the per-expert scale (`RouteExpertScale`'s), the combine's output — and the compiler's
-/// buffers, in the kernel's parameter order.
-pub struct RoutedBlockOperands<'a> {
-    pub tensors: RoutedBlockTensors<'a>,
-    pub compiler_buffers: &'a [BufferId],
+/// ⭐ A PROGRAM'S BANKS ALLOCATED ROW-OUTERMOST — each parameter the kernel `node` gathers or walks
+/// whole rows of, at the tensor `tid_of` names for it, at the format the kernel's own parameter
+/// states:
+/// - a bank's codes as rows of kernel blocks, each row one expert's `[k, n]` kernel block
+///   ([`ExpertGeometry::bank_block`]) — a row gathered whole, a row read as a contraction's kernel;
+/// - a bank's scales ([`RoutedParameter::Scale`]) as rows of their elements, each row one
+///   expert's scales ([`BankRows::channels`]) — a row gathered whole, a row read as the row
+///   vector its contraction's output is scaled by.
+///
+/// The route reads no bank.
+pub fn allocate_moe_banks(
+    node: &KtirNode,
+    program: MoeProgram,
+    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    let Some((g, _)) = program.experts() else {
+        return Ok(());
+    };
+    allocate_moe_banks_at(node, program, g.bound_inter()?, tid_of, layout)
 }
 
-/// One expert bank's graph tensors: its bundle, and the scales its projection's weight type
-/// states (`ExpertWeight::scale_operand`), if it states any.
-#[derive(Clone, Copy, Debug)]
-pub struct RoutedBankTensors<'a> {
-    pub bundle: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub scales: Option<&'a scratchy_subtile::subtile_ir::TensorRegion>,
-}
-
-/// The graph tensor at each of the block's stated operands ([`RoutedOperand`]).
-#[derive(Clone, Copy, Debug)]
-pub struct RoutedBlockTensors<'a> {
-    pub x: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub logits: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub gate: RoutedBankTensors<'a>,
-    pub up: RoutedBankTensors<'a>,
-    pub down: RoutedBankTensors<'a>,
-    pub per_expert_scale: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub out: &'a scratchy_subtile::subtile_ir::TensorRegion,
-}
-
-impl<'a> RoutedBlockTensors<'a> {
-    /// The tensor bound at `op` — a bank's bundle.
-    pub const fn get(&self, op: RoutedOperand) -> &'a scratchy_subtile::subtile_ir::TensorRegion {
-        match op {
-            RoutedOperand::X => self.x,
-            RoutedOperand::RouterLogits => self.logits,
-            RoutedOperand::Gate => self.gate.bundle,
-            RoutedOperand::Up => self.up.bundle,
-            RoutedOperand::Down => self.down.bundle,
-            RoutedOperand::PerExpertScale => self.per_expert_scale,
-            RoutedOperand::Out => self.out,
-        }
+/// [`allocate_moe_banks`] with an expert program's intermediate bound at `inter`.
+fn allocate_moe_banks_at(
+    node: &KtirNode,
+    program: MoeProgram,
+    inter: u32,
+    tid_of: impl Fn(RoutedParameter) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    use triton_ktir_superdsc::layout::ParamRows;
+    let Some((g, _)) = program.experts() else {
+        return Ok(());
+    };
+    let params = RoutedParameters::compiled(&program.kernel_at(inter)?)?;
+    for (at, p) in params.iter().enumerate() {
+        let rows = match p {
+            RoutedParameter::Operand(op) => {
+                let Some(b) = op.bank() else {
+                    continue;
+                };
+                let (k, n) = g.block_of(b, inter).ok_or_else(|| {
+                    format!(
+                        "{}: `{}` binds an empty block at {g:?}",
+                        node.func.name,
+                        op.name()
+                    )
+                })?;
+                // A bank whose contraction quantizes its activations per row is contracted as
+                // codes, so its rows are held as the codes it reads in place.
+                match program.operand_spec(inter, op)? {
+                    ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                        activations: triton_frontend::ttir::Activations::DynamicPerRow,
+                        ..
+                    }) => ParamRows::CodeBlocks { k, n },
+                    _ => ParamRows::KernelBlocks { k, n },
+                }
+            }
+            RoutedParameter::Scale(_) => ParamRows::Elements,
+            RoutedParameter::Compiler(_) => continue,
+        };
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            node,
+            at,
+            tid_of(p)?,
+            rows,
+            layout,
+        )?;
     }
+    Ok(())
+}
 
-    /// The scales of the bank at `op`; `None` for an operand that is no bank, or a bank that
-    /// states none.
-    pub const fn scales(
-        &self,
-        op: RoutedOperand,
-    ) -> Option<&'a scratchy_subtile::subtile_ir::TensorRegion> {
-        match op {
-            RoutedOperand::Gate => self.gate.scales,
-            RoutedOperand::Up => self.up.scales,
-            RoutedOperand::Down => self.down.scales,
-            RoutedOperand::X
-            | RoutedOperand::RouterLogits
-            | RoutedOperand::PerExpertScale
-            | RoutedOperand::Out => None,
-        }
-    }
+/// ⭐ A PROGRAM LOWERED ON ITS OWN — its kernel from Triton source to SuperDSC as the bake lowers
+/// every program, under the scratchpad plan ([`ktir_superdsc::emit::whole_function::lower_planned`]),
+/// into a layout of its own regions with its banks allocated as the bake allocates them
+/// ([`allocate_moe_banks`]), after the bake's arrangement propagation over the same program. A
+/// routed program states no collective, so it lowers in a world of one.
+pub fn lower_moe_program_alone(
+    program: MoeProgram,
+) -> Result<
+    (
+        Vec<EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
+        ktir_superdsc::placement::BundleLayout,
+    ),
+    String,
+> {
+    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+    let inter = match program.experts() {
+        None => 0,
+        Some((g, _)) => g.bound_inter()?,
+    };
+    let k = program.kernel_at(inter)?;
+    let node = k.program()?;
+    let params = RoutedParameters::compiled(&k)?;
+    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
+        .map_err(|e| format!("arrangement: {}", e.message))?;
+    let flat =
+        ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
+    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
+    let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
+    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
+        .map_err(|e| format!("layout: {e}"))?;
+    allocate_moe_banks_at(&node, program, inter, |p| params.bound(&node, p), &layout)?;
+    let mut sym = 0i64;
+    let ops = ktir_superdsc::emit::whole_function::lower_planned(
+        &node,
+        Some(&layout),
+        &mut sym,
+        &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+    )
+    .map_err(|e| format!("door: {}", e.message))?;
+    Ok((ops, layout))
+}
 
+/// ⭐ THE GRAPH TENSORS A ROUTED PROGRAM BINDS — each stated operand's, and the scales of each
+/// bank that states them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoeTensors {
+    pub operands: Vec<(RoutedOperand, scratchy_subtile::subtile_ir::TensorRegion)>,
+    pub scales: Vec<(RoutedOperand, scratchy_subtile::subtile_ir::TensorRegion)>,
+}
+
+impl MoeTensors {
     /// ⭐ THE GRAPH TENSOR AT THE KERNEL PARAMETER `p` — a stated operand's, or the scales of the
     /// group-scaled bank the kernel reads at `p`. The one reading of a parameter into the graph's
-    /// tensors, every binder of the block takes it. `Err` naming the bank where the kernel reads it
-    /// group-scaled and the bank states no scales, and for a compiler buffer, which no graph tensor
-    /// is.
+    /// tensors, every binder of the program takes it. `Err` naming the operand the graph binds no
+    /// tensor at, and for a compiler buffer, which no graph tensor is.
     pub fn parameter(
         &self,
         p: RoutedParameter,
-    ) -> Result<&'a scratchy_subtile::subtile_ir::TensorRegion, String> {
+    ) -> Result<&scratchy_subtile::subtile_ir::TensorRegion, String> {
+        fn find(
+            of: &[(RoutedOperand, scratchy_subtile::subtile_ir::TensorRegion)],
+            op: RoutedOperand,
+        ) -> Option<&scratchy_subtile::subtile_ir::TensorRegion> {
+            of.iter().find(|(o, _)| *o == op).map(|(_, t)| t)
+        }
         match p {
-            RoutedParameter::Operand(op) => Ok(self.get(op)),
-            RoutedParameter::Scale(op) => self.scales(op).ok_or_else(|| {
+            RoutedParameter::Operand(op) => find(&self.operands, op)
+                .ok_or_else(|| format!("the program's graph binds no `{}`", op.name())),
+            RoutedParameter::Scale(op) => find(&self.scales, op).ok_or_else(|| {
                 format!(
                     "the kernel reads `{}` group-scaled; its bank states no scales",
                     op.name()
                 )
             }),
             RoutedParameter::Compiler(b) => Err(format!(
-                "the compiler buffer {b:?} is minted by the block's caller, never a graph tensor"
+                "the compiler buffer {b:?} is minted by the program's caller, never a graph tensor"
             )),
         }
     }
+
+    /// Every graph tensor the program binds.
+    pub fn regions(&self) -> impl Iterator<Item = &scratchy_subtile::subtile_ir::TensorRegion> {
+        (self.operands.iter())
+            .chain(self.scales.iter())
+            .map(|(_, t)| t)
+    }
 }
 
-/// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
-/// routed-experts knowledge past the fold: which kernel entry, its constexprs, and which tensor is
-/// which parameter.
-pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
+/// ⭐ A ROUTED PROGRAM SPLICED — `moe.py`'s entry for it, bound to the graph's tensors and the
+/// compiler's buffers its caller minted, in the kernel's parameter order.
+pub fn lower_moe_program<T: ktir_superdsc::collective::Tp>(
     name: String,
-    g: RoutedBlockGeometry,
-    o: RoutedBlockOperands<'_>,
+    program: MoeProgram,
+    tensors: &MoeTensors,
+    compiler_buffers: &[BufferId],
 ) -> Result<Vec<EmittedOp<T>>, String> {
-    let k = routed_block_kernel(g)?;
+    let k = program.kernel()?;
     let positional = k.program()?;
-    let buffer =
-        |t: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(t.tensor.index() as u32);
-    let mut minted = o.compiler_buffers.iter().copied();
+    let mut minted = compiler_buffers.iter().copied();
     let bindings = RoutedParameters::compiled(&k)?
         .iter()
         .map(|p| match p {
-            RoutedParameter::Operand(_) | RoutedParameter::Scale(_) => o
-                .tensors
+            RoutedParameter::Operand(_) | RoutedParameter::Scale(_) => tensors
                 .parameter(p)
-                .map(buffer)
+                .map(|t| BufferId::new(t.tensor.index() as u32))
                 .map_err(|e| format!("{name}: {e}")),
             RoutedParameter::Compiler(_) => minted
                 .next()
@@ -3913,7 +4589,7 @@ pub fn kv_pool_format<F: scratchy_subtile::subtile_ir::RopeForm>(
         })
     };
     match (&writer.op, &writer.inputs[..]) {
-        (SubOp::RopeAppend { .. }, _) => Ok(KvPoolFormat::Fp16),
+        (SubOp::RopeAppend { .. } | SubOp::MlaAppend { .. }, _) => Ok(KvPoolFormat::Fp16),
         (SubOp::KvAppend { .. }, [k, v, _, _]) => match (quantized(k), quantized(v)) {
             (Some(ks), Some(vs)) if ks == vs => Ok(KvPoolFormat::Fp8(ks)),
             (None, None) => Ok(KvPoolFormat::Fp16),
@@ -4410,10 +5086,12 @@ fn paged_kernel(
     })
 }
 
-/// A paged kernel's constexpr binding: an integer at the extent it is the value of, or a float.
+/// A paged kernel's constexpr binding: an integer at the extent it is the value of, a float, or
+/// one of the names a kernel tells its variants apart by.
 enum Bound {
     Int(ktir_superdsc::extent::Extent),
     Float(f64),
+    Str(&'static str),
 }
 
 /// A fixed-type pointer parameter.
@@ -4614,6 +5292,329 @@ pub fn paged_attn_program<P: DataFormat>(g: PagedAttnGeometry) -> Result<KtirNod
     paged_attn_kernel::<P>(g)?.program()
 }
 
+/// ⭐ A LATENT CACHE'S ATTENTION GEOMETRY — what `page_attn_latent_prefill_kernel` is compiled at:
+/// one request's rows and the query's, the latent attention's own facts (its heads, its key's
+/// lanes — the rope part — its value's lanes — the latent — and its scale), the scheduler's block,
+/// the pages its view of the pools covers and the pages its walk reads. A decode rung's rows are
+/// requests at every width, one row included, and take the batch's kernel
+/// ([`LatentBatchedDecodeGeometry`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LatentAttnGeometry {
+    /// `PADDED_QUERY_LEN` — one request's rows.
+    pub padded_query_len: TokenRows,
+    /// `NUM_TOKENS` — the query's rows.
+    pub rows: TokenRows,
+    /// `NUM_HEADS`, `Q_SIZE` (a head's query), `K_SIZE` (its rope part), `V_SIZE` (its latent) and
+    /// `SCALE`.
+    pub latent: Mla,
+    /// `BLOCK_SIZE` — the scheduler's block.
+    pub block: SchedulerBlockTokens,
+    /// `NUM_PAGES` — the pages the kernel's view of the pools covers.
+    pub pages: ContextPages,
+    /// `NUM_BLOCKS` — the pages the walk reads.
+    pub blocks: WalkBlocks,
+}
+
+/// ⭐ A LATENT CACHE'S LANES — its key's (the latent attention's rope part) and its value's (its
+/// latent), each whole sticks: a cached page's key rows and value rows are then whole stick planes.
+/// And a head's query's, whole sticks as every activation row is, with the lane of them its key
+/// part starts at: the model's projection leaves a head's rope part after its other lanes, and the
+/// attention reads it there ([`Self::picks`]). Refused, naming the width, where one is not whole
+/// sticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatentLanes {
+    query: u32,
+    key_first: u32,
+    key: u32,
+    value: u32,
+}
+
+impl LatentLanes {
+    /// The one law: a head's query, the key and the value are each whole fp16 sticks, and the key
+    /// part lies inside the head's query from lane `key_first`.
+    const fn new(query: u32, key_first: u32, key: u32, value: u32) -> Option<Self> {
+        const STICK: u32 = <ktir_superdsc::superdsc_opspec::Fp16 as DataFormat>::ELEMS_PER_STICK;
+        const fn whole(lanes: u32) -> bool {
+            lanes != 0 && lanes.is_multiple_of(STICK)
+        }
+        match key_first.checked_add(key) {
+            Some(end) if end <= query && whole(query) && whole(key) && whole(value) => Some(Self {
+                query,
+                key_first,
+                key,
+                value,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The lanes of `latent`'s cache and of a head's query.
+    pub fn of(latent: Mla) -> Result<Self, String> {
+        let (query, key_first, key, value) = (
+            latent.q_head(),
+            latent.nope().get(),
+            latent.rope().get(),
+            latent.latent().get(),
+        );
+        Self::new(query, key_first, key, value).ok_or_else(|| {
+            format!(
+                "triton splice: a latent cache's lanes — a head's query {query}, its key part \
+                 {key} from lane {key_first}, its value (the latent) {value} — are not each whole \
+                 sticks with the key part inside the head's query"
+            )
+        })
+    }
+
+    /// [`Self::of`]'s law for a wiring's own literal, const-evaluated in the wiring static: lanes
+    /// the law refuses fail the build of the model that states them.
+    pub const fn baked(query: u32, key_first: u32, key: u32, value: u32) -> Self {
+        match Self::new(query, key_first, key, value) {
+            Some(lanes) => lanes,
+            None => panic!(
+                "a latent cache's lanes are each whole sticks, the key part inside the head's \
+                 query"
+            ),
+        }
+    }
+
+    /// The lane of a head's query its key part starts at.
+    pub const fn key_first(self) -> u32 {
+        self.key_first
+    }
+
+    /// A head's lanes of the query: the kernels' `Q_SIZE`.
+    pub const fn query(self) -> u32 {
+        self.query
+    }
+
+    /// The key's lanes: the kernels' `K_SIZE`.
+    pub const fn key(self) -> u32 {
+        self.key
+    }
+
+    /// ⭐ THE KERNELS' `key_lanes` — `[Q_SIZE, K_SIZE]`, a one where this holds and a zero
+    /// elsewhere: lane `lane` of a head's query is lane `key_lane` of its key query. The one
+    /// statement of where a head's rope part lies in its query.
+    pub const fn picks(self, lane: u32, key_lane: u32) -> bool {
+        key_lane < self.key && lane == self.key_first + key_lane
+    }
+
+    /// The value's lanes: the kernels' `V_SIZE`.
+    pub const fn value(self) -> u32 {
+        self.value
+    }
+
+    /// The wider of the cache's two rows, its key's and its value's.
+    pub const fn head(self) -> u32 {
+        if self.key < self.value {
+            self.value
+        } else {
+            self.key
+        }
+    }
+
+    /// ⭐ THE PAGED STEP A LATENT CACHE'S ATTENTION IS — `heads` query heads over the cache's ONE kv
+    /// head, at the WIDER of the cache's two rows as the head: what a page's tiles, a trip's
+    /// ([`TripWalk::of`]) and a batch's cut ([`BatchChunking::of`]) grow with, and the only width a
+    /// finer cut reads (it needs every head one stick, so the key's, the value's and a head's
+    /// query's alike). The one geometry the kernels' builders and the wiring's step
+    /// (`PagedStep::heads`) both read, so the tables the host stages are the ones the kernels were
+    /// compiled over. Its rot window is the key, the rope part.
+    pub const fn step(self, heads: QueryHeads) -> HeadGeometry {
+        HeadGeometry::new(
+            heads,
+            KvHeads::new(1),
+            HeadDim::new(self.head()),
+            RotDim::new(self.key),
+            BlockSize::new(SchedulerBlockTokens::REFERENCE.get()),
+        )
+    }
+
+    /// ⭐ A DECODE BATCH'S CHUNKING OVER THIS CACHE — [`BatchChunking::of`] at the cache's step
+    /// ([`Self::step`]).
+    pub const fn chunking(self, seqs: u32, blocks: WalkBlocks, heads: QueryHeads) -> BatchChunking {
+        let g = self.step(heads);
+        BatchChunking::of(seqs, blocks.get(), g.kv_heads(), g.q_width(), g.head_dim())
+    }
+}
+
+/// ⭐ A LATENT CACHE'S ATTENTION KERNEL — the latent prompt-chunk kernel at `g` with its pools held
+/// at format `P` (`[query, query_row_index, k_pages, v_pages, page_index_table, mask_stack, out,
+/// key_lanes, query_v]`): [`paged_attn_kernel`]'s operands at its positions, then the query's
+/// other two parts, the key part read out of the heads' whole query through `key_lanes`
+/// ([`LatentLanes::picks`]).
+pub fn latent_attn_kernel<P: DataFormat>(g: LatentAttnGeometry) -> Result<PagedKernel, String> {
+    latent_attn_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`latent_attn_kernel`] with the constexprs `d` states bound at their extents ([`AttnExtents`]):
+/// the query's rows, one request's width and the walk's pages. A latent cache's head counts and
+/// widths are its attention's own facts, numbers of the model.
+pub fn latent_attn_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: LatentAttnGeometry,
+) -> Result<PagedKernel, String> {
+    let LatentAttnGeometry {
+        padded_query_len,
+        rows,
+        latent,
+        block,
+        pages,
+        blocks,
+    } = g;
+    let lanes = LatentLanes::of(latent)?;
+    let pointers = vec![
+        ("query", fixed("*fp16")?),
+        ("query_row_index", fixed("*i32")?),
+        ("k_pages", pool_ptr::<P>()),
+        ("v_pages", pool_ptr::<P>()),
+        ("page_index_table", fixed("*i32")?),
+        ("mask_stack", fixed("*fp16")?),
+        ("out", fixed("*fp16")?),
+        ("key_lanes", fixed("*fp16")?),
+        ("query_v", fixed("*fp16")?),
+    ];
+    // The trip's law at the cache's step: its one kv head, the wider of its two rows.
+    let step = lanes.step(latent.heads());
+    let trip = TripWalk::of(
+        padded_query_len.get(),
+        blocks,
+        step.kv_heads(),
+        step.head_dim(),
+    );
+    let constexprs = vec![
+        ("NUM_TOKENS", int_at(d.rows, rows.get())),
+        ("NUM_HEADS", int(latent.heads().get())),
+        ("Q_SIZE", int(lanes.query())),
+        ("K_SIZE", int(lanes.key())),
+        ("V_SIZE", int(lanes.value())),
+        ("BLOCK_SIZE", int(block.get())),
+        ("NUM_PAGES", int(pages.get())),
+        ("NUM_BLOCKS", int_at(d.blocks, blocks.get())),
+        ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+        (
+            "PADDED_QUERY_LEN",
+            int_at(d.per_request, padded_query_len.get()),
+        ),
+        ("TRIP_BLOCKS", int(trip.blocks())),
+    ];
+    paged_kernel(latent_attn_row(), pointers, constexprs)
+}
+
+/// ⭐ A LATENT CACHE'S BATCHED DECODE GEOMETRY — what `batched_decode_latent_kernel` is compiled
+/// at: one query row a sequence, the latent attention's own facts, the scheduler's block, the
+/// pages its view of the pools covers, and the chunking ([`LatentLanes::chunking`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LatentBatchedDecodeGeometry {
+    /// `NUM_TOKENS` — one query row a sequence.
+    pub rows: TokenRows,
+    pub latent: Mla,
+    pub block: SchedulerBlockTokens,
+    pub pages: ContextPages,
+    pub chunking: BatchChunking,
+}
+
+/// ⭐ A LATENT CACHE'S BATCHED DECODE KERNEL — `batched_decode_latent_kernel` at `g` with its pools
+/// held at format `P` (`[query, rep_row_ids, k_pages, v_pages, chunk_page_ids, mask_by_chunk,
+/// out, key_lanes, query_v]`): [`batched_decode_kernel`]'s operands at its positions, then the
+/// query's other two parts, the key part read as [`latent_attn_kernel`]'s is.
+pub fn latent_batched_decode_kernel<P: DataFormat>(
+    g: LatentBatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
+    latent_batched_decode_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`latent_batched_decode_kernel`] with the constexprs `d` states bound at their extents
+/// ([`AttnExtents`]): one query row a sequence, so `NUM_SEQS` is the rows.
+pub fn latent_batched_decode_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: LatentBatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
+    let LatentBatchedDecodeGeometry {
+        rows,
+        latent,
+        block,
+        pages,
+        chunking,
+    } = g;
+    let lanes = LatentLanes::of(latent)?;
+    paged_kernel(
+        latent_batched_decode_row(),
+        vec![
+            ("query", fixed("*fp16")?),
+            ("rep_row_ids", fixed("*i32")?),
+            ("k_pages", pool_ptr::<P>()),
+            ("v_pages", pool_ptr::<P>()),
+            ("chunk_page_ids", fixed("*i32")?),
+            ("mask_by_chunk", fixed("*fp16")?),
+            ("out", fixed("*fp16")?),
+            ("key_lanes", fixed("*fp16")?),
+            ("query_v", fixed("*fp16")?),
+        ],
+        vec![
+            ("NUM_TOKENS", int_at(d.rows, rows.get())),
+            ("NUM_SEQS", int_at(d.rows, chunking.seqs)),
+            ("BLOCKS_PER_CHUNK", int(chunking.blocks_per_chunk)),
+            ("NUM_CHUNKS", int(chunking.num_chunks)),
+            ("NUM_HEADS", int(latent.heads().get())),
+            ("BLOCK_SIZE", int(block.get())),
+            ("Q_SIZE", int(lanes.query())),
+            ("K_SIZE", int(lanes.key())),
+            ("V_SIZE", int(lanes.value())),
+            ("NUM_PAGES", int(pages.get())),
+            ("ROWS_PER_PAGE", int(chunking.rows_per_page)),
+            ("SCALE", Bound::Float(f64::from(latent.scale().get()))),
+        ],
+    )
+}
+
+/// ⭐ A LATENT CACHE WRITE'S GEOMETRY — what `latent_cache_kernel` is compiled at: the token rows,
+/// the latent attention's own facts (its key's and its value's lanes), the scheduler's block, and
+/// the pages its view of the pools covers.
+#[derive(Clone, Copy, Debug)]
+pub struct LatentCacheGeometry {
+    pub rows: TokenRows,
+    pub latent: Mla,
+    pub block: SchedulerBlockTokens,
+    pub pages: ContextPages,
+}
+
+/// ⭐ A LATENT CACHE'S WRITE KERNEL — `latent_cache_kernel` at `g` with its pools held at format `P`
+/// (`[key, value, k_rows, v_rows, row_index]`): [`kv_write_kernel`]'s operands at one kv head.
+pub fn latent_cache_kernel<P: DataFormat>(g: LatentCacheGeometry) -> Result<PagedKernel, String> {
+    latent_cache_kernel_of::<P>(None, g)
+}
+
+/// [`latent_cache_kernel`] with `T` bound at `rows_at`, the graph's extent of the token rows.
+pub fn latent_cache_kernel_of<P: DataFormat>(
+    rows_at: Option<ktir_superdsc::extent::Extent>,
+    g: LatentCacheGeometry,
+) -> Result<PagedKernel, String> {
+    let LatentCacheGeometry {
+        rows,
+        latent,
+        block,
+        pages,
+    } = g;
+    let lanes = LatentLanes::of(latent)?;
+    paged_kernel(
+        latent_cache_row(),
+        vec![
+            ("key", pool_ptr::<P>()),
+            ("value", pool_ptr::<P>()),
+            ("k_rows", pool_ptr::<P>()),
+            ("v_rows", pool_ptr::<P>()),
+            ("row_index", fixed("*i32")?),
+        ],
+        vec![
+            ("T", int_at(rows_at, rows.get())),
+            ("K_SIZE", int(lanes.key())),
+            ("V_SIZE", int(lanes.value())),
+            ("NUM_ROWS", int(pages.get() * block.get())),
+        ],
+    )
+}
+
 /// ⭐ A BATCHED DECODE'S GEOMETRY — what `batched_decode_head_major` is compiled at: one query row a
 /// sequence, the class's heads, the scheduler's block, the pages its view of the pools covers, the
 /// chunking ([`BatchChunking::of`]) and the scale.
@@ -4740,6 +5741,23 @@ fn rebind(
 /// descriptor per operand plus the output), the constexprs (the node's facts as
 /// `tl.constexpr`s, the monomorphisation key), all in the case-table's own shape
 /// (`cases::spec`).
+/// The rotation unit a rope node of head dim `hd` states ([`RotUnit::of`]): whole sticks, or a
+/// divisor of one. Any other width has no factored rotate, and the node is refused by name.
+///
+/// [`RotUnit::of`]: ktir_superdsc::sdsc_abstract::RotUnit::of
+fn rope_unit<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    hd: u32,
+) -> Result<ktir_superdsc::sdsc_abstract::RotUnit, String> {
+    ktir_superdsc::sdsc_abstract::RotUnit::of(hd).ok_or_else(|| {
+        format!(
+            "triton splice: rope t{}: head_dim {hd} is neither whole sticks nor a divisor of one, \
+             so its rotate-half has no factored device form",
+            node.output.tensor.index()
+        )
+    })
+}
+
 /// The `rope_fwd` door's contract, stated from the node's own facts — the one body both rope
 /// ops' arms in `kernel_spec` run, each reading its head dim off its own fields: the rotate's
 /// own, the append's rope class off its attention.
@@ -4749,23 +5767,27 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     signature: &mut HashMap<String, ArgSpec>,
     constexprs: &mut HashMap<String, Val>,
     ints: &mut Vec<(&'static str, ktir_superdsc::extent::Extent)>,
-    hd: HeadWidth,
+    unit: ktir_superdsc::sdsc_abstract::RotUnit,
 ) -> Result<(), String> {
+    // ⭐ `hd` IS THE ROTATION UNIT the kernel's `HEAD_DIM` states — the lanes one rotate-half spans:
+    // a NeoX rope's head dim, and two for a rope that pairs adjacent lanes, whose "heads" are then
+    // its pairs (`rope_p_entry`).
+    //
     // total = the output's declared width (`heads * hd`), heads = total / hd, mq = the
     // output's rows — the same derivation `KtirFunc::rope`'s views state. The builder's own
     // refusal (`total` not a whole number of `hd`-wide heads) is mirrored here as an
     // `Err`: the node is malformed, and no kernel can state it.
     let out = &node.output;
     let total = out.region.cols.len();
-    if !total.is_multiple_of(hd.get()) {
+    if !total.is_multiple_of(unit.get()) {
         return Err(format!(
             "triton splice: rope t{}: {total} cols is not a whole number of \
              {hd}-wide heads",
             out.tensor.index(),
-            hd = hd.get()
+            hd = unit.get()
         ));
     }
-    let heads = total / hd.get();
+    let heads = total / unit.get();
     for p in ["desc_x", "desc_cos", "desc_sin", "desc_o"] {
         signature.insert(
             p.to_string(),
@@ -4826,8 +5848,8 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // holds: `total / hd`.
     let hd_e = ir
         .dims
-        .fact(scratchy_subtile::extent::DimFact::HeadDim, hd.get())
-        .map_or(lit(hd.get()), declared_extent);
+        .fact(scratchy_subtile::extent::DimFact::HeadDim, unit.get())
+        .map_or(lit(unit.get()), declared_extent);
     let heads_e = declared_extent(out.region.cols.extent()).per(hd_e);
     let r_start = window.0 * heads;
     let y_total = declared_extent(ir.tensors[x.tensor.index()].rows).times(heads_e);
@@ -4840,21 +5862,19 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // ⭐ WHICH SIN TABLE THE ROPE READS — where its rotate keeps the sign, the one derivation
     // (`RotateHalf::sin_table`, over `rope_p_entry`) the worker stages by: a rotate of stick moves
     // reads the SIGNED table, a lane factor's (its P carries the sign) the plain one.
-    let rotate = ktir_superdsc::sdsc_abstract::RotateHalf::of(
-        hd,
-        ktir_superdsc::sdsc_abstract::Lanes::FP16,
-    )
-    .ok_or_else(|| {
-        format!(
-            "triton splice: rope t{}: head_dim {} has no factored rotate-half form (its half \
-             straddles a stick)",
-            out.tensor.index(),
-            hd.get()
-        )
-    })?;
+    let sin_table = unit
+        .sin_table(ktir_superdsc::sdsc_abstract::Lanes::FP16)
+        .ok_or_else(|| {
+            format!(
+                "triton splice: rope t{}: head_dim {} has no factored rotate-half form (its half \
+                 straddles a stick)",
+                out.tensor.index(),
+                unit.get()
+            )
+        })?;
     ce(
         "SIN_SIGNED",
-        Bound::Int(lit(u32::from(rotate.sin_table().is_signed()))),
+        Bound::Int(lit(u32::from(sin_table.is_signed()))),
     )?;
     Ok(())
 }
@@ -4880,6 +5900,225 @@ pub const FP8_EPILOGUE_LIVE_TILES: u128 = 3;
 /// scale row. Plain arithmetic on the op's stated extents.
 pub const fn fp8_epilogue_peak_bytes(m: u32, n: u64) -> u128 {
     FP8_EPILOGUE_LIVE_TILES * m as u128 * n as u128 * 2 + n as u128 * 2
+}
+
+/// ⭐ A PER-HEAD MATMUL'S GEOMETRY — `heads` heads, each reading the first `k` of its `lanes` lanes
+/// of the activation and writing its `n` lanes of the output (`headmatmul.py`'s constexprs).
+///
+/// The one constructor holds the laws the kernel's tiles and the door's windows rest on: the heads
+/// divide both widths, a head reads no more lanes than it has, and `lanes`, `k` and `n` are whole
+/// sticks — head `h`'s tiles then start on stick columns `h · lanes / 64` and `h · n / 64`, which
+/// is the only corner a stick-major tensor has an address for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadKernelGeometry {
+    heads: std::num::NonZeroU32,
+    lanes: u32,
+    k: std::num::NonZeroU32,
+    n: std::num::NonZeroU32,
+}
+
+impl HeadKernelGeometry {
+    /// The geometry of `heads` heads over an `x_cols`-wide activation and an `n_total`-wide
+    /// output, each head's kernel `k` deep — refused, naming the numbers, where a law breaks.
+    pub fn of(heads: QueryHeads, x_cols: u32, k: u32, n_total: u32) -> Result<Self, String> {
+        use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
+        let Some(heads_nz) = std::num::NonZeroU32::new(heads.get()) else {
+            return Err("a per-head matmul of no heads".to_string());
+        };
+        let heads = heads_nz.get();
+        if !x_cols.is_multiple_of(heads) || !n_total.is_multiple_of(heads) {
+            return Err(format!(
+                "{heads} heads divide neither its {x_cols}-wide activation nor its \
+                 {n_total}-wide output into whole heads"
+            ));
+        }
+        let (lanes, n) = (x_cols / heads, n_total / heads);
+        if k > lanes {
+            return Err(format!(
+                "a head's kernel reads {k} lanes of the {lanes} its head has ({x_cols} over \
+                 {heads} heads)"
+            ));
+        }
+        let whole = |what: &str, v: u32| {
+            StickExtent::<Fp16>::new(v)
+                .map(|s| s.elems())
+                .map_err(|e| format!("a head's {what}: {e}"))
+        };
+        let some = |what: &str, v: u32| {
+            std::num::NonZeroU32::new(v).ok_or_else(|| format!("a head has no {what}"))
+        };
+        Ok(Self {
+            heads: heads_nz,
+            lanes: whole("lanes of the activation", lanes)?,
+            k: some("kernel depth", whole("kernel depth", k)?)?,
+            n: some("lanes of the output", whole("lanes of the output", n)?)?,
+        })
+    }
+
+    /// The heads.
+    pub const fn heads(&self) -> u32 {
+        self.heads.get()
+    }
+
+    /// One head's `[k, n]` kernel block: `k` deep, the head's out lanes wide.
+    pub const fn block(&self) -> (std::num::NonZeroU32, std::num::NonZeroU32) {
+        (self.k, self.n)
+    }
+
+    /// ⭐ THE BANK THE HEADS' KERNELS ARE — `heads` rows, each one head's `[k, n]` kernel block
+    /// ([`Self::block`]), stated and staged as that block's `[n, k]` disk rows (the `[out, in]`
+    /// every projection's weight is stored in), one head after another: `headmatmul.py`'s
+    /// `desc_w`, read a row a head. Its scales, where its scheme stores them, are its
+    /// [`BankRows::channels`]: a head's `n` a row.
+    pub fn bank(&self) -> Result<BankRows, String> {
+        BankRows::new(self.heads, [self.n, self.k], [self.n, self.k]).ok_or_else(|| {
+            format!(
+                "{} heads of `[{}, {}]` kernel blocks: the bank's rows pass a u32",
+                self.heads, self.k, self.n
+            )
+        })
+    }
+
+    /// ⭐ THE KERNEL'S STATEMENT AT THIS GEOMETRY — `headmatmul.py`'s pointers, the bank at the type
+    /// its scheme stores it in ([`Self::weight_spec`]: the one place the scheme enters), and its
+    /// constexprs over `m` rows. What the splice compiles a node's kernel at and what
+    /// [`head_matmul_kernel`] hands a caller that runs it alone.
+    fn statement(
+        &self,
+        m: ktir_superdsc::extent::Extent,
+        weight: &GemmWeight,
+    ) -> Result<HeadKernelStatement, String> {
+        Ok(HeadKernelStatement {
+            pointers: [
+                ("desc_a", fixed("*fp16")?),
+                ("desc_w", self.weight_spec(weight)?),
+                ("desc_o", fixed("*fp16")?),
+            ],
+            constexprs: [
+                ("M", Bound::Int(m)),
+                ("HEADS", int(self.heads.get())),
+                ("LANES", int(self.lanes)),
+                ("K", int(self.k.get())),
+                ("N", int(self.n.get())),
+            ],
+        })
+    }
+
+    /// ⭐ HOW THE KERNEL TAKES ITS WEIGHT — at the type its scheme stores it in: a dense bank as
+    /// `*fp16`, a float8 one as its e4m3 codes with one scale per output channel, each channel
+    /// one run of the contraction depth along the head's row (`[n, k]` out-major: a run of `k`),
+    /// as an expert program's float8 bank is ([`MoeProgram::operand_spec`]).
+    fn weight_spec(&self, weight: &GemmWeight) -> Result<ArgSpec, String> {
+        match weight {
+            GemmWeight::Dense => fixed("*fp16"),
+            GemmWeight::Fp8Dynamic => Ok(ArgSpec::Scaled(triton_frontend::ttir::GroupScaled {
+                codes: FloatKind::F8E4M3FN,
+                value: FloatKind::F16,
+                group: self.k,
+            })),
+            GemmWeight::Affine { .. } => Err(
+                "a per-head matmul's weight in the affine scheme, a format headmatmul.py's \
+                 bank is not stated in"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// `headmatmul.py`'s pointers at their types and its constexprs at their bindings
+/// ([`HeadKernelGeometry::statement`]).
+struct HeadKernelStatement {
+    pointers: [(&'static str, ArgSpec); 3],
+    constexprs: [(&'static str, Bound); 5],
+}
+
+/// ⭐ THE PER-HEAD MATMUL'S KERNEL AT `g` OVER `m` ROWS, its weight stored as `weight` — the
+/// statement the splice compiles a `HeadMatmul` node at ([`HeadKernelGeometry::statement`]), for a
+/// caller that runs the kernel alone.
+pub fn head_matmul_kernel(
+    g: HeadKernelGeometry,
+    m: u32,
+    weight: &GemmWeight,
+) -> Result<PagedKernel, String> {
+    let stated = g.statement(ktir_superdsc::extent::Extent::lit(m), weight)?;
+    paged_kernel(
+        head_matmul_row(weight),
+        stated.pointers.into(),
+        stated.constexprs.into(),
+    )
+}
+
+/// ⭐ A PER-HEAD MATMUL'S WEIGHT ALLOCATED AS THE BANK IT IS — the kernel `node` lowers to reads
+/// its weight a row a head, so the weight's buffer is rows of kernel blocks
+/// ([`HeadKernelGeometry::block`]) at the format the kernel's own weight parameter states, and its
+/// scales, where that type states them, rows of their elements: the allocation every reader of a
+/// bank takes ([`allocate_moe_banks`]'s, for a routed program's).
+pub fn allocate_head_kernel_bank<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    use triton_frontend::ttir::KernelArg;
+    use triton_ktir_superdsc::layout::ParamRows;
+    let SubOp::HeadMatmul {
+        heads,
+        k,
+        n,
+        weight,
+    } = &node.op
+    else {
+        return Err(format!("{:?} is no per-head matmul", node.op));
+    };
+    let TritonKernelRow::Spliced {
+        src,
+        file,
+        entry,
+        program,
+    } = head_matmul_row(weight)
+    else {
+        return Err(format!(
+            "a per-head matmul's weight stored {weight:?} lowers to no kernel"
+        ));
+    };
+    if node.inputs.len() < 2 {
+        return Err(format!(
+            "a per-head matmul of {} operand(s) reads no weight",
+            node.inputs.len()
+        ));
+    }
+    let g = HeadKernelGeometry::of(*heads, node.inputs[0].region.cols.len(), *k, *n)?;
+    let (block_k, block_n) = g.block();
+    let (_, m, kernel) = bound_kernel(node, ir, src, file, entry, &program)?;
+    // The kernel's parameter the node's weight is bound at, and the scales the kernel's own
+    // argument list states for that parameter.
+    let w_tid = node.inputs[1].tensor.index() as u32;
+    let Some(weight_param) = (m.args.iter().zip(&kernel.bindings)).find_map(|(a, b)| match a {
+        KernelArg::Param(p) if b.get() == w_tid => Some(*p),
+        KernelArg::Param(_) | KernelArg::Scale { .. } => None,
+    }) else {
+        return Err(format!(
+            "{}: no parameter of the kernel binds the node's weight t{w_tid}",
+            kernel.func.name
+        ));
+    };
+    for (at, arg) in m.args.iter().enumerate() {
+        let rows = match arg {
+            KernelArg::Param(p) if *p == weight_param => ParamRows::KernelBlocks {
+                k: block_k,
+                n: block_n,
+            },
+            KernelArg::Scale { of, .. } if *of == weight_param => ParamRows::Elements,
+            KernelArg::Param(_) | KernelArg::Scale { .. } => continue,
+        };
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            &kernel,
+            at,
+            kernel.bindings[at].get(),
+            rows,
+            layout,
+        )?;
+    }
+    Ok(())
 }
 
 fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
@@ -5076,6 +6315,27 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("N_TOTAL", Bound::Int(n_total))?;
             ce("C_START", Bound::Int(lit(c_start)))?;
         }
+        (
+            SubOp::HeadMatmul {
+                heads,
+                k,
+                n,
+                weight,
+            },
+            "head_matmul_fwd",
+        ) => {
+            let named =
+                |e: String| format!("triton splice: headmatmul t{}: {e}", out.tensor.index());
+            let g = HeadKernelGeometry::of(*heads, node.inputs[0].region.cols.len(), *k, *n)
+                .map_err(named)?;
+            let stated = g.statement(m_e, weight).map_err(named)?;
+            for (p, ty) in stated.pointers {
+                signature.insert(p.to_string(), ty);
+            }
+            for (name, v) in stated.constexprs {
+                bind(&mut signature, &mut constexprs, &mut ints, name, v);
+            }
+        }
         (SubOp::SiluMul, "silumul_fwd") => {
             // The kernel's own parameter spellings: desc_g, desc_u, desc_o, then the
             // constexprs M / N / BLOCK_M / BLOCK_N / N_TOTAL / C_START.
@@ -5228,7 +6488,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 &mut signature,
                 &mut constexprs,
                 &mut ints,
-                HeadWidth::of_whole_sticks(head_dim.get()),
+                rope_unit(node, head_dim.get())?,
             )?;
         }
         (
@@ -5243,7 +6503,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 &mut signature,
                 &mut constexprs,
                 &mut ints,
-                HeadWidth::of_whole_sticks(rope.head_dim(*attention).get()),
+                rope_unit(node, rope.head_dim(*attention).get())?,
             )?;
         }
         // The float8 cache's quantize: the spec is its ONE builder's ([`kv_quantize_kernel`]).
@@ -5513,6 +6773,7 @@ fn bind(
             Val::Int(i128::from(e.get()))
         }
         Bound::Float(f) => Val::Float(f),
+        Bound::Str(s) => Val::Str(s.to_string()),
     };
     constexprs.insert(k.to_string(), v);
 }
@@ -5629,6 +6890,8 @@ fn reader_states_logical_width<F: scratchy_subtile::subtile_ir::RopeForm>(op: &S
             | SubOp::Reshape { .. }
             | SubOp::KvQuantize { .. }
             | SubOp::TanhSoftCap { .. }
+            | SubOp::SliceCols { .. }
+            | SubOp::HeadMatmul { .. }
             | SubOp::AllReduce
             | SubOp::AllGather { .. }
             | SubOp::ReduceScatter { .. }
@@ -5776,6 +7039,8 @@ fn grid<F: scratchy_subtile::subtile_ir::RopeForm>(
         SubOp::RmsNorm { .. } => Ok(vec![1]),
         SubOp::SiluMul => Ok(vec![1]),
         SubOp::MatmulTile { .. } => Ok(vec![1]),
+        // One work item: the heads are a `tl.static_range` inside the kernel.
+        SubOp::HeadMatmul { .. } => Ok(vec![1]),
         SubOp::Elementwise(_) => Ok(vec![1]),
         SubOp::ScalarMul { .. } => Ok(vec![1]),
         // ONE WORK ITEM: the position loop is a constant-trip `tl.range` inside the
@@ -6069,6 +7334,94 @@ fn default_bindings<F: scratchy_subtile::subtile_ir::RopeForm>(
     bindings
 }
 
+/// ⭐ A NODE'S OPERANDS IN ITS KERNEL'S ARGUMENT ORDER — the node states its operands where its op
+/// reads them ([`default_bindings`]), a group-scaled one as its codes and then its scales (a
+/// float8 weight, then its `weight_scale`), and the kernel takes them as
+/// [`triton_frontend::ttir::lay_out`] orders its arguments: every parameter at its place, then
+/// every scale. `params` is the kernel's parameters, in order, each as what it lays out. The same
+/// operands in the same order for a kernel with no group-scaled parameter; a count that differs
+/// from the operands' is refused.
+fn kernel_order<T>(
+    operands: Vec<T>,
+    params: impl IntoIterator<Item = triton_frontend::ttir::Laid<()>>,
+) -> Result<Vec<T>, String> {
+    use triton_frontend::ttir::{Laid, lay_out};
+    let stated = operands.len();
+    let mut next = operands.into_iter();
+    let mut laid = Vec::new();
+    let mut taken = 0usize;
+    for p in params {
+        let mut take = || {
+            taken += 1;
+            next.next()
+        };
+        let one = match p {
+            Laid::One(()) => take().map(Laid::One),
+            Laid::Scaled { .. } => take()
+                .zip(take())
+                .map(|(codes, scales)| Laid::Scaled { codes, scales }),
+        };
+        match one {
+            Some(l) => laid.push(l),
+            None => {
+                return Err(format!(
+                    "triton splice: the kernel's parameters take at least {taken} operand(s) and \
+                     the node states {stated} — the registry's operand-order contract is violated"
+                ));
+            }
+        }
+    }
+    if next.next().is_some() {
+        return Err(format!(
+            "triton splice: the kernel's parameters take {taken} operand(s) and the node states \
+             {stated} — the registry's operand-order contract is violated"
+        ));
+    }
+    Ok(lay_out(laid))
+}
+
+/// What each of a compiled kernel's parameters lays out, in parameter order
+/// ([`triton_ktir::ir::Module::args`]): one argument, or a group-scaled parameter's two.
+fn laid_params(m: &triton_ktir::ir::Module) -> Vec<triton_frontend::ttir::Laid<()>> {
+    use triton_frontend::ttir::{KernelArg, Laid};
+    m.args
+        .iter()
+        .filter_map(|a| match a {
+            KernelArg::Param(p) => Some(
+                if (m.args.iter()).any(|s| matches!(s, KernelArg::Scale { of, .. } if of == p)) {
+                    Laid::Scaled {
+                        codes: (),
+                        scales: (),
+                    }
+                } else {
+                    Laid::One(())
+                },
+            ),
+            KernelArg::Scale { .. } => None,
+        })
+        .collect()
+}
+
+/// ⭐ THE NODE'S KERNEL, COMPILED AT ITS GEOMETRY AND BOUND TO ITS TENSORS — the spec the node
+/// binds ([`kernel_spec`]), the compile of it, and the [`KtirNode`] it mints with the node's
+/// operands in the kernel's argument order ([`kernel_order`]). The one statement of how a
+/// `lower_one` kernel is bound: the lowering takes all three, and a reader of the kernel's own
+/// parameters (a bank's allocation) the same node the lowering emits.
+fn bound_kernel<F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    src: &'static str,
+    file: &str,
+    entry: &str,
+    program: &Program,
+) -> Result<(BoundSpec, CompiledKernel, KtirNode), String> {
+    let bound = kernel_spec(node, ir, file, entry)?;
+    let m = compile_kernel(src, &bound.spec, &grid(node, ir)?)?;
+    let bindings = kernel_order(default_bindings(node), laid_params(&m))?;
+    let k = mint(node, &m, program, bindings)?;
+    Ok((bound, m, k))
+}
+
 /// ⭐ THE PYTHON PARSE, MEMOIZED BY SOURCE TEXT — the parse (a `Lexer`/`Parser` walk over
 /// the WHOLE `.py` source) is a pure function of the source alone, and the placement
 /// census calls [`operand_dfs`] once per NODE per rung per world
@@ -6205,16 +7558,16 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
             },
         });
     }
+    let params = laid.iter().map(|l| match l {
+        Laid::One(_) => Laid::One(()),
+        Laid::Scaled { .. } => Laid::Scaled {
+            codes: (),
+            scales: (),
+        },
+    });
+    let bindings = kernel_order(default_bindings(node), params)
+        .map_err(|e| format!("{e} ({file}'s {entry})"))?;
     let dfs = lay_out(laid);
-    let bindings = default_bindings(node);
-    if bindings.len() != dfs.len() {
-        return Err(format!(
-            "triton splice: {file}'s {entry} states {} buffer parameter(s) for {} operand(s) — \
-             the registry's operand-order contract is violated",
-            dfs.len(),
-            bindings.len()
-        ));
-    }
     Ok(Some(
         bindings
             .into_iter()
@@ -6361,6 +7714,10 @@ fn program_stem<F: scratchy_subtile::subtile_ir::RopeForm>(
             other => unreachable!("elementwise kind {other:?} has no program stem"),
         };
     }
+    // A whole-function body named for the op it is, as the sampler's is.
+    if let SubOp::HeadMatmul { .. } = &node.op {
+        return "headmatmul";
+    }
     // ⭐ THE 2a KINDS THAT SHARE ANOTHER FAMILY'S PROGRAM but keep their OWN builder
     // names — read off the NODE, like the elementwise stems above, because the
     // program match below would answer the shared family's name.
@@ -6419,19 +7776,41 @@ mod production_ktir_dump {
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
     const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
-    /// `moe.py`'s two forms, each at the token count the splice picks it at.
-    const MOE_FORMS: [(&str, u32); 2] = [("moe_gathered", 1), ("moe_persistent", 64)];
-    /// The routed block at the emulator tests' small geometry, `tokens` rows.
-    fn moe_geometry(tokens: u32) -> RoutedBlockGeometry {
-        RoutedBlockGeometry {
+    /// `moe.py`'s entries, each at the token count the splice picks its form at.
+    const MOE_FORMS: [(&str, u32); 5] = [
+        ("moe_route", 1),
+        ("moe_gate_up_gathered", 1),
+        ("moe_gate_up_persistent", 64),
+        ("moe_down_gathered", 1),
+        ("moe_down_persistent", 64),
+    ];
+    /// The routed program the entry `form` computes, at the emulator tests' small geometry,
+    /// `tokens` rows.
+    fn moe_program(form: &str, tokens: u32) -> MoeProgram {
+        use scratchy_subtile::subtile_ir::GatedAct;
+        let experts = ExpertGeometry {
             tokens,
             hidden: 128,
             inter: 64,
             experts: 64,
             top_k: 8,
-            route_scale: 0.25,
-            group: ExpertGroup::ONE,
+            act: GatedAct::Silu,
             banks: RoutedBanks::DENSE,
+        };
+        match form {
+            "moe_route" => MoeProgram::Route(RouteGeometry {
+                tokens,
+                experts: 64,
+                top_k: 8,
+                route: Route {
+                    row: RouterRow::SigmoidBias,
+                    scale: None,
+                    norm: PickNorm::BySum,
+                    last_scale: Some(1.8),
+                },
+            }),
+            f if f.starts_with("moe_gate_up") => MoeProgram::GateUp(experts, ExpertGroup::ONE),
+            _ => MoeProgram::Down(experts, ExpertGroup::ONE),
         }
     }
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
@@ -7021,15 +8400,16 @@ mod production_ktir_dump {
                 ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
             ]
         };
-        // `moe.py`: both entry points as the splice binds them (`routed_block_kernel`), at the
-        // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
-        // persistent.
+        // `moe.py`: each program's entry points as the splice binds them (`MoeProgram::kernel`),
+        // at the emulator tests' small geometry — one token runs the gathered form, a whole-stick
+        // 64 the persistent.
         for (name, tokens) in MOE_FORMS {
-            let k =
-                routed_block_kernel(moe_geometry(tokens)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let k = moe_program(name, tokens)
+                .kernel()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(
                 k.spec.kernel, name,
-                "the splice picks the entry by token count"
+                "the splice picks the entry by program and token count"
             );
             v.push((name, k.src, k.spec, vec![1]));
         }
@@ -7165,7 +8545,11 @@ mod production_ktir_dump {
             | "paged_kv_write_hd128"
             | "paged_kv_write_rows_hd128"
             | "paged_kv_write_prompt_hd128" => Program::PagedKvWrite,
-            "moe_gathered" | "moe_persistent" => Program::Walk,
+            "moe_route"
+            | "moe_gate_up_gathered"
+            | "moe_gate_up_persistent"
+            | "moe_down_gathered"
+            | "moe_down_persistent" => Program::Walk,
             other => panic!(
                 "`{other}` is in the dump table but `program_of` states no Program for it — \
                  a dumped kernel with no program is a silent skip of the SDSC leg, which the \
@@ -7248,10 +8632,10 @@ mod production_ktir_dump {
             allocate_paged_cache(node, &layout)?;
         }
         if let Some(&(_, tokens)) = MOE_FORMS.iter().find(|(form, _)| *form == name) {
-            // The block's banks at the kernel's own parameters, allocated as the bake does.
-            let g = moe_geometry(tokens);
-            let params = RoutedParameters::of(g)?;
-            allocate_routed_block_banks(node, g, |p| params.bound(node, p), &layout)?;
+            // The program's banks at the kernel's own parameters, allocated as the bake does.
+            let program = moe_program(name, tokens);
+            let params = program.parameters()?;
+            allocate_moe_banks(node, program, |p| params.bound(node, p), &layout)?;
         }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
