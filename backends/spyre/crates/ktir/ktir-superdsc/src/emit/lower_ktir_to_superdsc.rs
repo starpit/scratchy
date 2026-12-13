@@ -9860,6 +9860,7 @@ mod elementwise_tests {
                 "headmatmul_s0",
                 lit(1),
                 BatchFrame::Flat,
+                crate::superdsc_opspec::Contracted::Values,
                 &node(a, kernel, window(reg(7, m, heads * n, true), h * n, n)),
                 &mut sym,
                 None,

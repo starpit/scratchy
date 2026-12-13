@@ -6007,7 +6007,8 @@ impl HeadKernelGeometry {
     /// ⭐ HOW THE KERNEL TAKES ITS WEIGHT — at the type its scheme stores it in: a dense bank as
     /// `*fp16`, a float8 one as its e4m3 codes with one scale per output channel, each channel
     /// one run of the contraction depth along the head's row (`[n, k]` out-major: a run of `k`),
-    /// as an expert program's float8 bank is ([`MoeProgram::operand_spec`]).
+    /// its input quantized per token as the checkpoint states it (`input_activations: dynamic,
+    /// token`), as an expert program's float8 bank is ([`MoeProgram::operand_spec`]).
     fn weight_spec(&self, weight: &GemmWeight) -> Result<ArgSpec, String> {
         match weight {
             GemmWeight::Dense => fixed("*fp16"),
@@ -6015,6 +6016,7 @@ impl HeadKernelGeometry {
                 codes: FloatKind::F8E4M3FN,
                 value: FloatKind::F16,
                 group: self.k,
+                activations: triton_frontend::ttir::Activations::DynamicPerRow,
             })),
             GemmWeight::Affine { .. } => Err(
                 "a per-head matmul's weight in the affine scheme, a format headmatmul.py's \
@@ -6101,8 +6103,19 @@ pub fn allocate_head_kernel_bank<F: scratchy_subtile::subtile_ir::RopeForm>(
             kernel.func.name
         ));
     };
+    // A weight whose contraction quantizes its activations per row is contracted as codes, so its
+    // rows are held as the codes it reads in place.
+    let codes = m.args.iter().any(|a| {
+        matches!(a, KernelArg::Scale { of, storage }
+            if *of == weight_param
+                && storage.activations == triton_frontend::ttir::Activations::DynamicPerRow)
+    });
     for (at, arg) in m.args.iter().enumerate() {
         let rows = match arg {
+            KernelArg::Param(p) if *p == weight_param && codes => ParamRows::CodeBlocks {
+                k: block_k,
+                n: block_n,
+            },
             KernelArg::Param(p) if *p == weight_param => ParamRows::KernelBlocks {
                 k: block_k,
                 n: block_n,

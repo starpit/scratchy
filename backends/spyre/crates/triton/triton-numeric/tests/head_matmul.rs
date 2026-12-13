@@ -16,6 +16,7 @@ use scratchy_subtile::lower::GemmWeight;
 use triton_frontend::codegen;
 use triton_frontend::opt;
 use triton_frontend::target::Target;
+use triton_frontend::ttir::Activations;
 
 #[derive(Clone, Copy)]
 struct Geometry {
@@ -66,9 +67,34 @@ fn quantized_rows(v: &[f64], width: usize) -> (Vec<f64>, Vec<f64>) {
     (codes, scales)
 }
 
+/// A contraction's activation row as its weight takes it ([`Activations`]): at its value, or
+/// quantized per row — the row over its scale (the checkpoint's per-token law,
+/// [`ktir_core::codec::e4m3_row_scale`]) rounded to e4m3, the contraction of those codes times the
+/// scale, so the row it contracts is the codes times the scale.
+fn taken(activations: Activations, row: &[f64]) -> Vec<f64> {
+    match activations {
+        Activations::AtValue => row.to_vec(),
+        Activations::DynamicPerRow => {
+            let amax = row.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+            let s = f64::from(ktir_core::codec::e4m3_row_scale(amax as f32));
+            let fmax = f64::from(ktir_core::codec::E4M3_FMAX);
+            row.iter()
+                .map(|x| e4m3((x / s).clamp(-fmax, fmax)) * s)
+                .collect()
+        }
+    }
+}
+
 /// The f64 model: head `h` through the weights of head `(h + shift) % heads` — its own at a shift
-/// of 0, a neighbour's (the control) at 1.
-fn reference(g: Geometry, x: &[f64], w: &[f64], shift: usize) -> Vec<f64> {
+/// of 0, a neighbour's (the control) at 1 — each head's row of `k` lanes taken as the weight
+/// states it (`activations`, [`taken`]).
+fn reference(
+    g: Geometry,
+    x: &[f64],
+    w: &[f64],
+    activations: Activations,
+    shift: usize,
+) -> Vec<f64> {
     let Geometry {
         rows,
         heads,
@@ -80,17 +106,23 @@ fn reference(g: Geometry, x: &[f64], w: &[f64], shift: usize) -> Vec<f64> {
     for r in 0..rows {
         for h in 0..heads {
             let from = (h + shift) % heads;
+            let at = r * heads * lanes + h * lanes;
+            let row = taken(activations, &x[at..at + k]);
             for j in 0..n {
-                out[r * heads * n + h * n + j] = (0..k)
-                    .map(|i| x[r * heads * lanes + h * lanes + i] * w[(from * n + j) * k + i])
-                    .sum();
+                out[r * heads * n + h * n + j] =
+                    (0..k).map(|i| row[i] * w[(from * n + j) * k + i]).sum();
             }
         }
     }
     out
 }
 
+/// The worst difference over the output scale. A value that is not finite on either side is the
+/// worst there is: `f64::max` drops a NaN, which would read a NaN output as a perfect match.
 fn worst(got: &[f64], want: &[f64]) -> f64 {
+    if got.iter().chain(want).any(|v| !v.is_finite()) {
+        return f64::INFINITY;
+    }
     let scale = want.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-3);
     got.iter()
         .zip(want)
@@ -143,12 +175,31 @@ fn check(g: Geometry, weight: GemmWeight, seed: u64) {
     let mut rng = Lcg(seed);
     // The lanes past a head's first `k` are not its kernel's: large, so a read of one moves the
     // result past the tolerance.
-    let x: Vec<f64> = (0..rows * heads * lanes)
+    let mut x: Vec<f64> = (0..rows * heads * lanes)
         .map(|i| {
             let v = rng.next(0.25);
             if i % lanes < k { v } else { 8.0 }
         })
         .collect();
+    // How the weight takes each head's row: a float8 bank quantizes it per row, as the checkpoint
+    // states (`input_activations: dynamic, token`).
+    let activations = match weight {
+        GemmWeight::Fp8Dynamic => Activations::DynamicPerRow,
+        GemmWeight::Dense | GemmWeight::Affine { .. } => Activations::AtValue,
+    };
+    // A quantized row on its own codes: each head's `k` lanes its e4m3 codes at the scale 2⁻⁹, its
+    // largest magnitude the codes' largest, so its codes are the same at every precision its scale
+    // is taken at (the kernel's through f16 rounds, the reference's at f32) — the comparison is the
+    // kernel's arithmetic, never the input's quantization.
+    if activations == Activations::DynamicPerRow {
+        let fmax = f64::from(ktir_core::codec::E4M3_FMAX);
+        for row in x.chunks_exact_mut(lanes) {
+            let head = &mut row[..k];
+            let amax = head.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            head.iter_mut()
+                .for_each(|v| *v = e4m3(*v / amax * fmax) * 2f64.powi(-9));
+        }
+    }
     let drawn = rng.fill(heads * n * k, 0.125);
     let (codes, scales) = quantized_rows(&drawn, k);
     let f16b = |v: &[f64]| {
@@ -230,8 +281,8 @@ fn check(g: Geometry, weight: GemmWeight, seed: u64) {
         .iter()
         .map(|&v| v as f64)
         .collect();
-    let err = worst(&got, &reference(g, &x, &w, 0));
-    let control = worst(&got, &reference(g, &x, &w, 1));
+    let err = worst(&got, &reference(g, &x, &w, activations, 0));
+    let control = worst(&got, &reference(g, &x, &w, activations, 1));
     println!(
         "head_matmul {stored:?} M={rows} HEADS={heads} LANES={lanes} K={k} N={n}: worst {err:.3e}, \
          control {control:.3e}"
@@ -280,6 +331,7 @@ fn an_fp8_weight_is_taken_as_codes_with_a_scale_per_output_channel() {
             codes: FloatKind::F8E4M3FN,
             value: FloatKind::F16,
             group: std::num::NonZeroU32::new(k as u32).expect("a depth is not zero"),
+            activations: Activations::DynamicPerRow,
         }))
     );
     assert_eq!(
