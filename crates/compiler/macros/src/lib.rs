@@ -642,15 +642,15 @@ pub fn compile_carrier(
     // They are set per MODEL below, on that model's own clone of the program.
 
     // ── Guard G2: DSL weight leaf ending in `_<digit>` → dotted on disk
-    // `translate_digit_suffix` (codegen.rs) resolves a leaf like
+    // `translate_digit_suffix` (`codegen/weights/prefix.rs`) resolves a leaf like
     // `merger.mlp_0` to the on-disk key `...merger.mlp.0` (dotted
     // submodule index). That is correct for real `nn.Sequential`
     // indices (qwen2-vl/qwen2-5-vl) but a SILENT bug when the on-disk
     // tensor actually uses an underscore. The macro reads no checkpoint
     // and the manifest is DSL-keyed, so it cannot tell the two apart —
     // hence this is a WARNING (eprintln), never a hard error. The
-    // rename-intercept test mirrors `safetensors_prefix` (codegen.rs
-    // ~88-98) exactly: full-string OR `.{dsl_leaf}` suffix match.
+    // rename-intercept test mirrors `safetensors_prefix`
+    // (`codegen/weights/prefix.rs`) exactly: full-string OR `.{dsl_leaf}` suffix match.
     {
         fn ends_in_underscore_digit(seg: &str) -> bool {
             seg.rfind('_')
@@ -679,7 +679,7 @@ pub fn compile_carrier(
             };
             eprintln!(
                 "warning: [{arch}] DSL weight leaf `{leaf}` ends in `_<digit>`; \
-                 translate_digit_suffix (codegen.rs) will resolve it to the on-disk \
+                 translate_digit_suffix (codegen/weights/prefix.rs) will resolve it to the on-disk \
                  safetensors key `{dotted_disk}` (dotted submodule index). If the on-disk \
                  tensor literally uses an underscore (`{dotted}`), add a WEIGHT_LEAF_RENAMES \
                  entry in lib.rs mapping a non-digit DSL leaf to it. If the on-disk key really \
