@@ -549,3 +549,30 @@ fn every_batch_lowers_at_glm_4_7_flash_geometry() {
     failed.extend(unlowered(programs));
     assert!(failed.is_empty(), "glm-4.7-flash:\n{}", failed.join("\n"));
 }
+
+/// DIAGNOSTIC (not for merge): each model's expert group at every persistent prefill rung, as the
+/// bake's walk picks it.
+#[test]
+fn diag_walk_at_every_prefill_rung() {
+    const RUNGS: [u32; 27] = [
+        7, 11, 15, 17, 19, 21, 23, 25, 27, 29, 31, 35, 39, 43, 47, 55, 63, 71, 80, 88, 96, 112,
+        128, 192, 256, 384, 512,
+    ];
+    let models: [(&str, fn(u32) -> ExpertGeometry); 4] = [
+        ("gemma-4-26b bf16", gemma_4_26b),
+        ("gemma-4-26b fp8", |t| fp8(gemma_4_26b(t))),
+        ("glm-4.7-flash bf16", glm_4_7_flash),
+        ("glm-4.7-flash fp8", |t| fp8(glm_4_7_flash(t))),
+    ];
+    for (name, of) in models {
+        let walks: Vec<String> = RUNGS
+            .into_iter()
+            .filter(|&t| !of(t).gathered())
+            .map(|t| match of(t).walk() {
+                Ok(g) => format!("{t}:{}", g.get()),
+                Err(e) => format!("{t}:ERR({e})"),
+            })
+            .collect();
+        eprintln!("DIAG walk {name}: {}", walks.join(" "));
+    }
+}
