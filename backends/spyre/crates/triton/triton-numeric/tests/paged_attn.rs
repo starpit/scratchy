@@ -891,6 +891,10 @@ trait LatentShape {
     const SCALE: f64;
     /// A dead slot's mask: far below every score.
     const DEAD: f64;
+    /// What a key query and a value query are of the key and the value they point at: the two
+    /// parts' scores of comparable size at this shape, so each control can see the other part.
+    const KEY_GAIN: f64;
+    const VALUE_GAIN: f64;
 }
 
 /// A small latent cache: a value of two sticks, pages of 64 slots.
@@ -903,6 +907,8 @@ impl LatentShape for Toy {
     const BLOCK: usize = 64;
     const SCALE: f64 = 0.0625;
     const DEAD: f64 = -30000.0;
+    const KEY_GAIN: f64 = 4.5;
+    const VALUE_GAIN: f64 = 1.875;
 }
 
 /// glm-4.7-flash's latent cache as the card runs it: 20 heads, a 64-lane rope key and a 512-lane
@@ -918,6 +924,9 @@ impl LatentShape for Glm47Flash {
     const BLOCK: usize = 128;
     const SCALE: f64 = 0.0625;
     const DEAD: f64 = -65504.0;
+    const KEY_GAIN: f64 = 4.5;
+    /// A quarter of the small shape's: the latent is four times as wide.
+    const VALUE_GAIN: f64 = 0.46875;
 }
 
 /// One request's step over a latent cache at shape `S`: `rows` query rows (the context's last
@@ -1040,8 +1049,8 @@ impl<S: LatentShape> LatentStep<S> {
             for h in 0..S::HEADS {
                 let by_key = Self::slot(&keys, S::K, first, (5 + 7 * h + 3 * r) % first_reach);
                 let by_value = Self::slot(&values, S::V, last, (3 + 4 * h + r) % last_reach);
-                qk.extend(by_key.iter().map(|k| 4.5 * k));
-                qv.extend(by_value.iter().map(|v| 1.875 * v));
+                qk.extend(by_key.iter().map(|k| S::KEY_GAIN * k));
+                qv.extend(by_value.iter().map(|v| S::VALUE_GAIN * v));
             }
         }
         Self {
@@ -1241,8 +1250,10 @@ fn a_latent_prompt_chunk_over_a_trip_of_eight_pages_is_the_same_attention() {
 
 // ── glm-4.7-flash's latent cache, at the contexts its card replies were measured at ────────────
 
-/// One row a step, at the two contexts where the card's decode left the reference (26 and 54
-/// tokens), and at 53.
+/// The prompt kernel at one row, at the two contexts where the card's decode left the reference
+/// (26 and 54 tokens), and at 53. The card's decode runs the batch kernel, padded to the gather
+/// floor's eight block slots; at this shape their `[8, block, latent]` gather does not fit the
+/// emulator's one-core LX.
 #[test]
 fn glm_latent_decode_row_is_the_attention() {
     for context in [26, 53, 54] {
@@ -1251,23 +1262,15 @@ fn glm_latent_decode_row_is_the_attention() {
     }
 }
 
-/// A prompt chunk at 54 rows, and at the prefill rungs 71 and 80.
+/// A prompt chunk of two rows (read and written as one tile) and of eight (gathered and scattered),
+/// the last rows of contexts of 54 and 80 tokens. The emulator holds a chunk's whole
+/// `[heads · rows, latent]` tile on one core, so a chunk as wide as the card's rungs does not fit
+/// its LX.
 #[test]
 fn glm_latent_prompt_chunk_is_the_attention() {
-    for rows in [54, 71, 80] {
-        LatentStep::<Glm47Flash>::new(rows, 3, &[2], rows)
-            .is_the_attention(&format!("glm latent prompt chunk, {rows} rows"), 1);
-    }
-}
-
-/// One sequence's decode batch: one block, padded to the gather floor's eight block slots that
-/// gather page 0 under a dead mask.
-#[test]
-fn glm_latent_decode_batch_of_one_is_the_attention() {
-    for context in [26, 54] {
-        LatentBatch::<Glm47Flash>::new(1, 1, context).is_the_attention(
-            &format!("glm latent decode batch of one, context {context}"),
-            8,
+    for (rows, context) in [(2, 54), (8, 54), (8, 80)] {
+        LatentStep::<Glm47Flash>::new(rows, 3, &[2], context).is_the_attention(
+            &format!("glm latent prompt chunk, {rows} rows, context {context}"),
             1,
         );
     }
@@ -1336,8 +1339,8 @@ impl<S: LatentShape> LatentBatch<S> {
                 let by_value =
                     LatentStep::<S>::slot(&batch.values, S::V, last, (3 + 4 * h + s) % last_reach);
                 let (by_key, by_value) = (by_key.to_vec(), by_value.to_vec());
-                batch.qk.extend(by_key.iter().map(|k| 4.5 * k));
-                batch.qv.extend(by_value.iter().map(|v| 1.875 * v));
+                batch.qk.extend(by_key.iter().map(|k| S::KEY_GAIN * k));
+                batch.qv.extend(by_value.iter().map(|v| S::VALUE_GAIN * v));
             }
         }
         batch
