@@ -25,7 +25,7 @@ use crate::weights::GpuWeights;
 // Fully-neutral layered loaders shared from scratchy-layers (every backend).
 pub use scratchy_layers::loaders::{
     load_layered_embedding, load_layered_layer_norm, load_layered_layer_norm_vision,
-    load_layered_linear_dense, load_layered_linear_dense_vision,
+    load_layered_linear_dense_vision,
 };
 
 /// Build a `Vec<&str>` of fully-qualified weight paths for a
@@ -61,6 +61,33 @@ pub fn load_layered_rms_norm(
         .collect()
 }
 
+/// Layered dense linear load — spyre's own, for one reason: a dense weight is held as its rows
+/// (`projection_rows`), as a float8 one is, so a per-head part loads as the one linear its typed
+/// handle (`W3`) declares. Otherwise the neutral load, a plain projection unchanged.
+pub fn load_layered_linear_dense(
+    gw: &mut GpuWeights,
+    n_layers: u32,
+    root: &str,
+    suffix: &str,
+) -> Result<Vec<LinearLayer>> {
+    (0..n_layers)
+        .map(|layer| {
+            let prefix = layer_weight_path_with_root(root, layer, suffix);
+            Ok(
+                match scratchy_layers::layers::linear_layer_load_dense_or_ggml(gw, &prefix)? {
+                    LinearLayer::Dense(l) => {
+                        LinearLayer::Dense(scratchy_layers::layers::Linear::new(
+                            projection_rows(l.weight, &format!("{prefix}.weight"))?,
+                            l.bias,
+                        ))
+                    }
+                    quantized => quantized,
+                },
+            )
+        })
+        .collect()
+}
+
 /// Layered FP8 (per-tensor / per-channel) linear load — spyre's own.
 ///
 /// ⛔ NOT SHARED WITH CUDA, AND NOT A DUPLICATE OF IT. Cuda's `Fp8LoadOps::load`
@@ -87,7 +114,8 @@ pub fn load_layered_fp8_linear<A: scratchy_tensors::DeviceAllocator>(
     (0..n_layers)
         .map(|layer| {
             let prefix = layer_weight_path_with_root(root, layer, suffix);
-            let weight = fp8_weight_rows(gw, &format!("{prefix}.weight"))?;
+            let name = format!("{prefix}.weight");
+            let weight = projection_rows(gw.take_keep_dtype(&name)?, &name)?;
             let weight_scale = gw.take_keep_dtype(&format!("{prefix}.weight_scale"))?;
             let input_scale = gw.take_keep_dtype(&format!("{prefix}.input_scale")).ok();
             let bias = gw.take_keep_dtype(&format!("{prefix}.bias")).ok();
@@ -104,16 +132,16 @@ pub fn load_layered_fp8_linear<A: scratchy_tensors::DeviceAllocator>(
         .collect()
 }
 
-/// ⭐ A FLOAT8 PROJECTION'S WEIGHT, HELD AS ITS ROWS: `[channels, k]`, `k` its last axis and every
-/// other axis a channel's. A plain projection (`[n, k]`) is unchanged; a per-head part (`[heads, n,
-/// k]`, as [`scratchy_layers::weights::HeadSplit`] writes it and an MLX conversion ships it) is the
-/// one linear of every head's rows in order that its typed handle (`W3`) declares, as an MLX-affine
-/// one loads. Metadata only: the bytes are the checkpoint's, in its order.
-fn fp8_weight_rows<A: scratchy_tensors::DeviceAllocator>(
-    gw: &mut scratchy_layers::weights::GpuWeights<A>,
+/// ⭐ A PROJECTION'S WEIGHT, HELD AS ITS ROWS: `[channels, k]`, `k` its last axis and every other
+/// axis a channel's. A plain projection (`[n, k]`) is unchanged; a per-head part (`[heads, n, k]`,
+/// as [`scratchy_layers::weights::HeadSplit`] writes it and an MLX conversion ships it) is the one
+/// linear of every head's rows in order that its typed handle (`W3`) declares, as an MLX-affine one
+/// loads. Spyre's layered dense and float8 loads both hold their weight through this. Metadata
+/// only: the bytes are the checkpoint's, in its order.
+fn projection_rows(
+    weight: scratchy_tensors::GpuTensor,
     name: &str,
 ) -> Result<scratchy_tensors::GpuTensor> {
-    let weight = gw.take_keep_dtype(name)?;
     let Some((&k, outer)) = weight.shape().split_last() else {
         anyhow::bail!("{name} is a scalar, not a projection's weight");
     };
@@ -153,7 +181,8 @@ pub fn fp8_linear_per_tensor<A: scratchy_tensors::DeviceAllocator>(
     prefix: &str,
     output_dtype: scratchy_tensors::DType,
 ) -> Result<scratchy_layers::layers::Fp8Linear> {
-    let weight = fp8_weight_rows(gw, &format!("{prefix}.weight"))?;
+    let name = format!("{prefix}.weight");
+    let weight = projection_rows(gw.take_keep_dtype(&name)?, &name)?;
     let channels = weight.dim(0);
     let scale_name = format!("{prefix}.weight_scale");
     let (scale, dtype, shape) = gw.take_to_cpu_bytes(&scale_name)?;
