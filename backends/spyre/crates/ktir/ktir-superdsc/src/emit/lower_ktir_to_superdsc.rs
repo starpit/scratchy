@@ -4504,10 +4504,9 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     let batched: Option<Vec<Option<Spray>>> = ins
         .iter()
         .zip(bcast)
-        .map(|(x, b)| match b {
-            // DIAG arm C: a `Tile` spray takes the flat ops; every other form stays batched.
-            Some(BcastAxis::Y(sp)) if sp.of != SprayOf::Tile => Some(Some(*sp)),
-            None if is_whole_view(x, rows) && x.c_start == 0 => Some(None),
+        .map(|(_x, b)| match b {
+            // DIAG arm D: no spray takes the batched frame.
+            Some(BcastAxis::Y(_)) => None,
             _ => None,
         })
         .collect();
