@@ -4505,8 +4505,8 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
         .iter()
         .zip(bcast)
         .map(|(_x, b)| match b {
-            // DIAG arm D: no spray takes the batched frame.
-            Some(BcastAxis::Y(_)) => None,
+            // DIAG only-Tile: the parent's admission — every operand a `Tile` spray.
+            Some(BcastAxis::Y(sp)) if sp.of == SprayOf::Tile => Some(Some(*sp)),
             _ => None,
         })
         .collect();
