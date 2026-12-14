@@ -4503,7 +4503,8 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
         .iter()
         .zip(bcast)
         .map(|(x, b)| match b {
-            Some(BcastAxis::Y(sp)) => Some(Some(*sp)),
+            // DIAG arm C: a `Tile` spray takes the flat ops; every other form stays batched.
+            Some(BcastAxis::Y(sp)) if sp.of != SprayOf::Tile => Some(Some(*sp)),
             None if is_whole_view(x, rows) && x.c_start == 0 => Some(None),
             _ => None,
         })
