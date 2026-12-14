@@ -4504,9 +4504,10 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     let batched: Option<Vec<Option<Spray>>> = ins
         .iter()
         .zip(bcast)
-        .map(|(_x, b)| match b {
-            // DIAG arm D: no spray takes the batched frame.
-            Some(BcastAxis::Y(_)) => None,
+        .map(|(x, b)| match b {
+            // DIAG only-RowScalars: a per-row-scalar spray and the dense operands beside it.
+            Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars => Some(Some(*sp)),
+            None if is_whole_view(x, rows) && x.c_start == 0 => Some(None),
             _ => None,
         })
         .collect();
