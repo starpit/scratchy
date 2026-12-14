@@ -4038,12 +4038,14 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
     // rows a trip's batches spray ([`crate::emit::EwOperand::scale_batched`]), beside dense operands
     // holding the op's whole rows. An op that reads a dense operand a window of its view takes the
     // row-vector ops below.
-    let trip_batches = layout.is_some_and(|l| {
-        matches!(
-            l.ew_law(true, false),
-            crate::work::EwDivision::Batches { batches, rows: r, .. } if batches == mb && r == y
-        )
-    });
+    // DIAG: the rows-restage batched path closed; every such op takes the row-vector ops below.
+    let trip_batches = false
+        && layout.is_some_and(|l| {
+            matches!(
+                l.ew_law(true, false),
+                crate::work::EwDivision::Batches { batches, rows: r, .. } if batches == mb && r == y
+            )
+        });
     if trip_batches
         && ins
             .iter()
@@ -4503,9 +4505,9 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     let batched: Option<Vec<Option<Spray>>> = ins
         .iter()
         .zip(bcast)
-        .map(|(x, b)| match b {
-            Some(BcastAxis::Y(sp)) => Some(Some(*sp)),
-            None if is_whole_view(x, rows) && x.c_start == 0 => Some(None),
+        .map(|(_x, b)| match b {
+            // DIAG: the parent's admission — every operand a `Tile` spray.
+            Some(BcastAxis::Y(sp)) if sp.of == SprayOf::Tile => Some(Some(*sp)),
             _ => None,
         })
         .collect();
