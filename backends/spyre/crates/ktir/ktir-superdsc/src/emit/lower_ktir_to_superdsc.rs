@@ -4037,12 +4037,14 @@ fn elementwise_by_source_row<T: crate::collective::Tp>(
     // rows a trip's batches spray ([`crate::emit::EwOperand::scale_batched`]), beside dense operands
     // holding the op's whole rows. An op that reads a dense operand a window of its view takes the
     // row-vector ops below.
-    let trip_batches = layout.is_some_and(|l| {
-        matches!(
-            l.ew_law(true, false),
-            crate::work::EwDivision::Batches(t) if t.batches() == mb && t.rows() == y
-        )
-    });
+    // DIAG arm A: the rows-restage batched path closed; every such op takes the row-vector ops below.
+    let trip_batches = false
+        && layout.is_some_and(|l| {
+            matches!(
+                l.ew_law(true, false),
+                crate::work::EwDivision::Batches(t) if t.batches() == mb && t.rows() == y
+            )
+        });
     if trip_batches
         && ins
             .iter()
