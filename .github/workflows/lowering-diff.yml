@@ -1,0 +1,61 @@
+name: lowering diff (#1717 vs #1716)
+on: push
+jobs:
+  lower:
+    name: ${{ matrix.model.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - { name: granite-3.1-2b fp16, features: "scratchy-models/granite-3.1-2b-instruct" }
+          - { name: granite-3.1-2b fp8, features: "scratchy-models/granite-3.1-2b-instruct,scratchy-quantizations/fp8-dynamic-per-channel" }
+          - { name: granite-3.1-8b fp16, features: "scratchy-models/granite-3.1-8b-instruct" }
+          - { name: granite-3.1-8b fp8, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel" }
+          - { name: granite-3.1-8b fp8 + fp8 KV, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel,kv-fp8" }
+    env:
+      BASE: e8324a1fcb396e90b9a24cfffdb4c42f7302dfea
+      HEAD_SHA: cb7723dd48
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: starpit/scratchy
+          ref: codegen/quant-step3a-scheme-facts
+          fetch-depth: 0
+          path: scratchy
+      - uses: dtolnay/rust-toolchain@stable
+      - name: senlib-rs stub
+        run: scratchy/backends/spyre/scripts/ci-senlib-stub.sh
+      - name: lower at each head, same source path, fresh target dir per side
+        shell: bash
+        run: |
+          set -euo pipefail
+          for side in base head; do
+            if [ "$side" = base ]; then sha=$BASE; else sha=$HEAD_SHA; fi
+            git -C scratchy checkout --quiet --detach "$sha"
+            git -C scratchy rev-parse HEAD
+            ( cd scratchy/backends/spyre && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+                cargo check -p scratchy-target-spyre-models --features "spyre-lower,snt1p0,${{ matrix.model.features }}" )
+            out=$(ls -d "$GITHUB_WORKSPACE"/target/debug/build/scratchy-target-spyre-tape-*/out | while read d; do [ -f "$d/tape.rs" ] && echo "$d"; done)
+            echo "$side OUT_DIR: $out"
+            mkdir -p "out-$side"
+            cp -R "$out"/. "out-$side"/
+            rm -rf "$GITHUB_WORKSPACE/target"
+            ( cd "out-$side" && find . -type f | sort | xargs sha256sum ) > "sums-$side.txt"
+            wc -l "sums-$side.txt"
+            du -sh "out-$side"
+          done
+      - name: diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "base files: $(wc -l < sums-base.txt), head files: $(wc -l < sums-head.txt)"
+          echo "digest of base sums: $(sha256sum < sums-base.txt)"
+          echo "digest of head sums: $(sha256sum < sums-head.txt)"
+          if diff -u sums-base.txt sums-head.txt; then
+            echo "IDENTICAL: every OUT_DIR file of scratchy-target-spyre-tape is byte-identical"
+          else
+            diff -ru out-base out-head | head -400
+            exit 1
+          fi
