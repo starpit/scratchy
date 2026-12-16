@@ -1,4 +1,4 @@
-name: lowering diff (#1717 vs #1716)
+name: generated source (#1708 vs main eddb6c23)
 on: push
 jobs:
   lower:
@@ -14,14 +14,14 @@ jobs:
           - { name: granite-3.1-8b fp8, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel" }
           - { name: granite-3.1-8b fp8 + fp8 KV, features: "scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel,kv-fp8" }
     env:
-      BASE: e8324a1fcb396e90b9a24cfffdb4c42f7302dfea
-      HEAD_SHA: cb7723dd48
+      BASE: eddb6c238657327b9d224ec4438b97a83fc2c20f
+      HEAD_SHA: 3fcb2e000b0a7dd2189f4f9a54d223fda3f09998
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
         with:
           repository: starpit/scratchy
-          ref: codegen/quant-step3a-scheme-facts
+          ref: codegen/quant-spec
           fetch-depth: 0
           path: scratchy
       - uses: dtolnay/rust-toolchain@stable
