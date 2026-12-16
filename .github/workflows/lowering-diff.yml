@@ -37,8 +37,9 @@ jobs:
             git -C scratchy rev-parse HEAD
             ( cd scratchy/backends/spyre && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
                 cargo check -p scratchy-target-spyre-models --features "spyre-lower,snt1p0,${{ matrix.model.features }}" )
-            out=$(ls -d "$GITHUB_WORKSPACE"/target/debug/build/scratchy-target-spyre-tape-*/out | while read d; do [ -f "$d/tape.rs" ] && echo "$d"; done)
+            out=$(dirname "$(find "$GITHUB_WORKSPACE/target" -type f -name tape.rs -path "*scratchy-target-spyre-tape*" | head -1)")
             echo "$side OUT_DIR: $out"
+            test -f "$out/tape.rs" || { find "$GITHUB_WORKSPACE/target" -maxdepth 4 -name "*spyre-tape*"; exit 1; }
             mkdir -p "out-$side"
             cp -R "$out"/. "out-$side"/
             rm -rf "$GITHUB_WORKSPACE/target"
