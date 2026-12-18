@@ -119,9 +119,55 @@ impl<const N: u64> DimType for Lit<N> {
     }
 }
 
-/// A scalar operand (a literal, `sqrt(<bound>)`, a config scalar): no shape.
-#[derive(Clone, Copy)]
-pub struct Scalar;
+/// What an op returns: a value of its type, which is all the shape check needs of it.
+pub trait Fresh: Sized {
+    /// A value of the type.
+    fn fresh() -> Self;
+}
+
+impl<A: Fresh, B: Fresh> Fresh for (A, B) {
+    fn fresh() -> Self {
+        (A::fresh(), B::fresh())
+    }
+}
+
+impl<A: Fresh, B: Fresh, C: Fresh> Fresh for (A, B, C) {
+    fn fresh() -> Self {
+        (A::fresh(), B::fresh(), C::fresh())
+    }
+}
+
+/// The opaque values: no shape.
+macro_rules! opaque {
+    ($($(#[$m:meta])* $t:ident),* $(,)?) => {$(
+        $(#[$m])*
+        #[derive(Clone, Copy)]
+        pub struct $t;
+        impl Fresh for $t {
+            fn fresh() -> Self {
+                Self
+            }
+        }
+    )*};
+}
+
+opaque! {
+    /// A scalar operand (a literal, `sqrt(<bound>)`, a config scalar): no shape.
+    Scalar,
+    /// The rotary tables: opaque to shapes.
+    Rotary,
+    /// One layer's KV cache: opaque to shapes.
+    KvCache,
+    /// The paged block table: opaque to shapes.
+    BlockTable,
+    /// A vision forward's per-image sequence boundaries: opaque to shapes.
+    CuSeqlens,
+    /// A vision forward's longest image sequence: opaque to shapes.
+    MaxSeqlen,
+    /// A row permutation (a windowed vision tower's window order, or its inverse): opaque to
+    /// shapes, as its gather keeps the rows' shape.
+    RowIndex,
+}
 
 /// Phantom values are copies whatever their parameters: a shape handle holds no data.
 macro_rules! phantom_copy {
@@ -132,6 +178,11 @@ macro_rules! phantom_copy {
             }
         }
         impl<$($p),*> Copy for $t<$($p),*> {}
+        impl<$($p),*> Fresh for $t<$($p),*> {
+            fn fresh() -> Self {
+                Self(PhantomData)
+            }
+        }
     )*};
 }
 
@@ -147,30 +198,6 @@ pub struct W2<K, N>(PhantomData<(K, N)>);
 pub struct W3<E, K, N>(PhantomData<(E, K, N)>);
 
 phantom_copy!(Act<T, D>, Tokens<T>, W1<D>, W2<K, N>, W3<E, K, N>);
-
-/// A weight at the shape its type declares.
-pub trait Declared {
-    /// The weight.
-    fn declared() -> Self;
-}
-
-impl<D> Declared for W1<D> {
-    fn declared() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<K, N> Declared for W2<K, N> {
-    fn declared() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<E, K, N> Declared for W3<E, K, N> {
-    fn declared() -> Self {
-        Self(PhantomData)
-    }
-}
 
 /// A weight bundle, typed by its roles (derived: `bundles::derive`): routed experts over the
 /// residual width `D` (the input their router reads and their weighted sum's width).
@@ -208,32 +235,7 @@ pub trait RoutedAt<D> {}
 impl<D> RoutedAt<D> for Experts<D> {}
 impl<D> RoutedAt<D> for LatentExperts<D, D> {}
 
-/// An `if`'s merge: both arms produce the same type, which is the law that their bindings agree.
-/// The trace runs both arms, so each arm's locals are recorded; which arm a layer takes changes no
-/// shape.
-pub fn merge<A>(then_arm: A, _else_arm: A) -> A {
-    then_arm
-}
 
-/// The rotary tables: opaque to shapes.
-#[derive(Clone, Copy)]
-pub struct Rotary;
-/// One layer's KV cache: opaque to shapes.
-#[derive(Clone, Copy)]
-pub struct KvCache;
-/// The paged block table: opaque to shapes.
-#[derive(Clone, Copy)]
-pub struct BlockTable;
-/// A vision forward's per-image sequence boundaries: opaque to shapes.
-#[derive(Clone, Copy)]
-pub struct CuSeqlens;
-/// A vision forward's longest image sequence: opaque to shapes.
-#[derive(Clone, Copy)]
-pub struct MaxSeqlen;
-/// A row permutation (a windowed vision tower's window order, or its inverse): opaque to shapes,
-/// as its gather keeps the rows' shape.
-#[derive(Clone, Copy)]
-pub struct RowIndex;
 
 /// A value whose type states a shape.
 pub trait Traced {
@@ -289,9 +291,21 @@ impl<A: Traced, B: Traced, C: Traced> TracedTuple<3> for (A, B, C) {
     }
 }
 
-/// The shapes a run of an emitted carrier states: every local it binds, every weight it reads, and
-/// every value an expression computes inside a statement (a nested call, an elementwise product).
-#[derive(Debug, Default)]
+/// A scalar operand, as its carrier states it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScalarArg {
+    /// A literal.
+    Lit(f64),
+    /// `sqrt(<bound>)`, bf16-rounded when `bf16`.
+    SqrtBound { name: &'static str, bf16: bool },
+    /// A config scalar, or its reciprocal.
+    Config { name: &'static str, recip: bool },
+}
+
+/// A run of an emitted carrier: the shapes it states (every local it binds, every weight it reads,
+/// and every value an expression computes inside a statement — a nested call, an elementwise
+/// product).
+#[derive(Default)]
 pub struct Trace {
     shapes: std::cell::RefCell<Shapes>,
 }
@@ -322,7 +336,22 @@ impl Shapes {
     }
 }
 
+/// The shape check's answer to an `if`'s predicate: both arms run, as the layer each takes
+/// changes no shape.
+#[derive(Clone, Copy)]
+pub struct BothArms;
+
 impl Trace {
+    /// Layer `layer`'s part of input `of` (`kv_cache[layer]`): its shape, the input's.
+    pub fn indexed<A>(&self, of: A, _layer: u32) -> A {
+        of
+    }
+
+    /// The scalar `s`: no shape.
+    pub fn scalar(&self, _s: ScalarArg) -> Scalar {
+        Scalar
+    }
+
     /// Record `value`'s shape as local `id`'s, and pass it on.
     pub fn bind<A: Traced>(&self, id: u32, value: A) -> A {
         self.shapes
@@ -341,13 +370,13 @@ impl Trace {
         value
     }
 
-    /// Record weight `id`'s declared shape, and pass it on.
-    pub fn weight<A: Traced>(&self, id: u32, value: A) -> A {
+    /// Weight `id` (of a layer, when the carrier indexes it by one): its declared shape recorded.
+    pub fn weight<A: Traced>(&self, id: u32, _layer: Option<u32>, decl: A) -> A {
         self.shapes
             .borrow_mut()
             .weights
             .insert(WeightId(id), A::shape());
-        value
+        decl
     }
 
     /// Record `value`'s shape as the `n`th nested value of the statement binding local `target`.
@@ -361,15 +390,60 @@ impl Trace {
         self.shapes.borrow_mut().program = locals.iter().map(|l| l.to_string()).collect();
     }
 
-    /// A loop's body, run once: its locals' shapes are their types', the same every iteration.
-    pub fn loop_once(&self) -> std::ops::Range<u32> {
-        0..1
+    /// A loop from `start` to the bound `End`: its first iteration alone, as its locals' shapes are
+    /// their types', the same every iteration.
+    pub fn range<End: DimType>(&self, start: u32) -> std::ops::Range<u32> {
+        start..start + 1
+    }
+
+    /// `layer % D == R` (`!=` when `!eq`).
+    pub fn modulo<D: DimType, R: DimType>(&self, _layer: u32, _eq: bool) -> BothArms {
+        BothArms
+    }
+
+    /// `layer < B`.
+    pub fn less<B: DimType>(&self, _layer: u32) -> BothArms {
+        BothArms
+    }
+
+    /// Whether `layer` is one of `set`.
+    pub fn in_lits(&self, _set: &[u32], _layer: u32) -> BothArms {
+        BothArms
+    }
+
+    /// Whether `layer` is in the config's layer set `S` (`draft_capture_layers`).
+    pub fn in_set<S: LayerSet>(&self, _layer: u32) -> BothArms {
+        BothArms
+    }
+
+    /// An `if`: both arms run, each arm's locals recorded, and the `then` arm's results are the
+    /// merge's — both arms produce one type, which is the law that their bindings agree.
+    pub fn branch<R>(
+        &self,
+        _cond: BothArms,
+        then_arm: impl FnOnce() -> R,
+        else_arm: impl FnOnce() -> R,
+    ) -> R {
+        let merged = then_arm();
+        let _ = else_arm();
+        merged
     }
 
     /// The shapes recorded.
     pub fn into_shapes(self) -> Shapes {
         self.shapes.into_inner()
     }
+}
+
+/// A config's named layer set (`draft_capture_layers`), as a carrier's predicate names it.
+pub trait LayerSet {}
+
+/// Each named layer set's marker (`draft_capture_layers` → `DraftCaptureLayers`).
+macro_rules! layer_sets {
+    ($($t:ident),* $(,)?) => {$(
+        pub enum $t {}
+        impl LayerSet for $t {}
+    )*};
 }
 
 /// A program's inputs at `T` rows, each the field its DSL name names (`ExternKind::name`). A
@@ -410,655 +484,261 @@ impl<T, Px, Rh, Bh, Ve> Inputs<T, Px, Rh, Bh, Ve> {
     /// The inputs, at their shapes.
     pub fn declared() -> Self {
         Self {
-            input_ids: Tokens(PhantomData),
-            positions: Tokens(PhantomData),
-            rotary: Rotary,
-            rotary_local: Rotary,
-            kv_cache: KvCache,
-            block_table: BlockTable,
-            target_hidden: Act(PhantomData),
-            pixels: Act(PhantomData),
-            cos: Act(PhantomData),
-            sin: Act(PhantomData),
-            cu_seqlens: CuSeqlens,
-            max_seqlen: MaxSeqlen,
-            cu_seqlens_full: CuSeqlens,
-            cu_seqlens_window: CuSeqlens,
-            max_seqlen_full: MaxSeqlen,
-            max_seqlen_window: MaxSeqlen,
-            window_index: RowIndex,
-            reverse_indices: RowIndex,
-            pos_embeds: Act(PhantomData),
+            input_ids: Fresh::fresh(),
+            positions: Fresh::fresh(),
+            rotary: Fresh::fresh(),
+            rotary_local: Fresh::fresh(),
+            kv_cache: Fresh::fresh(),
+            block_table: Fresh::fresh(),
+            target_hidden: Fresh::fresh(),
+            pixels: Fresh::fresh(),
+            cos: Fresh::fresh(),
+            sin: Fresh::fresh(),
+            cu_seqlens: Fresh::fresh(),
+            max_seqlen: Fresh::fresh(),
+            cu_seqlens_full: Fresh::fresh(),
+            cu_seqlens_window: Fresh::fresh(),
+            max_seqlen_full: Fresh::fresh(),
+            max_seqlen_window: Fresh::fresh(),
+            window_index: Fresh::fresh(),
+            reverse_indices: Fresh::fresh(),
+            pos_embeds: Fresh::fresh(),
         }
     }
 }
 
-/// The op signatures, each named as its `OpKind` is in a carrier.
+/// The op signatures, each named as its `OpKind` is in a carrier. Every op is one row: its
+/// signature is the shape law rustc checks.
+macro_rules! ops {
+    ($($(#[$m:meta])* fn $name:ident <$($g:ident),*> ($($a:ident : $t:ty),* $(,)?) -> $out:ty
+        $([$($b:tt)*])?;)*) => {$(
+        $(#[$m])*
+        pub fn $name<$($g),*>(_: &Trace, $(_: $t),*) -> $out $(where $($b)*)? {
+            Fresh::fresh()
+        }
+    )*};
+}
+
 pub mod ops {
     use super::HiddenSize;
-    use super::{Act, Add, BlockTable, CuSeqlens, Div, KvCache, Lit, MaxSeqlen, Mul, PhantomData};
+    use super::{Act, Add, BlockTable, CuSeqlens, Div, KvCache, Lit, MaxSeqlen, Mul};
     use super::{ExpertBank, ExpertBiases, Experts, GdnMixer, LatentExperts, MambaMixer};
     use super::{KvLoraRank, NumAttentionHeads, QkNopeHeadDim, QkRopeHeadDim};
-    use super::{Rotary, RowIndex, Scalar, SumOf, Tokens, W1, W2, W3};
+    use super::{Fresh, Rotary, RowIndex, Scalar, SumOf, Tokens, Trace, W1, W2, W3};
     use super::{RoutedAt, ScaledRouter, Swiglu};
-
     // ── Weight bundles: each kind's constructor over its roles (derived by `bundles::derive`,
     // `BundleKind::args`), whose signature is the law between them. ──
-
-    /// Routed SwiGLU experts: `router: [D, E]`, `gate`, `up: [E, D, I]`, `down: [E, I, D]`.
-    pub fn routed_experts<D, E, I>(
-        _router: W2<D, E>,
-        _gate: W3<E, D, I>,
-        _up: W3<E, D, I>,
-        _down: W3<E, I, D>,
-    ) -> Experts<D> {
-        Experts(PhantomData)
-    }
-
-    /// [`routed_experts`] with a per-expert score correction `[E]`.
-    pub fn corrected_experts<D, E, I>(
-        _router: W2<D, E>,
-        _correction: W1<E>,
-        _gate: W3<E, D, I>,
-        _up: W3<E, D, I>,
-        _down: W3<E, I, D>,
-    ) -> Experts<D> {
-        Experts(PhantomData)
-    }
-
-    /// [`routed_experts`] and a shared SwiGLU expert at `D` ([`swiglu`]) scaled by a sigmoid gate
-    /// `[D, 1]`.
-    pub fn gated_shared_experts<D, E, I>(
-        _router: W2<D, E>,
-        _gate: W3<E, D, I>,
-        _up: W3<E, D, I>,
-        _down: W3<E, I, D>,
-        _shared: Swiglu<D>,
-        _shared_scale: W2<D, Lit<1>>,
-    ) -> Experts<D> {
-        Experts(PhantomData)
-    }
-
-    /// A SwiGLU MLP over width `D` of inner width `S`: `gate`, `up: [D, S]`, `down: [S, D]`.
-    pub fn swiglu<D, S>(_gate: W2<D, S>, _up: W2<D, S>, _down: W2<S, D>) -> Swiglu<D> {
-        Swiglu(PhantomData)
-    }
-
-    /// Un-gated experts: a router `[H, E]` and its correction `[E]`, banks `up: [E, L, I]`,
-    /// `down: [E, I, L]` at width `L`.
-    pub fn ungated_experts<H, L, E, I>(
-        _router: W2<H, E>,
-        _correction: W1<E>,
-        _up: W3<E, L, I>,
-        _down: W3<E, I, L>,
-    ) -> LatentExperts<H, L> {
-        LatentExperts(PhantomData)
-    }
-
-    /// Routed SwiGLU experts with a router bias `[E]` and per-expert biases ([`expert_biases`]).
-    pub fn biased_experts<D, E, I>(
-        _router: W2<D, E>,
-        _router_bias: W1<E>,
-        _gate: W3<E, D, I>,
-        _up: W3<E, D, I>,
-        _down: W3<E, I, D>,
-        _biases: ExpertBiases<E, I, D>,
-    ) -> Experts<D> {
-        Experts(PhantomData)
-    }
-
-    /// `E` experts' biases: `[E, I]` on gate and up, `[E, D]` on down.
-    pub fn expert_biases<E, I, D>(
-        _gate_bias: W2<E, I>,
-        _up_bias: W2<E, I>,
-        _down_bias: W2<E, D>,
-    ) -> ExpertBiases<E, I, D> {
-        ExpertBiases(PhantomData)
-    }
-
-    /// A router of its own: `proj: [D, E]`, the input's scale `[D]`, a per-expert scale `[E]`.
-    pub fn scaled_router<D, E>(
-        _proj: W2<D, E>,
-        _scale: W1<D>,
-        _per_expert_scale: W1<E>,
-    ) -> ScaledRouter<D, E> {
-        ScaledRouter(PhantomData)
-    }
-
-    /// Unrouted SwiGLU banks: `gate`, `up: [E, D, I]`, `down: [E, I, D]`.
-    pub fn expert_bank<D, E, I>(
-        _gate: W3<E, D, I>,
-        _up: W3<E, D, I>,
-        _down: W3<E, I, D>,
-    ) -> ExpertBank<D, E> {
-        ExpertBank(PhantomData)
-    }
-
-    /// A Gated-DeltaNet mixer: its conv `[C, K]` (K taps), `A_log` and `dt_bias` per value head
-    /// `[Hv]`, and the gated norm over one value head `[Vd]`.
-    pub fn gated_delta_net_mixer<C, K, Hv, Vd>(
-        _conv: W2<C, K>,
-        _a_log: W1<Hv>,
-        _dt_bias: W1<Hv>,
-        _norm: W1<Vd>,
-    ) -> GdnMixer<C, Hv, Vd> {
-        GdnMixer(PhantomData)
-    }
-
-    /// A Mamba-2 mixer: its conv `[C, K]` and its bias `[C]`, `A_log`, `D` and `dt_bias` per head
-    /// `[Nh]`, and the gated norm over the inner width `[Di]`.
-    pub fn mamba2_mixer<C, K, Nh, Di>(
-        _conv: W2<C, K>,
-        _conv_bias: W1<C>,
-        _a_log: W1<Nh>,
-        _d: W1<Nh>,
-        _dt_bias: W1<Nh>,
-        _norm: W1<Di>,
-    ) -> MambaMixer<C, Di, Nh> {
-        MambaMixer(PhantomData)
-    }
-
-    /// `embed(ids: [T], table: [V, D]) -> [T, D]`.
-    pub fn embed<T, V, D>(_ids: Tokens<T>, _table: W2<V, D>) -> Act<T, D> {
-        Act(PhantomData)
-    }
-
-    /// `rmsnorm(x: [T, D], w: [D]) -> [T, D]`.
-    pub fn rmsnorm<T, D>(x: Act<T, D>, _w: W1<D>) -> Act<T, D> {
-        x
-    }
-
-    /// `gemm(x: [T, K], w: [K, N]) -> [T, N]`.
-    pub fn gemm<T, K, N>(_x: Act<T, K>, _w: W2<K, N>) -> Act<T, N> {
-        Act(PhantomData)
-    }
-
-    /// `rope_append(q, k, v, positions, rotary, kv_cache)`: q, k and v, each its own shape.
-    pub fn rope_append<T, Q, K, V>(
-        q: Act<T, Q>,
-        k: Act<T, K>,
-        v: Act<T, V>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-        _kv_cache: KvCache,
-    ) -> (Act<T, Q>, Act<T, K>, Act<T, V>) {
-        (q, k, v)
-    }
-
-    /// `attention(q: [T, Hd · H], k: [T, Hd · Kv], v: [T, Vd · Kv], kv_cache, block_table) ->
-    /// [T, Vd · H]`: one attention class, whichever its dims: q and k share its key width `Hd`, v
-    /// is its value width `Vd`, q is `H` heads and k and v `Kv`, and each query head reads out its
-    /// value's width. rustc infers each class's from its projections (a uniform model's `HeadDim`
-    /// for both widths, Gemma 4's global class's `GlobalHeadDim`). A product puts the head width
-    /// first: [`canonical_mul`]'s order, which the tests pin for every head-width and head-count
-    /// bound.
-    pub fn attention<T, Hd, Vd, H, Kv>(
-        _q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Vd, Kv>>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        Act(PhantomData)
-    }
-
-    /// `attention(q, k, v)`: an encoder's (bidirectional, no KV cache or block table), with
-    /// [`attention`]'s q/k/v law.
-    pub fn encoder_attention<T, Hd, Vd, H, Kv>(
-        _q: Act<T, Mul<Hd, H>>,
-        _k: Act<T, Mul<Hd, Kv>>,
-        _v: Act<T, Mul<Vd, Kv>>,
-    ) -> Act<T, Mul<Vd, H>> {
-        Act(PhantomData)
-    }
-
-    /// `sliding_attention(..)`: [`attention`]'s signature, for the sliding class.
-    pub fn sliding_attention<T, Hd, Vd, H, Kv>(
-        q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
-        kv_cache: KvCache,
-        block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        attention(q, k, v, kv_cache, block_table)
-    }
-
-    /// `rmsnorm_unit(x: [T, D]) -> [T, D]`: an RMS norm with no gain.
-    pub fn rmsnorm_unit<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `gelu(x: [T, D]) -> [T, D]`.
-    pub fn gelu<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `tanh_softcap(x: [T, D]) -> [T, D]`.
-    pub fn tanh_softcap<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `scalar_weight_mul(x: [T, D], w: [1]) -> [T, D]`: `x` times a one-element weight.
-    pub fn scalar_weight_mul<T, D>(x: Act<T, D>, _w: W1<Lit<1>>) -> Act<T, D> {
-        x
-    }
-
-    /// `[T, Hd · H] -> [H · T, Hd]`: a product axis's `H` factor moved into the rows, the per-head
-    /// view a per-head norm reads. Only factors move, so the element count is the source's by
-    /// construction.
-    pub fn split_heads<T, Hd, H>(_x: Act<T, Mul<Hd, H>>) -> Act<Mul<H, T>, Hd> {
-        Act(PhantomData)
-    }
-
-    /// `[H · T, Hd] -> [T, Hd · H]`: [`split_heads`]'s inverse.
-    pub fn merge_heads<T, Hd, H>(_x: Act<Mul<H, T>, Hd>) -> Act<T, Mul<Hd, H>> {
-        Act(PhantomData)
-    }
-
-    /// `gemma_moe(router_in: [T, D], expert_in: [T, D], router, experts) -> [T, D]`: the sparse
-    /// block routes off one row set and runs the experts on the other, both the residual width;
-    /// its router routes over its banks' `E` experts.
-    pub fn gemma_moe<T, D, E>(
-        _router_in: Act<T, D>,
-        expert_in: Act<T, D>,
-        _router: ScaledRouter<D, E>,
-        _experts: ExpertBank<D, E>,
-    ) -> Act<T, D> {
-        expert_in
-    }
-
-    /// `concat(a: [T, A], b: [T, B]) -> [T, A + B]`: two row sets side by side, `a`'s columns then
-    /// `b`'s.
-    pub fn concat<T, A, B>(_a: Act<T, A>, _b: Act<T, B>) -> Act<T, Add<A, B>> {
-        Act(PhantomData)
-    }
-
-    /// `rope_query(q, positions, rotary) -> q`: rope on the query alone.
-    pub fn rope_query<T, Q>(q: Act<T, Q>, _positions: Tokens<T>, _rotary: Rotary) -> Act<T, Q> {
-        q
-    }
-
-    /// `shared_attention(q: [T, Hd · H], kv_cache, block_table) -> [T, Hd · H]`: [`attention`]'s
-    /// query law, over another model's cache (no k or v of its own).
-    pub fn shared_attention<T, Hd, H>(
-        q: Act<T, Mul<Hd, H>>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
-        q
-    }
-
-    /// `shared_sliding_attention(..)`: [`shared_attention`]'s signature, for the sliding class.
-    pub fn shared_sliding_attention<T, Hd, H>(
-        q: Act<T, Mul<Hd, H>>,
-        kv_cache: KvCache,
-        block_table: BlockTable,
-    ) -> Act<T, Mul<Hd, H>> {
-        shared_attention(q, kv_cache, block_table)
-    }
-
-    /// `export_hidden(x) -> x`: rows a caller reads back.
-    pub fn export_hidden<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `gate_split(qg: [T, Q · 2]) -> ([T, Q], [T, Q])`: a gated q projection, query then gate.
-    pub fn gate_split<T, Q>(_qg: Act<T, Mul<Q, Lit<2>>>) -> (Act<T, Q>, Act<T, Q>) {
-        (Act(PhantomData), Act(PhantomData))
-    }
-
-    /// `gate_apply(attn: [T, D], gate: [T, D]) -> [T, D]`: the attention output, gated.
-    pub fn gate_apply<T, D>(attn: Act<T, D>, _gate: Act<T, D>) -> Act<T, D> {
-        attn
-    }
-
-    /// `gate_scale(routed: [T, D], shared: [T, D], gate: [T, 1]) -> [T, D]`: the routed experts'
-    /// rows plus the shared expert's, scaled by its one-column gate.
-    pub fn gate_scale<T, D>(
-        routed: Act<T, D>,
-        _shared: Act<T, D>,
-        _gate: Act<T, Lit<1>>,
-    ) -> Act<T, D> {
-        routed
-    }
-
-    /// `moe_block(x: [T, D], experts) -> [T, D]`: the routed experts over the residual width, their
-    /// bundle declared at it.
-    pub fn moe_block<T, D, B: RoutedAt<D>>(x: Act<T, D>, _experts: B) -> Act<T, D> {
-        x
-    }
-
-    /// `moe_block(router_in: [T, H], expert_in: [T, L], moe) -> [T, L]`: a latent MoE (Nemotron-3
-    /// Super). The router reads the block input, at the bundle's declared width; the experts read
-    /// their latent projection, and their weighted sum stays latent.
-    pub fn latent_moe_block<T, H, L>(
-        _router_in: Act<T, H>,
-        expert_in: Act<T, L>,
-        _experts: LatentExperts<H, L>,
-    ) -> Act<T, L> {
-        expert_in
-    }
-
-    /// `[T, E] -> [T / M, E · M]`: each `M` consecutive rows become one row (a vision merge). Only
-    /// factors move, so the element count is the source's by construction. Its one law beside the
-    /// types: `M` divides the row count, a property of the INPUT rows (vision preprocessing builds
-    /// whole merge groups), which the types do not check.
-    pub fn group_rows<T, M, E>(_x: Act<T, E>) -> Act<Div<T, M>, Mul<E, M>> {
-        Act(PhantomData)
-    }
-
-    /// `[T / M, E · M] -> [T, E]`: [`group_rows`]' inverse, each grouped row back to its `M` rows
-    /// (a vision window permute's return). Only factors move, so the element count is the
-    /// source's by construction.
-    pub fn ungroup_rows<T, M, E>(_x: Act<Div<T, M>, Mul<E, M>>) -> Act<T, E> {
-        Act(PhantomData)
-    }
-
-    /// `embedding_gather(x: [R, D], index) -> [R, D]`: `x`'s rows, permuted.
-    pub fn embedding_gather<R, D>(x: Act<R, D>, _index: RowIndex) -> Act<R, D> {
-        x
-    }
-
-    /// `rope_append_interleaved(..)`: [`rope_append`]'s signature, for interleaved rotary pairs.
-    pub fn rope_append_interleaved<T, Q, K, V>(
-        q: Act<T, Q>,
-        k: Act<T, K>,
-        v: Act<T, V>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-        _kv_cache: KvCache,
-    ) -> (Act<T, Q>, Act<T, K>, Act<T, V>) {
-        (q, k, v)
-    }
-
-    /// `kv_append(k, v, kv_cache) -> (k, v)`: an un-roped layer's step written to its cache.
-    pub fn kv_append<T, K, V>(
-        k: Act<T, K>,
-        v: Act<T, V>,
-        _kv_cache: KvCache,
-    ) -> (Act<T, K>, Act<T, V>) {
-        (k, v)
-    }
-
-    /// `relu2(x) -> x`: squared ReLU.
-    pub fn relu2<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `sink_attention(q, k, v, sinks: [H], kv_cache, block_table)`: [`attention`]'s law, with one
-    /// learned sink logit per query head.
-    pub fn sink_attention<T, Hd, Vd, H, Kv>(
-        q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
-        _sinks: W1<H>,
-        kv_cache: KvCache,
-        block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        attention(q, k, v, kv_cache, block_table)
-    }
-
-    /// `sink_sliding_attention(..)`: [`sink_attention`]'s signature, for the sliding class.
-    pub fn sink_sliding_attention<T, Hd, Vd, H, Kv>(
-        q: Act<T, Mul<Hd, H>>,
-        k: Act<T, Mul<Hd, Kv>>,
-        v: Act<T, Mul<Vd, Kv>>,
-        sinks: W1<H>,
-        kv_cache: KvCache,
-        block_table: BlockTable,
-    ) -> Act<T, Mul<Vd, H>> {
-        sink_attention(q, k, v, sinks, kv_cache, block_table)
-    }
-
-    /// `gptoss_moe(x: [T, D], mlp) -> [T, D]`: a fused routed MoE with per-expert biases, its bundle at the
-    /// router's width.
-    pub fn gptoss_moe<T, D>(x: Act<T, D>, _mlp: Experts<D>) -> Act<T, D> {
-        x
-    }
-
     /// A Gated-DeltaNet layer's packed `in_proj_qkv` row, the kernel's split: q and k at key width
     /// (`2 · Kd · Hk`), then v at value width (`Hv · Vd`), in [`canonical_add`]'s order (the value
     /// width first).
     pub type GdnQkv<Kd, Hk, Hv, Vd> = Add<Mul<Hv, Vd>, Mul<Kd, Mul<Hk, Lit<2>>>>;
-
     /// The drafter's dynamic-convolution base kernel: two stages of `K` taps over `D` channels.
     pub type DraftConvBase<K, D> = Mul<K, Mul<D, Lit<2>>>;
-
     /// The drafter's dynamic weights: one per `G` channels of the base kernel.
     pub type DraftConvDynamic<K, D, G> = Div<DraftConvBase<K, D>, G>;
-
     /// A drafter context row's keys then values: `2 · Kv · Hd`.
     pub type DraftKv<Hd, Kv> = Mul<Hd, Mul<Kv, Lit<2>>>;
-
     /// Splash's packed drafter q|k|v row: `H` query heads, then [`DraftKv`].
     pub type DraftQkv<Hd, H, Kv> = Add<Mul<Hd, H>, DraftKv<Hd, Kv>>;
-
-    /// `gated_delta_net(qkv, z, a, b, linear_attn) -> [T, Hv · Vd]`: a Gated-DeltaNet layer. `qkv`
-    /// is `in_proj_qkv`'s packed row, the kernel's split: q and k at key width (`2 · Kd · Hk`),
-    /// then v at value width (`Hv · Vd`); `z` is one value row, `a` and `b` one scalar per value
-    /// head. A sum is written in [`canonical_add`]'s order (the value width first).
-    pub fn gated_delta_net<T, Kd, Hk, Hv, Vd>(
-        _qkv: Act<T, GdnQkv<Kd, Hk, Hv, Vd>>,
-        z: Act<T, Mul<Hv, Vd>>,
-        _a: Act<T, Hv>,
-        _b: Act<T, Hv>,
-        _linear_attn: GdnMixer<GdnQkv<Kd, Hk, Hv, Vd>, Hv, Vd>,
-    ) -> Act<T, Mul<Hv, Vd>> {
-        z
-    }
-
-    /// `mamba2(zxbcdt, mamba) -> [T, Di]`: a Mamba-2 mixer. `zxbcdt` is `in_proj`'s packed row,
-    /// the kernel's split: the conv channels `C` (`xBC`), the gate `z` at `Di` (`mamba_d_inner`)
-    /// and one `dt` per head (`Nh`), in [`canonical_add`]'s order.
-    pub fn mamba2<T, C, Di, Nh>(
-        _zxbcdt: Act<T, Add<C, Add<Di, Nh>>>,
-        _mamba: MambaMixer<C, Di, Nh>,
-    ) -> Act<T, Di> {
-        Act(PhantomData)
-    }
-
-    /// `split(x: [T, A + B], [A, B]) -> ([T, A], [T, B])`: `x`'s first `A` columns, then its next
-    /// `B`. `x` is exactly `A + B` wide (`S: SumOf<A, B, O>`), written in [`canonical_add`]'s
-    /// order `O`, which the typed emit states.
-    pub fn split<T, A, B, S: SumOf<A, B, O>, O>(_x: Act<T, S>) -> (Act<T, A>, Act<T, B>) {
-        (Act(PhantomData), Act(PhantomData))
-    }
-
     /// A multi-head latent attention's query row: `H` heads of a no-rope then a rope part.
     pub type MlaQuery = Mul<NumAttentionHeads, Add<QkNopeHeadDim, QkRopeHeadDim>>;
-
-    /// `mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache) -> (q, kv_latent, k_pe)`:
-    /// multi-head latent attention's cache write. Each head of `q` is a no-rope part (`Nd`) then a
-    /// rope part (`Rd`), which it rotates; the shared rope key is rotated and the token's latent
-    /// row (`kv_latent`, then the rotated key) is written to the layer's cache.
-    pub fn mla_append<T>(
-        q: Act<T, MlaQuery>,
-        kv_latent: Act<T, KvLoraRank>,
-        k_pe: Act<T, QkRopeHeadDim>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-        _kv_cache: KvCache,
-    ) -> (Act<T, MlaQuery>, Act<T, KvLoraRank>, Act<T, QkRopeHeadDim>) {
-        (q, kv_latent, k_pe)
-    }
-
-    /// `mla_attention(q_latent, q, k_pe, kv_cache, block_table) -> [T, H · Lr]`: absorbed
-    /// multi-head latent attention over the cache [`mla_append`] wrote. `q_latent` is each head's
-    /// latent query (a [`head_matmul`] through `embed_q`), `q` the rotated query its rope parts
-    /// are read from, `k_pe` the cache writer's output; out, each head's attended latent.
-    pub fn mla_attention<T>(
-        _q_latent: Act<T, Mul<NumAttentionHeads, KvLoraRank>>,
-        _q: Act<T, MlaQuery>,
-        _k_pe: Act<T, QkRopeHeadDim>,
-        _kv_cache: KvCache,
-        _block_table: BlockTable,
-    ) -> Act<T, Mul<NumAttentionHeads, KvLoraRank>> {
-        Act(PhantomData)
-    }
-
-    /// `head_matmul(x: [T, H · S], w: [H, K, N]) -> [T, H · N]`: a matmul per head, each of the
-    /// weight's `H` blocks times the first `K` of its head's `S` lanes of `x`.
-    pub fn head_matmul<T, H, S, K, N>(_x: Act<T, Mul<H, S>>, _w: W3<H, K, N>) -> Act<T, Mul<H, N>> {
-        Act(PhantomData)
-    }
-
-    /// `draft_window_store` / `draft_window_load(context: [T, hidden_size], positions) ->
-    /// context`: the drafter's context window.
-    pub fn draft_window_store<T>(
-        context: Act<T, HiddenSize>,
-        _positions: Tokens<T>,
-    ) -> Act<T, HiddenSize> {
-        context
-    }
-
-    /// See [`draft_window_store`].
-    pub fn draft_window_load<T>(
-        context: Act<T, HiddenSize>,
-        _positions: Tokens<T>,
-    ) -> Act<T, HiddenSize> {
-        context
-    }
-
-    /// `draft_context_kv(kv: [T, 2 · Kv · Hd], k_norm: [Hd], positions, rotary) -> kv`: a context
-    /// row's keys then values.
-    pub fn draft_context_kv<T, Hd, Kv>(
-        kv: Act<T, DraftKv<Hd, Kv>>,
-        _k_norm: W1<Hd>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-    ) -> Act<T, DraftKv<Hd, Kv>> {
-        kv
-    }
-
-    /// `draft_conv(x: [T, D], dynamic: [T, 2 · K · D / G], base: [2 · K · D]) -> [T, D]`: the
-    /// drafter's dynamic convolution, `K` taps (`conv_kernel_size`), one dynamic weight per `G`
-    /// channels (`conv_group_size`), two stages.
-    pub fn draft_conv<T, D, K, G>(
-        x: Act<T, D>,
-        _dynamic: Act<T, DraftConvDynamic<K, D, G>>,
-        _base: W1<DraftConvBase<K, D>>,
-    ) -> Act<T, D> {
-        x
-    }
-
-    /// `draft_conv(x, dynamic, base, residual: [T, D])`: [`draft_conv`]'s finishing stage, onto
-    /// a residual like `x`.
-    pub fn draft_conv_residual<T, D, K, G>(
-        x: Act<T, D>,
-        _dynamic: Act<T, DraftConvDynamic<K, D, G>>,
-        _base: W1<DraftConvBase<K, D>>,
-        _residual: Act<T, D>,
-    ) -> Act<T, D> {
-        x
-    }
-
-    /// `draft_attention(qkv: [T, Hd · H + 2 · Hd · Kv], q_norm, k_norm: [Hd], positions, rotary)
-    /// -> [T, Hd · H]`: Splash's packed q|k|v row in, an attention row out.
-    pub fn draft_attention<T, Hd, H, Kv>(
-        _qkv: Act<T, DraftQkv<Hd, H, Kv>>,
-        _q_norm: W1<Hd>,
-        _k_norm: W1<Hd>,
-        _positions: Tokens<T>,
-        _rotary: Rotary,
-    ) -> Act<T, Mul<Hd, H>> {
-        Act(PhantomData)
-    }
-
-    /// `draft_select(logits: [T, V], selector: [T, R], predecessor, successor: [R · V]) ->
-    /// logits`: the drafter's candidate selector, its codebooks one row of `V` per rank.
-    pub fn draft_select<T, V, R>(
-        logits: Act<T, V>,
-        _selector: Act<T, R>,
-        _predecessor: W1<Mul<R, V>>,
-        _successor: W1<Mul<R, V>>,
-    ) -> Act<T, V> {
-        logits
-    }
-
-    /// `mean(x: [T, D]) -> [T, D]`: each row's mean, broadcast over it.
-    pub fn mean<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `sub(a: [T, D], b: [T, D]) -> [T, D]`.
-    pub fn sub<T, D>(a: Act<T, D>, _b: Act<T, D>) -> Act<T, D> {
-        a
-    }
-
-    /// `bias_add(x: [T, D], b: [D]) -> [T, D]`.
-    pub fn bias_add<T, D>(x: Act<T, D>, _b: W1<D>) -> Act<T, D> {
-        x
-    }
-
-    /// `gelu_erf(x: [T, D]) -> [T, D]`.
-    pub fn gelu_erf<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `quick_gelu(x: [T, D]) -> [T, D]`.
-    pub fn quick_gelu<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `vision_rope(q, k, cos, sin) -> (q, k)`: the 2-D rope, each its own shape.
-    pub fn vision_rope<T, Q, K, C>(
-        q: Act<T, Q>,
-        k: Act<T, K>,
-        _cos: Act<T, C>,
-        _sin: Act<T, C>,
-    ) -> (Act<T, Q>, Act<T, K>) {
-        (q, k)
-    }
-
-    /// `varlen_attention(q, k, v: [T, D], cu_seqlens, max_seqlen) -> [T, D]`: a vision tower's
-    /// per-image attention, q, k and v at one width.
-    pub fn varlen_attention<T, D>(
-        q: Act<T, D>,
-        _k: Act<T, D>,
-        _v: Act<T, D>,
-        _cu_seqlens: CuSeqlens,
-        _max_seqlen: MaxSeqlen,
-    ) -> Act<T, D> {
-        q
-    }
-
-    /// `as_dim(x: [T, From]) -> [T, To]`: `x`'s width stated as another bound. A model compiles
-    /// through it only where the two are equal: the cast (`Program::dim_casts`) makes the model's
-    /// facts a lent target (`Target::lent`), whose law `ModelFacts::new` holds when its `FACTS`
-    /// const evaluates. Here it is the type the program reads the rows at.
-    pub fn as_dim<T, From, To>(_x: Act<T, From>) -> Act<T, To> {
-        Act(PhantomData)
-    }
-
-    /// `x * s` for a scalar `s`: `x`'s shape.
-    pub fn scale<T, D>(x: Act<T, D>, _s: Scalar) -> Act<T, D> {
-        x
-    }
-
-    /// `x + s` for a scalar `s` (Gemma's `(1 + w)` norm weight): `x`'s shape, an activation's or
-    /// a weight's.
-    pub fn offset<X>(x: X, _s: Scalar) -> X {
-        x
-    }
-
-    /// `add(a: [T, D], b: [T, D]) -> [T, D]`.
-    pub fn add<T, D>(a: Act<T, D>, _b: Act<T, D>) -> Act<T, D> {
-        a
-    }
-
-    /// `a * b`, elementwise: `[T, D] · [T, D] -> [T, D]`.
-    pub fn mul<T, D>(a: Act<T, D>, _b: Act<T, D>) -> Act<T, D> {
-        a
-    }
-
-    /// `silu(x: [T, D]) -> [T, D]`.
-    pub fn silu<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
-    }
-
-    /// `capture_hidden(x: [T, D]) -> [T, D]`: the rows a drafter reads.
-    pub fn capture_hidden<T, D>(x: Act<T, D>) -> Act<T, D> {
-        x
+    ops! {
+        /// Routed SwiGLU experts: `router: [D, E]`, `gate`, `up: [E, D, I]`, `down: [E, I, D]`.
+        fn routed_experts<D, E, I>(router: W2<D, E>, gate: W3<E, D, I>, up: W3<E, D, I>, down: W3<E, I, D>) -> Experts<D>;
+        /// [`routed_experts`] with a per-expert score correction `[E]`.
+        fn corrected_experts<D, E, I>(router: W2<D, E>, correction: W1<E>, gate: W3<E, D, I>, up: W3<E, D, I>, down: W3<E, I, D>) -> Experts<D>;
+        /// [`routed_experts`] and a shared SwiGLU expert at `D` ([`swiglu`]) scaled by a sigmoid gate
+        /// `[D, 1]`.
+        fn gated_shared_experts<D, E, I>(router: W2<D, E>, gate: W3<E, D, I>, up: W3<E, D, I>, down: W3<E, I, D>, shared: Swiglu<D>, shared_scale: W2<D, Lit<1>>) -> Experts<D>;
+        /// A SwiGLU MLP over width `D` of inner width `S`: `gate`, `up: [D, S]`, `down: [S, D]`.
+        fn swiglu<D, S>(gate: W2<D, S>, up: W2<D, S>, down: W2<S, D>) -> Swiglu<D>;
+        /// Un-gated experts: a router `[H, E]` and its correction `[E]`, banks `up: [E, L, I]`,
+        /// `down: [E, I, L]` at width `L`.
+        fn ungated_experts<H, L, E, I>(router: W2<H, E>, correction: W1<E>, up: W3<E, L, I>, down: W3<E, I, L>) -> LatentExperts<H, L>;
+        /// Routed SwiGLU experts with a router bias `[E]` and per-expert biases ([`expert_biases`]).
+        fn biased_experts<D, E, I>(router: W2<D, E>, router_bias: W1<E>, gate: W3<E, D, I>, up: W3<E, D, I>, down: W3<E, I, D>, biases: ExpertBiases<E, I, D>) -> Experts<D>;
+        /// `E` experts' biases: `[E, I]` on gate and up, `[E, D]` on down.
+        fn expert_biases<E, I, D>(gate_bias: W2<E, I>, up_bias: W2<E, I>, down_bias: W2<E, D>) -> ExpertBiases<E, I, D>;
+        /// A router of its own: `proj: [D, E]`, the input's scale `[D]`, a per-expert scale `[E]`.
+        fn scaled_router<D, E>(proj: W2<D, E>, scale: W1<D>, per_expert_scale: W1<E>) -> ScaledRouter<D, E>;
+        /// Unrouted SwiGLU banks: `gate`, `up: [E, D, I]`, `down: [E, I, D]`.
+        fn expert_bank<D, E, I>(gate: W3<E, D, I>, up: W3<E, D, I>, down: W3<E, I, D>) -> ExpertBank<D, E>;
+        /// A Gated-DeltaNet mixer: its conv `[C, K]` (K taps), `A_log` and `dt_bias` per value head
+        /// `[Hv]`, and the gated norm over one value head `[Vd]`.
+        fn gated_delta_net_mixer<C, K, Hv, Vd>(conv: W2<C, K>, a_log: W1<Hv>, dt_bias: W1<Hv>, norm: W1<Vd>) -> GdnMixer<C, Hv, Vd>;
+        /// A Mamba-2 mixer: its conv `[C, K]` and its bias `[C]`, `A_log`, `D` and `dt_bias` per head
+        /// `[Nh]`, and the gated norm over the inner width `[Di]`.
+        fn mamba2_mixer<C, K, Nh, Di>(conv: W2<C, K>, conv_bias: W1<C>, a_log: W1<Nh>, d: W1<Nh>, dt_bias: W1<Nh>, norm: W1<Di>) -> MambaMixer<C, Di, Nh>;
+        /// `embed(ids: [T], table: [V, D]) -> [T, D]`.
+        fn embed<T, V, D>(ids: Tokens<T>, table: W2<V, D>) -> Act<T, D>;
+        /// `rmsnorm(x: [T, D], w: [D]) -> [T, D]`.
+        fn rmsnorm<T, D>(x: Act<T, D>, w: W1<D>) -> Act<T, D>;
+        /// `gemm(x: [T, K], w: [K, N]) -> [T, N]`.
+        fn gemm<T, K, N>(x: Act<T, K>, w: W2<K, N>) -> Act<T, N>;
+        /// `rope_append(q, k, v, positions, rotary, kv_cache)`: q, k and v, each its own shape.
+        fn rope_append<T, Q, K, V>(q: Act<T, Q>, k: Act<T, K>, v: Act<T, V>, positions: Tokens<T>, rotary: Rotary, kv_cache: KvCache) -> (Act<T, Q>, Act<T, K>, Act<T, V>);
+        /// `attention(q: [T, Hd · H], k: [T, Hd · Kv], v: [T, Vd · Kv], kv_cache, block_table) ->
+        /// [T, Vd · H]`: one attention class, whichever its dims: q and k share its key width `Hd`, v
+        /// is its value width `Vd`, q is `H` heads and k and v `Kv`, and each query head reads out its
+        /// value's width. rustc infers each class's from its projections (a uniform model's `HeadDim`
+        /// for both widths, Gemma 4's global class's `GlobalHeadDim`). A product puts the head width
+        /// first: [`canonical_mul`]'s order, which the tests pin for every head-width and head-count
+        /// bound.
+        fn attention<T, Hd, Vd, H, Kv>(q: Act<T, Mul<Hd, H>>, k: Act<T, Mul<Hd, Kv>>, v: Act<T, Mul<Vd, Kv>>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Vd, H>>;
+        /// `attention(q, k, v)`: an encoder's (bidirectional, no KV cache or block table), with
+        /// [`attention`]'s q/k/v law.
+        fn encoder_attention<T, Hd, Vd, H, Kv>(q: Act<T, Mul<Hd, H>>, k: Act<T, Mul<Hd, Kv>>, v: Act<T, Mul<Vd, Kv>>) -> Act<T, Mul<Vd, H>>;
+        /// `sliding_attention(..)`: [`attention`]'s signature, for the sliding class.
+        fn sliding_attention<T, Hd, Vd, H, Kv>(q: Act<T, Mul<Hd, H>>, k: Act<T, Mul<Hd, Kv>>, v: Act<T, Mul<Vd, Kv>>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Vd, H>>;
+        /// `rmsnorm_unit(x: [T, D]) -> [T, D]`: an RMS norm with no gain.
+        fn rmsnorm_unit<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `gelu(x: [T, D]) -> [T, D]`.
+        fn gelu<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `tanh_softcap(x: [T, D]) -> [T, D]`.
+        fn tanh_softcap<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `scalar_weight_mul(x: [T, D], w: [1]) -> [T, D]`: `x` times a one-element weight.
+        fn scalar_weight_mul<T, D>(x: Act<T, D>, w: W1<Lit<1>>) -> Act<T, D>;
+        /// `[T, Hd · H] -> [H · T, Hd]`: a product axis's `H` factor moved into the rows, the per-head
+        /// view a per-head norm reads. Only factors move, so the element count is the source's by
+        /// construction.
+        fn split_heads<T, Hd, H>(x: Act<T, Mul<Hd, H>>) -> Act<Mul<H, T>, Hd>;
+        /// `[H · T, Hd] -> [T, Hd · H]`: [`split_heads`]'s inverse.
+        fn merge_heads<T, Hd, H>(x: Act<Mul<H, T>, Hd>) -> Act<T, Mul<Hd, H>>;
+        /// `gemma_moe(router_in: [T, D], expert_in: [T, D], router, experts) -> [T, D]`: the sparse
+        /// block routes off one row set and runs the experts on the other, both the residual width;
+        /// its router routes over its banks' `E` experts.
+        fn gemma_moe<T, D, E>(router_in: Act<T, D>, expert_in: Act<T, D>, router: ScaledRouter<D, E>, experts: ExpertBank<D, E>) -> Act<T, D>;
+        /// `concat(a: [T, A], b: [T, B]) -> [T, A + B]`: two row sets side by side, `a`'s columns then
+        /// `b`'s.
+        fn concat<T, A, B>(a: Act<T, A>, b: Act<T, B>) -> Act<T, Add<A, B>>;
+        /// `rope_query(q, positions, rotary) -> q`: rope on the query alone.
+        fn rope_query<T, Q>(q: Act<T, Q>, positions: Tokens<T>, rotary: Rotary) -> Act<T, Q>;
+        /// `shared_attention(q: [T, Hd · H], kv_cache, block_table) -> [T, Hd · H]`: [`attention`]'s
+        /// query law, over another model's cache (no k or v of its own).
+        fn shared_attention<T, Hd, H>(q: Act<T, Mul<Hd, H>>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Hd, H>>;
+        /// `shared_sliding_attention(..)`: [`shared_attention`]'s signature, for the sliding class.
+        fn shared_sliding_attention<T, Hd, H>(q: Act<T, Mul<Hd, H>>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Hd, H>>;
+        /// `export_hidden(x) -> x`: rows a caller reads back.
+        fn export_hidden<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `gate_split(qg: [T, Q · 2]) -> ([T, Q], [T, Q])`: a gated q projection, query then gate.
+        fn gate_split<T, Q>(qg: Act<T, Mul<Q, Lit<2>>>) -> (Act<T, Q>, Act<T, Q>);
+        /// `gate_apply(attn: [T, D], gate: [T, D]) -> [T, D]`: the attention output, gated.
+        fn gate_apply<T, D>(attn: Act<T, D>, gate: Act<T, D>) -> Act<T, D>;
+        /// `gate_scale(routed: [T, D], shared: [T, D], gate: [T, 1]) -> [T, D]`: the routed experts'
+        /// rows plus the shared expert's, scaled by its one-column gate.
+        fn gate_scale<T, D>(routed: Act<T, D>, shared: Act<T, D>, gate: Act<T, Lit<1>>) -> Act<T, D>;
+        /// `moe_block(x: [T, D], experts) -> [T, D]`: the routed experts over the residual width, their
+        /// bundle declared at it.
+        fn moe_block<T, D, B>(x: Act<T, D>, experts: B) -> Act<T, D> [B: RoutedAt<D>];
+        /// `moe_block(router_in: [T, H], expert_in: [T, L], moe) -> [T, L]`: a latent MoE (Nemotron-3
+        /// Super). The router reads the block input, at the bundle's declared width; the experts read
+        /// their latent projection, and their weighted sum stays latent.
+        fn latent_moe_block<T, H, L>(router_in: Act<T, H>, expert_in: Act<T, L>, experts: LatentExperts<H, L>) -> Act<T, L>;
+        /// `[T, E] -> [T / M, E · M]`: each `M` consecutive rows become one row (a vision merge). Only
+        /// factors move, so the element count is the source's by construction. Its one law beside the
+        /// types: `M` divides the row count, a property of the INPUT rows (vision preprocessing builds
+        /// whole merge groups), which the types do not check.
+        fn group_rows<T, M, E>(x: Act<T, E>) -> Act<Div<T, M>, Mul<E, M>>;
+        /// `[T / M, E · M] -> [T, E]`: [`group_rows`]' inverse, each grouped row back to its `M` rows
+        /// (a vision window permute's return). Only factors move, so the element count is the
+        /// source's by construction.
+        fn ungroup_rows<T, M, E>(x: Act<Div<T, M>, Mul<E, M>>) -> Act<T, E>;
+        /// `embedding_gather(x: [R, D], index) -> [R, D]`: `x`'s rows, permuted.
+        fn embedding_gather<R, D>(x: Act<R, D>, index: RowIndex) -> Act<R, D>;
+        /// `rope_append_interleaved(..)`: [`rope_append`]'s signature, for interleaved rotary pairs.
+        fn rope_append_interleaved<T, Q, K, V>(q: Act<T, Q>, k: Act<T, K>, v: Act<T, V>, positions: Tokens<T>, rotary: Rotary, kv_cache: KvCache) -> (Act<T, Q>, Act<T, K>, Act<T, V>);
+        /// `kv_append(k, v, kv_cache) -> (k, v)`: an un-roped layer's step written to its cache.
+        fn kv_append<T, K, V>(k: Act<T, K>, v: Act<T, V>, kv_cache: KvCache) -> (Act<T, K>, Act<T, V>);
+        /// `relu2(x) -> x`: squared ReLU.
+        fn relu2<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `sink_attention(q, k, v, sinks: [H], kv_cache, block_table)`: [`attention`]'s law, with one
+        /// learned sink logit per query head.
+        fn sink_attention<T, Hd, Vd, H, Kv>(q: Act<T, Mul<Hd, H>>, k: Act<T, Mul<Hd, Kv>>, v: Act<T, Mul<Vd, Kv>>, sinks: W1<H>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Vd, H>>;
+        /// `sink_sliding_attention(..)`: [`sink_attention`]'s signature, for the sliding class.
+        fn sink_sliding_attention<T, Hd, Vd, H, Kv>(q: Act<T, Mul<Hd, H>>, k: Act<T, Mul<Hd, Kv>>, v: Act<T, Mul<Vd, Kv>>, sinks: W1<H>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<Vd, H>>;
+        /// `gptoss_moe(x: [T, D], mlp) -> [T, D]`: a fused routed MoE with per-expert biases, its bundle at the
+        /// router's width.
+        fn gptoss_moe<T, D>(x: Act<T, D>, mlp: Experts<D>) -> Act<T, D>;
+        /// `gated_delta_net(qkv, z, a, b, linear_attn) -> [T, Hv · Vd]`: a Gated-DeltaNet layer. `qkv`
+        /// is `in_proj_qkv`'s packed row, the kernel's split: q and k at key width (`2 · Kd · Hk`),
+        /// then v at value width (`Hv · Vd`); `z` is one value row, `a` and `b` one scalar per value
+        /// head. A sum is written in [`canonical_add`]'s order (the value width first).
+        fn gated_delta_net<T, Kd, Hk, Hv, Vd>(qkv: Act<T, GdnQkv<Kd, Hk, Hv, Vd>>, z: Act<T, Mul<Hv, Vd>>, a: Act<T, Hv>, b: Act<T, Hv>, linear_attn: GdnMixer<GdnQkv<Kd, Hk, Hv, Vd>, Hv, Vd>) -> Act<T, Mul<Hv, Vd>>;
+        /// `mamba2(zxbcdt, mamba) -> [T, Di]`: a Mamba-2 mixer. `zxbcdt` is `in_proj`'s packed row,
+        /// the kernel's split: the conv channels `C` (`xBC`), the gate `z` at `Di` (`mamba_d_inner`)
+        /// and one `dt` per head (`Nh`), in [`canonical_add`]'s order.
+        fn mamba2<T, C, Di, Nh>(zxbcdt: Act<T, Add<C, Add<Di, Nh>>>, mamba: MambaMixer<C, Di, Nh>) -> Act<T, Di>;
+        /// `split(x: [T, A + B], [A, B]) -> ([T, A], [T, B])`: `x`'s first `A` columns, then its next
+        /// `B`. `x` is exactly `A + B` wide (`S: SumOf<A, B, O>`), written in [`canonical_add`]'s
+        /// order `O`, which the typed emit states.
+        fn split<T, A, B, S, O>(x: Act<T, S>) -> (Act<T, A>, Act<T, B>) [S: SumOf<A, B, O>];
+        /// `mla_append(q, kv_latent, k_pe, positions, rotary, kv_cache) -> (q, kv_latent, k_pe)`:
+        /// multi-head latent attention's cache write. Each head of `q` is a no-rope part (`Nd`) then a
+        /// rope part (`Rd`), which it rotates; the shared rope key is rotated and the token's latent
+        /// row (`kv_latent`, then the rotated key) is written to the layer's cache.
+        fn mla_append<T>(q: Act<T, MlaQuery>, kv_latent: Act<T, KvLoraRank>, k_pe: Act<T, QkRopeHeadDim>, positions: Tokens<T>, rotary: Rotary, kv_cache: KvCache) -> (Act<T, MlaQuery>, Act<T, KvLoraRank>, Act<T, QkRopeHeadDim>);
+        /// `mla_attention(q_latent, q, k_pe, kv_cache, block_table) -> [T, H · Lr]`: absorbed
+        /// multi-head latent attention over the cache [`mla_append`] wrote. `q_latent` is each head's
+        /// latent query (a [`head_matmul`] through `embed_q`), `q` the rotated query its rope parts
+        /// are read from, `k_pe` the cache writer's output; out, each head's attended latent.
+        fn mla_attention<T>(q_latent: Act<T, Mul<NumAttentionHeads, KvLoraRank>>, q: Act<T, MlaQuery>, k_pe: Act<T, QkRopeHeadDim>, kv_cache: KvCache, block_table: BlockTable) -> Act<T, Mul<NumAttentionHeads, KvLoraRank>>;
+        /// `head_matmul(x: [T, H · S], w: [H, K, N]) -> [T, H · N]`: a matmul per head, each of the
+        /// weight's `H` blocks times the first `K` of its head's `S` lanes of `x`.
+        fn head_matmul<T, H, S, K, N>(x: Act<T, Mul<H, S>>, w: W3<H, K, N>) -> Act<T, Mul<H, N>>;
+        /// `draft_window_store` / `draft_window_load(context: [T, hidden_size], positions) ->
+        /// context`: the drafter's context window.
+        fn draft_window_store<T>(context: Act<T, HiddenSize>, positions: Tokens<T>) -> Act<T, HiddenSize>;
+        /// See [`draft_window_store`].
+        fn draft_window_load<T>(context: Act<T, HiddenSize>, positions: Tokens<T>) -> Act<T, HiddenSize>;
+        /// `draft_context_kv(kv: [T, 2 · Kv · Hd], k_norm: [Hd], positions, rotary) -> kv`: a context
+        /// row's keys then values.
+        fn draft_context_kv<T, Hd, Kv>(kv: Act<T, DraftKv<Hd, Kv>>, k_norm: W1<Hd>, positions: Tokens<T>, rotary: Rotary) -> Act<T, DraftKv<Hd, Kv>>;
+        /// `draft_conv(x: [T, D], dynamic: [T, 2 · K · D / G], base: [2 · K · D]) -> [T, D]`: the
+        /// drafter's dynamic convolution, `K` taps (`conv_kernel_size`), one dynamic weight per `G`
+        /// channels (`conv_group_size`), two stages.
+        fn draft_conv<T, D, K, G>(x: Act<T, D>, dynamic: Act<T, DraftConvDynamic<K, D, G>>, base: W1<DraftConvBase<K, D>>) -> Act<T, D>;
+        /// `draft_conv(x, dynamic, base, residual: [T, D])`: [`draft_conv`]'s finishing stage, onto
+        /// a residual like `x`.
+        fn draft_conv_residual<T, D, K, G>(x: Act<T, D>, dynamic: Act<T, DraftConvDynamic<K, D, G>>, base: W1<DraftConvBase<K, D>>, residual: Act<T, D>) -> Act<T, D>;
+        /// `draft_attention(qkv: [T, Hd · H + 2 · Hd · Kv], q_norm, k_norm: [Hd], positions, rotary)
+        /// -> [T, Hd · H]`: Splash's packed q|k|v row in, an attention row out.
+        fn draft_attention<T, Hd, H, Kv>(qkv: Act<T, DraftQkv<Hd, H, Kv>>, q_norm: W1<Hd>, k_norm: W1<Hd>, positions: Tokens<T>, rotary: Rotary) -> Act<T, Mul<Hd, H>>;
+        /// `draft_select(logits: [T, V], selector: [T, R], predecessor, successor: [R · V]) ->
+        /// logits`: the drafter's candidate selector, its codebooks one row of `V` per rank.
+        fn draft_select<T, V, R>(logits: Act<T, V>, selector: Act<T, R>, predecessor: W1<Mul<R, V>>, successor: W1<Mul<R, V>>) -> Act<T, V>;
+        /// `mean(x: [T, D]) -> [T, D]`: each row's mean, broadcast over it.
+        fn mean<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `sub(a: [T, D], b: [T, D]) -> [T, D]`.
+        fn sub<T, D>(a: Act<T, D>, b: Act<T, D>) -> Act<T, D>;
+        /// `bias_add(x: [T, D], b: [D]) -> [T, D]`.
+        fn bias_add<T, D>(x: Act<T, D>, b: W1<D>) -> Act<T, D>;
+        /// `gelu_erf(x: [T, D]) -> [T, D]`.
+        fn gelu_erf<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `quick_gelu(x: [T, D]) -> [T, D]`.
+        fn quick_gelu<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `vision_rope(q, k, cos, sin) -> (q, k)`: the 2-D rope, each its own shape.
+        fn vision_rope<T, Q, K, C>(q: Act<T, Q>, k: Act<T, K>, cos: Act<T, C>, sin: Act<T, C>) -> (Act<T, Q>, Act<T, K>);
+        /// `varlen_attention(q, k, v: [T, D], cu_seqlens, max_seqlen) -> [T, D]`: a vision tower's
+        /// per-image attention, q, k and v at one width.
+        fn varlen_attention<T, D>(q: Act<T, D>, k: Act<T, D>, v: Act<T, D>, cu_seqlens: CuSeqlens, max_seqlen: MaxSeqlen) -> Act<T, D>;
+        /// `as_dim(x: [T, From]) -> [T, To]`: `x`'s width stated as another bound. A model compiles
+        /// through it only where the two are equal: the cast (`Program::dim_casts`) makes the model's
+        /// facts a lent target (`Target::lent`), whose law `ModelFacts::new` holds when its `FACTS`
+        /// const evaluates. Here it is the type the program reads the rows at.
+        fn as_dim<T, From, To>(x: Act<T, From>) -> Act<T, To>;
+        /// `x * s` for a scalar `s`: `x`'s shape.
+        fn scale<T, D>(x: Act<T, D>, s: Scalar) -> Act<T, D>;
+        /// `x + s` for a scalar `s` (Gemma's `(1 + w)` norm weight): `x`'s shape, an activation's or
+        /// a weight's.
+        fn offset<X>(x: X, s: Scalar) -> X [X: Fresh];
+        /// `add(a: [T, D], b: [T, D]) -> [T, D]`.
+        fn add<T, D>(a: Act<T, D>, b: Act<T, D>) -> Act<T, D>;
+        /// `a * b`, elementwise: `[T, D] · [T, D] -> [T, D]`.
+        fn mul<T, D>(a: Act<T, D>, b: Act<T, D>) -> Act<T, D>;
+        /// `silu(x: [T, D]) -> [T, D]`.
+        fn silu<T, D>(x: Act<T, D>) -> Act<T, D>;
+        /// `capture_hidden(x: [T, D]) -> [T, D]`: the rows a drafter reads.
+        fn capture_hidden<T, D>(x: Act<T, D>) -> Act<T, D>;
     }
 }
 

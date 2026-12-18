@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use crate::bundles::Bundle;
-use crate::classified::{Expr, LocalId, OpKind, Program, Stmt};
+use crate::classified::{BoolPred, Expr, LocalId, OpKind, Program, Stmt};
 use crate::dim::{DERIVED_DIMS, DerivedRule, Dim, canonical_add, canonical_mul};
 use crate::hf_config::ParamExpr;
 use crate::weights_manifest::WeightsManifest;
@@ -171,6 +171,7 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
         carried: HashSet::new(),
         fields: BTreeMap::new(),
         bounds: BTreeSet::new(),
+        sets: BTreeSet::new(),
         out: String::new(),
     };
     cx.scan(&c.program.statements);
@@ -208,10 +209,17 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
         }
     }
     let init: String = (cx.fields.keys())
-        .map(|f| format!("            {f}: Declared::declared(),\n"))
+        .map(|f| format!("            {f}: Fresh::fresh(),\n"))
         .collect();
     cx.stmts(&c.program.statements, 2)?;
     named.append(&mut cx.bounds);
+    let sets: String = (cx.sets.iter())
+        .map(|s| format!("        {},\n", marker(s)))
+        .collect();
+    let sets = match sets.is_empty() {
+        true => String::new(),
+        false => format!("    layer_sets! {{\n{sets}    }}\n\n"),
+    };
     // The inputs' widths, which a carrier's arch.json may derive (`Inputs`' `Px`, `Rh`).
     named.extend(INPUT_BOUNDS.map(str::to_string));
     let aliases = carrier_aliases(c, named, base_bounds)?;
@@ -219,7 +227,7 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
         "/// `{file}`, typed: its weights as `weights.json` declares them (its bundles as its configs\n\
          /// derive them), and its program over the op signatures.\n\
          pub mod {module} {{\n\
-         \x20   use super::*;\n\n{aliases}\
+         \x20   use super::*;\n\n{aliases}{sets}\
          \x20   /// The weights it reads, at their declared shapes.\n\
          \x20   pub struct Weights {{\n{weights}    }}\n\n\
          \x20   /// `{file}`'s program, statement for statement.\n\
@@ -431,6 +439,8 @@ struct Cx<'a, 'c> {
     fields: BTreeMap<String, String>,
     /// Every bound a statement's annotated type names (a reshape target's, an `as_dim`'s width).
     bounds: BTreeSet<String>,
+    /// Every config layer set a predicate names (`draft_capture_layers`).
+    sets: BTreeSet<String>,
     out: String,
 }
 
@@ -452,11 +462,19 @@ impl Cx<'_, '_> {
                     }
                 }
                 Stmt::If {
+                    cond,
                     then_body,
                     else_body,
                     merge_carry,
-                    ..
                 } => {
+                    let ivar = match cond {
+                        BoolPred::Modulo { ivar, .. }
+                        | BoolPred::NotModulo { ivar, .. }
+                        | BoolPred::Less { ivar, .. }
+                        | BoolPred::In { ivar, .. } => *ivar,
+                    };
+                    self.reads.insert(ivar);
+                    self.named.insert(ivar);
                     self.scan(then_body);
                     self.scan(else_body);
                     for (_, then_final, else_final) in merge_carry {
@@ -475,6 +493,15 @@ impl Cx<'_, '_> {
                 self.named.insert(*id);
             }
             Expr::Call { args, .. } => args.iter().for_each(|a| self.scan_expr(a)),
+            Expr::Weight {
+                index: Some(id), ..
+            }
+            | Expr::Extern {
+                index: Some(id), ..
+            } => {
+                self.reads.insert(*id);
+                self.named.insert(*id);
+            }
             Expr::Mul { lhs, rhs } => {
                 self.scan_expr(lhs);
                 self.scan_expr(rhs);
@@ -536,7 +563,7 @@ impl Cx<'_, '_> {
             } if self.c.program.dim_casts.contains_key(target) => {
                 let ty = dim_type(&self.c.program.dim_casts[target], &mut self.bounds)?;
                 let text = format!(
-                    "let {}: Act<T, {ty}> = tr.bind({}, ops::as_dim(l{}));{}",
+                    "let {}: Act<T, {ty}> = tr.bind({}, ops::as_dim(tr, l{}));{}",
                     self.binder(*target),
                     target.0,
                     source.0,
@@ -575,9 +602,31 @@ impl Cx<'_, '_> {
                 self.line(depth, &text);
             }
             Stmt::For {
-                body, loop_carry, ..
+                ivar,
+                start,
+                end,
+                body,
+                loop_carry,
             } => {
-                self.line(depth, "for _ in tr.loop_once() {");
+                let start = match start {
+                    crate::classified::Bound::Lit(n) => *n,
+                    crate::classified::Bound::Sym(name) => {
+                        return Err(format!(
+                            "{}: a loop from the bound `{name}`; the typed emit starts loops at \
+                             a literal",
+                            self.c.file
+                        ));
+                    }
+                };
+                let end = self.bound_type(end);
+                let binder = match self.named.contains(ivar) {
+                    true => format!("l{}", ivar.0),
+                    false => "_".to_string(),
+                };
+                self.line(
+                    depth,
+                    &format!("for {binder} in tr.range::<{end}>({start}) {{"),
+                );
                 self.stmts(body, depth + 1)?;
                 for (outer, top) in loop_carry {
                     self.line(depth + 1, &format!("l{} = l{};", outer.0, top.0));
@@ -591,10 +640,10 @@ impl Cx<'_, '_> {
                 }
             }
             Stmt::If {
+                cond,
                 then_body,
                 else_body,
                 merge_carry,
-                ..
             } => {
                 let finals = |pick: fn(&(LocalId, LocalId, LocalId)) -> LocalId| {
                     let ids: Vec<String> = (merge_carry.iter())
@@ -605,12 +654,16 @@ impl Cx<'_, '_> {
                 let merges: Vec<String> = (merge_carry.iter())
                     .map(|(m, ..)| format!("m{}", m.0))
                     .collect();
-                self.line(depth, &format!("let ({},) = merge(", merges.join(", ")));
-                self.line(depth + 1, "{");
+                let cond = self.predicate(cond);
+                self.line(
+                    depth,
+                    &format!("let ({},) = tr.branch({cond},", merges.join(", ")),
+                );
+                self.line(depth + 1, "|| {");
                 self.stmts(then_body, depth + 2)?;
                 self.line(depth + 2, &finals(|m| m.1));
                 self.line(depth + 1, "},");
-                self.line(depth + 1, "{");
+                self.line(depth + 1, "|| {");
                 self.stmts(else_body, depth + 2)?;
                 self.line(depth + 2, &finals(|m| m.2));
                 self.line(depth + 1, "},");
@@ -680,7 +733,7 @@ impl Cx<'_, '_> {
         };
         self.bounds = bounds;
         Ok(format!(
-            "let {}: {ty} = tr.bind({}, ops::{op}({}));{}",
+            "let {}: {ty} = tr.bind({}, ops::{op}(tr, {}));{}",
             self.binder(target),
             target.0,
             self.expr(source, &mut Nest::of(target))?,
@@ -719,7 +772,7 @@ impl Cx<'_, '_> {
         self.bounds = bounds;
         let (ta, tb, ts) = types;
         Ok(format!(
-            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}, {order}>({}));{}",
+            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}, {order}>(tr, {}));{}",
             self.binder(*a),
             self.binder(*b),
             a.0,
@@ -753,11 +806,64 @@ impl Cx<'_, '_> {
         }
     }
 
+    /// A loop or predicate bound as a type: a literal's `Lit<n>`, a config bound's marker (named
+    /// into the carrier's bounds).
+    fn bound_type(&mut self, b: &crate::classified::Bound) -> String {
+        match b {
+            crate::classified::Bound::Lit(n) => format!("Lit<{n}>"),
+            crate::classified::Bound::Sym(name) => {
+                let name = name.to_string();
+                self.bounds.insert(name.clone());
+                marker(&name)
+            }
+        }
+    }
+
+    /// An `if`'s predicate, as the run's answer to it over its loop variable (`l<id>`, a `u32`):
+    /// each bound a type ([`Self::bound_type`]), a named layer set its marker (named into the
+    /// carrier's sets).
+    fn predicate(&mut self, cond: &BoolPred) -> String {
+        match cond {
+            BoolPred::Modulo {
+                ivar,
+                divisor,
+                remainder,
+            }
+            | BoolPred::NotModulo {
+                ivar,
+                divisor,
+                remainder,
+            } => {
+                let eq = matches!(cond, BoolPred::Modulo { .. });
+                let (d, r) = (self.bound_type(divisor), self.bound_type(remainder));
+                format!("tr.modulo::<{d}, {r}>(l{}, {eq})", ivar.0)
+            }
+            BoolPred::Less { ivar, bound } => {
+                format!("tr.less::<{}>(l{})", self.bound_type(bound), ivar.0)
+            }
+            BoolPred::In { ivar, members } => match members {
+                crate::ast::InSet::Lit(set) => {
+                    let set: Vec<String> = set.iter().map(u64::to_string).collect();
+                    format!("tr.in_lits(&[{}], l{})", set.join(", "), ivar.0)
+                }
+                crate::ast::InSet::Named(name) => {
+                    let name = name.to_string();
+                    let m = marker(&name);
+                    self.sets.insert(name);
+                    format!("tr.in_set::<{m}>(l{})", ivar.0)
+                }
+            },
+        }
+    }
+
     fn value(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
         Ok(match e {
             Expr::Local(id) => format!("l{}", id.0),
-            Expr::Extern { kind, .. } => format!("inputs.{}", kind.name()),
-            Expr::Weight { id, .. } => {
+            Expr::Extern { kind, index } => match index {
+                Some(layer) => format!("tr.indexed(inputs.{}, l{})", kind.name(), layer.0),
+                None => format!("inputs.{}", kind.name()),
+            },
+            Expr::Weight { id, index } => {
                 let path = self.c.program.weights.path(*id);
                 let field = field_name(path);
                 match self.bundles.get(&path.join(".")) {
@@ -771,13 +877,19 @@ impl Cx<'_, '_> {
                                 BundleArg::Role(r) => role(r),
                                 BundleArg::Part(ctor, parts) => {
                                     let parts: Vec<String> = parts.iter().map(role).collect();
-                                    format!("ops::{ctor}({})", parts.join(", "))
+                                    format!("ops::{ctor}(tr, {})", parts.join(", "))
                                 }
                             })
                             .collect();
-                        format!("ops::{}({})", constructor(bundle.kind), args.join(", "))
+                        format!("ops::{}(tr, {})", constructor(bundle.kind), args.join(", "))
                     }
-                    None => format!("tr.weight({}, w.{field})", id.0),
+                    None => {
+                        let layer = match index {
+                            Some(l) => format!("Some(l{})", l.0),
+                            None => "None".to_string(),
+                        };
+                        format!("tr.weight({}, {layer}, w.{field})", id.0)
+                    }
                 }
             }
             // A sum with a scalar operand offsets the tensor (Gemma's `(1 + w)` norm weight).
@@ -788,7 +900,7 @@ impl Cx<'_, '_> {
             {
                 let (x, s) = if is_scalar(b) { (a, b) } else { (b, a) };
                 format!(
-                    "ops::offset({}, {})",
+                    "ops::offset(tr, {}, {})",
                     self.expr(x, nest)?,
                     self.expr(s, nest)?
                 )
@@ -800,29 +912,35 @@ impl Cx<'_, '_> {
                 let name = (ARITY_FORMS.iter())
                     .find(|(o, arity, _)| o == op && *arity == args.len())
                     .map_or(op.as_str(), |(_, _, name)| name);
-                format!("ops::{name}({})", args.join(", "))
+                format!("ops::{name}(tr, {})", args.join(", "))
             }
             // A product with a scalar operand scales the tensor; two tensors multiply elementwise.
             Expr::Mul { lhs, rhs } => match (is_scalar(lhs), is_scalar(rhs)) {
                 (false, true) => format!(
-                    "ops::scale({}, {})",
+                    "ops::scale(tr, {}, {})",
                     self.expr(lhs, nest)?,
                     self.expr(rhs, nest)?
                 ),
                 (true, false) => format!(
-                    "ops::scale({}, {})",
+                    "ops::scale(tr, {}, {})",
                     self.expr(rhs, nest)?,
                     self.expr(lhs, nest)?
                 ),
                 _ => format!(
-                    "ops::mul({}, {})",
+                    "ops::mul(tr, {}, {})",
                     self.expr(lhs, nest)?,
                     self.expr(rhs, nest)?
                 ),
             },
-            Expr::ScalarLit(_) | Expr::SqrtBound { .. } | Expr::ConfigScalar { .. } => {
-                "Scalar".to_string()
-            }
+            Expr::ScalarLit(f) => format!("tr.scalar(ScalarArg::Lit({f:?}))"),
+            Expr::SqrtBound { name, bf16 } => format!(
+                "tr.scalar(ScalarArg::SqrtBound {{ name: {:?}, bf16: {bf16} }})",
+                name.to_string()
+            ),
+            Expr::ConfigScalar { name, recip } => format!(
+                "tr.scalar(ScalarArg::Config {{ name: {:?}, recip: {recip} }})",
+                name.to_string()
+            ),
         })
     }
 }
