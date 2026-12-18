@@ -176,7 +176,7 @@
 1	backends/metal/crates/metal/src/model.rs	MetalWeights::metal_chain_with_encoder
 1	backends/metal/crates/metal/src/model.rs	MetalWeights::metal_forward_onto
 1	backends/metal/crates/metal/src/model.rs	SampledRowCount::get
-3	backends/metal/crates/metal/src/model.rs	try_load
+2	backends/metal/crates/metal/src/model.rs	try_load
 1	backends/metal/crates/metal/src/mtl4_dispatch.rs	Dtype::bits
 1	backends/metal/crates/metal/src/mtl4_dispatch.rs	Dtype::decode
 2	backends/metal/crates/metal/src/mtl4_dispatch.rs	Dtype::round
@@ -1425,7 +1425,7 @@
 3	backends/spyre/crates/spyre/src/manifest.rs	rope_cos_sin
 1	backends/spyre/crates/spyre/src/manifest.rs	rope_cos_sin_kind
 1	backends/spyre/crates/spyre/src/model.rs	BoundWeight
-3	backends/spyre/crates/spyre/src/model.rs	try_load
+2	backends/spyre/crates/spyre/src/model.rs	try_load
 1	backends/spyre/crates/spyre/src/paged_step.rs	BatchSeq
 1	backends/spyre/crates/spyre/src/paged_step.rs	BatchTables::logical_words
 3	backends/spyre/crates/spyre/src/paged_step.rs	BatchTables::mask_value
@@ -1727,11 +1727,8 @@
 1	crates/compiler/macros/src/typed_shapes.rs	Trace::weight
 1	crates/compiler/macros/src/weight_bindings.rs	Families::base
 2	crates/compiler/macros/src/workload.rs	WorkloadPoint
-1	crates/compiler/src/arch_registry.rs	ArchRegistration
-1	crates/compiler/src/arch_registry.rs	ArchRegistration::claims
-1	crates/compiler/src/arch_registry.rs	ScratchyMmRegistration
-3	crates/compiler/src/arch_registry.rs	try_load
-3	crates/compiler/src/arch_registry.rs	try_load_mm
+2	crates/compiler/src/arch_registry.rs	try_load
+2	crates/compiler/src/arch_registry.rs	try_load_mm
 1	crates/compiler/src/dispatcher.rs	KvRow::elems
 1	crates/compiler/src/dispatcher.rs	KvRow::k_elems
 1	crates/compiler/src/dispatcher.rs	KvRow::kv_heads
@@ -1747,7 +1744,6 @@
 3	crates/compiler/src/heads.rs	HeadRegistration
 2	crates/compiler/src/heads.rs	TargetShape
 4	crates/compiler/src/info.rs	BucketDump
-1	crates/compiler/src/info.rs	VariantDump
 1	crates/compiler/src/lib.rs	hash_json_value
 5	crates/compiler/src/mm.rs	EmbedPatch
 2	crates/compiler/src/mm.rs	PixelInput
