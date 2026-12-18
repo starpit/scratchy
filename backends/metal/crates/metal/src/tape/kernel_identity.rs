@@ -71,8 +71,7 @@ pub trait MetalKernel {
 // `pub struct ...` + `MetalKernel` impl per combination would
 // duplicate the head-dim list in N places. Instead, the lowering arm
 // looks up the symbol at dispatch time via
-// `crate::steel_paged::steel_paged_symbol(dtype, head_dim)`,
-// whose match arms are codegen'd from
+// `crate::steel_paged::SteelPagedHead`, whose head dims are codegen'd from
 // `scratchy-target-metal/build.rs::STEEL_PAGED_HEAD_DIMS` — the same
 // list `attention_steel_paged_instantiations.h` is emitted from. See
 // `lowering.rs::AttentionPrefillPaged`.

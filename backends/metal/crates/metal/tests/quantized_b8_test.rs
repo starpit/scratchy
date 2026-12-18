@@ -17,7 +17,7 @@ use scratchy_target_metal::cpu_reference::{affine_qmm_t_b8_bf16_s_bf16, affine_q
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::quantized::{
     DequantDtype, NaxDequant, QmmTKernel, ScaleDtype, pick_qmm_t_kernel, pick_qmv_kernel,
-    qmm_t_dispatch_shape, qmm_t_kernel_name, qmv_dispatch_shape, qmv_kernel_name,
+    qmm_t_dispatch_shape, qmv_dispatch_shape,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{ComputePipelineState, ConstantValue};
 use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
@@ -144,8 +144,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
     let (pipeline, tg, tpg) = match op {
         Op::Qmv => {
             let kernel = pick_qmv_kernel(n as u32, k as u32, bits);
-            let name = qmv_kernel_name(
-                kernel,
+            let name = kernel.symbol(
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 group_size as u32,
@@ -157,8 +156,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 ConstantValue::int(1, n as i32),
             ];
             let p = baked.insert(
-                baked_pipeline(&device, "quantized_qmv", &name, constants)
-                    .expect("qmv b8 pipeline"),
+                baked_pipeline(&device, "quantized_qmv", name, constants).expect("qmv b8 pipeline"),
             );
             let (tg, tpg) = qmv_dispatch_shape(kernel, m as u32, n as u32, 1);
             (ComputePipelineState::clone(p), tg, tpg)
@@ -183,8 +181,8 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 "b8 must route to Standard (got {kernel:?})"
             );
             let aligned_n = (n as u32).is_multiple_of(32);
-            let name = qmm_t_kernel_name(
-                kernel,
+            let name = kernel.symbol(
+                DequantDtype::Bf16,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 group_size as u32,
@@ -197,7 +195,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 ConstantValue::int(2, m as i32),
             ];
             let p = baked.insert(
-                baked_pipeline(&device, "quantized_qmm", &name, constants.to_vec())
+                baked_pipeline(&device, "quantized_qmm", name, constants.to_vec())
                     .expect("qmm_t b8 pipeline"),
             );
             let (tg, tpg) = qmm_t_dispatch_shape(kernel, m as u32, n as u32, 1);
@@ -206,8 +204,8 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
         Op::QmmTNax(dequant) => {
             let kernel = QmmTKernel::Nax(dequant);
             let aligned_n = (n as u32).is_multiple_of(64);
-            let name = qmm_t_kernel_name(
-                kernel,
+            let name = kernel.symbol(
+                DequantDtype::Bf16,
                 DequantDtype::Bf16,
                 ScaleDtype::Bf16,
                 group_size as u32,
@@ -220,7 +218,7 @@ fn run_case_bf16(op: Op, m: usize, n: usize, k: usize, group_size: usize, seed: 
                 ConstantValue::int(2, m as i32),
             ];
             let p = baked.insert(
-                baked_pipeline(&device, "quantized_qmm_nax", &name, constants.to_vec())
+                baked_pipeline(&device, "quantized_qmm_nax", name, constants.to_vec())
                     .expect("qmm_t nax b8 pipeline"),
             );
             let (tg, tpg) = qmm_t_dispatch_shape(kernel, m as u32, n as u32, 1);
@@ -356,20 +354,13 @@ fn qmv_b8_f16_matches_cpu() {
 
     let bits = 8u32;
     let kernel = pick_qmv_kernel(n as u32, k as u32, bits);
-    let name = qmv_kernel_name(
-        kernel,
-        DequantDtype::F16,
-        ScaleDtype::F16,
-        gs as u32,
-        bits,
-        false,
-    );
+    let name = kernel.symbol(DequantDtype::F16, ScaleDtype::F16, gs as u32, bits, false);
     let constants = vec![
         ConstantValue::int(0, k as i32),
         ConstantValue::int(1, n as i32),
     ];
     let pipeline =
-        baked_pipeline(&device, "quantized_qmv", &name, constants).expect("qmv b8 f16 pipeline");
+        baked_pipeline(&device, "quantized_qmv", name, constants).expect("qmv b8 f16 pipeline");
     let (tg, tpg) = qmv_dispatch_shape(kernel, m as u32, n as u32, 1);
     if !common::dispatch_threadgroups(
         &device,

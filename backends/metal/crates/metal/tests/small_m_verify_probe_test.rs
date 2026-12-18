@@ -20,6 +20,7 @@ use half::bf16;
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
+use scratchy_target_metal::kernel_symbol;
 use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shared_zeroed};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
@@ -27,8 +28,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 use scratchy_target_metal::tape::kernel_constants::CodesLayout;
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4a8Gemm,
-    W4a8Rows, W4a8SplitK, W4a8Tile, small_m_kernel_static_name, w4a8_quant_static_name,
-    w4a8_scratch_bytes,
+    W4a8SplitK, W4a8Tile, w4a8_scratch_bytes,
 };
 
 /// Weight bytes one timed command buffer streams, so its submit costs a few percent at most.
@@ -131,7 +131,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
             let picked = W4a8Gemm::for_small_m(n, k, BUCKET);
             let mut cells = vec![Cell {
                 tag: "twin".into(),
-                symbol: small_m_kernel_static_name(act, scale, GROUP, twin),
+                symbol: twin.symbol(act, scale, GROUP),
                 cols: SMALL_M_TILE_COLS,
                 rows: twin.rows(),
                 threads: 32 * SMALL_M_SIMDGROUPS,
@@ -148,7 +148,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                 };
                 Cell {
                     tag: if Some(g) == picked { tag + "*" } else { tag },
-                    symbol: g.static_name(act, scale, GROUP),
+                    symbol: g.symbol(act, scale, GROUP),
                     cols: g.cols(),
                     rows: g.rows(),
                     threads: 32 * g.simdgroups(),
@@ -163,7 +163,7 @@ fn small_m_steps_in_a_w4a8_bucket_at_qwen38_27b_shapes() {
                 .expect(symbol)
             };
             let psos: Vec<_> = cells.iter().map(|c| pso(c.symbol)).collect();
-            let quant = pso(w4a8_quant_static_name(W4a8Rows::Dense, act));
+            let quant = pso(kernel_symbol!("affine_w4a8_quant_{}", act));
             let time = |cell: Option<usize>| {
                 let mut batch = Mtl4DispatchBatch::begin(&device).expect("mtl4 batch");
                 let dispatches = if cell.is_some() { iters } else { 512 };

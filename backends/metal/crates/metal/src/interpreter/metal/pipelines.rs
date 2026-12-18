@@ -522,10 +522,10 @@ mod tests {
             // synthetic-instruction-stream test helper — production
             // pipeline lookup goes through `pipeline_for_command(cmd)`
             // which keys on `cmd.library` / `cmd.function` directly
-            // (the lowering pass bakes both via `qmv_kernel_static_name`
-            // / `qmm_t_kernel_static_name`). When the PackedQmm path
+            // (the lowering pass bakes both via `QmvKernel::symbol`
+            // / `QmmTKernel::symbol`). When the PackedQmm path
             // wants helper coverage in this module, add arms that return
-            // `("quantized_qmv", qmv_kernel_static_name(...))` etc.
+            // `("quantized_qmv", kernel.symbol(...))` etc.
             (
                 KernelId::PackedQmvQuad
                 | KernelId::PackedQmvFast

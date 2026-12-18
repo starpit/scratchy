@@ -1418,7 +1418,8 @@ fn steel_attention_continues_the_prefixs_softmax_over_own_rows() {
     };
     let (heads, hd, block_size) = (4usize, 256usize, 16usize);
     let case = SeededCase::new(heads, hd, [40, 37], 23, 51);
-    let symbol = scratchy_target_metal::steel_paged::steel_paged_symbol("bf16", hd as u32)
+    let symbol = scratchy_target_metal::steel_paged::SteelPagedHead::of(hd as u32)
+        .map(|h| h.symbol(true))
         .expect("a steel attention at head dim 256");
     let constants = dense_attention_constants(heads, hd, block_size);
     let key = PipelineKey::new("attention_steel_paged", symbol, constants);

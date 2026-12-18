@@ -29,7 +29,6 @@ use crate::tape::kernel_constants::{
 use crate::tape::lowered::{BakedKernel, MetalDtype};
 use crate::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide,
-    qmv_kernel_static_name,
 };
 
 /// A multi-token-prediction head drafting over the first `prefix` token ids of its target's
@@ -98,7 +97,7 @@ impl VocabSuffix {
     /// Its key, `dtype` activations, its codes read as `codes`.
     fn qmv_key(self, dtype: DequantDtype, codes: CodesLayout, m: u32) -> PipelineKey {
         let kernel = self.qmv_kernel(m);
-        let name = qmv_kernel_static_name(kernel, dtype, self.scale, self.bits, self.group);
+        let name = kernel.symbol(dtype, self.scale, self.group.get(), self.bits.get(), false);
         let (k, n) = (KDimI32(self.hidden as i32), NDimI32(self.rows as i32));
         let constants: Vec<ConstantValue> = match kernel {
             QmvKernel::Wide { .. } => PackedQmvWideConstants {

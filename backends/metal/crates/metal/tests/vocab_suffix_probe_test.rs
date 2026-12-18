@@ -26,7 +26,6 @@ use scratchy_target_metal::tape::kernel_constants::{
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, QmvKernel, ScaleDtype, pick_qmv_kernel, pick_qmv_kernel_wide, qmv_dispatch_shape,
-    qmv_kernel_static_name,
 };
 use scratchy_target_metal::vocab_suffix::{LmHead, LmHeadPart, PassPick, SuffixDraft};
 
@@ -50,12 +49,12 @@ fn qmv_key(n: u32, m: u32) -> (PipelineKey, QmvKernel) {
         1 => pick_qmv_kernel(n, H, 4),
         _ => pick_qmv_kernel_wide(n, H, 4, m, true),
     };
-    let name = qmv_kernel_static_name(
-        kernel,
+    let name = kernel.symbol(
         DequantDtype::Bf16,
         ScaleDtype::Bf16,
-        PackedBits::new(4).unwrap(),
-        PackedGroupSize::new(64).unwrap(),
+        PackedGroupSize::new(64).unwrap().get(),
+        PackedBits::new(4).unwrap().get(),
+        false,
     );
     let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
     let codes = CodesLayout::AsWritten;

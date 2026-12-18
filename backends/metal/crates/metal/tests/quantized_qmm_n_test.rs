@@ -20,9 +20,8 @@ use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::{BakedPipeline, baked_pipeline};
 use scratchy_target_metal::cpu_reference::affine_qmm_n_b4_bf16 as cpu_qmm_n_bf16;
 use scratchy_target_metal::device::detect_device;
-use scratchy_target_metal::quantized::{
-    DequantDtype, ScaleDtype, qmm_n_dispatch_shape, qmm_n_kernel_name,
-};
+use scratchy_target_metal::kernel_symbol;
+use scratchy_target_metal::quantized::{DequantDtype, ScaleDtype, qmm_n_dispatch_shape};
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
 mod common;
@@ -32,7 +31,7 @@ type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
 /// Build the specialized `affine_qmm_n` pipeline exactly as
 /// `MetalAffineQmmN::execute` does: kernel name from
-/// `qmm_n_kernel_name`, K/N/M baked as function constants 0/1/2.
+/// the kernel table, K/N/M baked as function constants 0/1/2.
 fn qmm_n_pipeline(
     device: &Device,
     dtype: DequantDtype,
@@ -42,13 +41,19 @@ fn qmm_n_pipeline(
     k: u32,
     group_size: u32,
 ) -> BakedPipeline {
-    let name = qmm_n_kernel_name(dtype, scale_dtype, group_size, 4);
+    let name = kernel_symbol!(
+        "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
+        dtype,
+        scale_dtype,
+        group_size,
+        4
+    );
     let constants = vec![
         ConstantValue::int(0, k as i32),
         ConstantValue::int(1, n as i32),
         ConstantValue::int(2, m as i32),
     ];
-    baked_pipeline(device, "quantized_qmm", &name, constants).expect("qmm_n pipeline")
+    baked_pipeline(device, "quantized_qmm", name, constants).expect("qmm_n pipeline")
 }
 
 /// `(threadgroups, threads_per_threadgroup)` for qmm_n at B=1, from

@@ -23,10 +23,10 @@
 //   - `attention_steel_paged_instantiations.h` (this include) — the
 //     `INST_STEEL_PAGED(tag, type, bd)` expansion lines.
 //   - `steel_paged_kernels_generated.rs` — the Rust dispatcher's
-//     symbol table, mirroring the same list.
+//     head dims and K tiles, mirroring the same list.
 //
 // Add a HEAD_DIM in build.rs and both sides pick it up. Adding it
-// here would link to `steel_paged_symbol()` returning `None` for the
+// here would leave `SteelPagedHead::of` returning `None` for the
 // new dim and the dispatcher would silently fall through to SDPA;
 // adding it in Rust without here would call `library.get_function()`
 // for an absent symbol and panic at pipeline-build time.

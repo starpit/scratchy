@@ -51,7 +51,9 @@ impl DequantDtype {
 /// `interpreter::metal::mod` re-export) keep resolving via this path.
 pub use scratchy_tensors::ScaleDtype;
 
+use crate::kernel_symbol;
 use crate::tape::ids::{Int4Bits, PackedBits, PackedGroupSize};
+use crate::tape::kernel_symbols::Part;
 
 // ─────────────────────────────────────────────────────────────────
 // Decode-bucket qmv dispatcher — port of `quantized.cpp:1365
@@ -262,118 +264,73 @@ pub fn qmv_dispatch_shape(
     }
 }
 
-/// Format the kernel symbol name for a picked qmv variant. Matches the
-/// `INST_QMV_*` macros in `shaders/quantized_qmv.metal`.
-pub fn qmv_kernel_name(
-    kernel: QmvKernel,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    bits: u32,
-    batched: bool,
-) -> String {
-    let dtype = dtype.symbol_infix();
-    let sdt = scale_dtype.symbol_infix();
-    let batch = if batched { 1 } else { 0 };
-    match kernel {
-        QmvKernel::Quad { d } => {
-            format!("affine_qmv_quad_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_d_{d}_batch_{batch}",)
-        }
-        QmvKernel::Fast => {
-            format!("affine_qmv_fast_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_batch_{batch}",)
-        }
-        QmvKernel::FastFold => {
-            assert!(
-                !batched,
-                "FastFold is the fold (m≥2) decode matvec — never batched"
-            );
-            format!("affine_qmv_fast_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_t8_batch_0")
-        }
-        QmvKernel::Generic => {
-            format!("affine_qmv_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_batch_{batch}",)
-        }
-        QmvKernel::Tiny => {
-            format!("affine_qmv_tiny_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_batch_{batch}",)
-        }
-        QmvKernel::Wide { nv } => {
-            format!(
-                "affine_qmv_wide_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_nv_{nv}_kl_8_batch_{batch}",
-            )
+impl QmvKernel {
+    /// Its kernel (`INST_QMV_*` in `shaders/quantized_qmv.metal`) at activation `act` and scale
+    /// `scale`, over `bits`-bit codes in groups of `group`; `batched` an MoE weight batch's.
+    pub fn symbol(
+        self,
+        act: DequantDtype,
+        scale: ScaleDtype,
+        group: u32,
+        bits: u32,
+        batched: bool,
+    ) -> &'static str {
+        let batch = u32::from(batched);
+        match self {
+            Self::Quad { d } => kernel_symbol!(
+                "affine_qmv_quad_{}_s_{}_gs_{}_b_{}_d_{}_batch_{}",
+                act,
+                scale,
+                group,
+                bits,
+                d,
+                batch
+            ),
+            Self::Fast => kernel_symbol!(
+                "affine_qmv_fast_{}_s_{}_gs_{}_b_{}_batch_{}",
+                act,
+                scale,
+                group,
+                bits,
+                batch
+            ),
+            Self::FastFold => kernel_symbol!(
+                "affine_qmv_fast_{}_s_{}_gs_{}_b_{}_t8_batch_{}",
+                act,
+                scale,
+                group,
+                bits,
+                batch
+            ),
+            Self::Generic => {
+                kernel_symbol!(
+                    "affine_qmv_{}_s_{}_gs_{}_b_{}_batch_{}",
+                    act,
+                    scale,
+                    group,
+                    bits,
+                    batch
+                )
+            }
+            Self::Tiny => kernel_symbol!(
+                "affine_qmv_tiny_{}_s_{}_gs_{}_b_{}_batch_{}",
+                act,
+                scale,
+                group,
+                bits,
+                batch
+            ),
+            Self::Wide { nv } => kernel_symbol!(
+                "affine_qmv_wide_{}_s_{}_gs_{}_b_{}_nv_{}_kl_8_batch_{}",
+                act,
+                scale,
+                group,
+                bits,
+                nv,
+                batch
+            ),
         }
     }
-}
-
-/// `&'static str` view of [`qmv_kernel_name`] for the lowering pass.
-/// `LoweredCommand::function` is `&'static str`, so the macro-emit
-/// path can't allocate a `String` here. Covers the non-batched (B=1)
-/// instantiations only (`batch_0`); MoE batched=1 lands with P13.
-///
-/// Composes the `affine_qmv_{quad,fast,generic}_<dtype>_s_<scale>_gs_<gs>_b_4[_d_<D>]_batch_0`
-/// symbol from the kernel-variant axes. Returns `&'static str` via a
-/// process-lifetime `LazyLock` cache so the same `(kernel, dtype,
-/// scale, gs)` key always returns the same pointer (the worker's
-/// `SpecializedPipelineCache` uses it as a HashMap key). The cache is
-/// the seam where `(F16 × BF16 scale-dtype × {32,64,128} group-size ×
-/// 3-kernel-variant)` instantiations get materialized as leaked
-/// `&'static str` — no per-call format! and no 144-arm match table.
-pub fn qmv_kernel_static_name(
-    kernel: QmvKernel,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    bits: PackedBits,
-    group_size: PackedGroupSize,
-) -> &'static str {
-    let (bits, group_size) = (bits.get(), group_size.get());
-    let key = (kernel, dtype, scale_dtype, group_size, bits);
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    type NameKey = (QmvKernel, DequantDtype, ScaleDtype, u32, u32);
-    type NameCache = std::sync::Mutex<HashMap<NameKey, &'static str>>;
-    static CACHE: OnceLock<NameCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().expect("qmv_kernel_static_name cache poisoned");
-    if let Some(&v) = guard.get(&key) {
-        return v;
-    }
-    let dtype_s = dtype.symbol_infix();
-    let scale_s = scale_dtype.symbol_infix();
-    let owned = match kernel {
-        QmvKernel::Quad { d } => {
-            if !matches!(d, 64 | 128) {
-                panic!(
-                    "qmv_kernel_static_name: QmvKernel::Quad with unsupported D={d} \
-                     — only 64 and 128 instantiated"
-                );
-            }
-            format!("affine_qmv_quad_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_d_{d}_batch_0")
-        }
-        QmvKernel::Fast => {
-            format!("affine_qmv_fast_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_batch_0")
-        }
-        QmvKernel::FastFold => {
-            format!("affine_qmv_fast_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_t8_batch_0")
-        }
-        QmvKernel::Generic => {
-            format!("affine_qmv_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_batch_0")
-        }
-        QmvKernel::Tiny => {
-            format!("affine_qmv_tiny_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_batch_0")
-        }
-        QmvKernel::Wide { nv } => {
-            if !matches!(nv, 2..=5) {
-                panic!(
-                    "qmv_kernel_static_name: QmvKernel::Wide with unsupported nv={nv} \
-                     — only 2..=5 instantiated"
-                );
-            }
-            format!(
-                "affine_qmv_wide_{dtype_s}_s_{scale_s}_gs_{group_size}_b_{bits}_nv_{nv}_kl_8_batch_0"
-            )
-        }
-    };
-    let leaked: &'static str = Box::leak(owned.into_boxed_str());
-    guard.insert(key, leaked);
-    leaked
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -685,119 +642,64 @@ pub fn qmm_t_dispatch_shape(
     }
 }
 
-/// Format the kernel symbol name. Matches the `INST_QMM_*` macros in
-/// `shaders/quantized_qmm.metal`.
-pub fn qmm_t_kernel_name(
-    kernel: QmmTKernel,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    bits: u32,
-    aligned_n: bool,
-) -> String {
-    let dtype = dtype.symbol_infix();
-    let sdt = scale_dtype.symbol_infix();
-    let aln = if aligned_n { "true" } else { "false" };
-    match kernel {
-        QmmTKernel::Standard => {
-            format!("affine_qmm_t_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_alN_{aln}_batch_0",)
-        }
-        QmmTKernel::SplitK { .. } => {
-            format!("affine_qmm_t_splitk_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_alN_{aln}",)
-        }
-        QmmTKernel::Nax(dequant) => {
-            let stem = dequant.symbol_stem();
-            format!("affine_{stem}_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_alN_{aln}_batch_0",)
+impl QmmTKernel {
+    /// Its kernel (`INST_QMM_*` in `shaders/quantized_qmm.metal`, `quantized_qmm_nax.metal`) at
+    /// activation `act`, computing in `compute`, scale `scale`, over `bits`-bit codes in groups of
+    /// `group`; `aligned_n` whether N is whole tiles. A compute dtype apart from the activation's
+    /// is the `_c_<compute>_` mixed-compute kernel (M1's f16 MMA under bf16 activations),
+    /// instantiated for int4 codes alone: any other width keeps the activation's.
+    pub fn symbol(
+        self,
+        act: DequantDtype,
+        compute: DequantDtype,
+        scale: ScaleDtype,
+        group: u32,
+        bits: u32,
+        aligned_n: bool,
+    ) -> &'static str {
+        // The mixed-compute kernel's `c_<compute>`.
+        let c = (compute != act && bits == 4).then_some(compute);
+        match self {
+            Self::Standard => kernel_symbol!(
+                "affine_qmm_t_{}{}{}_s_{}_gs_{}_b_{}_alN_{}_batch_0",
+                act,
+                c.map(|_| "_c_"),
+                c,
+                scale,
+                group,
+                bits,
+                aligned_n
+            ),
+            // A split-K kernel names the int4 width it was picked for.
+            Self::SplitK { bits, .. } => kernel_symbol!(
+                "affine_qmm_t_splitk_{}{}{}_s_{}_gs_{}_b_{}_alN_{}",
+                act,
+                c.map(|_| "_c_"),
+                c,
+                scale,
+                group,
+                bits.affine().get(),
+                aligned_n
+            ),
+            Self::Nax(dequant) => kernel_symbol!(
+                "affine_{}_{}{}{}_s_{}_gs_{}_b_{}_alN_{}_batch_0",
+                dequant.symbol_stem(),
+                act,
+                c.map(|_| "_c_"),
+                c,
+                scale,
+                group,
+                bits,
+                aligned_n
+            ),
         }
     }
-}
-
-/// `&'static str` view of [`qmm_t_kernel_name`] for the lowering pass
-/// — see [`qmv_kernel_static_name`] for the analogous discussion.
-/// `LoweredCommand::function` is `&'static str`; the table below
-/// enumerates every entry the `INST_QMM_ALL` macro produces in
-/// `shaders/quantized_qmm.metal`. `scale_dtype` is plumbed for
-/// forward-compat with P11 — only `ScaleDtype::F16` is instantiated.
-pub fn qmm_t_kernel_static_name(
-    kernel: QmmTKernel,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    bits: PackedBits,
-    group: PackedGroupSize,
-    aligned_n: bool,
-) -> &'static str {
-    // A split-K kernel names the int4 width it was picked for.
-    let bits = match kernel {
-        QmmTKernel::SplitK { bits, .. } => bits.affine(),
-        _ => bits,
-    };
-    let (bits, group_size) = (bits.get(), group.get());
-    let nax = match kernel {
-        QmmTKernel::Nax(dequant) => Some(dequant),
-        _ => None,
-    };
-    let key = (
-        std::mem::discriminant(&kernel),
-        nax,
-        dtype,
-        scale_dtype,
-        group_size,
-        aligned_n,
-        bits,
-    );
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    type Key = (
-        std::mem::Discriminant<QmmTKernel>,
-        Option<NaxDequant>,
-        DequantDtype,
-        ScaleDtype,
-        u32,
-        bool,
-        u32,
-    );
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = cache
-        .lock()
-        .expect("qmm_t_kernel_static_name cache poisoned");
-    if let Some(&v) = guard.get(&key) {
-        return v;
-    }
-    if matches!(kernel, QmmTKernel::Nax(_)) && group.nax().is_none() {
-        panic!(
-            "qmm_t_kernel_static_name: NAX dispatched with gs=32 — \
-             `pick_qmm_t_kernel` should have routed to Standard"
-        );
-    }
-    let owned = qmm_t_kernel_name(kernel, dtype, scale_dtype, group_size, bits, aligned_n);
-    // SplitK kernel names lack the trailing `_batch_0` suffix —
-    // `qmm_t_kernel_name` already handles that distinction.
-    let leaked: &'static str = Box::leak(owned.into_boxed_str());
-    guard.insert(key, leaked);
-    leaked
 }
 
 /// The `qmm_n` instantiation tables `build.rs` generates beside the `.metal` lines it emits
 /// (`QMM_N_FORMATS` / `QMM_N_NAX_FORMATS`): one list, read by the kernels and by Rust.
 pub mod qmm_n {
     include!(concat!(env!("OUT_DIR"), "/qmm_n_kernels_generated.rs"));
-}
-
-/// The index of a dtype in the generated tables' `QMM_N_DTYPES` order (`f16`, `bf16`).
-const fn act_ix(dtype: DequantDtype) -> usize {
-    match dtype {
-        DequantDtype::F16 => 0,
-        DequantDtype::Bf16 => 1,
-    }
-}
-
-/// The index of a scale dtype in the generated tables' `QMM_N_DTYPES` order.
-const fn scale_ix(scale: ScaleDtype) -> usize {
-    match scale {
-        ScaleDtype::F16 => 0,
-        ScaleDtype::Bf16 => 1,
-    }
 }
 
 /// A format `affine_qmm_n` (`quantized_qmm.metal`, simdgroup) is instantiated at: a row of
@@ -819,7 +721,14 @@ impl QmmN {
 
     /// `affine_qmm_n_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
-        qmm_n::AFFINE_QMM_N_SYMBOLS[self.0][act_ix(dtype)][scale_ix(scale)]
+        let (bits, group) = self.format();
+        kernel_symbol!(
+            "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
+            dtype,
+            scale,
+            group.get(),
+            bits.get()
+        )
     }
 }
 
@@ -857,7 +766,14 @@ impl QmmNNax {
 
     /// `affine_qmm_n_nax_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
-        qmm_n::AFFINE_QMM_N_NAX_SYMBOLS[self.0][act_ix(dtype)][scale_ix(scale)]
+        let (bits, group) = qmm_n::AFFINE_QMM_N_NAX_TYPED[self.0];
+        kernel_symbol!(
+            "affine_qmm_n_nax_{}_s_{}_gs_{}_b_{}_batch_0",
+            dtype,
+            scale,
+            group.get(),
+            bits.get()
+        )
     }
 }
 
@@ -917,35 +833,20 @@ impl SmallMTile {
     }
 }
 
-/// `affine_qmm_small_m_<act>_s_<scale>_gs_<gs>_b_4_tm_<rows>_tn_16_nsg_4`
-/// (`quantized_qmm_nax.metal`).
-pub fn small_m_kernel_static_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    tile: SmallMTile,
-) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (DequantDtype, ScaleDtype, u32, SmallMTile);
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("small_m_kernel_static_name cache poisoned");
-    guard
-        .entry((dtype, scale_dtype, group_size, tile))
-        .or_insert_with(|| {
-            Box::leak(
-                format!(
-                    "affine_qmm_small_m_{}_s_{}_gs_{group_size}_b_4_tm_{}_tn_{SMALL_M_TILE_COLS}_nsg_{SMALL_M_SIMDGROUPS}",
-                    dtype.symbol_infix(),
-                    scale_dtype.symbol_infix(),
-                    tile.rows(),
-                )
-                .into_boxed_str(),
-            )
-        })
+impl SmallMTile {
+    /// `affine_qmm_small_m_<act>_s_<scale>_gs_<gs>_b_4_tm_<rows>_tn_16_nsg_4`
+    /// (`quantized_qmm_nax.metal`).
+    pub fn symbol(self, act: DequantDtype, scale: ScaleDtype, group: u32) -> &'static str {
+        kernel_symbol!(
+            "affine_qmm_small_m_{}_s_{}_gs_{}_b_4_tm_{}_tn_{}_nsg_{}",
+            act,
+            scale,
+            group,
+            self.rows(),
+            SMALL_M_TILE_COLS,
+            SMALL_M_SIMDGROUPS
+        )
+    }
 }
 
 /// Rows of one W4A8 GEMM threadgroup (`affine_qmm_w4a8_*`, TM). Tiles of
@@ -1173,68 +1074,29 @@ impl W4a8Gemm {
         }
     }
 
-    /// The kernel's symbol: [`qmm_w4a8_static_name`] (dense rows) or
-    /// [`qmm_w4a8_splitk_static_name`] at the kernel's rows.
-    pub fn static_name(
-        self,
-        dtype: DequantDtype,
-        scale_dtype: ScaleDtype,
-        group_size: u32,
-    ) -> &'static str {
+    /// The kernel's symbol over dense rows (`affine_qmm_w4a8_*`, `quantized_qmm_nax.metal`).
+    pub fn symbol(self, act: DequantDtype, scale: ScaleDtype, group: u32) -> &'static str {
         match self {
-            Self::Tiled(tile) => {
-                qmm_w4a8_static_name(W4a8Rows::Dense, dtype, scale_dtype, group_size, tile)
-            }
-            Self::SplitK(split) => qmm_w4a8_splitk_static_name(
-                dtype,
-                scale_dtype,
-                group_size,
-                split,
-                W4a8SplitRows::Bucket,
+            Self::Tiled(tile) => tile.symbol(W4a8Rows::Dense, act, scale, group),
+            Self::SplitK(split) => kernel_symbol!(
+                "affine_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                act,
+                scale,
+                group,
+                W4A8_SPLIT_K_COLS,
+                split.ways()
             ),
-            Self::SmallM(split) => qmm_w4a8_splitk_static_name(
-                dtype,
-                scale_dtype,
-                group_size,
-                split,
-                W4a8SplitRows::SmallM,
+            Self::SmallM(split) => kernel_symbol!(
+                "affine_qmm_w4a8_splitk_{}_s_{}_gs_{}_tm_{}_tn_{}_ks_{}",
+                act,
+                scale,
+                group,
+                W4A8_SMALL_M_ROWS,
+                W4A8_SPLIT_K_COLS,
+                split.ways()
             ),
         }
     }
-}
-
-/// The paired split-K W4A8 GEMM's symbol (`affine_qmm_w4a8_splitk_pair_*`): two tensors of one
-/// activation in one dispatch, each tile its own tensor's split-K tile. `None` for a tiled kernel,
-/// which has no paired twin.
-pub fn qmm_w4a8_pair_static_name(
-    kernel: W4a8Gemm,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-) -> Option<&'static str> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (W4a8Gemm, DequantDtype, ScaleDtype, u32);
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let (act, scale) = (dtype.symbol_infix(), scale_dtype.symbol_infix());
-    let name = match kernel {
-        W4a8Gemm::Tiled(_) => return None,
-        W4a8Gemm::SplitK(split) => format!(
-            "affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group_size}_tn_{W4A8_SPLIT_K_COLS}_ks_{}",
-            split.ways(),
-        ),
-        W4a8Gemm::SmallM(split) => format!(
-            "affine_qmm_w4a8_splitk_pair_{act}_s_{scale}_gs_{group_size}_tm_{W4A8_SMALL_M_ROWS}_tn_{W4A8_SPLIT_K_COLS}_ks_{}",
-            split.ways(),
-        ),
-    };
-    let mut guard = (CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock())
-        .expect("qmm_w4a8_pair_static_name cache poisoned");
-    Some(
-        guard
-            .entry((kernel, dtype, scale_dtype, group_size))
-            .or_insert_with(|| Box::leak(name.into_boxed_str())),
-    )
 }
 
 /// Scratch the W4A8 pre-pass writes for an `m x k` activation: int8
@@ -1252,12 +1114,13 @@ pub enum W4a8Rows {
     Grouped,
 }
 
-impl W4a8Rows {
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Dense => "affine_",
-            Self::Grouped => "affine_gather_",
-        }
+/// `affine` / `affine_gather`: the family of a W4A8 kernel over the rows.
+impl From<W4a8Rows> for Part {
+    fn from(rows: W4a8Rows) -> Self {
+        Part::Word(match rows {
+            W4a8Rows::Dense => "affine",
+            W4a8Rows::Grouped => "affine_gather",
+        })
     }
 }
 
@@ -1273,16 +1136,6 @@ pub fn codes_scale_infix(
     }
 }
 
-/// `affine_[gather_]w4a8_quant_<dtype>`.
-pub fn w4a8_quant_static_name(rows: W4a8Rows, dtype: DequantDtype) -> &'static str {
-    match (rows, dtype) {
-        (W4a8Rows::Dense, DequantDtype::F16) => "affine_w4a8_quant_f16",
-        (W4a8Rows::Dense, DequantDtype::Bf16) => "affine_w4a8_quant_bf16",
-        (W4a8Rows::Grouped, DequantDtype::F16) => "affine_gather_w4a8_quant_f16",
-        (W4a8Rows::Grouped, DequantDtype::Bf16) => "affine_gather_w4a8_quant_bf16",
-    }
-}
-
 /// The act the fused grouped pre-pass (`affine_gather_w4a8_quant_<act>_<dtype>`)
 /// applies as it quantizes: a gated expert's `act(gate) * up`, or an ungated
 /// expert's `act(up)` with the gate binding holding the up's rows.
@@ -1295,53 +1148,37 @@ pub enum W4a8Act {
     Relu2,
 }
 
-/// `affine_gather_w4a8_quant_<act>_<dtype>` — the grouped act fused into the
-/// W4A8 pre-pass, skipping the bf16 intermediate the separated pair wrote and
-/// re-read.
-pub fn w4a8_act_quant_static_name(act: W4a8Act, dtype: DequantDtype) -> &'static str {
-    match (act, dtype) {
-        (W4a8Act::Silu, DequantDtype::F16) => "affine_gather_w4a8_quant_silu_f16",
-        (W4a8Act::Silu, DequantDtype::Bf16) => "affine_gather_w4a8_quant_silu_bf16",
-        (W4a8Act::Gelu, DequantDtype::F16) => "affine_gather_w4a8_quant_gelu_f16",
-        (W4a8Act::Gelu, DequantDtype::Bf16) => "affine_gather_w4a8_quant_gelu_bf16",
-        (W4a8Act::SwigluOai, DequantDtype::F16) => "affine_gather_w4a8_quant_swiglu_oai_f16",
-        (W4a8Act::SwigluOai, DequantDtype::Bf16) => "affine_gather_w4a8_quant_swiglu_oai_bf16",
-        (W4a8Act::Relu2, DequantDtype::F16) => "affine_gather_w4a8_quant_relu2_f16",
-        (W4a8Act::Relu2, DequantDtype::Bf16) => "affine_gather_w4a8_quant_relu2_bf16",
+/// The act's word in its pre-pass's symbol, `affine_gather_w4a8_quant_<act>_<dtype>`.
+impl From<W4a8Act> for Part {
+    fn from(act: W4a8Act) -> Self {
+        Part::Word(match act {
+            W4a8Act::Silu => "silu",
+            W4a8Act::Gelu => "gelu",
+            W4a8Act::SwigluOai => "swiglu_oai",
+            W4a8Act::Relu2 => "relu2",
+        })
     }
 }
 
-/// `affine_[gather_]qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>`.
-pub fn qmm_w4a8_static_name(
-    rows: W4a8Rows,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    tile: W4a8Tile,
-) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (W4a8Rows, DequantDtype, ScaleDtype, u32, W4a8Tile);
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("qmm_w4a8_static_name cache poisoned");
-    guard
-        .entry((rows, dtype, scale_dtype, group_size, tile))
-        .or_insert_with(|| {
-            Box::leak(
-                format!(
-                    "{}qmm_w4a8_{}_s_{}_gs_{group_size}_tn_{}_nsg_{}",
-                    rows.prefix(),
-                    dtype.symbol_infix(),
-                    scale_dtype.symbol_infix(),
-                    tile.cols(),
-                    tile.simdgroups(),
-                )
-                .into_boxed_str(),
-            )
-        })
+impl W4a8Tile {
+    /// `affine_[gather_]qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>`.
+    pub fn symbol(
+        self,
+        rows: W4a8Rows,
+        act: DequantDtype,
+        scale: ScaleDtype,
+        group: u32,
+    ) -> &'static str {
+        kernel_symbol!(
+            "{}_qmm_w4a8_{}_s_{}_gs_{}_tn_{}_nsg_{}",
+            rows,
+            act,
+            scale,
+            group,
+            self.cols(),
+            self.simdgroups()
+        )
+    }
 }
 
 /// The output columns a split-K MXFP4 W4A8 threadgroup covers (`mxfp4_gather_qmm_w4a8_splitk`):
@@ -1353,263 +1190,15 @@ pub const MXFP4_SPLITK_COLS: u32 = 32;
 /// ms; 64 columns at 4 ways 221-239 ms.
 pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 
-/// The MXFP4 grouped W4A8 GEMM split over K (`mxfp4_gather_qmm_w4a8_splitk`):
-/// [`MXFP4_SPLITK_COLS`] output columns a threadgroup, `split`'s simdgroups each decoding and
-/// multiplying every `ways()`-th 64-chunk. The symbol is `codes`' own: its mode, its scale's
-/// infix ([`codes_scale_infix`]) and its group.
-pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    codes: crate::tape::codes::Codes,
-    split: W4a8SplitK,
-) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (
-        DequantDtype,
-        ScaleDtype,
-        crate::tape::codes::Codes,
-        W4a8SplitK,
-    );
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("mxfp4_gather_qmm_w4a8_splitk_static_name cache poisoned");
-    guard
-        .entry((dtype, scale_dtype, codes, split))
-        .or_insert_with(|| {
-            Box::leak(
-                format!(
-                    "{}_gather_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{MXFP4_SPLITK_COLS}_ks_{}",
-                    codes.format().mode(),
-                    dtype.symbol_infix(),
-                    codes_scale_infix(codes.format(), scale_dtype),
-                    codes.group().get(),
-                    split.ways(),
-                )
-                .into_boxed_str(),
-            )
-        })
-}
-
-/// The ways [`qmm_w8a8_splitk_static_name`]'s GEMM splits K. Base M5, µs at 2 / 4 / 8 ways
+/// The ways the W8A8 split-K GEMM (`affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`:
+/// the 8-bit W8A8 GEMM split over K on the matrix unit, the W4A8 pre-pass's int8 rows against its
+/// codes as written, recentred to int8 as each chunk stages) splits K. Base M5, µs at 2 / 4 / 8 ways
 /// against the bf16 NAX 8-bit GEMM it replaces, gpt-oss's 8-bit attention (q 4096 x 2880,
 /// k/v 512 x 2880, o 2880 x 4096; the pre-pass 11-14 at 64 rows, one an activation):
 /// 64 rows q 128 / 134 / 134 vs 170, k/v 46 / 59 / 62 vs 52, o 128 / 124 / 123 vs 147;
 /// 512 rows q 978 / 901 / 967 vs 925, o 971 / 883 / 956 vs 1004;
 /// 2048 rows q 3808 / 3706 / 5490 vs 3842, o 3827 / 3706 / 5565 vs 4654.
 pub const W8A8_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
-
-/// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`: the 8-bit W8A8 GEMM split
-/// over K on the matrix unit, the W4A8 pre-pass's int8 rows against its codes as written,
-/// recentred to int8 as each chunk stages.
-pub fn qmm_w8a8_splitk_static_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    split: W4a8SplitK,
-) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (DequantDtype, ScaleDtype, u32, W4a8SplitK);
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("qmm_w8a8_splitk_static_name cache poisoned");
-    guard
-        .entry((dtype, scale_dtype, group_size, split))
-        .or_insert_with(|| {
-            Box::leak(
-                format!(
-                    "affine_qmm_w8a8_splitk_{}_s_{}_gs_{group_size}_tn_{W4A8_SPLIT_K_COLS}_ks_{}",
-                    dtype.symbol_infix(),
-                    scale_dtype.symbol_infix(),
-                    split.ways(),
-                )
-                .into_boxed_str(),
-            )
-        })
-}
-
-/// `affine_qmm_w4a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>` at the bucket's rows,
-/// `..._gs_<gs>_tm_16_tn_32_ks_<ways>` at the small-M step's — dense rows only.
-pub fn qmm_w4a8_splitk_static_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    split: W4a8SplitK,
-    rows: W4a8SplitRows,
-) -> &'static str {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    type Key = (DequantDtype, ScaleDtype, u32, W4a8SplitK, W4a8SplitRows);
-    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
-    let tm = match rows {
-        W4a8SplitRows::Bucket => String::new(),
-        W4a8SplitRows::SmallM => format!("_tm_{W4A8_SMALL_M_ROWS}"),
-    };
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("qmm_w4a8_splitk_static_name cache poisoned");
-    guard
-        .entry((dtype, scale_dtype, group_size, split, rows))
-        .or_insert_with(|| {
-            Box::leak(
-                format!(
-                    "affine_qmm_w4a8_splitk_{}_s_{}_gs_{group_size}{tm}_tn_{W4A8_SPLIT_K_COLS}_ks_{}",
-                    dtype.symbol_infix(),
-                    scale_dtype.symbol_infix(),
-                    split.ways(),
-                )
-                .into_boxed_str(),
-            )
-        })
-}
-
-/// Compute-aware variant. When `compute_dtype != dtype`, picks the
-/// extended `affine_qmm_t_<act>_c_<compute>_s_<scale>_*` symbol. Only
-/// the (Bf16-act, F16-compute) combo is currently instantiated — used
-/// on Apple7 (M1) where bf16 simdgroup MMAs are slow-path emulation.
-/// Falls back to [`qmm_t_kernel_static_name`] when compute == act.
-pub fn qmm_t_kernel_static_name_with_compute(
-    kernel: QmmTKernel,
-    act_dtype: DequantDtype,
-    compute_dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    bits: PackedBits,
-    group_size: PackedGroupSize,
-    aligned_n: bool,
-) -> &'static str {
-    if compute_dtype == act_dtype {
-        return qmm_t_kernel_static_name(
-            kernel,
-            act_dtype,
-            scale_dtype,
-            bits,
-            group_size,
-            aligned_n,
-        );
-    }
-    // The mixed-compute (`_c_f16_`) match below is instantiated for bits=4
-    // ONLY and its arms omit `bits` from the key, so a non-4-bit weight would
-    // silently resolve to a wrong `_b_4_` symbol (8-bit decoded as 4-bit →
-    // garbage). There is no mixed-compute kernel for other widths, so fall
-    // back to the same-compute name (which threads `bits`); callers must not
-    // request a compute-flip for bits!=4 (see the `bits_v == 4` gate on the
-    // M1 f16 flip in lowering). This makes the mis-dispatch structurally
-    // impossible rather than a release-elided debug_assert.
-    if bits != PackedBits::B4 {
-        return qmm_t_kernel_static_name(
-            kernel,
-            act_dtype,
-            scale_dtype,
-            bits,
-            group_size,
-            aligned_n,
-        );
-    }
-    use DequantDtype::*;
-    use ScaleDtype as S;
-    match (
-        kernel,
-        act_dtype,
-        compute_dtype,
-        scale_dtype,
-        group_size.get(),
-        aligned_n,
-    ) {
-        // ── qmm_t Standard, bf16-act + f16-compute ───────────────
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 32, true) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_32_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 32, false) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_32_b_4_alN_false_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 64, true) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_64_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 64, false) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_64_b_4_alN_false_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 128, true) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_128_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::F16, 128, false) => {
-            "affine_qmm_t_bf16_c_f16_s_f16_gs_128_b_4_alN_false_batch_0"
-        }
-        // ── qmm_t SplitK, bf16-act + f16-compute ─────────────────
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 32, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_32_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 32, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_32_b_4_alN_false"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 64, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_64_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 64, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_64_b_4_alN_false"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 128, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_128_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::F16, 128, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_f16_gs_128_b_4_alN_false"
-        }
-        // ── qmm_t Standard, bf16-act + f16-compute + bf16-scale ──
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 32, true) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_32_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 32, false) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_32_b_4_alN_false_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 64, true) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_64_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 64, false) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_64_b_4_alN_false_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 128, true) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_128_b_4_alN_true_batch_0"
-        }
-        (QmmTKernel::Standard, Bf16, F16, S::Bf16, 128, false) => {
-            "affine_qmm_t_bf16_c_f16_s_bf16_gs_128_b_4_alN_false_batch_0"
-        }
-        // ── qmm_t SplitK, bf16-act + f16-compute + bf16-scale ────
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 32, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_32_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 32, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_32_b_4_alN_false"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 64, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_64_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 64, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_64_b_4_alN_false"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 128, true) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_128_b_4_alN_true"
-        }
-        (QmmTKernel::SplitK { .. }, Bf16, F16, S::Bf16, 128, false) => {
-            "affine_qmm_t_splitk_bf16_c_f16_s_bf16_gs_128_b_4_alN_false"
-        }
-        // NAX path: don't override compute dtype — Apple9 has hardware
-        // bf16 acceleration via the matrix unit, no fast-path needed.
-        (QmmTKernel::Nax(_), _, _, _, _, _) => panic!(
-            "qmm_t_kernel_static_name_with_compute: NAX path doesn't need a compute override"
-        ),
-        _ => panic!(
-            "qmm_t_kernel_static_name_with_compute: unsupported (act={act_dtype:?}, \
-             compute={compute_dtype:?}, scale={scale_dtype:?}, gs={}) — only \
-             (Bf16, F16, F16) is instantiated for the M1 fast-path",
-            group_size.get()
-        ),
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────
 // SplitK reduce dispatcher — port of MLX's
@@ -1624,15 +1213,6 @@ pub fn qmm_t_kernel_static_name_with_compute(
 // used by qmv/qmm_t for dispatch readiness.
 // ─────────────────────────────────────────────────────────────────
 
-/// Format the splitk-reduce kernel symbol. Matches the
-/// `INST_REDUCE` macros in `shaders/quantized_splitk_reduce.metal`.
-pub fn splitk_reduce_kernel_static_name(dtype: DequantDtype) -> &'static str {
-    match dtype {
-        DequantDtype::F16 => "splitk_reduce_sum_f16",
-        DequantDtype::Bf16 => "splitk_reduce_sum_bf16",
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────
 // Prefill-bucket qmm_n dispatcher — port of `quantized.cpp:680
 // qmm()` (transpose=false branch). Used when `M >= vector_limit`
@@ -1641,19 +1221,6 @@ pub fn splitk_reduce_kernel_static_name(dtype: DequantDtype) -> &'static str {
 // transpose=false matmul branch). No SplitK variant for qmm_n in
 // MLX (only qmm_t has splitk per `quantized.cpp:1413`).
 // ─────────────────────────────────────────────────────────────────
-
-/// Format the qmm_n kernel symbol. Matches the `INST_QMM_N` macro in
-/// `shaders/quantized_qmm.metal`.
-pub fn qmm_n_kernel_name(
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    bits: u32,
-) -> String {
-    let dtype = dtype.symbol_infix();
-    let sdt = scale_dtype.symbol_infix();
-    format!("affine_qmm_n_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_batch_0")
-}
 
 /// Threadgroup grid + threads-per-group for qmm_n. Matches MLX
 /// `quantized.cpp:720-721`: bm=bn=32, wm=wn=2 → group (32, 2, 2);
@@ -1739,23 +1306,33 @@ pub fn qvm_dispatch_shape(
     }
 }
 
-/// Format the kernel symbol name. Matches the `INST_QVM_*` macros
-/// in `shaders/quantized_qvm.metal`.
-pub fn qvm_kernel_name(
-    kernel: QvmKernel,
-    dtype: DequantDtype,
-    scale_dtype: ScaleDtype,
-    group_size: u32,
-    bits: u32,
-) -> String {
-    let dtype = dtype.symbol_infix();
-    let sdt = scale_dtype.symbol_infix();
-    match kernel {
-        QvmKernel::Standard => {
-            format!("affine_qvm_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}_batch_0")
-        }
-        QvmKernel::SplitK { .. } => {
-            format!("affine_qvm_split_k_{dtype}_s_{sdt}_gs_{group_size}_b_{bits}")
+impl QvmKernel {
+    /// Its kernel (`INST_QVM_*` in `shaders/quantized_qvm.metal`) at activation `act` and scale
+    /// `scale`, over `bits`-bit codes in groups of `group`.
+    pub fn symbol(
+        self,
+        act: DequantDtype,
+        scale: ScaleDtype,
+        group: u32,
+        bits: u32,
+    ) -> &'static str {
+        match self {
+            Self::Standard => kernel_symbol!(
+                "affine_qvm_{}_s_{}_gs_{}_b_{}_batch_0",
+                act,
+                scale,
+                group,
+                bits
+            ),
+            Self::SplitK { .. } => {
+                kernel_symbol!(
+                    "affine_qvm_split_k_{}_s_{}_gs_{}_b_{}",
+                    act,
+                    scale,
+                    group,
+                    bits
+                )
+            }
         }
     }
 }
@@ -1869,14 +1446,7 @@ mod tests {
 
         // Decoded against the INST_QMV_* rows in shaders/quantized_qmv.metal.
         assert_eq!(
-            qmv_kernel_name(
-                QmvKernel::Tiny,
-                DequantDtype::Bf16,
-                ScaleDtype::Bf16,
-                64,
-                8,
-                false
-            ),
+            QmvKernel::Tiny.symbol(DequantDtype::Bf16, ScaleDtype::Bf16, 64, 8, false),
             "affine_qmv_tiny_bf16_s_bf16_gs_64_b_8_batch_0"
         );
     }
@@ -1909,47 +1479,19 @@ mod tests {
         // Decoded against the actual exported symbols in
         // shaders/quantized_qmv.metal's INST_QMV_* macros.
         assert_eq!(
-            qmv_kernel_name(
-                QmvKernel::Fast,
-                DequantDtype::Bf16,
-                ScaleDtype::F16,
-                64,
-                4,
-                false
-            ),
+            QmvKernel::Fast.symbol(DequantDtype::Bf16, ScaleDtype::F16, 64, 4, false),
             "affine_qmv_fast_bf16_s_f16_gs_64_b_4_batch_0"
         );
         assert_eq!(
-            qmv_kernel_name(
-                QmvKernel::FastFold,
-                DequantDtype::Bf16,
-                ScaleDtype::F16,
-                64,
-                4,
-                false
-            ),
+            QmvKernel::FastFold.symbol(DequantDtype::Bf16, ScaleDtype::F16, 64, 4, false),
             "affine_qmv_fast_bf16_s_f16_gs_64_b_4_t8_batch_0"
         );
         assert_eq!(
-            qmv_kernel_name(
-                QmvKernel::Generic,
-                DequantDtype::F16,
-                ScaleDtype::F16,
-                32,
-                4,
-                true
-            ),
+            QmvKernel::Generic.symbol(DequantDtype::F16, ScaleDtype::F16, 32, 4, true),
             "affine_qmv_f16_s_f16_gs_32_b_4_batch_1"
         );
         assert_eq!(
-            qmv_kernel_name(
-                QmvKernel::Quad { d: 128 },
-                DequantDtype::Bf16,
-                ScaleDtype::F16,
-                128,
-                4,
-                false
-            ),
+            (QmvKernel::Quad { d: 128 }).symbol(DequantDtype::Bf16, ScaleDtype::F16, 128, 4, false),
             "affine_qmv_quad_bf16_s_f16_gs_128_b_4_d_128_batch_0"
         );
     }
@@ -2022,8 +1564,8 @@ mod tests {
     #[test]
     fn qmm_t_kernel_name_matches_metallib_symbols() {
         assert_eq!(
-            qmm_t_kernel_name(
-                QmmTKernel::Standard,
+            QmmTKernel::Standard.symbol(
+                DequantDtype::Bf16,
                 DequantDtype::Bf16,
                 ScaleDtype::F16,
                 64,
@@ -2033,8 +1575,8 @@ mod tests {
             "affine_qmm_t_bf16_s_f16_gs_64_b_4_alN_true_batch_0"
         );
         assert_eq!(
-            qmm_t_kernel_name(
-                QmmTKernel::Standard,
+            QmmTKernel::Standard.symbol(
+                DequantDtype::F16,
                 DequantDtype::F16,
                 ScaleDtype::F16,
                 32,
@@ -2044,12 +1586,13 @@ mod tests {
             "affine_qmm_t_f16_s_f16_gs_32_b_4_alN_false_batch_0"
         );
         assert_eq!(
-            qmm_t_kernel_name(
-                QmmTKernel::SplitK {
-                    split_k: 4,
-                    k_partition_size: 512,
-                    bits: Int4Bits::of(4),
-                },
+            (QmmTKernel::SplitK {
+                split_k: 4,
+                k_partition_size: 512,
+                bits: Int4Bits::of(4),
+            })
+            .symbol(
+                DequantDtype::Bf16,
                 DequantDtype::Bf16,
                 ScaleDtype::F16,
                 128,
@@ -2219,27 +1762,16 @@ mod tests {
     #[test]
     fn qvm_kernel_name_matches_metallib_symbols() {
         assert_eq!(
-            qvm_kernel_name(
-                QvmKernel::Standard,
-                DequantDtype::Bf16,
-                ScaleDtype::F16,
-                64,
-                4
-            ),
+            QvmKernel::Standard.symbol(DequantDtype::Bf16, ScaleDtype::F16, 64, 4),
             "affine_qvm_bf16_s_f16_gs_64_b_4_batch_0"
         );
         assert_eq!(
-            qvm_kernel_name(
-                QvmKernel::SplitK {
-                    split_k: 8,
-                    k_partition_size: 512,
-                    final_block_size: 512
-                },
-                DequantDtype::F16,
-                ScaleDtype::F16,
-                128,
-                4
-            ),
+            (QvmKernel::SplitK {
+                split_k: 8,
+                k_partition_size: 512,
+                final_block_size: 512
+            })
+            .symbol(DequantDtype::F16, ScaleDtype::F16, 128, 4),
             "affine_qvm_split_k_f16_s_f16_gs_128_b_4"
         );
     }
@@ -2247,11 +1779,23 @@ mod tests {
     #[test]
     fn qmm_n_kernel_name_matches_metallib_symbols() {
         assert_eq!(
-            qmm_n_kernel_name(DequantDtype::Bf16, ScaleDtype::F16, 64, 4),
+            kernel_symbol!(
+                "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
+                DequantDtype::Bf16,
+                ScaleDtype::F16,
+                64,
+                4
+            ),
             "affine_qmm_n_bf16_s_f16_gs_64_b_4_batch_0"
         );
         assert_eq!(
-            qmm_n_kernel_name(DequantDtype::F16, ScaleDtype::F16, 32, 4),
+            kernel_symbol!(
+                "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
+                DequantDtype::F16,
+                ScaleDtype::F16,
+                32,
+                4
+            ),
             "affine_qmm_n_f16_s_f16_gs_32_b_4_batch_0"
         );
     }

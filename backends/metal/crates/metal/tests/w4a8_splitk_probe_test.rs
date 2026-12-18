@@ -131,12 +131,7 @@ fn w4a8_against_split_k_at_qwen38_27b_shapes() {
                         W4a8Gemm::SmallM(s) => format!("m16k{}", s.ways()),
                     };
                     let tag = if g == picked { tag + "*" } else { tag };
-                    (
-                        tag,
-                        g.static_name(act, scale, GROUP),
-                        g.cols(),
-                        g.simdgroups(),
-                    )
+                    (tag, g.symbol(act, scale, GROUP), g.cols(), g.simdgroups())
                 })
                 .collect();
             let psos: Vec<_> = (cells.iter())

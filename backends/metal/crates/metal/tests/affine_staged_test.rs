@@ -422,15 +422,12 @@ struct Cell {
 fn staged_tiles_on_a_chip_emulated_by_width() {
     use scratchy_target_metal::quantized::{
         DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
-        small_m_kernel_static_name,
     };
     use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
     use scratchy_target_metal::tape::kernel_constants::{
         CodesLayout, PackedQmmTConstants, PackedQmvWideConstants,
     };
-    use scratchy_target_metal::tape::quantized::{
-        pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
-    };
+    use scratchy_target_metal::tape::quantized::{pick_qmv_kernel_wide, qmv_dispatch_shape};
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
         return;
@@ -448,12 +445,12 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
     let codes = CodesLayout::of(Some(&di.profile), 4);
     let wide = |n: usize, k: usize, bucket: u32| {
         let kernel = pick_qmv_kernel_wide(n as u32, k as u32, 4, bucket, true);
-        let name = qmv_kernel_static_name(
-            kernel,
+        let name = kernel.symbol(
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
-            PackedBits::new(4).unwrap(),
-            PackedGroupSize::new(GROUP as u32).unwrap(),
+            PackedGroupSize::new(GROUP as u32).unwrap().get(),
+            PackedBits::new(4).unwrap().get(),
+            false,
         );
         let constants: Vec<ConstantValue> = PackedQmvWideConstants {
             k: KDimI32(k as i32),
@@ -469,8 +466,7 @@ fn staged_tiles_on_a_chip_emulated_by_width() {
     };
     let twin = |n: usize, k: usize, bucket: u32| {
         let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
-        let name =
-            small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32, tile);
+        let name = tile.symbol(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32);
         let constants: Vec<ConstantValue> = PackedQmmTConstants {
             k: KDimI32(k as i32),
             n: NDimI32(n as i32),
@@ -1016,15 +1012,12 @@ fn register_splits(n: usize, k: usize, cores: usize) -> usize {
 fn register_tile_on_a_chip_emulated_by_width() {
     use scratchy_target_metal::quantized::{
         DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
-        small_m_kernel_static_name,
     };
     use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
     use scratchy_target_metal::tape::kernel_constants::{
         CodesLayout, PackedQmmTConstants, PackedQmvWideConstants,
     };
-    use scratchy_target_metal::tape::quantized::{
-        pick_qmv_kernel_wide, qmv_dispatch_shape, qmv_kernel_static_name,
-    };
+    use scratchy_target_metal::tape::quantized::{pick_qmv_kernel_wide, qmv_dispatch_shape};
     let Some(di) = detect_device() else {
         eprintln!("skipping: no Metal device");
         return;
@@ -1075,12 +1068,12 @@ fn register_tile_on_a_chip_emulated_by_width() {
         let partials = shared(&device, &vec![0f32; lanes * 16 * 8 * n]);
         let counters = shared(&device, &vec![0u32; n / TILE]);
         let kernel = pick_qmv_kernel_wide(n as u32, k as u32, 4, bucket, true);
-        let wide_name = qmv_kernel_static_name(
-            kernel,
+        let wide_name = kernel.symbol(
             DequantDtype::Bf16,
             ScaleDtype::Bf16,
-            PackedBits::new(4).unwrap(),
-            PackedGroupSize::new(GROUP as u32).unwrap(),
+            PackedGroupSize::new(GROUP as u32).unwrap().get(),
+            PackedBits::new(4).unwrap().get(),
+            false,
         );
         let mn = (KDimI32(k as i32), NDimI32(n as i32), MDimI32(bucket as i32));
         let wide_constants: Vec<ConstantValue> = PackedQmvWideConstants {
@@ -1097,8 +1090,7 @@ fn register_tile_on_a_chip_emulated_by_width() {
         .expect(wide_name);
         let ((wgx, wgy, _), (wtx, wty, _)) = qmv_dispatch_shape(kernel, bucket, n as u32, 1);
         let tile = SmallMTile::for_bucket(bucket).expect("a small-M bucket");
-        let twin_name =
-            small_m_kernel_static_name(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32, tile);
+        let twin_name = tile.symbol(DequantDtype::Bf16, ScaleDtype::Bf16, GROUP as u32);
         let twin_constants: Vec<ConstantValue> = PackedQmmTConstants {
             k: mn.0,
             n: mn.1,

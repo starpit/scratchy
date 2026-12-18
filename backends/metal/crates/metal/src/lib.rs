@@ -15,9 +15,8 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 /// Compile-time-generated kernel instantiation tables. The
-/// `STEEL_PAGED_HEAD_DIMS` slice and `steel_paged_symbol()` lookup
-/// in here are emitted by `build.rs` from the same head-dim list
-/// that produces `attention_steel_paged_instantiations.h`. The
+/// `STEEL_PAGED_HEAD_DIMS` / `STEEL_PAGED_BK` slices in here are emitted by `build.rs` from the
+/// same head-dim list that produces `attention_steel_paged_instantiations.h`. The
 /// dispatcher in `scratchy-forward-compiler/.../lowering.rs` must consume
 /// these — never hand-list head dims at the call site.
 pub mod steel_paged {
@@ -38,9 +37,24 @@ pub mod steel_paged {
             Self(row.get())
         }
 
+        /// The head at `head_dim`; `None` where the kernel is not instantiated at it.
+        pub fn of(head_dim: u32) -> Option<Self> {
+            STEEL_PAGED_HEAD_DIMS
+                .iter()
+                .position(|&d| d == head_dim)
+                .map(Self)
+        }
+
         /// The kernel's symbol at an activation dtype (bf16, else f16).
         pub fn symbol(self, bf16: bool) -> &'static str {
-            STEEL_PAGED_SYMBOLS[self.0][usize::from(bf16)]
+            let (bk, bd) = (STEEL_PAGED_BK[self.0], STEEL_PAGED_HEAD_DIMS[self.0]);
+            let dtype = if bf16 { "bf16" } else { "f16" };
+            crate::kernel_symbol!(
+                "attention_steel_paged_{}_bq32_bk{}_bd{}_wm4_wn1_bs16",
+                dtype,
+                bk,
+                bd
+            )
         }
     }
 
@@ -121,38 +135,25 @@ pub mod steel_paged {
             (slices && pages).then_some(tile)
         }
 
-        /// The kernel's symbol at `dtype_tag`.
-        pub fn symbol(self, dtype_tag: &str) -> &'static str {
-            match (self.wn, dtype_tag) {
-                (1, "bf16") => "attention_nax_paged_bf16",
-                (1, _) => "attention_nax_paged_f16",
-                (_, "bf16") => "attention_nax_paged_wide_bf16",
-                (_, _) => "attention_nax_paged_wide_f16",
-            }
+        /// The kernel's symbol at `dtype_tag`: one slice's, or the wide kernel's.
+        pub fn symbol(self, dtype_tag: &'static str) -> &'static str {
+            let wide = (self.wn > 1).then_some("_wide");
+            crate::kernel_symbol!("attention_nax_paged{}_{}", wide, dtype_tag)
         }
 
         /// The verify lanes' kernels at `dtype_tag` — `attention_verify_pack_q`, then the wide
         /// kernel's packed tile split its keys `NAXP_SPLITS` ways — where this tile runs the wide
         /// kernel, whose packed form alone holds a KV head's group of lanes.
-        pub fn verify_symbols(self, dtype_tag: &str) -> Option<(&'static str, &'static str)> {
-            (self.wn > 1).then_some(match dtype_tag {
-                "bf16" => (
-                    "attention_verify_pack_q_bf16",
-                    "attention_nax_paged_verify_split_bf16",
-                ),
-                _ => (
-                    "attention_verify_pack_q_f16",
-                    "attention_nax_paged_verify_split_f16",
-                ),
+        pub fn verify_symbols(
+            self,
+            dtype_tag: &'static str,
+        ) -> Option<(&'static str, &'static str)> {
+            (self.wn > 1).then(|| {
+                (
+                    crate::kernel_symbol!("attention_verify_pack_q_{}", dtype_tag),
+                    crate::kernel_symbol!("attention_nax_paged_verify_split_{}", dtype_tag),
+                )
             })
-        }
-
-        /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
-        pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_nax_bf16",
-                _ => "rope_once_nax_f16",
-            }
         }
 
         /// The threads its warps make.
@@ -223,22 +224,6 @@ pub mod steel_paged {
             (slices && pages).then_some(tile)
         }
 
-        /// The kernel's symbol at `dtype_tag`.
-        pub fn symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "attention_steel_wide_paged_bf16",
-                _ => "attention_steel_wide_paged_f16",
-            }
-        }
-
-        /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
-        pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_steel_wide_bf16",
-                _ => "rope_once_steel_wide_f16",
-            }
-        }
-
         /// The threads its warps make.
         pub fn threads(self) -> u32 {
             self.wm * self.wn * 32
@@ -258,57 +243,6 @@ pub mod steel_paged {
                 C::uint(32, self.wm),
                 C::uint(33, self.wn),
             ]
-        }
-    }
-
-    /// MSL symbol for the spans rope-once kernel on the SIMDGROUP steel path
-    /// (`rope_once_steel`). The simdgroup twin of `rope_once_nax_symbol`: ropes
-    /// a request's K ONCE into the dense scratch so `attention_steel_paged`
-    /// reads pre-roped K with no per-tile rotation. Instantiated (alongside the
-    /// `attention_steel_paged` body) for every `STEEL_PAGED_HEAD_DIMS` entry by
-    /// the `INST_STEEL_PAGED` macro in `attention_steel_paged.metal`, so it
-    /// covers the simdgroup head dims (64/96/128/256) — including SmolLM's hd64
-    /// which the NAX (hd128-only) rope-once does not. Returns `None` for a
-    /// head_dim with no steel instantiation; caller falls back to the in-kernel
-    /// path / SDPA.
-    pub fn rope_once_steel_symbol(dtype_tag: &str, head_dim: u32) -> Option<&'static str> {
-        if !STEEL_PAGED_HEAD_DIMS.contains(&head_dim) {
-            return None;
-        }
-        match dtype_tag {
-            "f16" => Some(match head_dim {
-                64 => "rope_once_steel_f16_bd64_bs16",
-                96 => "rope_once_steel_f16_bd96_bs16",
-                128 => "rope_once_steel_f16_bd128_bs16",
-                256 => "rope_once_steel_f16_bd256_bs16",
-                _ => return None,
-            }),
-            "bf16" => Some(match head_dim {
-                64 => "rope_once_steel_bf16_bd64_bs16",
-                96 => "rope_once_steel_bf16_bd96_bs16",
-                128 => "rope_once_steel_bf16_bd128_bs16",
-                256 => "rope_once_steel_bf16_bd256_bs16",
-                _ => return None,
-            }),
-            _ => None,
-        }
-    }
-
-    /// MSL symbol for the spans rope-once kernel on the GQA-COOPERATIVE shared
-    /// prefill path (`rope_once_gqa_shared`). The gqa_shared twin of
-    /// `rope_once_{steel,nax}_symbol`: ropes a request's K ONCE into the dense
-    /// scratch so `attention_prefill_sdpa_gqa_shared_*` reads pre-roped K with
-    /// no per-tile smem rotation. Lives in the AOT `attention` library and reads
-    /// head_dim/block_size/rot_dim/pair_off from FUNCTION CONSTANTS (not a
-    /// template), so ONE pair covers every (head_dim, block_size) the
-    /// gqa_shared kernel takes — including gemma4 global (head_dim 512, bs 32),
-    /// which has no steel/NAX instantiation. Only f16/bf16 (the gqa_shared
-    /// kernel's two dtypes).
-    pub fn rope_once_gqa_shared_symbol(dtype_tag: &str) -> Option<&'static str> {
-        match dtype_tag {
-            "f16" => Some("rope_once_gqa_shared_f16_specialized"),
-            "bf16" => Some("rope_once_gqa_shared_bf16_specialized"),
-            _ => None,
         }
     }
 }

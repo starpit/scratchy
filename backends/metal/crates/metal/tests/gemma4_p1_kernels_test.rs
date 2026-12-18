@@ -1006,7 +1006,7 @@ fn run_rope_on_read_nax_case(case: NaxRopeCase) {
     ];
     // Rope-once kernel reads constants 1,2,5,6,8,9 + the cache; instantiated
     // per (dtype, head_dim) like the attention kernel.
-    let rope_symbol = scratchy_target_metal::steel_paged::NaxTile::rope_once_symbol("f16");
+    let rope_symbol = scratchy_target_metal::kernel_symbol!("rope_once_nax_{}", "f16");
     let rope_pipe = baked_build(
         &cache,
         &PipelineKey::new("attention_steel_nax_paged", rope_symbol, consts.clone()),
@@ -1291,7 +1291,7 @@ fn steel_wide_paged_bd512_case(block_size: usize) {
             .expect("wide bd512");
         let key = PipelineKey::new(
             "attention_steel_wide_paged",
-            scratchy_target_metal::steel_paged::SteelWideTile::symbol("f16"),
+            scratchy_target_metal::kernel_symbol!("attention_steel_wide_paged_{}", "f16"),
             [consts, tile.constants().to_vec()].concat(),
         );
         let pipeline = baked_build(&cache, &key).expect("steel wide paged pipeline");
@@ -1417,7 +1417,7 @@ fn steel_wide_paged_limiter_bench() {
     let tile = scratchy_target_metal::steel_paged::SteelWideTile::of(512, 32).expect("wide bd512");
     let key = PipelineKey::new(
         "attention_steel_wide_paged",
-        scratchy_target_metal::steel_paged::SteelWideTile::symbol("f16"),
+        scratchy_target_metal::kernel_symbol!("attention_steel_wide_paged_{}", "f16"),
         [consts.clone(), tile.constants().to_vec()].concat(),
     );
     let pipeline = baked_build(&cache, &key).expect("pipeline");
@@ -3889,8 +3889,8 @@ fn steel_nax_paged_bd256_matches_ref_and_vs_steel() {
     let nax = scratchy_target_metal::steel_paged::NaxTile::of(256, 16)
         .expect("NAX bd256")
         .symbol("f16");
-    let steel =
-        scratchy_target_metal::steel_paged::steel_paged_symbol("f16", 256).expect("steel bd256");
+    let steel = (scratchy_target_metal::steel_paged::SteelPagedHead::of(256).expect("steel bd256"))
+        .symbol(false);
 
     let small = AttnCase {
         num_q_heads: 16,

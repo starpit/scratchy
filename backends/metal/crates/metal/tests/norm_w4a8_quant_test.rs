@@ -12,10 +12,9 @@ use half::{bf16, f16};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
+use scratchy_target_metal::kernel_symbol;
 use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
-use scratchy_target_metal::quantized::{
-    DequantDtype, W4a8Rows, w4a8_quant_static_name, w4a8_scratch_bytes,
-};
+use scratchy_target_metal::quantized::{DequantDtype, w4a8_scratch_bytes};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -163,7 +162,7 @@ fn case(
         cache,
         &PipelineKey::new(
             "quantized_qmm_nax",
-            w4a8_quant_static_name(W4a8Rows::Dense, act.act()),
+            kernel_symbol!("affine_w4a8_quant_{}", act.act()),
             vec![
                 ConstantValue::int(0, k as i32),
                 ConstantValue::int(2, scratch_rows as i32),
