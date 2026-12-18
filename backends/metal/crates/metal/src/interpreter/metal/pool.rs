@@ -296,6 +296,8 @@ pub struct PooledWorker<W: CanonicalParams> {
     staging: [Staging; 2],
     /// The slot the next checkout takes.
     next_staging: usize,
+    /// The arena its model's forward on Metal runs in ([`GenFwd`]), where it has one.
+    genfwd: Option<crate::residency::Pinned>,
 }
 
 /// One of a [`PooledWorker`]'s staging slots: its buffer, and those a larger one replaced, kept
@@ -402,14 +404,13 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
 /// Pool-owned MTL4 surface. The command buffer is re-created per forward
 /// (cheap — Metal pools internally). The shared event is monotonically
 /// signaled after each commit.
-/// A model's forward on Metal, bound: its binds, and its arena (resident with the pool's).
+/// A model's forward on Metal, bound: its binds, and the bytes of each worker's arena it runs in —
+/// its one-row bucket's colored arena's, which its values (placed as they are written, given back
+/// as they die) never pass.
 struct GenFwd {
     binds: crate::run::Binds,
-    arena: crate::residency::Pinned,
+    arena_bytes: usize,
 }
-
-/// The bytes a decode step's forward takes of its arena: its values, every layer's.
-const GENFWD_ARENA_BYTES: usize = 16 << 20;
 
 struct Mtl4Pool {
     queue: crate::interpreter::metal::__re::Mtl4Queue,
@@ -936,18 +937,24 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             Some(sparse_plan),
         )
         .map_err(PoolBuildError::Worker)?;
-        pool.genfwd = binds.map(|binds| {
-            let arena = (pool.device)
-                .newBufferWithLength_options(
-                    GENFWD_ARENA_BYTES,
-                    objc2_metal::MTLResourceOptions::StorageModePrivate,
-                )
-                .expect("the forward's arena");
-            GenFwd {
-                binds,
-                arena: pool.allocator.residency().pin(arena),
-            }
+        // The one-row bucket's colored arena: what a decode step's tape takes.
+        let one_row = (picked.iter())
+            .filter(|(spec, _)| spec.bucket_m == 1)
+            .map(|(spec, _)| {
+                spec.arena_bytes
+                    .iter()
+                    .map(|b| b.next_multiple_of(256))
+                    .sum()
+            })
+            .max();
+        pool.genfwd = binds.zip(one_row).map(|(binds, bytes): (_, u64)| GenFwd {
+            binds,
+            arena_bytes: bytes as usize,
         });
+        // The workers `new` spawned: each its arena.
+        for w in pool.inner.lock().unwrap().available.iter_mut() {
+            w.genfwd = pool.genfwd_arena();
+        }
         Ok(pool)
     }
 
@@ -1129,8 +1136,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     /// its command buffer is recorded on the [`Deferral`].
     fn run_bucket_mtl4_with_tail<F>(
         &self,
-        worker: &MetalWorker<W>,
-        runtime: &RuntimeBindings,
+        pooled: &PooledWorker<W>,
         bucket: &W::Bucket,
         num_seqs: u32,
         sampled_rows: crate::tape::ids::SampledRowCount,
@@ -1148,6 +1154,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<(), ForwardError>,
     {
         self.ensure_mtl4();
+        let (worker, runtime) = (&pooled.worker, &pooled.runtime);
         // gemma3-mm SigLIP vision tower: the projector tail
         // (`AvgPool2d -> soft_emb_norm -> mm_input_projection`) hits an
         // in-command-buffer write→read coherence failure at the
@@ -1197,10 +1204,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         >| {
             // A one-row decode step of a model with a forward on Metal runs it; every other
             // step plays its tape.
-            match (self.genfwd.as_ref()).filter(|_| {
+            match (self.genfwd.as_ref().zip(pooled.genfwd.as_ref())).filter(|_| {
                 bucket.row().bucket_m == 1 && num_seqs == 1 && reads == ForwardReads::Outputs
             }) {
-                Some(g) => self.encode_genfwd(g, worker, runtime, bucket, enc),
+                Some((g, arena)) => self.encode_genfwd(g, arena, worker, runtime, bucket, enc),
                 None => worker
                     .run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc)
                     .map_err(ForwardError::Worker)?,
@@ -1234,6 +1241,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     fn encode_genfwd(
         &self,
         g: &GenFwd,
+        arena: &crate::residency::Pinned,
         worker: &MetalWorker<W>,
         runtime: &RuntimeBindings,
         bucket: &W::Bucket,
@@ -1262,7 +1270,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             },
             rt: runtime,
             partials,
-            arena: (g.arena.gpuAddress(), g.arena.length() as u64),
+            arena: (arena.gpuAddress(), arena.length() as u64),
         };
         let (dispatches, fences, peak) = (g.binds.decode)(parts, logits);
         tracing::trace!(dispatches, fences, peak, "genfwd decode step");
@@ -1579,8 +1587,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             bucket.row().bucket_m,
         );
         self.run_bucket_mtl4_with_tail(
-            &guard.worker,
-            runtime,
+            &guard,
             &bucket,
             num_seqs,
             sampled_rows,
@@ -1755,7 +1762,20 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             runtime,
             staging: Default::default(),
             next_staging: 0,
+            genfwd: self.genfwd_arena(),
         })
+    }
+
+    /// A worker's arena for the model's forward on Metal, resident with the pool's.
+    fn genfwd_arena(&self) -> Option<crate::residency::Pinned> {
+        let g = self.genfwd.as_ref()?;
+        let arena = (self.device)
+            .newBufferWithLength_options(
+                g.arena_bytes,
+                objc2_metal::MTLResourceOptions::StorageModePrivate,
+            )
+            .expect("the forward's arena");
+        Some(self.allocator.residency().pin(arena))
     }
 
     /// What the first worker shares with the pool's guest ([`HostArena`]), out of the pool or not:
