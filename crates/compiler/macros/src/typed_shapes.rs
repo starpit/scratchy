@@ -119,6 +119,16 @@ impl<const N: u64> DimType for Lit<N> {
     }
 }
 
+/// A read of a local the body reads again (`l.share()`): a shape is the value itself.
+pub trait Share {
+    fn share(&self) -> Self;
+}
+impl<X: Copy> Share for X {
+    fn share(&self) -> Self {
+        *self
+    }
+}
+
 /// What an op returns: a value of its type, which is all the shape check needs of it.
 pub trait Fresh: Sized {
     /// A value of the type.

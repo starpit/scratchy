@@ -173,7 +173,8 @@ pub struct Parts {
     pub body: String,
     /// Each local's name, by `LocalId`.
     pub locals: Vec<String>,
-    /// The local the program ends by binding: its result (`logits`), named in the body.
+    /// The value the program ends on, its last statement's (`logits`): the forward's result,
+    /// an expression after the body.
     pub result: Option<String>,
 }
 
@@ -260,13 +261,17 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
         out: String::new(),
     };
     cx.scan(&c.program.statements);
-    // The program's result: the local its last statement binds, which a target's forward returns.
-    let result = match c.program.statements.last() {
-        Some(Stmt::Assign { target, .. }) => {
-            cx.named.insert(*target);
-            Some(format!("l{}", target.0))
+    // The program's result: its last statement's value, when that binds a call (a regroup or a
+    // dim cast states a type, so binds), which a target's forward returns.
+    let statements = &c.program.statements;
+    let (lead, last) = match statements.split_last() {
+        Some((Stmt::Assign { target, value }, lead))
+            if matches!(value, Expr::Call { op, .. } if *op != OpKind::Reshape)
+                && !c.program.dim_casts.contains_key(target) =>
+        {
+            (lead, Some((*target, value)))
         }
-        _ => None,
+        _ => (&statements[..], None),
     };
     let mut weights = Vec::new();
     for id in c.program.weights.ids() {
@@ -301,7 +306,11 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
             weights.push((field, ty));
         }
     }
-    cx.stmts(&c.program.statements, 2)?;
+    cx.stmts(lead, 2)?;
+    let result = match last {
+        Some((target, value)) => Some(format!("tr.bind({}, {})", target.0, cx.top(value, target)?)),
+        None => None,
+    };
     named.append(&mut cx.bounds);
     // The inputs' widths, which a carrier's arch.json may derive (`Inputs`' `Px`, `Rh`).
     named.extend(INPUT_BOUNDS.map(str::to_string));
@@ -917,7 +926,8 @@ impl Cx<'_, '_> {
 
     fn value(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
         Ok(match e {
-            Expr::Local(id) => format!("l{}", id.0),
+            // A read of a local: its value shared, the local still its own.
+            Expr::Local(id) => format!("l{}.share()", id.0),
             Expr::Extern { kind, index } => match index {
                 Some(layer) => format!("tr.indexed(inputs.{}, l{})", kind.name(), layer.0),
                 None => format!("inputs.{}", kind.name()),

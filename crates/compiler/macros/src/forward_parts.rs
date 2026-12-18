@@ -18,7 +18,7 @@ pub struct ArchForward {
     pub sets: &'static [&'static str],
     /// The program, statement for statement, over `tr`, `w` and `inputs`.
     pub body: &'static str,
-    /// The local the body ends by binding: the forward's result.
+    /// The value the body ends on, an expression after it: the forward's result.
     pub result: Option<&'static str>,
 }
 

@@ -12,6 +12,7 @@ pub mod ops;
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
@@ -83,10 +84,116 @@ pub trait ConfigScalar {
 /// The bytes of a bf16 activation's element.
 const ACT_BYTES: u64 = 2;
 
-/// An activation: `T` rows of `D` bf16 features at `addr`.
+/// An activation: `T` rows of `D` bf16 features, in its [`Place`].
 pub struct Act<T, D> {
-    addr: u64,
+    place: Rc<Place>,
     _shape: PhantomData<(T, D)>,
+}
+impl<T, D> Clone for Act<T, D> {
+    fn clone(&self) -> Self {
+        Self::of(self.place.clone())
+    }
+}
+impl<T, D> Act<T, D> {
+    fn of(place: Rc<Place>) -> Self {
+        Self {
+            place,
+            _shape: PhantomData,
+        }
+    }
+}
+impl<T: Dim, D: Dim> Act<T, D> {
+    /// Its bytes.
+    pub const BYTES: u64 = T::N as u64 * D::N as u64 * ACT_BYTES;
+    /// The value at `addr`, held elsewhere.
+    pub fn at(addr: u64) -> Self {
+        Self::of(Rc::new(Place {
+            addr: Cell::new(addr),
+            bytes: Self::BYTES,
+            arena: None,
+        }))
+    }
+}
+
+/// A use of a value the body reads again: the value itself, held once more.
+pub trait Share {
+    fn share(&self) -> Self;
+}
+impl<X: Copy> Share for X {
+    fn share(&self) -> Self {
+        *self
+    }
+}
+impl<T, D> Share for Act<T, D> {
+    fn share(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// Where a value lies: fixed (a buffer the run does not own), or the arena's — taken when the
+/// value is first written, given back when its last holder drops it.
+pub struct Place {
+    addr: Cell<u64>,
+    bytes: u64,
+    arena: Option<Rc<RefCell<Arena>>>,
+}
+impl Place {
+    /// Its bytes, as a span the hazards read: placed.
+    fn span(&self) -> Span {
+        let addr = self.addr.get();
+        assert!(addr != 0, "a value is placed by the op writing it");
+        Span::new(addr, self.bytes)
+    }
+}
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(arena) = &self.arena
+            && self.addr.get() != 0
+        {
+            arena.borrow_mut().give(self.addr.get(), self.bytes);
+        }
+    }
+}
+
+/// The arena's free bytes, first fit: each free range `[start, end)` of offsets, in order.
+pub struct Arena {
+    base: u64,
+    free: Vec<(u64, u64)>,
+    peak: u64,
+}
+impl Arena {
+    fn new(base: u64, bytes: u64) -> Self {
+        Self {
+            base,
+            free: vec![(0, bytes)],
+            peak: 0,
+        }
+    }
+    /// `bytes`, 256-aligned: the lowest free range they fit.
+    fn take(&mut self, bytes: u64) -> u64 {
+        let i = (self.free.iter())
+            .position(|&(s, e)| e - s >= bytes)
+            .expect("the arena holds the forward's live values");
+        let (s, e) = self.free[i];
+        match e - s == bytes {
+            true => _ = self.free.remove(i),
+            false => self.free[i].0 = s + bytes,
+        }
+        self.peak = self.peak.max(s + bytes);
+        self.base + s
+    }
+    /// `bytes` at `at` free again, merged with the ranges they meet.
+    fn give(&mut self, at: u64, bytes: u64) {
+        let (s, e) = (at - self.base, at - self.base + bytes);
+        let i = self.free.partition_point(|&(fs, _)| fs < s);
+        self.free.insert(i, (s, e));
+        if i + 1 < self.free.len() && self.free[i + 1].0 == e {
+            self.free[i].1 = self.free.remove(i + 1).1;
+        }
+        if i > 0 && self.free[i - 1].1 == s {
+            self.free[i - 1].1 = self.free.remove(i).1;
+        }
+    }
 }
 /// One index per row, `[T]` u32s (token ids, positions), at `addr`.
 pub struct Tokens<T> {
@@ -124,16 +231,7 @@ macro_rules! copy {
         }
     )*};
 }
-copy!(Act<T, D>, Tokens<T>, W1<D>, W2<K, N>);
-
-impl<T: Dim, D: Dim> Act<T, D> {
-    /// Its bytes.
-    pub const BYTES: u64 = T::N as u64 * D::N as u64 * ACT_BYTES;
-    /// Its bytes, as a span the hazards read.
-    fn span(self) -> Span {
-        Span::new(self.addr, Self::BYTES)
-    }
-}
+copy!(Tokens<T>, W1<D>, W2<K, N>);
 
 /// A weight's bytes, as its type states them.
 pub trait Bytes {
@@ -318,14 +416,11 @@ pub struct Run<'a, M> {
     pub step: Step,
     rt: &'a RuntimeBindings,
     partials: Span,
-    arena: u64,
-    arena_bytes: u64,
-    top: Cell<u64>,
-    peak: Cell<u64>,
+    arena: Rc<RefCell<Arena>>,
     hazards: RefCell<Hazards>,
-    /// Each activation a pending sum lands in, and the value it adds there: `add` defers to the
-    /// norm that reads it (its fused add-norm writes the sum in place).
-    pending: RefCell<Vec<(u64, u64)>>,
+    /// Each value a pending sum lands in, and the value it adds there: `add` defers to the norm
+    /// that reads it (its fused add-norm writes the sum in place).
+    pending: RefCell<Vec<(Rc<Place>, Rc<Place>)>>,
     /// The GEMMs not yet encoded: each `(x, w, out, silu)`, encoded when a reader needs `out` —
     /// or fused, by the reader that can (a gated MLP's product).
     lazy: RefCell<Vec<LazyGemm>>,
@@ -335,15 +430,14 @@ pub struct Run<'a, M> {
     _model: PhantomData<fn() -> M>,
 }
 
-/// A GEMM not yet encoded.
-#[derive(Clone, Copy)]
+/// A GEMM not yet encoded: what it reads and the value it writes, placed when it is.
 pub struct LazyGemm {
-    pub x: Span,
-    pub w: u64,
-    pub out: Span,
-    pub dims: crate::tape::lowered::GemmDims,
+    x: Rc<Place>,
+    w: u64,
+    out: Rc<Place>,
+    dims: crate::tape::lowered::GemmDims,
     /// Whether its reader takes `silu` of it.
-    pub silu: bool,
+    silu: bool,
 }
 
 impl<'a, M> Run<'a, M> {
@@ -370,10 +464,7 @@ impl<'a, M> Run<'a, M> {
             step,
             rt,
             partials: Span::new(partials.0, partials.1),
-            arena: arena.0,
-            arena_bytes: arena.1,
-            top: Cell::new(0),
-            peak: Cell::new(0),
+            arena: Rc::new(RefCell::new(Arena::new(arena.0, arena.1))),
             hazards: RefCell::default(),
             pending: RefCell::default(),
             lazy: RefCell::default(),
@@ -403,21 +494,21 @@ impl<'a, M> Run<'a, M> {
     }
 
     /// Defer a GEMM.
-    pub fn defer_gemm(&self, g: LazyGemm) {
+    fn defer_gemm(&self, g: LazyGemm) {
         self.lazy.borrow_mut().push(g);
     }
 
-    /// The deferred GEMM writing `addr`, taken.
-    pub fn take_lazy(&self, addr: u64) -> Option<LazyGemm> {
+    /// The deferred GEMM writing `out`, taken.
+    fn take_lazy(&self, out: &Rc<Place>) -> Option<LazyGemm> {
         let mut l = self.lazy.borrow_mut();
-        let i = l.iter().position(|g| g.out.start == addr)?;
+        let i = l.iter().position(|g| Rc::ptr_eq(&g.out, out))?;
         Some(l.remove(i))
     }
 
-    /// Mark the deferred GEMM writing `addr` as read through `silu`; whether one was.
-    pub fn silu_lazy(&self, addr: u64) -> bool {
+    /// Mark the deferred GEMM writing `out` as read through `silu`; whether one was.
+    fn silu_lazy(&self, out: &Rc<Place>) -> bool {
         let mut l = self.lazy.borrow_mut();
-        match l.iter_mut().find(|g| g.out.start == addr && !g.silu) {
+        match l.iter_mut().find(|g| Rc::ptr_eq(&g.out, out) && !g.silu) {
             Some(g) => {
                 g.silu = true;
                 true
@@ -433,33 +524,25 @@ impl<'a, M> Run<'a, M> {
 
     /// The dispatches and fences encoded, and the arena's peak bytes.
     pub fn counts(&self) -> (u32, u32, u64) {
-        (self.dispatches.get(), self.fences.get(), self.peak.get())
+        let peak = self.arena.borrow().peak;
+        (self.dispatches.get(), self.fences.get(), peak)
     }
 
-    /// `bytes` of the arena, 256-aligned.
-    pub fn alloc(&self, bytes: u64) -> u64 {
-        let at = self.top.get();
-        let top = at + bytes.next_multiple_of(256);
-        assert!(
-            top <= self.arena_bytes,
-            "the arena holds the forward's values"
-        );
-        self.top.set(top);
-        self.peak.set(self.peak.get().max(top));
-        self.arena + at
-    }
-
-    /// A fresh activation.
+    /// A fresh activation, placed in the arena by the op that writes it.
     pub fn act<T: Dim, D: Dim>(&self) -> Act<T, D> {
-        Act::at(self.alloc(Act::<T, D>::BYTES))
+        Act::of(Rc::new(Place {
+            addr: Cell::new(0),
+            bytes: Act::<T, D>::BYTES.next_multiple_of(256),
+            arena: Some(self.arena.clone()),
+        }))
     }
 
-    /// A scope: what is allocated in it is freed at its end.
-    pub fn scope(&self) -> Scope<'_, 'a, M> {
-        Scope {
-            run: self,
-            top: self.top.get(),
+    /// `p`'s address, placing it if it is not yet: what the op writing it binds.
+    fn place(&self, p: &Place) -> u64 {
+        if p.addr.get() == 0 {
+            p.addr.set(self.arena.borrow_mut().take(p.bytes));
         }
+        p.addr.get()
     }
 
     /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
@@ -510,16 +593,18 @@ impl<'a, M> Run<'a, M> {
         }
     }
 
-    /// The pending addend of the sum landing at `addr`, taken.
-    pub fn take_pending(&self, addr: u64) -> Option<u64> {
+    /// The pending addend of the sum landing in `x`, taken.
+    fn take_pending<T, D>(&self, x: &Act<T, D>) -> Option<Act<T, D>> {
         let mut p = self.pending.borrow_mut();
-        let i = p.iter().position(|&(at, _)| at == addr)?;
-        Some(p.swap_remove(i).1)
+        let i = p.iter().position(|(at, _)| Rc::ptr_eq(at, &x.place))?;
+        Some(Act::of(p.swap_remove(i).1))
     }
 
-    /// `addend` is to be added to the value at `addr`, by whichever op reads it first.
-    pub fn defer_add(&self, addr: u64, addend: u64) {
-        self.pending.borrow_mut().push((addr, addend));
+    /// `addend` is to be added to `x`, by whichever op reads it first.
+    fn defer_add<T, D>(&self, x: &Act<T, D>, addend: Act<T, D>) {
+        self.pending
+            .borrow_mut()
+            .push((x.place.clone(), addend.place));
     }
 
     // ── What the emitted body calls on its run. ──
@@ -585,17 +670,6 @@ impl<'a, M> Run<'a, M> {
     }
 }
 
-/// A [`Run::scope`]: frees what was allocated in it when it ends.
-pub struct Scope<'r, 'a, M> {
-    run: &'r Run<'a, M>,
-    top: u64,
-}
-impl<M> Drop for Scope<'_, '_, M> {
-    fn drop(&mut self) {
-        self.run.top.set(self.top);
-    }
-}
-
 /// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
 /// decode step.
 pub struct Binds {
@@ -630,9 +704,9 @@ impl<M> Run<'_, M> {
 
     /// Land the forward's result `out` at `at`: its deferred GEMM writes there.
     pub fn land<T: Dim, D: Dim>(&self, out: Act<T, D>, at: u64) {
-        let mut g = (self.take_lazy(out.addr))
+        let mut g = (self.take_lazy(&out.place))
             .expect("a forward's result is its lm_head GEMM, not yet encoded");
-        g.out = Span::new(at, Act::<T, D>::BYTES);
+        g.out = Act::<T, D>::at(at).place;
         self.encode_gemm(g);
     }
 }
