@@ -308,6 +308,8 @@ pub struct RunParts<'a> {
 
 /// A forward's run of model `M`: what its ops encode onto.
 pub struct Run<'a, M> {
+    /// Where the embedded rows lie, until a write lands over them.
+    pub(super) embedded: Cell<u64>,
     enc: &'a ProtocolObject<dyn MTL4ComputeCommandEncoder>,
     table: &'a ProtocolObject<dyn MTL4ArgumentTable>,
     cache: &'a SpecializedPipelineCache,
@@ -377,6 +379,7 @@ impl<'a, M> Run<'a, M> {
             lazy: RefCell::default(),
             dispatches: Cell::new(0),
             fences: Cell::new(0),
+            embedded: Cell::new(0),
             has_nax: crate::device::known_profile(cache.device())
                 .is_some_and(|p| crate::targets::is_nax_capable(p.generation)),
             _model: PhantomData,
@@ -500,6 +503,11 @@ impl<'a, M> Run<'a, M> {
         self.enc
             .dispatchThreadgroups_threadsPerThreadgroup(size(l.threadgroups), size(l.threads));
         self.dispatches.set(self.dispatches.get() + 1);
+        // A write over the embedded rows leaves them there no longer.
+        let embedded = Span::new(self.embedded.get(), 1);
+        if l.writes.iter().any(|w| w.overlaps(embedded)) {
+            self.embedded.set(0);
+        }
     }
 
     /// The pending addend of the sum landing at `addr`, taken.

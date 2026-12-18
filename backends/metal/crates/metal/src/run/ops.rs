@@ -74,15 +74,18 @@ pub fn embed<M, T: Dim, V: Dim, D: Dim>(
         reads: &[Span::new(ids.addr, T::N as u64 * 4)],
         writes: &[out.span()],
     });
+    tr.embedded.set(out.addr);
     out
 }
 
 /// RMS-normalize each row of `x` by gain `w` — and, when `x` is a residual sum not yet taken,
-/// take it in the same pass: the sum stored in place, the normed row beside it.
+/// take it in the same pass: the sum stored in place, the normed row beside it. A sum onto the
+/// embedded rows runs as its own fused add-norm, the normed row over the addend: a row program
+/// never reads them (main's fold: `tape_folding`'s `row_programs`).
 pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>) -> Act<T, D> {
-    let out = tr.act::<T, D>();
     match tr.take_pending(x.addr) {
         None => {
+            let out = tr.act::<T, D>();
             tr.need(x.addr);
             tr.launch(super::Launch {
                 library: "rmsnorm",
@@ -100,8 +103,31 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
                 reads: &[x.span()],
                 writes: &[out.span()],
             });
+            out
+        }
+        Some(delta) if x.addr == tr.embedded.get() => {
+            tr.need(delta);
+            tr.need(x.addr);
+            tr.launch(super::Launch {
+                library: "fused_add_rmsnorm",
+                function: "fused_add_rmsnorm_bf16_s_f16_specialized",
+                constants: &[
+                    C::uint(0, T::N),
+                    C::uint(1, D::N),
+                    C::float(2, M::EPS),
+                    C::float(3, 0.0),
+                    C::uint(4, norm_threads(D::N)),
+                ],
+                threadgroups: (T::N, 1, 1),
+                threads: (norm_threads(D::N), 1, 1),
+                binds: &[(0, x.addr), (1, delta), (2, w.addr)],
+                reads: &[x.span(), Act::<T, D>::at(delta).span()],
+                writes: &[x.span(), Act::<T, D>::at(delta).span()],
+            });
+            Act::at(delta)
         }
         Some(delta) => {
+            let out = tr.act::<T, D>();
             tr.need(delta);
             tr.need(x.addr);
             // The row program: r2 = in0 + in1, r3 = norm(r2) · gain 0; the sum to out0, the
@@ -151,9 +177,9 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
                 reads: &[delta.span(), x.span()],
                 writes: &[x.span(), out.span()],
             });
+            out
         }
     }
-    out
 }
 
 /// `x · w`: deferred, so its reader may fuse it.
