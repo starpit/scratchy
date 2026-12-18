@@ -26,6 +26,8 @@ const OPS: &[&str] = &[
     "rope_append",
     "attention",
     "capture_hidden",
+    "split_heads",
+    "merge_heads",
 ];
 
 fn tokens(s: &str) -> TokenStream {
@@ -89,7 +91,10 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
     let Some(attention) = cx.facts.attention() else {
         return none;
     };
-    if calls.clone().any(|c| !OPS.contains(&c)) || parts.result.is_none() {
+    // The ops' kernels: bf16 activations, the int8 KV store.
+    let covered = cx.facts.act_dtype() == scratchy_tensors::ActDtype::Bf16
+        && scratchy_target_metal::MetalKvCodec::of(cx.facts.kv_codec()).is_int8();
+    if !covered || calls.clone().any(|c| !OPS.contains(&c)) || parts.result.is_none() {
         return none;
     }
     // Every bound the model states, and every derived dim its rules reach.
@@ -188,7 +193,6 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
     }
     let body = tokens(parts.body);
     let result = tokens(parts.result.unwrap_or_default());
-    let eps = cx.facts.eps().get();
     let scale = attention.scale().get();
     let page = attention.base().page().get();
     quote! {
@@ -202,7 +206,8 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
             /// The model's scalars.
             pub enum Consts {}
             impl Model for Consts {
-                const EPS: f32 = #eps;
+                const FACTS: ModelFacts =
+                    <super::Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS;
                 const SCALE: f32 = #scale;
                 const PAGE: u32 = #page;
             }

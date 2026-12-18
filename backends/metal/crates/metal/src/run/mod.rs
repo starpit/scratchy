@@ -26,6 +26,7 @@ use crate::interpreter::metal::runtime::RuntimeBindings;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
 use crate::tape::lowered::Fence;
 use crate::tape::lowered::RuntimeBindingKind;
+pub use scratchy_ir::model_facts::ModelFacts;
 
 /// A dim's value: a constant of the model it is a dim of.
 pub trait Dim {
@@ -367,10 +368,10 @@ pub struct Step {
     pub kv_cap: u32,
 }
 
-/// The model's scalars its ops read: constants of the model.
+/// What a model's ops read of it: constants of the model.
 pub trait Model {
-    /// The norms' epsilon (`rms_norm_eps`).
-    const EPS: f32;
+    /// Its facts: its dtypes, its norms' epsilon and gain offset.
+    const FACTS: ModelFacts;
     /// The attention's softmax scale.
     const SCALE: f32;
     /// A KV page's tokens.
@@ -421,23 +422,41 @@ pub struct Run<'a, M> {
     /// Each value a pending sum lands in, and the value it adds there: `add` defers to the norm
     /// that reads it (its fused add-norm writes the sum in place).
     pending: RefCell<Vec<(Rc<Place>, Rc<Place>)>>,
-    /// The GEMMs not yet encoded: each `(x, w, out, silu)`, encoded when a reader needs `out` —
-    /// or fused, by the reader that can (a gated MLP's product).
-    lazy: RefCell<Vec<LazyGemm>>,
+    /// The kernels not yet encoded, in the order they were deferred: each encoded when a reader
+    /// needs its value — or fused, by the reader that can (a gated MLP's product).
+    lazy: RefCell<Vec<Lazy>>,
     dispatches: Cell<u32>,
     fences: Cell<u32>,
     has_nax: bool,
     _model: PhantomData<fn() -> M>,
 }
 
-/// A GEMM not yet encoded: what it reads and the value it writes, placed when it is.
-pub struct LazyGemm {
+/// A kernel not yet encoded: the value it reads, the value it writes (placed when it is), and
+/// what it is.
+pub struct Lazy {
     x: Rc<Place>,
-    w: u64,
     out: Rc<Place>,
-    dims: crate::tape::lowered::GemmDims,
-    /// Whether its reader takes `silu` of it.
-    silu: bool,
+    kind: LazyKind,
+}
+/// What a deferred kernel is, its model's facts already read.
+enum LazyKind {
+    /// `x · w`.
+    Gemm {
+        w: u64,
+        dims: crate::tape::lowered::GemmDims,
+        dtype: crate::tape::lowered::MetalDtype,
+        /// Whether its reader takes `silu` of it.
+        silu: bool,
+    },
+    /// Each of `rows` rows of `x`, `width` wide, RMS-normalized by gain `w`.
+    Norm {
+        w: u64,
+        rows: u32,
+        width: u32,
+        function: &'static str,
+        eps: f32,
+        offset: f32,
+    },
 }
 
 impl<'a, M> Run<'a, M> {
@@ -493,27 +512,28 @@ impl<'a, M> Run<'a, M> {
         self.partials
     }
 
-    /// Defer a GEMM.
-    fn defer_gemm(&self, g: LazyGemm) {
-        self.lazy.borrow_mut().push(g);
+    /// Defer a kernel.
+    fn defer(&self, k: Lazy) {
+        self.lazy.borrow_mut().push(k);
     }
 
-    /// The deferred GEMM writing `out`, taken.
-    fn take_lazy(&self, out: &Rc<Place>) -> Option<LazyGemm> {
+    /// The deferred kernel writing `out`, taken.
+    fn take_lazy(&self, out: &Rc<Place>) -> Option<Lazy> {
         let mut l = self.lazy.borrow_mut();
-        let i = l.iter().position(|g| Rc::ptr_eq(&g.out, out))?;
+        let i = l.iter().position(|k| Rc::ptr_eq(&k.out, out))?;
         Some(l.remove(i))
     }
 
     /// Mark the deferred GEMM writing `out` as read through `silu`; whether one was.
     fn silu_lazy(&self, out: &Rc<Place>) -> bool {
         let mut l = self.lazy.borrow_mut();
-        match l.iter_mut().find(|g| Rc::ptr_eq(&g.out, out) && !g.silu) {
-            Some(g) => {
-                g.silu = true;
+        let gemm = l.iter_mut().find(|k| Rc::ptr_eq(&k.out, out));
+        match gemm.map(|k| &mut k.kind) {
+            Some(LazyKind::Gemm { silu, .. }) if !*silu => {
+                *silu = true;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -704,9 +724,9 @@ impl<M> Run<'_, M> {
 
     /// Land the forward's result `out` at `at`: its deferred GEMM writes there.
     pub fn land<T: Dim, D: Dim>(&self, out: Act<T, D>, at: u64) {
-        let mut g = (self.take_lazy(&out.place))
+        let mut k = (self.take_lazy(&out.place))
             .expect("a forward's result is its lm_head GEMM, not yet encoded");
-        g.out = Act::<T, D>::at(at).place;
-        self.encode_gemm(g);
+        k.out = Act::<T, D>::at(at).place;
+        self.encode(k);
     }
 }

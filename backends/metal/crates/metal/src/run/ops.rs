@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The ops a carrier's body calls, on Metal: each the shape law the shape check states
-//! (`typed_shapes::ops`), its body the kernels it encodes. A value an op defers (a GEMM, a
-//! residual sum) is encoded by the op that reads it — fused, where the reader's kernel takes it.
+//! (`typed_shapes::ops`), its body the kernels it encodes. A value an op defers (a GEMM, a norm, a
+//! residual sum) is encoded when a reader needs it — fused, where the reader's kernel takes it;
+//! what a reader needs together is encoded in waves, each every kernel whose input is written.
 
 use std::rc::Rc;
 
 use super::{
-    Act, BlockTable, Dim, KvLayer, LazyGemm, Model, Place, Rotary, Run, Span, Tokens, W1, W2,
+    Act, BlockTable, Dim, KvLayer, Lazy, LazyKind, Model, Place, Rotary, Run, Span, Tokens, W1, W2,
 };
 use crate::kv_int8::Int8DecodeShape;
 use crate::specialized_pipeline_cache::ConstantValue as C;
 use crate::tape::ids::LayerId;
-use crate::tape::lowered::{GemmDims, MetalDtype, RuntimeBindingKind as Rt};
+use crate::tape::lowered::{GemmDims, RuntimeBindingKind as Rt};
+use crate::tape::lowering::{
+    fused_add_rmsnorm_kernel_static_name, rmsnorm_kernel_static_name,
+    row_program_kernel_static_name,
+};
 
 /// A norm's threads: the row's width to the next power of two, 32 to 1024.
 const fn norm_threads(width: u32) -> u32 {
@@ -25,13 +30,66 @@ const fn norm_threads(width: u32) -> u32 {
     }
 }
 
+/// A norm's constants: rows, width, epsilon, gain offset, threads.
+fn norm_constants(rows: u32, width: u32, eps: f32, offset: f32) -> [C; 5] {
+    [
+        C::uint(0, rows),
+        C::uint(1, width),
+        C::float(2, eps),
+        C::float(3, offset),
+        C::uint(4, norm_threads(width)),
+    ]
+}
+
 impl<M> Run<'_, M> {
-    /// `p`'s value, written: its deferred GEMM encoded, if it waits on one. Its span.
+    /// `p`'s value, written: what it waits on encoded. Its span.
     fn need(&self, p: &Rc<Place>) -> Span {
-        if let Some(g) = self.take_lazy(p) {
-            self.encode_gemm(g);
-        }
+        self.need_all(&[p]);
         p.span()
+    }
+
+    /// Every value of `ps` written: the deferred kernels they wait on, through one another, encoded
+    /// in waves — each wave every such kernel whose input no deferred kernel writes, in the order
+    /// they were deferred.
+    fn need_all(&self, ps: &[&Rc<Place>]) {
+        loop {
+            let wave = {
+                let mut lazy = self.lazy.borrow_mut();
+                let mut wanted = vec![false; lazy.len()];
+                let mut stack: Vec<Rc<Place>> = ps.iter().map(|&p| p.clone()).collect();
+                while let Some(p) = stack.pop() {
+                    if let Some(i) = lazy.iter().position(|k| Rc::ptr_eq(&k.out, &p))
+                        && !wanted[i]
+                    {
+                        wanted[i] = true;
+                        stack.push(lazy[i].x.clone());
+                    }
+                }
+                let ready: Vec<bool> = (0..lazy.len())
+                    .map(|i| wanted[i] && !lazy.iter().any(|k| Rc::ptr_eq(&k.out, &lazy[i].x)))
+                    .collect();
+                if !ready.contains(&true) {
+                    return;
+                }
+                let (wave, rest): (Vec<_>, Vec<_>) = (std::mem::take(&mut *lazy).into_iter())
+                    .zip(ready)
+                    .partition(|(_, r)| *r);
+                *lazy = rest.into_iter().map(|(k, _)| k).collect();
+                wave
+            };
+            for (k, _) in wave {
+                self.encode(k);
+            }
+        }
+    }
+
+    /// Before `p` is written over: every deferred kernel reading it encoded.
+    fn flush_readers(&self, p: &Rc<Place>) {
+        let readers: Vec<Rc<Place>> = (self.lazy.borrow().iter())
+            .filter(|k| Rc::ptr_eq(&k.x, p))
+            .map(|k| k.out.clone())
+            .collect();
+        self.need_all(&readers.iter().collect::<Vec<_>>());
     }
 
     /// `p`'s span, placed: what the op writing it binds.
@@ -40,32 +98,59 @@ impl<M> Run<'_, M> {
         p.span()
     }
 
-    pub(super) fn encode_gemm(&self, g: LazyGemm) {
-        assert!(
-            !g.silu,
-            "a GEMM read through `silu` is a gated MLP's, fused by its product"
-        );
-        let x = self.need(&g.x);
-        let out = self.write(&g.out);
-        let body = crate::interpreter::metal::pipelines::gemm_body(
-            g.dims.m,
-            g.dims.n,
-            g.dims.k,
-            self.has_nax(),
-        );
-        let (key, shape) =
-            crate::interpreter::metal::pipelines::gemm_pipeline(MetalDtype::Bf16, g.dims, body)
-                .unwrap_or_else(|e| panic!("gemm pipeline: {e}"));
-        self.launch(super::Launch {
-            library: key.library_name,
-            function: key.kernel_name,
-            constants: &key.constants,
-            threadgroups: shape.threadgroups,
-            threads: shape.threads_per_threadgroup,
-            binds: &[(0, out.start), (1, x.start), (2, g.w)],
-            reads: &[x],
-            writes: &[out],
-        });
+    /// Encode deferred kernel `k`, its input written.
+    pub(super) fn encode(&self, k: Lazy) {
+        let x = self.need(&k.x);
+        let out = self.write(&k.out);
+        match k.kind {
+            LazyKind::Gemm {
+                w,
+                dims,
+                dtype,
+                silu,
+            } => {
+                assert!(
+                    !silu,
+                    "a GEMM read through `silu` is a gated MLP's, fused by its product"
+                );
+                let body = crate::interpreter::metal::pipelines::gemm_body(
+                    dims.m,
+                    dims.n,
+                    dims.k,
+                    self.has_nax(),
+                );
+                let (key, shape) =
+                    crate::interpreter::metal::pipelines::gemm_pipeline(dtype, dims, body)
+                        .unwrap_or_else(|e| panic!("gemm pipeline: {e}"));
+                self.launch(super::Launch {
+                    library: key.library_name,
+                    function: key.kernel_name,
+                    constants: &key.constants,
+                    threadgroups: shape.threadgroups,
+                    threads: shape.threads_per_threadgroup,
+                    binds: &[(0, out.start), (1, x.start), (2, w)],
+                    reads: &[x],
+                    writes: &[out],
+                });
+            }
+            LazyKind::Norm {
+                w,
+                rows,
+                width,
+                function,
+                eps,
+                offset,
+            } => self.launch(super::Launch {
+                library: "rmsnorm",
+                function,
+                constants: &norm_constants(rows, width, eps, offset),
+                threadgroups: (rows, 1, 1),
+                threads: (norm_threads(width), 1, 1),
+                binds: &[(0, out.start), (1, x.start), (2, w)],
+                reads: &[x],
+                writes: &[out],
+            }),
+        }
     }
 }
 
@@ -91,125 +176,136 @@ pub fn embed<M, T: Dim, V: Dim, D: Dim>(
     out
 }
 
-/// RMS-normalize each row of `x` by gain `w` — and, when `x` is a residual sum not yet taken,
-/// take it in the same pass: the sum stored in place, the normed row beside it. A sum onto the
-/// embedded rows runs as its own fused add-norm, the normed row over the addend: a row program
-/// never reads them (main's fold: `tape_folding`'s `row_programs`).
+/// RMS-normalize each row of `x` by gain `w`: deferred, so a reader needing it with others encodes
+/// it in their wave — and, when `x` is a residual sum not yet taken, the sum taken in the same
+/// pass: stored in place, the normed row beside it. A sum onto the embedded rows runs as its own
+/// fused add-norm, the normed row over the addend: a row program never reads them (main's fold:
+/// `tape_folding`'s `row_programs`).
 pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>) -> Act<T, D> {
-    let pending = tr.take_pending(&x);
-    let x = tr.need(&x.place);
-    match pending {
-        None => {
-            let out = tr.act::<T, D>();
-            let o = tr.write(&out.place);
-            tr.launch(super::Launch {
-                library: "rmsnorm",
-                function: "rmsnorm_bf16_s_f16_specialized",
-                constants: &[
-                    C::uint(0, T::N),
-                    C::uint(1, D::N),
-                    C::float(2, M::EPS),
-                    C::float(3, 0.0),
-                    C::uint(4, norm_threads(D::N)),
-                ],
-                threadgroups: (T::N, 1, 1),
-                threads: (norm_threads(D::N), 1, 1),
-                binds: &[(0, o.start), (1, x.start), (2, w.addr)],
-                reads: &[x],
-                writes: &[o],
-            });
-            out
-        }
-        Some(delta) if x.start == tr.embedded.get() => {
-            let d = tr.need(&delta.place);
-            tr.launch(super::Launch {
-                library: "fused_add_rmsnorm",
-                function: "fused_add_rmsnorm_bf16_s_f16_specialized",
-                constants: &[
-                    C::uint(0, T::N),
-                    C::uint(1, D::N),
-                    C::float(2, M::EPS),
-                    C::float(3, 0.0),
-                    C::uint(4, norm_threads(D::N)),
-                ],
-                threadgroups: (T::N, 1, 1),
-                threads: (norm_threads(D::N), 1, 1),
-                binds: &[(0, x.start), (1, d.start), (2, w.addr)],
-                reads: &[x, d],
-                writes: &[x, d],
-            });
-            delta
-        }
-        Some(delta) => {
-            let d = tr.need(&delta.place);
-            let out = tr.act::<T, D>();
-            let o = tr.write(&out.place);
-            // The row program: r2 = in0 + in1, r3 = norm(r2) · gain 0; the sum to out0, the
-            // normed row to out1.
-            const LOAD_0: u32 = 0;
-            const LOAD_1: u32 = 0x110;
-            const ADD: u32 = 0x1021;
-            const NORM: u32 = 0x232;
-            const STORE_SUM: u32 = 0x205;
-            const STORE_NORMED: u32 = 0x315;
-            tr.launch(super::Launch {
-                library: "row_program",
-                function: "row_program_bf16_s_f16",
-                constants: &[
-                    C::uint(0, D::N),
-                    C::uint(1, norm_threads(D::N)),
-                    C::uint(2, 6),
-                    C::uint(3, LOAD_0),
-                    C::float(4, 0.0),
-                    C::float(5, 0.0),
-                    C::uint(6, LOAD_1),
-                    C::float(7, 0.0),
-                    C::float(8, 0.0),
-                    C::uint(9, ADD),
-                    C::float(10, 0.0),
-                    C::float(11, 0.0),
-                    C::uint(12, NORM),
-                    C::float(13, M::EPS),
-                    C::float(14, 0.0),
-                    C::uint(15, STORE_SUM),
-                    C::float(16, 0.0),
-                    C::float(17, 0.0),
-                    C::uint(18, STORE_NORMED),
-                    C::float(19, 0.0),
-                    C::float(20, 0.0),
-                ],
-                threadgroups: (T::N, 1, 1),
-                threads: (norm_threads(D::N), 1, 1),
-                binds: &[
-                    (0, d.start),
-                    (1, x.start),
-                    (4, x.start),
-                    (5, o.start),
-                    (7, w.addr),
-                ],
-                reads: &[d, x],
-                writes: &[x, o],
-            });
-            out
-        }
+    let f = M::FACTS;
+    let (eps, offset) = (f.eps().get(), f.norm_offset().get());
+    let Some(delta) = tr.take_pending(&x) else {
+        let out = tr.act::<T, D>();
+        tr.defer(Lazy {
+            x: x.place,
+            out: out.place.clone(),
+            kind: LazyKind::Norm {
+                w: w.addr,
+                rows: T::N,
+                width: D::N,
+                function: rmsnorm_kernel_static_name(&f, f.scale_dtype()),
+                eps,
+                offset,
+            },
+        });
+        return out;
+    };
+    tr.need_all(&[&delta.place, &x.place]);
+    tr.flush_readers(&x.place);
+    let (d, xs) = (delta.place.span(), x.place.span());
+    if xs.start == tr.embedded.get() {
+        tr.flush_readers(&delta.place);
+        tr.launch(super::Launch {
+            library: "fused_add_rmsnorm",
+            function: fused_add_rmsnorm_kernel_static_name(&f, f.scale_dtype()),
+            constants: &norm_constants(T::N, D::N, eps, offset),
+            threadgroups: (T::N, 1, 1),
+            threads: (norm_threads(D::N), 1, 1),
+            binds: &[(0, xs.start), (1, d.start), (2, w.addr)],
+            reads: &[xs, d],
+            writes: &[xs, d],
+        });
+        return delta;
     }
+    let out = tr.act::<T, D>();
+    let o = tr.write(&out.place);
+    // The row program: r2 = in0 + in1, r3 = norm(r2) · (gain 0 + offset); the sum to out0, the
+    // normed row to out1.
+    const LOAD_0: u32 = 0;
+    const LOAD_1: u32 = 0x110;
+    const ADD: u32 = 0x1021;
+    const NORM: u32 = 0x232;
+    const STORE_SUM: u32 = 0x205;
+    const STORE_NORMED: u32 = 0x315;
+    tr.launch(super::Launch {
+        library: "row_program",
+        function: row_program_kernel_static_name(&f, f.scale_dtype()),
+        constants: &[
+            C::uint(0, D::N),
+            C::uint(1, norm_threads(D::N)),
+            C::uint(2, 6),
+            C::uint(3, LOAD_0),
+            C::float(4, 0.0),
+            C::float(5, 0.0),
+            C::uint(6, LOAD_1),
+            C::float(7, 0.0),
+            C::float(8, 0.0),
+            C::uint(9, ADD),
+            C::float(10, 0.0),
+            C::float(11, 0.0),
+            C::uint(12, NORM),
+            C::float(13, eps),
+            C::float(14, offset),
+            C::uint(15, STORE_SUM),
+            C::float(16, 0.0),
+            C::float(17, 0.0),
+            C::uint(18, STORE_NORMED),
+            C::float(19, 0.0),
+            C::float(20, 0.0),
+        ],
+        threadgroups: (T::N, 1, 1),
+        threads: (norm_threads(D::N), 1, 1),
+        binds: &[
+            (0, d.start),
+            (1, xs.start),
+            (4, xs.start),
+            (5, o.start),
+            (7, w.addr),
+        ],
+        reads: &[d, xs],
+        writes: &[xs, o],
+    });
+    out
 }
 
 /// `x · w`: deferred, so its reader may fuse it.
-pub fn gemm<M, T: Dim, K: Dim, N: Dim>(tr: &Run<'_, M>, x: Act<T, K>, w: W2<K, N>) -> Act<T, N> {
+pub fn gemm<M: Model, T: Dim, K: Dim, N: Dim>(
+    tr: &Run<'_, M>,
+    x: Act<T, K>,
+    w: W2<K, N>,
+) -> Act<T, N> {
     let out = tr.act::<T, N>();
-    tr.defer_gemm(LazyGemm {
+    tr.defer(Lazy {
         x: x.place,
-        w: w.addr,
         out: out.place.clone(),
-        dims: GemmDims {
-            m: T::N,
-            n: N::N,
-            k: K::N,
+        kind: LazyKind::Gemm {
+            w: w.addr,
+            dims: GemmDims {
+                m: T::N,
+                n: N::N,
+                k: K::N,
+            },
+            dtype: M::FACTS.act_dtype(),
+            silu: false,
         },
-        silu: false,
     });
     out
+}
+
+/// `[T, Hd · H]` as `[H · T, Hd]`: each head a row of its own, the same bytes.
+pub fn split_heads<M, T: Dim, Hd: Dim, H: Dim>(
+    _tr: &Run<'_, M>,
+    x: Act<T, super::Mul<Hd, H>>,
+) -> Act<super::Mul<H, T>, Hd> {
+    Act::of(x.place)
+}
+
+/// `[H · T, Hd]` as `[T, Hd · H]`: [`split_heads`]' inverse.
+pub fn merge_heads<M, T: Dim, Hd: Dim, H: Dim>(
+    _tr: &Run<'_, M>,
+    x: Act<super::Mul<H, T>, Hd>,
+) -> Act<T, super::Mul<Hd, H>> {
+    Act::of(x.place)
 }
 
 /// `silu(x)`: a GEMM's, taken by the product its gated MLP forms.
@@ -224,18 +320,39 @@ pub fn silu<M, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
 /// `a · b`: a gated MLP's `silu(x · gate) · (x · up)`, one kernel over the packed `[gate; up]`
 /// rows.
 pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
-    let gate = tr
-        .take_lazy(&a.place)
-        .expect("the product of a gated MLP reads its gate GEMM");
-    let up = tr
-        .take_lazy(&b.place)
-        .expect("the product of a gated MLP reads its up GEMM");
-    let packed = gate.w + gate.dims.n as u64 * gate.dims.k as u64 * 2;
+    let (gate, up) = (tr.take_lazy(&a.place), tr.take_lazy(&b.place));
+    let (
+        Some(Lazy {
+            x,
+            kind:
+                LazyKind::Gemm {
+                    w: gate_w,
+                    dims,
+                    silu: true,
+                    ..
+                },
+            ..
+        }),
+        Some(Lazy {
+            x: up_x,
+            kind:
+                LazyKind::Gemm {
+                    w: up_w,
+                    silu: false,
+                    ..
+                },
+            ..
+        }),
+    ) = (gate, up)
+    else {
+        panic!("a gated MLP's product reads its gate GEMM through `silu` and its up GEMM");
+    };
+    let packed = gate_w + dims.n as u64 * dims.k as u64 * 2;
     assert!(
-        gate.silu && !up.silu && Rc::ptr_eq(&gate.x, &up.x) && up.w == packed,
+        Rc::ptr_eq(&x, &up_x) && up_w == packed,
         "a gated MLP's gate and up read one row through `[gate; up]` packed weights"
     );
-    let x = tr.need(&gate.x);
+    let x = tr.need(&x);
     let out = tr.act::<T, D>();
     let o = tr.write(&out.place);
     tr.launch(super::Launch {
@@ -244,12 +361,12 @@ pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Ac
         constants: &[
             C::uint(3, T::N),
             C::uint(4, D::N),
-            C::uint(5, gate.dims.k),
+            C::uint(5, dims.k),
             C::boolean(9, false),
         ],
         threadgroups: (D::N.div_ceil(4), 1, 1),
         threads: (256, 1, 1),
-        binds: &[(0, o.start), (1, x.start), (2, gate.w)],
+        binds: &[(0, o.start), (1, x.start), (2, gate_w)],
         reads: &[x],
         writes: &[o],
     });
@@ -305,11 +422,8 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
     kv: KvLayer,
     _block_table: BlockTable,
 ) -> Act<T, super::Mul<Vd, H>> {
-    let (qs, ks, vs) = (
-        tr.need(&q.act.place),
-        tr.need(&k.act.place),
-        tr.need(&v.act.place),
-    );
+    tr.need_all(&[&q.act.place, &k.act.place, &v.act.place]);
+    let (qs, ks, vs) = (q.act.place.span(), k.act.place.span(), v.act.place.span());
     let layer = LayerId(kv.0);
     let rt = |kind| tr.runtime(kind);
     let (hd, nq, nkv) = (Hd::N, H::N, Kv::N);
