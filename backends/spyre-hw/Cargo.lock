@@ -2184,6 +2184,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "scratchy-tensors",
+ "serde",
  "serde_json",
  "syn 3.0.9",
 ]
@@ -2201,6 +2202,7 @@ dependencies = [
  "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-tensors",
+ "serde",
  "serde_json",
  "syn 3.0.9",
  "tracing",

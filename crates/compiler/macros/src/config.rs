@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+
 use crate::draft_capture::DRAFT_CAPTURE_LAYERS;
 use crate::hf_config::{extract_bounds, normalize_hf_config};
 use crate::quantization::QuantizationConfig;
@@ -301,10 +303,10 @@ pub fn expert_body(
     }
 }
 
-/// On-disk safetensors layout for a vision tower. Drives
-/// [`crate::codegen::safetensors_prefix`] for `Prelude::Vision`
-/// programs. Field semantics in [`ModelParams::vision_layout`].
-#[derive(Clone, Debug)]
+/// On-disk safetensors layout for a vision tower (`vision_safetensors_layout`). Drives
+/// [`crate::codegen::safetensors_prefix`] for `Prelude::Vision` programs.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VisionSafetensorsLayout {
     /// Disk root for unindexed weights (e.g. `visual` for Qwen2-VL,
     /// `vision_tower.vision_model` for Gemma3-MM SigLIP).
@@ -319,22 +321,21 @@ pub struct VisionSafetensorsLayout {
     /// prefix. Example: `{"mm" → "multi_modal_projector"}` routes
     /// Gemma3-MM's `mm.mm_soft_emb_norm` to disk
     /// `multi_modal_projector.mm_soft_emb_norm`.
+    #[serde(default)]
     pub subtrees: BTreeMap<String, String>,
 }
 
-impl VisionSafetensorsLayout {}
-
-/// d_model fingerprint key + dim — see [`ModelParams::vision_d_model_fingerprint`].
-#[derive(Clone, Debug)]
+/// d_model fingerprint key + dim (`vision_d_model_fingerprint`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VisionDModelFingerprint {
     pub key: String,
     pub dim: usize,
 }
 
-impl VisionDModelFingerprint {}
-
-/// Patch-embed flatten target — see [`ModelParams::vision_patch_embed_flatten`].
-#[derive(Clone, Debug)]
+/// Patch-embed flatten target (`vision_patch_embed_flatten`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VisionPatchEmbedFlatten {
     pub key: String,
     pub leading_dim: usize,
@@ -344,10 +345,9 @@ pub struct VisionPatchEmbedFlatten {
     /// channels-FIRST `[in, kt, kh, kw]` patch packing. `false` (the
     /// default) does a plain reshape — correct for channels-first
     /// (torch/SigLIP `[out, in, p, p]`) checkpoints.
+    #[serde(default)]
     pub channels_last: bool,
 }
-
-impl VisionPatchEmbedFlatten {}
 
 /// Arch-agnostic rope-scaling flavor parsed from `config.json`.
 /// Integer-valued `original_max_position_embeddings` is kept as
@@ -414,10 +414,6 @@ pub enum ConfigError {
         path: PathBuf,
         source: crate::quantization::ParseError,
     },
-    BadQuantizations {
-        path: PathBuf,
-        reason: &'static str,
-    },
     /// A `#[vision_forward]` config (verbatim HF VL-wrapper
     /// checkpoint) is missing a field the per-family `vision_*`
     /// bound derivation needs, or its arch family is unknown to
@@ -426,11 +422,9 @@ pub enum ConfigError {
         path: PathBuf,
         reason: String,
     },
-    /// A malformed `configs/<arch>/arch.json` — bad shape, bad enum
-    /// value, or an unknown key. Unknown keys are an ERROR rather than
-    /// a silent no-op: a typo'd declaration that quietly did nothing
-    /// would mis-emit the arch, which is exactly what the token
-    /// surface this file replaces was careful to prevent.
+    /// Arch declarations (`configs/<arch>/arch.json`, or a checkpoint's drift over them) that
+    /// read but contradict each other or what they name. A bad shape, a bad enum value or an
+    /// unknown key is [`Self::Json`]: the schema's types refuse it as the file is read.
     ArchJson {
         path: PathBuf,
         reason: String,
@@ -484,9 +478,6 @@ impl std::fmt::Display for ConfigError {
             }
             Self::Quantization { path, source } => {
                 write!(f, "scheme in {}: {source}", path.display())
-            }
-            Self::BadQuantizations { path, reason } => {
-                write!(f, "{}: {reason}", path.display())
             }
             Self::VisionDerivation { path, reason } => {
                 write!(f, "vision config {}: {reason}", path.display())
@@ -847,7 +838,7 @@ fn load_dir_mode(
     // itself (which name an (arch, stem) pair legitimately owns) lives at
     // `VISION_ARCH_FOR_STEM` and `feature_candidates` above.
     //
-    // A base whose feature isn't enabled is skipped BEFORE `read_json_file`
+    // A base whose feature isn't enabled is skipped BEFORE `read_json`
     // ever opens it below — the point being an unselected model's JSON is
     // never even read, let alone forward-expanded.
     let arch_name = dir
@@ -916,7 +907,7 @@ fn load_dir_mode(
             };
             for config in &configs {
                 let head_path = arch_dir.join(format!("{config}.json"));
-                let (_, head_json) = read_json_file(&head_path)?;
+                let head_json = read_json(&head_path)?;
                 let layers: Vec<u64> = crate::arch_spec::json_path(&head_json, path)
                     .and_then(|v| v.as_array())
                     .and_then(|a| a.iter().map(|v| v.as_u64()).collect())
@@ -946,7 +937,7 @@ fn load_dir_mode(
     for target_arch in spec.checkpoint_of.iter().filter(|_| mtp_heads) {
         for p in model_configs(&configs_root.join(target_arch))? {
             if model_feature_enabled(target_arch, &stem_of(&p)?)
-                && carries_head(spec, &read_json_file(&p)?.1)
+                && carries_head(spec, &read_json(&p)?)
             {
                 in_checkpoint.push(p);
             }
@@ -980,7 +971,7 @@ fn load_dir_mode(
     let mut base_raw: Vec<(PathBuf, String, serde_json::Value)> = Vec::new();
     for p in &base_paths {
         let stem = stem_of(p)?;
-        // Per-model gate: skip entirely — never even `read_json_file` —
+        // Per-model gate: skip entirely — never even `read_json` —
         // when this base's `<stem>` (or `<arch>-<stem>`) feature isn't enabled
         // and it isn't the head of a selected target (`in_checkpoint`,
         // `head_target_selected`). Every quant variant synthesized from this
@@ -994,7 +985,7 @@ fn load_dir_mode(
             continue;
         }
         selected_configs().lock().unwrap().insert(p.clone());
-        let (raw, mut json) = read_json_file(p)?;
+        let mut json: serde_json::Value = read_json(p)?;
         if ["scheme", "quantization", "quantization_config"]
             .iter()
             .any(|key| json.get(key).is_some())
@@ -1032,7 +1023,6 @@ fn load_dir_mode(
             total_models_emitted_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         base_raw.push((p.clone(), stem, json));
-        let _ = raw;
     }
 
     // Overlay synthesis. Each arch's `quantizations.json` lists its
@@ -1182,7 +1172,7 @@ fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_jso
 /// Test-only: the macro reads configs through the directory walk, not one file at a time.
 #[cfg(any(test, feature = "test-support"))]
 pub fn load_file(path: &Path) -> Result<ModelParams, ConfigError> {
-    let (_, json) = read_json_file(path)?;
+    let json = read_json(path)?;
     let stem = stem_of(path)?;
     // The arch's declarations are part of what a config means (its RoPE base where the config
     // omits it, its key aliases): read them as the walk does, never a default spec.
@@ -1205,7 +1195,7 @@ fn apply_overrides_file(
 ) -> Result<(), ConfigError> {
     let path = dir.join(format!("{stem}.overrides.json"));
     if path.exists() {
-        let (_, override_json) = read_json_file(&path)?;
+        let override_json = read_json(&path)?;
         deep_merge(json, &override_json);
         tracked.push(path);
     }
@@ -1270,10 +1260,10 @@ pub fn load_file_with_preset(
         .parent()
         .ok_or_else(|| ConfigError::NotADirectory(config_path.to_path_buf()))?;
 
-    let (_, mut base_json) = read_json_file(config_path)?;
+    let mut base_json = read_json(config_path)?;
     let mut tracked: Vec<PathBuf> = Vec::new();
     apply_overrides_file(dir, &base_stem, &mut base_json, &mut tracked)?;
-    let (_, preset_json) = read_json_file(preset_path)?;
+    let preset_json = read_json(preset_path)?;
     let merged = merge_variant_config(
         dir,
         dir,
@@ -1338,7 +1328,7 @@ fn load_file_declared_mode(
     let dir = config_path
         .parent()
         .ok_or_else(|| ConfigError::NotADirectory(config_path.to_path_buf()))?;
-    let (_, mut json) = read_json_file(config_path)?;
+    let mut json = read_json(config_path)?;
     let mut tracked: Vec<PathBuf> = Vec::new();
     apply_overrides_file(dir, &stem, &mut json, &mut tracked)?;
     let spec = load_arch_json(dir)?;
@@ -1361,7 +1351,7 @@ pub fn load_head_file(
     head_arch_dir: &Path,
 ) -> Result<ModelParams, ConfigError> {
     let stem = stem_of(target_config_path)?;
-    let (_, mut json) = read_json_file(target_config_path)?;
+    let mut json = read_json(target_config_path)?;
     let mut tracked: Vec<PathBuf> = Vec::new();
     apply_overrides_file(head_arch_dir, &stem, &mut json, &mut tracked)?;
     let spec = load_arch_json(head_arch_dir)?;
@@ -1381,8 +1371,8 @@ pub fn load_head_file_with_preset(
     let target_dir = target_config_path
         .parent()
         .ok_or_else(|| ConfigError::NotADirectory(target_config_path.to_path_buf()))?;
-    let (_, base_json) = read_json_file(target_config_path)?;
-    let (_, preset_json) = read_json_file(preset_path)?;
+    let base_json = read_json(target_config_path)?;
+    let preset_json = read_json(preset_path)?;
     let mut tracked: Vec<PathBuf> = Vec::new();
     let merged = merge_variant_config(
         head_arch_dir,
@@ -1445,7 +1435,7 @@ fn read_presets<'a>(
     };
     for preset in declared.iter().filter(|p| selected(&p.name)) {
         let path = preset_root(dir)?.join(format!("{}.json", preset.name));
-        let (_, json) = read_json_file(&path)?;
+        let json = read_json(&path)?;
         if target.lowers_preset(&preset_storages(&json, &path)?) {
             presets.active.push(ActivePreset { preset, path, json });
         } else {
@@ -1473,29 +1463,71 @@ fn preset_storages(
         .collect())
 }
 
-/// Read + parse a JSON file, returning the raw string (for
-/// diagnostics) and the parsed `Value`. Centralized so
-/// `ConfigError::{Io, Json}` always carry the right path.
-fn read_json_file(path: &Path) -> Result<(String, serde_json::Value), ConfigError> {
+/// Read a JSON file as `T` — a verbatim config as a `Value`, a file scratchy authors as the type
+/// that states its schema. Centralized so `ConfigError::{Io, Json}` always carry the right path.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let json: serde_json::Value =
-        serde_json::from_str(&contents).map_err(|source| ConfigError::Json {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok((contents, json))
+    serde_json::from_str(&contents).map_err(|source| ConfigError::Json {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
-/// A preset an arch's `quantizations.json` declares, and the arch's configs it applies to.
+/// An arch's `quantizations.json`: the presets it declares.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuantizationsJson {
+    #[serde(rename = "_comment")]
+    _comment: Option<serde::de::IgnoredAny>,
+    quantizations: Vec<DeclaredPreset>,
+}
+
+/// A preset an arch's `quantizations.json` declares, and the arch's configs it applies to: a bare
+/// preset name (`"fp8-..."`), or a single-key object stating its preset's `"configs"`.
+#[derive(Deserialize)]
+#[serde(try_from = "PresetEntry")]
 struct DeclaredPreset {
     name: String,
     /// The object form's `"configs"` (`{"<preset>": {"configs": ["<stem>", ...]}}`): the configs
     /// whose checkpoints the preset's recipe is, for a recipe one checkpoint's per-module map
     /// completes (`<stem>-<preset>.overrides.json`). `None`: every config of the arch.
     configs: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PresetEntry {
+    Every(String),
+    Scoped(BTreeMap<String, PresetScope>),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetScope {
+    configs: Option<Vec<String>>,
+}
+
+impl TryFrom<PresetEntry> for DeclaredPreset {
+    type Error = String;
+
+    fn try_from(entry: PresetEntry) -> Result<Self, String> {
+        match entry {
+            PresetEntry::Every(name) => Ok(Self {
+                name,
+                configs: None,
+            }),
+            PresetEntry::Scoped(scoped) => {
+                let mut scoped = scoped.into_iter();
+                match (scoped.next(), scoped.next()) {
+                    (Some((name, PresetScope { configs })), None) => Ok(Self { name, configs }),
+                    _ => Err("a scoped preset is an object of one key".to_string()),
+                }
+            }
+        }
+    }
 }
 
 impl DeclaredPreset {
@@ -1505,50 +1537,14 @@ impl DeclaredPreset {
     }
 }
 
-/// The presets declared in an arch's `quantizations.json` (empty if the arch has none). Each entry
-/// is either a bare preset name (`"fp8-..."`) or a single-key object: its preset's
-/// `"configs"`.
+/// The presets declared in an arch's `quantizations.json` (empty if the arch has none).
 /// Shared by the dense suppression and the overlay-synthesis loop in
 /// `load_dir_mode`, so the two can never see a different preset list.
 fn declared_presets(quantizations_path: &Path) -> Result<Vec<DeclaredPreset>, ConfigError> {
     if !quantizations_path.is_file() {
         return Ok(Vec::new());
     }
-    let (_, qjson) = read_json_file(quantizations_path)?;
-    let bad = |reason| ConfigError::BadQuantizations {
-        path: quantizations_path.to_path_buf(),
-        reason,
-    };
-    let entries = qjson
-        .get("quantizations")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| bad("expected `{\"quantizations\": [<entry>, ...]}` array"))?;
-    let mut out = Vec::new();
-    for v in entries {
-        if let Some(s) = v.as_str() {
-            out.push(DeclaredPreset {
-                name: s.to_string(),
-                configs: None,
-            });
-        } else if let Some(obj) = v.as_object()
-            && let Some((name, body)) = obj.iter().next()
-            && obj.len() == 1
-        {
-            let configs = match body.get("configs") {
-                None => None,
-                Some(list) => Some(
-                    (list.as_array())
-                        .and_then(|a| a.iter().map(|s| s.as_str().map(str::to_string)).collect())
-                        .ok_or_else(|| bad("a preset's `configs` must be an array of stems"))?,
-                ),
-            };
-            out.push(DeclaredPreset {
-                name: name.clone(),
-                configs,
-            });
-        }
-    }
-    Ok(out)
+    Ok(read_json::<QuantizationsJson>(quantizations_path)?.quantizations)
 }
 
 /// The names of [`declared_presets`].
@@ -1644,7 +1640,7 @@ fn head_target(
     let configs = (source_path.parent().and_then(Path::parent))
         .ok_or_else(|| ConfigError::NotADirectory(source_path.to_path_buf()))?;
     let path = configs.join(format!("{target}.json"));
-    let (_, target_json) = read_json_file(&path)?;
+    let target_json: serde_json::Value = read_json(&path)?;
     // A composite checkpoint config (gemma4's) nests its text backbone's fields under
     // `text_config`.
     let backbone = |key: &str| {
@@ -1762,75 +1758,70 @@ fn parse_tie_word_embeddings(json: &serde_json::Value) -> Option<bool> {
 fn resolve_arch_spec(
     declared: &crate::arch_spec::DeclaredArchSpec,
     json: &serde_json::Value,
-    source_stem: &str,
-) -> crate::arch_spec::DeclaredArchSpec {
-    let mut a = declared.clone();
-    if let Some(l) = extract_vision_layout(json) {
-        a.safetensors = Some(l);
+    source_path: &Path,
+) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
+    let drift = Drift::deserialize(json).map_err(|source| ConfigError::Json {
+        path: source_path.to_path_buf(),
+        source,
+    })?;
+    drift.over(declared.clone(), source_path)
+}
+
+/// The arch facts a checkpoint may restate over its arch's, by the same key in its config or its
+/// `<stem>.overrides.json` — one schema for both tiers ([`load_arch_json`] reads `arch.json`'s
+/// through it too), so the two can never disagree about a fact's shape. A config states none of
+/// them unless it means to.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Drift {
+    vision_safetensors_layout: Option<VisionSafetensorsLayout>,
+    vision_d_model_fingerprint: Option<VisionDModelFingerprint>,
+    vision_patch_embed_flatten: Option<VisionPatchEmbedFlatten>,
+    vision_pos_embed_key: Option<String>,
+    vision_rope_style: Option<crate::arch_spec::VisionRopeStyle>,
+    vision_pos_emb_interp: Option<crate::arch_spec::PosEmbInterp>,
+    /// Block-norm eps (modeling-code hardcodes differ per arch); 1e-6 where none states one.
+    vision_norm_eps: Option<f64>,
+    decoder_safetensors_prefix: Option<String>,
+    decoder_safetensors_root: Option<String>,
+    scale_dtype: Option<scratchy_tensors::ScaleDtype>,
+    weight_leaf_renames: Option<BTreeMap<String, String>>,
+}
+
+impl Drift {
+    /// `spec` with each fact this tier (read from `path`) states stated over it.
+    fn over(
+        self,
+        spec: crate::arch_spec::DeclaredArchSpec,
+        path: &Path,
+    ) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
+        let spec = crate::arch_spec::DeclaredArchSpec {
+            safetensors: self.vision_safetensors_layout.or(spec.safetensors),
+            fingerprint: self.vision_d_model_fingerprint.or(spec.fingerprint),
+            patch_embed_flatten: self.vision_patch_embed_flatten.or(spec.patch_embed_flatten),
+            pos_embed_key: self.vision_pos_embed_key.or(spec.pos_embed_key),
+            rope_style: self.vision_rope_style.or(spec.rope_style),
+            pos_emb_interp: self.vision_pos_emb_interp.or(spec.pos_emb_interp),
+            vision_norm_eps: self.vision_norm_eps.or(spec.vision_norm_eps),
+            decoder_prefix: self.decoder_safetensors_prefix.or(spec.decoder_prefix),
+            decoder_root: self.decoder_safetensors_root.or(spec.decoder_root),
+            scale_dtype: self.scale_dtype.or(spec.scale_dtype),
+            weight_leaf_renames: match self.weight_leaf_renames {
+                Some(renames) => renames.into_iter().collect(),
+                None => spec.weight_leaf_renames,
+            },
+            ..spec
+        };
+        match spec.decoder_prefix.is_some() && spec.decoder_root.is_some() {
+            true => Err(ConfigError::ArchJson {
+                path: path.to_path_buf(),
+                reason: "decoder_safetensors_prefix (a wrapper around `model`) and \
+                         decoder_safetensors_root (a rename of `model`) are exclusive"
+                    .to_string(),
+            }),
+            false => Ok(spec),
+        }
     }
-    if let Some(f) = extract_vision_d_model_fingerprint(json) {
-        a.fingerprint = Some(f);
-    }
-    if let Some(p) = extract_vision_patch_embed_flatten(json) {
-        a.patch_embed_flatten = Some(p);
-    }
-    if let Some(k) = json.get("vision_pos_embed_key").and_then(|v| v.as_str()) {
-        a.pos_embed_key = Some(k.to_string());
-    }
-    if let Some(s) = json.get("vision_rope_style").and_then(|v| v.as_str()) {
-        assert!(
-            matches!(s, "neox_hw" | "interleaved_xy"),
-            "config `{source_stem}`: unknown vision_rope_style `{s}`",
-        );
-        a.rope_style = Some(s.to_string());
-    }
-    if let Some(s) = json.get("vision_pos_emb_interp").and_then(|v| v.as_str()) {
-        assert!(
-            matches!(s, "bilinear" | "bicubic"),
-            "config `{source_stem}`: unknown vision_pos_emb_interp `{s}`",
-        );
-        a.pos_emb_interp = Some(s.to_string());
-    }
-    if let Some(p) = json
-        .get("decoder_safetensors_prefix")
-        .and_then(|v| v.as_str())
-    {
-        a.decoder_prefix = Some(p.to_string());
-    }
-    if let Some(r) = json
-        .get("decoder_safetensors_root")
-        .and_then(|v| v.as_str())
-    {
-        a.decoder_root = Some(r.to_string());
-    }
-    assert!(
-        a.decoder_prefix.is_none() || a.decoder_root.is_none(),
-        "config `{source_stem}`: decoder_safetensors_prefix (a wrapper around `model`) and \
-         decoder_safetensors_root (a rename of `model`) are exclusive",
-    );
-    if let Some(s) = json.get("scale_dtype").and_then(|v| v.as_str()) {
-        assert!(
-            matches!(s, "f16" | "bf16"),
-            "config `{source_stem}`: unknown scale_dtype `{s}` (f16|bf16)",
-        );
-        a.scale_dtype = Some(s.to_string());
-    }
-    if let Some(m) = json.get("weight_leaf_renames").and_then(|v| v.as_object()) {
-        let mut v: Vec<(String, String)> = m
-            .iter()
-            .map(|(k, val)| {
-                (
-                    k.clone(),
-                    val.as_str()
-                        .expect("weight_leaf_renames values must be strings")
-                        .to_string(),
-                )
-            })
-            .collect();
-        v.sort();
-        a.weight_leaf_renames = v;
-    }
-    a
 }
 
 /// The config's Mamba-2 `time_step_limit` when it can bind — mlx-lm `compute_dt`'s
@@ -1942,7 +1933,7 @@ fn model_params_from_json(
     let rope_scaling = extract_rope_scaling(json);
     let rope_scaling_hash = json.get("rope_scaling").map(hash_json_value);
     let mrope_section = extract_mrope_section(json);
-    let arch = resolve_arch_spec(spec, json, source_stem);
+    let arch = resolve_arch_spec(spec, json, source_path)?;
     let expert_activation = ExpertActivation::of(json);
 
     derived.extend(apply_generic_bound_defaults(&mut bounds));
@@ -2037,20 +2028,17 @@ fn vision_params_from_json(
     // one real float the vision glue reads (`vision_norm_eps`).
     let mut scalars: BTreeMap<String, f64> =
         bounds.iter().map(|(k, v)| (k.clone(), *v as f64)).collect();
-    // Block-norm eps: explicit flat key (drift surface) → arch-declared
-    // value (modeling-code hardcodes differ per arch) → 1e-6.
-    let norm_eps = json
-        .get("vision_norm_eps")
-        .and_then(|v| v.as_f64())
-        .or(spec.vision_norm_eps)
-        .unwrap_or(1e-6);
-    scalars.insert("vision_norm_eps".to_string(), norm_eps);
+    let arch = resolve_arch_spec(spec, json, source_path)?;
+    // Block-norm eps: the drift tier's, else the arch's, else 1e-6.
+    scalars.insert(
+        "vision_norm_eps".to_string(),
+        arch.vision_norm_eps.unwrap_or(1e-6),
+    );
 
     let tie_word_embeddings = parse_tie_word_embeddings(json)
         .or(spec.tie_default)
         .unwrap_or(false);
     let quantization = parse_quantization(json, source_path)?;
-    let arch = resolve_arch_spec(spec, json, source_stem);
 
     // A vision arch MUST declare its on-disk structure — there is no
     // arch-keyed fallback table in this crate. Missing ⇒ the crate's
@@ -2132,204 +2120,127 @@ fn vision_params_from_json(
     })
 }
 
-/// Parse `vision_safetensors_layout`, if present. Missing or
-/// malformed → `None`; codegen falls back to
-/// [`VisionSafetensorsLayout::qwen_default`] in that case.
-fn extract_vision_layout(json: &serde_json::Value) -> Option<VisionSafetensorsLayout> {
-    let obj = json.get("vision_safetensors_layout")?.as_object()?;
-    let default_root = obj.get("default_root")?.as_str()?.to_string();
-    let layered_subpath = obj.get("layered_subpath")?.as_str()?.to_string();
-    let mut subtrees = BTreeMap::new();
-    if let Some(s) = obj.get("subtrees").and_then(|v| v.as_object()) {
-        for (k, v) in s {
-            if let Some(disk) = v.as_str() {
-                subtrees.insert(k.clone(), disk.to_string());
-            }
-        }
-    }
-    Some(VisionSafetensorsLayout {
-        default_root,
-        layered_subpath,
-        subtrees,
-    })
-}
-
-fn extract_vision_d_model_fingerprint(json: &serde_json::Value) -> Option<VisionDModelFingerprint> {
-    let obj = json.get("vision_d_model_fingerprint")?.as_object()?;
-    let key = obj.get("key")?.as_str()?.to_string();
-    let dim = obj.get("dim")?.as_u64()? as usize;
-    Some(VisionDModelFingerprint { key, dim })
-}
-
-fn extract_vision_patch_embed_flatten(json: &serde_json::Value) -> Option<VisionPatchEmbedFlatten> {
-    let obj = json.get("vision_patch_embed_flatten")?.as_object()?;
-    let key = obj.get("key")?.as_str()?.to_string();
-    let leading_dim = obj.get("leading_dim")?.as_u64()? as usize;
-    let channels_last = obj
-        .get("channels_last")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    Some(VisionPatchEmbedFlatten {
-        key,
-        leading_dim,
-        channels_last,
-    })
-}
-
-/// Load `configs/<arch>/arch.json` — THE arch's own declaration file.
+/// Load `configs/<arch>/arch.json` — THE arch's own declaration file ([`ArchJson`]).
 ///
 /// This is the per-arch tier of the same JSON surface the
 /// per-checkpoint `<stem>.overrides.json` files already use, and it
-/// deliberately reuses their key names (`scale_dtype`,
-/// `decoder_safetensors_prefix`, `vision_safetensors_layout`,
-/// `vision_d_model_fingerprint`, `vision_patch_embed_flatten`, …) and
-/// their extractors, so there is ONE vocabulary for "facts about an
-/// arch that aren't derivable from a verbatim HF config.json" rather
-/// than two. Precedence is unchanged in spirit: HF `config.json`
-/// (per size) → `arch.json` (per arch) → `<stem>.overrides.json`
-/// (per checkpoint), each winning over the one before it.
+/// deliberately reuses their key names and their schema ([`Drift`]), so
+/// there is ONE vocabulary for "facts about an arch that aren't
+/// derivable from a verbatim HF config.json" rather than two.
+/// Precedence is unchanged in spirit: HF `config.json` (per size) →
+/// `arch.json` (per arch) → `<stem>.overrides.json` (per checkpoint),
+/// each winning over the one before it.
 ///
 /// A missing file is not an error: an arch whose every fact IS
 /// derivable from its config.json declares nothing, and its DSL file
 /// stays a bare `#[forward] fn`.
 pub fn load_arch_json(dir: &Path) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
     let path = dir.join(ARCH_JSON);
-    let mut spec = crate::arch_spec::DeclaredArchSpec::default();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Ok(spec);
+    if !path.is_file() {
+        return Ok(crate::arch_spec::DeclaredArchSpec::default());
+    }
+    let arch: ArchJson = read_json(&path)?;
+    let invalid = |reason: String| ConfigError::ArchJson {
+        path: path.clone(),
+        reason,
     };
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|source| ConfigError::Json {
-            path: path.clone(),
-            source,
-        })?;
-
-    // Vision layout / fingerprint / patch-embed flatten: the SAME
-    // three extractors `resolve_arch_spec` runs over the per-checkpoint
-    // drift JSON, so the two tiers can never disagree about shape.
-    spec.safetensors = extract_vision_layout(&json);
-    spec.fingerprint = extract_vision_d_model_fingerprint(&json);
-    spec.patch_embed_flatten = extract_vision_patch_embed_flatten(&json);
-
-    // Scalars and strings. Enum-valued keys are validated here, at the
-    // single point they enter the compiler — the same check
-    // `resolve_arch_spec` applies to the drift tier.
-    let as_str = |k: &str| json.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    spec.pos_embed_key = as_str("vision_pos_embed_key");
-    spec.decoder_prefix = as_str("decoder_safetensors_prefix");
-    spec.decoder_root = as_str("decoder_safetensors_root");
-    if spec.decoder_prefix.is_some() && spec.decoder_root.is_some() {
-        return Err(ConfigError::ArchJson {
-            path: path.clone(),
-            reason: "decoder_safetensors_prefix and decoder_safetensors_root are exclusive"
-                .to_string(),
-        });
-    }
-    spec.drafter_repo_infix = as_str("drafter_repo_infix");
-    if let Some(v) = json.get("hf_architectures") {
-        spec.hf_architectures = v
-            .as_array()
-            .and_then(|a| a.iter().map(|s| s.as_str().map(str::to_string)).collect())
-            .ok_or_else(|| ConfigError::ArchJson {
-                path: path.clone(),
-                reason: "`hf_architectures` must be an array of strings".to_string(),
-            })?;
-    }
-    spec.vision_norm_eps = json.get("vision_norm_eps").and_then(|v| v.as_f64());
-    spec.tie_default = json.get("tie_default").and_then(|v| v.as_bool());
-    spec.head_targets = str_str_pairs(&path, &json, "head_targets")?;
     // A variant is its config's stem (dense) or `<config>-<preset>`, as the variant loop of
     // `load_dir_mode` names it.
     let presets = declared_preset_names(&dir.join("quantizations.json"))?;
     let config_of = |variant: &str| {
-        (spec.head_targets.iter()).find(|(config, _)| {
+        (arch.head_targets.iter()).find(|(config, _)| {
             config == variant || presets.iter().any(|p| format!("{config}-{p}") == variant)
         })
     };
     let mut published_as = Vec::new();
-    for (variant, repo) in str_str_pairs(&path, &json, "published_as")? {
-        let Some((config, target)) = config_of(&variant) else {
-            return Err(ConfigError::ArchJson {
-                path: path.clone(),
-                reason: format!(
-                    "`published_as` names `{variant}`, neither a `head_targets` config nor one at \
-                     a preset its quantizations.json declares"
-                ),
-            });
+    for (variant, repo) in &arch.published_as {
+        let Some((config, target)) = config_of(variant) else {
+            return Err(invalid(format!(
+                "`published_as` names `{variant}`, neither a `head_targets` config nor one at a \
+                 preset its quantizations.json declares"
+            )));
         };
         let other = (published_as.iter())
             .filter_map(|p: &crate::arch_spec::PublishedAs| config_of(&p.variant))
             .find(|(c, t)| t == target && c != config);
         if let Some((other, _)) = other {
-            return Err(ConfigError::ArchJson {
-                path: path.clone(),
-                reason: format!(
-                    "`published_as` names `{config}` and `{other}`, both drafters of `{target}`: \
-                     a target drafts with one by default"
-                ),
-            });
+            return Err(invalid(format!(
+                "`published_as` names `{config}` and `{other}`, both drafters of `{target}`: a \
+                 target drafts with one by default"
+            )));
         }
         published_as.push(crate::arch_spec::PublishedAs {
             config: config.clone(),
-            variant,
-            repo,
+            variant: variant.clone(),
+            repo: repo.clone(),
         });
     }
-    spec.published_as = published_as;
-    spec.checkpoint_prefix = as_str("checkpoint_prefix");
-    spec.reads_target_kv = json.get("reads_target_kv").and_then(|v| v.as_bool()) == Some(true);
-    let strings = |key: &str| -> Result<Option<Vec<String>>, ConfigError> {
-        crate::hf_config::string_list(&json, key).map_err(|reason| ConfigError::ArchJson {
-            path: path.clone(),
-            reason,
-        })
-    };
-    spec.borrows = strings("borrows")?;
-    spec.target_capture_layers = as_str("target_capture_layers");
-    spec.top_level_weights = strings("top_level_weights")?.unwrap_or_default();
-    // The facts the bounds read, by the one reader the macros crate's build script shares.
-    let facts = crate::hf_config::arch_facts(&json).map_err(|reason| ConfigError::ArchJson {
-        path: path.clone(),
-        reason,
-    })?;
-    spec.checkpoint_of = facts.checkpoint_of;
-    if spec.checkpoint_of.is_empty() != spec.checkpoint_prefix.is_none() {
-        return Err(ConfigError::ArchJson {
-            path: path.clone(),
-            reason: "`checkpoint_of` and `checkpoint_prefix` declare one fact (a head inside its \
-                     target's checkpoint): both or neither"
+    if arch.facts.checkpoint_of.is_empty() != arch.checkpoint_prefix.is_none() {
+        return Err(invalid(
+            "`checkpoint_of` and `checkpoint_prefix` declare one fact (a head inside its \
+             target's checkpoint): both or neither"
                 .to_string(),
-        });
+        ));
     }
+    let crate::hf_config::ArchFacts {
+        config_aliases,
+        bound_defaults,
+        checkpoint_of,
+        params,
+    } = arch.facts;
+    let declared = crate::arch_spec::DeclaredArchSpec {
+        hf_architectures: arch.hf_architectures,
+        drafter_repo_infix: arch.drafter_repo_infix,
+        head_targets: arch.head_targets,
+        published_as,
+        checkpoint_of,
+        checkpoint_prefix: arch.checkpoint_prefix,
+        reads_target_kv: arch.reads_target_kv,
+        borrows: arch.borrows,
+        target_capture_layers: arch.target_capture_layers,
+        top_level_weights: arch.top_level_weights,
+        tie_default: arch.tie_default,
+        bound_defaults,
+        scalar_defaults: arch.scalar_defaults,
+        config_aliases,
+        params,
+        ..Default::default()
+    };
+    arch.drift.over(declared, &path)
+}
 
-    if let Some(s) = as_str("vision_rope_style") {
-        check_enum(
-            &path,
-            "vision_rope_style",
-            &s,
-            &["neox_hw", "interleaved_xy"],
-        )?;
-        spec.rope_style = Some(s);
-    }
-    if let Some(s) = as_str("vision_pos_emb_interp") {
-        check_enum(&path, "vision_pos_emb_interp", &s, &["bilinear", "bicubic"])?;
-        spec.pos_emb_interp = Some(s);
-    }
-    if let Some(s) = as_str("scale_dtype") {
-        check_enum(&path, "scale_dtype", &s, &["f16", "bf16"])?;
-        spec.scale_dtype = Some(s);
-    }
-
-    spec.bound_defaults = facts.bound_defaults;
-    spec.scalar_defaults = str_f64_pairs(&path, &json, "scalar_defaults")?;
-    spec.config_aliases = facts.config_aliases;
-    spec.weight_leaf_renames = str_str_pairs(&path, &json, "weight_leaf_renames")?;
-    spec.params = facts.params;
-
-    // Typos must not silently no-op — the failure mode the token
-    // surface was careful about, kept here.
-    reject_unknown_keys(&path, &json)?;
-    Ok(spec)
+/// `configs/<arch>/arch.json`, as written. Every key is one of these: a typo or a stale key is
+/// refused, never a silent no-op that would mis-emit the arch.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchJson {
+    /// Prose, as the `.overrides.json` files carry it.
+    #[serde(rename = "_comment")]
+    _comment: Option<serde::de::IgnoredAny>,
+    /// The facts a checkpoint's drift may restate.
+    #[serde(flatten)]
+    drift: Drift,
+    /// The facts the bounds read, shared with the macros crate's build script.
+    #[serde(flatten)]
+    facts: crate::hf_config::ArchFacts,
+    #[serde(default)]
+    hf_architectures: Vec<String>,
+    drafter_repo_infix: Option<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
+    head_targets: Vec<(String, String)>,
+    /// Each compiled variant a target drafts with by default, and its Hub repo.
+    #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
+    published_as: Vec<(String, String)>,
+    checkpoint_prefix: Option<String>,
+    #[serde(default)]
+    reads_target_kv: bool,
+    borrows: Option<Vec<String>>,
+    target_capture_layers: Option<String>,
+    #[serde(default)]
+    top_level_weights: Vec<String>,
+    tie_default: Option<bool>,
+    #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
+    scalar_defaults: Vec<(String, f64)>,
 }
 
 /// Reserved (non-model) filename for the per-arch declaration file.
@@ -2344,110 +2255,6 @@ struct HeadFacts {
     capture_layers: Option<Vec<u64>>,
 }
 
-/// Every key `load_arch_json` understands. Anything else in an
-/// `arch.json` is a typo or a stale key, and is rejected.
-const ARCH_JSON_KEYS: &[&str] = &[
-    "vision_safetensors_layout",
-    "vision_d_model_fingerprint",
-    "vision_patch_embed_flatten",
-    "vision_pos_embed_key",
-    "vision_rope_style",
-    "vision_pos_emb_interp",
-    "vision_norm_eps",
-    "decoder_safetensors_prefix",
-    "decoder_safetensors_root",
-    "hf_architectures",
-    "drafter_repo_infix",
-    "head_targets",
-    "published_as",
-    "checkpoint_of",
-    "checkpoint_prefix",
-    "reads_target_kv",
-    "borrows",
-    "target_capture_layers",
-    "top_level_weights",
-    "scale_dtype",
-    "tie_default",
-    "bound_defaults",
-    "scalar_defaults",
-    "config_aliases",
-    "weight_leaf_renames",
-    "params",
-];
-
-fn reject_unknown_keys(path: &Path, json: &serde_json::Value) -> Result<(), ConfigError> {
-    let Some(obj) = json.as_object() else {
-        return Err(ConfigError::ArchJson {
-            path: path.to_path_buf(),
-            reason: "top level must be a JSON object".to_string(),
-        });
-    };
-    for k in obj.keys() {
-        // `_comment` is the established escape hatch in the existing
-        // `.overrides.json` files; keep it valid here too.
-        if k == "_comment" || ARCH_JSON_KEYS.contains(&k.as_str()) {
-            continue;
-        }
-        return Err(ConfigError::ArchJson {
-            path: path.to_path_buf(),
-            reason: format!("unknown key `{k}` (known: {})", ARCH_JSON_KEYS.join(", ")),
-        });
-    }
-    Ok(())
-}
-
-fn check_enum(path: &Path, key: &str, got: &str, allowed: &[&str]) -> Result<(), ConfigError> {
-    if allowed.contains(&got) {
-        return Ok(());
-    }
-    Err(ConfigError::ArchJson {
-        path: path.to_path_buf(),
-        reason: format!("unknown {key} `{got}` ({})", allowed.join("|")),
-    })
-}
-
-/// `{"a": 1, "b": 2}` → sorted `[(a,1), (b,2)]`. Sorted so the emit is
-/// order-stable regardless of how the file was written.
-fn str_f64_pairs(
-    path: &Path,
-    json: &serde_json::Value,
-    key: &str,
-) -> Result<Vec<(String, f64)>, ConfigError> {
-    let Some(obj) = json.get(key) else {
-        return Ok(Vec::new());
-    };
-    let obj = obj.as_object().ok_or_else(|| ConfigError::ArchJson {
-        path: path.to_path_buf(),
-        reason: format!("`{key}` must be an object"),
-    })?;
-    let mut out: Vec<(String, f64)> = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        let n = v.as_f64().ok_or_else(|| ConfigError::ArchJson {
-            path: path.to_path_buf(),
-            reason: format!("`{key}.{k}` must be a number"),
-        })?;
-        out.push((k.clone(), n));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
-}
-
-fn str_str_pairs(
-    path: &Path,
-    json: &serde_json::Value,
-    key: &str,
-) -> Result<Vec<(String, String)>, ConfigError> {
-    crate::hf_config::object_str_pairs(json, key).map_err(|reason| ConfigError::ArchJson {
-        path: path.to_path_buf(),
-        reason,
-    })
-}
-
-/// The `params` schema: an ORDERED array, because `expr` fields read
-/// bounds that earlier fields defined (`eval_params` walks in
-/// declaration order). A JSON object would not preserve that order,
-/// so this is a list of `{"name": …, <source>}` entries with exactly
-/// one source key each.
 /// Extract `mrope_section` as a fixed `[u32; 3]`, from a TOP-LEVEL
 /// `mrope_section` first, else `rope_scaling.mrope_section`. Returns
 /// `None` when absent (every text-only arch) or malformed (<3 entries).
@@ -3679,7 +3486,7 @@ mod tests {
     #[test]
     fn a_tied_target_lends_its_head_an_untied_lm_head() {
         let target_path = repo_model_archs("qwen3-5").join("qwen3.5-0.8b.json");
-        let (_, json) = read_json_file(&target_path).expect("json");
+        let json = read_json(&target_path).expect("json");
         let parse = |arch: &str| {
             let spec = load_arch_json(&repo_model_archs(arch)).expect("arch.json");
             model_params_from_json(&json, "qwen3.5-0.8b", &target_path, Vec::new(), &spec)
@@ -3701,7 +3508,7 @@ mod tests {
             let mut carried: Vec<_> = configs
                 .iter()
                 .map(|p| {
-                    let (_, json) = read_json_file(p).expect("json");
+                    let json = read_json(p).expect("json");
                     (stem_of(p).expect("stem"), carries_head(&head, &json))
                 })
                 .collect();
@@ -3734,7 +3541,7 @@ mod tests {
         let head = load_arch_json(&repo_model_archs("glm4-moe-lite-mtp")).expect("arch.json");
         assert_eq!(head.checkpoint_of, ["glm4-moe-lite"]);
         let target_path = repo_model_archs("glm4-moe-lite").join("glm-4.7-flash.json");
-        let (_, json) = read_json_file(&target_path).expect("json");
+        let json = read_json(&target_path).expect("json");
         assert!(carries_head(&head, &json));
         let params =
             model_params_from_json(&json, "glm-4.7-flash", &target_path, Vec::new(), &head)
@@ -3798,9 +3605,9 @@ mod tests {
     fn a_head_compiles_only_where_its_codes_are_stated() {
         let head = load_arch_json(&repo_model_archs("glm4-moe-lite-mtp")).expect("arch.json");
         let dir = repo_model_archs("glm4-moe-lite");
-        let (_, bare) = read_json_file(&dir.join("glm-4.7-flash.json")).expect("json");
+        let bare = read_json(&dir.join("glm-4.7-flash.json")).expect("json");
         let optiq = |preset: &str| {
-            let (_, preset_json) = read_json_file(&repo_preset(preset)).expect("json");
+            let preset_json = read_json(&repo_preset(preset)).expect("json");
             let stem = format!("glm-4.7-flash-{preset}");
             merge_variant_config(&dir, &dir, &bare, &stem, &preset_json, &mut Vec::new())
                 .expect("merges")
@@ -3851,7 +3658,7 @@ mod tests {
         );
         let parse = |base: &str, stem: &str| {
             let path = dir.join(format!("{base}.json"));
-            let (_, mut json) = read_json_file(&path).expect("json");
+            let mut json = read_json(&path).expect("json");
             apply_overrides_file(&dir, base, &mut json, &mut Vec::new()).expect("overrides");
             model_params_from_json(&json, stem, &path, Vec::new(), &spec).expect("parse")
         };
@@ -3879,8 +3686,8 @@ mod tests {
             });
             assert_eq!(head.published, published, "{stem}");
         }
-        let (_, big) =
-            read_json_file(&repo_model_archs("gemma4").join("gemma-4-31b-it.json")).expect("json");
+        let big: serde_json::Value =
+            read_json(&repo_model_archs("gemma4").join("gemma-4-31b-it.json")).expect("json");
         assert_eq!(big["architectures"][0], "Gemma4ForConditionalGeneration");
         assert_ne!(big["text_config"]["hidden_size"], 2816);
     }

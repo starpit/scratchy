@@ -39,6 +39,8 @@ syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 serde_json = { workspace = true }
+# The JSON scratchy authors (arch.json, quantizations.json, schemes.json) read by derive.
+serde = { workspace = true }
 # A compressed-tensors `ignore` entry spelled `re:<pattern>` is a regex (`storage_format_for_weight`).
 regex = "1"
 # `Implementation::fan_out` returns

@@ -335,10 +335,7 @@ fn a_gated_flag_resolves_as_the_config_loader_derives_it() {
     for (stem, vision) in carriers(&arch) {
         let arch_json = arch.join("configs").join(&stem).join("arch.json");
         let facts = match arch_json.exists() {
-            true => crate::hf_config::arch_facts(
-                &serde_json::from_str(&std::fs::read_to_string(&arch_json).unwrap()).unwrap(),
-            )
-            .unwrap(),
+            true => serde_json::from_str(&std::fs::read_to_string(&arch_json).unwrap()).unwrap(),
             false => crate::hf_config::ArchFacts::default(),
         };
         for (cfg, path, model) in carrier_models(&arch, &stem, vision) {

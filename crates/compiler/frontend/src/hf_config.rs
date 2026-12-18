@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+
 /// Dotted-path lookup into a JSON value: segments descend objects; numeric segments index arrays.
 pub fn json_path<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     let mut cur = root;
@@ -263,8 +265,19 @@ fn sum(toks: &[&str], pos: &mut usize) -> Result<ParamExpr, String> {
 
 // ── arch.json ───────────────────────────────────────────────────────
 
+/// An arch.json object of string keys (`config_aliases`, `bound_defaults`, …), as its pairs sorted
+/// by key, so the emit is order-stable however the file was written.
+pub fn sorted_pairs<'de, D, V>(d: D) -> Result<Vec<(String, V)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    Ok(BTreeMap::<String, V>::deserialize(d)?.into_iter().collect())
+}
+
 /// One `params` entry of an arch.json: the bound it defines + where its value comes from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "ParamEntry")]
 pub struct ParamField {
     pub name: String,
     pub source: ParamSource,
@@ -288,128 +301,43 @@ pub enum ParamSource {
     LenOf(String),
 }
 
-/// An arch.json object of string keys to non-negative integers (`bound_defaults`), sorted.
-pub fn object_u64_pairs(json: &serde_json::Value, key: &str) -> Result<Vec<(String, u64)>, String> {
-    let Some(obj) = json.get(key) else {
-        return Ok(Vec::new());
-    };
-    let obj = obj
-        .as_object()
-        .ok_or_else(|| format!("`{key}` must be an object"))?;
-    let mut out: Vec<(String, u64)> = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| format!("`{key}.{k}` must be a non-negative integer"))?;
-        out.push((k.clone(), n));
-    }
-    out.sort();
-    Ok(out)
+/// A `params` entry as written: its name and EXACTLY one source (`default` beside `from` only).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParamEntry {
+    name: String,
+    #[serde(default)]
+    replaces: bool,
+    from: Option<String>,
+    default: Option<u64>,
+    expr: Option<String>,
+    value: Option<u64>,
+    len_of: Option<String>,
 }
 
-/// An arch.json object of string keys to strings (`config_aliases`), sorted.
-pub fn object_str_pairs(
-    json: &serde_json::Value,
-    key: &str,
-) -> Result<Vec<(String, String)>, String> {
-    let Some(obj) = json.get(key) else {
-        return Ok(Vec::new());
-    };
-    let obj = obj
-        .as_object()
-        .ok_or_else(|| format!("`{key}` must be an object"))?;
-    let mut out: Vec<(String, String)> = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        let s = v
-            .as_str()
-            .ok_or_else(|| format!("`{key}.{k}` must be a string"))?;
-        out.push((k.clone(), s.to_string()));
-    }
-    out.sort();
-    Ok(out)
-}
+impl TryFrom<ParamEntry> for ParamField {
+    type Error = String;
 
-/// An arch.json array of strings (`checkpoint_of`), `None` when absent.
-pub fn string_list(json: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, String> {
-    json.get(key)
-        .map(|v| {
-            (v.as_array())
-                .and_then(|a| a.iter().map(|s| s.as_str().map(str::to_string)).collect())
-                .ok_or_else(|| format!("`{key}` must be an array of strings"))
-        })
-        .transpose()
-}
-
-/// An arch.json's `params` table, in order (an `expr` reads the fields above it).
-pub fn parse_params(json: &serde_json::Value) -> Result<Vec<ParamField>, String> {
-    let Some(v) = json.get("params") else {
-        return Ok(Vec::new());
-    };
-    let arr = v.as_array().ok_or_else(|| {
-        "`params` must be an array (order matters: `expr` reads earlier fields)".to_string()
-    })?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, f) in arr.iter().enumerate() {
-        let obj = f
-            .as_object()
-            .ok_or_else(|| format!("`params[{i}]` must be an object"))?;
-        let name = obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("`params[{i}]` has no string `name`"))?
-            .to_string();
-        let replaces = match obj.get("replaces") {
-            None => false,
-            Some(v) => v
-                .as_bool()
-                .ok_or_else(|| format!("`params[{i}].replaces` must be a bool"))?,
-        };
-        let len_of = obj.get("len_of");
-        let exactly_one = || {
-            format!(
-                "`params[{i}]` ({name}) needs EXACTLY one of `from` / `expr` / `value` / `len_of`"
-            )
-        };
-        let source = match (obj.get("from"), obj.get("expr"), obj.get("value")) {
-            (None, None, None) if len_of.is_some() => ParamSource::LenOf(
-                len_of
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("`params[{i}].len_of` must be a string"))?
-                    .to_string(),
-            ),
-            _ if len_of.is_some() => return Err(exactly_one()),
-            (Some(p), None, None) => {
-                let path = p
-                    .as_str()
-                    .ok_or_else(|| format!("`params[{i}].from` must be a string"))?
-                    .to_string();
-                let default = match obj.get("default") {
-                    None => None,
-                    Some(d) => Some(
-                        d.as_u64()
-                            .ok_or_else(|| format!("`params[{i}].default` must be an int"))?,
-                    ),
-                };
-                ParamSource::From { path, default }
+    fn try_from(f: ParamEntry) -> Result<Self, String> {
+        let source = match (f.from, f.expr, f.value, f.len_of, f.default) {
+            (Some(path), None, None, None, default) => ParamSource::From { path, default },
+            (None, Some(e), None, None, None) => ParamSource::Expr(e),
+            (None, None, Some(v), None, None) => ParamSource::Value(v),
+            (None, None, None, Some(path), None) => ParamSource::LenOf(path),
+            _ => {
+                return Err(format!(
+                    "`params` entry `{}` needs EXACTLY one of `from` / `expr` / `value` / \
+                     `len_of` (and `default` only beside `from`)",
+                    f.name
+                ));
             }
-            (None, Some(e), None) => ParamSource::Expr(
-                e.as_str()
-                    .ok_or_else(|| format!("`params[{i}].expr` must be a string"))?
-                    .to_string(),
-            ),
-            (None, None, Some(v)) => ParamSource::Value(
-                v.as_u64()
-                    .ok_or_else(|| format!("`params[{i}].value` must be an int"))?,
-            ),
-            _ => return Err(exactly_one()),
         };
-        out.push(ParamField {
-            name,
+        Ok(Self {
+            name: f.name,
             source,
-            replaces,
-        });
+            replaces: f.replaces,
+        })
     }
-    Ok(out)
 }
 
 /// The config path an in-checkpoint head (an arch with `checkpoint_of`) reads its layer count from:
@@ -440,21 +368,17 @@ pub fn carries_head(
 }
 
 /// The arch.json facts the bounds read: its key aliases, its declared bound defaults, the archs
-/// whose checkpoints it ships in, and its `params` table.
-#[derive(Clone, Debug, Default)]
+/// whose checkpoints it ships in, and its `params` table — read by derive off the whole arch.json,
+/// whose other keys are the config loader's (`config::load_arch_json`, which refuses a key no
+/// reader has).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct ArchFacts {
+    #[serde(deserialize_with = "sorted_pairs")]
     pub config_aliases: Vec<(String, String)>,
+    #[serde(deserialize_with = "sorted_pairs")]
     pub bound_defaults: Vec<(String, u64)>,
     pub checkpoint_of: Vec<String>,
+    /// In order: an `expr` reads the fields above it, so the table is an array, never an object.
     pub params: Vec<ParamField>,
-}
-
-/// An arch.json's [`ArchFacts`], by the readers the config loader uses for the same fields.
-pub fn arch_facts(json: &serde_json::Value) -> Result<ArchFacts, String> {
-    Ok(ArchFacts {
-        config_aliases: object_str_pairs(json, "config_aliases")?,
-        bound_defaults: object_u64_pairs(json, "bound_defaults")?,
-        checkpoint_of: string_list(json, "checkpoint_of")?.unwrap_or_default(),
-        params: parse_params(json)?,
-    })
 }

@@ -22,6 +22,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use crate::arch_spec::{PosEmbInterp, VisionRopeStyle};
 use crate::config::ModelParams;
 use crate::weights_manifest::PadHint;
 
@@ -153,15 +154,17 @@ pub fn emit_per_variant(
     // Optional style keys (validated at config parse). Absent →
     // Qwen defaults, keeping every existing VL config byte-identical
     // in behavior.
-    let rope_style_tokens: TokenStream = match model.arch.rope_style.as_deref() {
-        Some("interleaved_xy") => {
+    let rope_style_tokens: TokenStream = match model.arch.rope_style {
+        Some(VisionRopeStyle::InterleavedXy) => {
             quote! { ::scratchy_vision::VisionRopeStyle::InterleavedXy }
         }
-        _ => quote! { ::scratchy_vision::VisionRopeStyle::NeoxHw },
+        Some(VisionRopeStyle::NeoxHw) | None => {
+            quote! { ::scratchy_vision::VisionRopeStyle::NeoxHw }
+        }
     };
-    let pos_emb_interp_tokens: TokenStream = match model.arch.pos_emb_interp.as_deref() {
-        Some("bicubic") => quote! { ::scratchy_vision::PosEmbInterp::Bicubic },
-        _ => quote! { ::scratchy_vision::PosEmbInterp::Bilinear },
+    let pos_emb_interp_tokens: TokenStream = match model.arch.pos_emb_interp {
+        Some(PosEmbInterp::Bicubic) => quote! { ::scratchy_vision::PosEmbInterp::Bicubic },
+        Some(PosEmbInterp::Bilinear) | None => quote! { ::scratchy_vision::PosEmbInterp::Bilinear },
     };
 
     let embed_dim_lit = proc_macro2::Literal::u32_unsuffixed(embed_dim);

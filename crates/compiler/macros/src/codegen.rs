@@ -655,11 +655,7 @@ const ACT_DTYPE: scratchy_ir::model_facts::ActDtype = scratchy_ir::model_facts::
 /// kernels read them typed as: F16 (Llama-3.x, Qwen2.5, SmolLM) unless the arch declares BF16
 /// (`scale_dtype`, as the Qwen3 family does; a repack overrides it by the `scale_dtype` drift key).
 fn scale_dtype(model: &ModelParams) -> scratchy_ir::model_facts::ScaleDtype {
-    use scratchy_ir::model_facts::ScaleDtype;
-    match model.arch.scale_dtype.as_deref() == Some("bf16") {
-        true => ScaleDtype::Bf16,
-        false => ScaleDtype::F16,
-    }
+    (model.arch.scale_dtype).unwrap_or(scratchy_ir::model_facts::ScaleDtype::F16)
 }
 
 /// Distill a `WeightAccessor` into its field-load plan, by the kind the tape reads it as: a
@@ -4069,8 +4065,10 @@ pub(crate) fn fill_canonical_params(
     // key, validated at parse): absent/"neox_hw" → false (Qwen),
     // "interleaved_xy" → true (MoonViT / LocateAnything). Selects the
     // interleaved or split 2D vision rope at lowering.
-    let vision_rope_interleaved =
-        matches!(model.arch.rope_style.as_deref(), Some("interleaved_xy"));
+    let vision_rope_interleaved = matches!(
+        model.arch.rope_style,
+        Some(crate::arch_spec::VisionRopeStyle::InterleavedXy)
+    );
 
     // SigLIP-style patch grid side (square); zero for arches that
     // don't carry an image-tower patch grid. `Instruction::AvgPool2d`

@@ -24,15 +24,14 @@ pub fn carrier_facts(
     if arch_json.exists() {
         read_files.push(arch_json.clone());
     }
-    let read = |path: &std::path::Path| -> serde_json::Value {
+    fn read<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> T {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("carrier facts: read {}: {e}", path.display()));
         serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("carrier facts: parse {}: {e}", path.display()))
-    };
-    let facts = match arch_json.exists() {
-        true => hf_config::arch_facts(&read(&arch_json))
-            .unwrap_or_else(|e| panic!("carrier facts: {}: {e}", arch_json.display())),
+    }
+    let facts: hf_config::ArchFacts = match arch_json.exists() {
+        true => read(&arch_json),
         false => hf_config::ArchFacts::default(),
     };
     let mut model_configs = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {

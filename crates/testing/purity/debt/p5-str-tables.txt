@@ -39,7 +39,6 @@
 1	crates/compiler/frontend/src/typed_emit.rs	ARITY_FORMS
 1	crates/compiler/frontend/src/typed_emit.rs	INPUT_BOUNDS
 1	crates/compiler/frontend/src/typed_emit.rs	SIGNATURE_BOUNDS
-1	crates/compiler/macros/src/config.rs	ARCH_JSON_KEYS
 1	crates/compiler/macros/src/config.rs	VISION_ARCH_FOR_STEM
 1	crates/compiler/macros/src/lib.rs	DISPATCH_FIELDS
 1	crates/compiler/macros/src/quantization.rs	LOADER_PREFIX_ALIASES

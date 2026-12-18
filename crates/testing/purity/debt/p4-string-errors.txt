@@ -632,13 +632,8 @@
 1	crates/compiler/frontend/src/bundles.rs	width
 1	crates/compiler/frontend/src/hf_config.rs	ParamExpr::eval
 1	crates/compiler/frontend/src/hf_config.rs	ParamExpr::parse
-1	crates/compiler/frontend/src/hf_config.rs	arch_facts
 1	crates/compiler/frontend/src/hf_config.rs	atom
-1	crates/compiler/frontend/src/hf_config.rs	object_str_pairs
-1	crates/compiler/frontend/src/hf_config.rs	object_u64_pairs
-1	crates/compiler/frontend/src/hf_config.rs	parse_params
 1	crates/compiler/frontend/src/hf_config.rs	prod
-1	crates/compiler/frontend/src/hf_config.rs	string_list
 1	crates/compiler/frontend/src/hf_config.rs	sum
 1	crates/compiler/frontend/src/parse_python.rs	Parser::arith
 1	crates/compiler/frontend/src/parse_python.rs	Parser::atom

@@ -37,8 +37,9 @@ impl ActDtype {
 /// activation dtype in-register. A Llama-3.x
 /// 4-bit export ships F16 scales; Qwen3-MoE (and other
 /// `torch_dtype: bfloat16` exports) ships BF16 scales, and a target's
-/// kernels are instantiated at both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// kernels are instantiated at both. An arch.json / drift file states it as `"f16"` / `"bf16"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ScaleDtype {
     F16,
     Bf16,

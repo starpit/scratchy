@@ -20,5 +20,7 @@ test-support = []
 syn = "3"
 proc-macro2 = "1"
 serde_json = { workspace = true }
+# arch.json's facts read by derive (`hf_config::ArchFacts`).
+serde = { workspace = true }
 # The compiler ids the front end shares with the rest of the compiler.
 scratchy-tensors = { workspace = true }

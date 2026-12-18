@@ -7,6 +7,10 @@
 //! path suffixes (`overrides`) or, authoritatively, per checkpoint module (`modules`), with the
 //! modules it leaves dense (`ignore`). A config with no scheme is dense.
 
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
 use crate::classified::{OpKind, Program, UnrollIndex, WeightId};
 use crate::config::ModelParams;
 use crate::fuf::{Fuf, FufInput};
@@ -219,6 +223,56 @@ fn parse_number(text: &str) -> Option<Number> {
 
 pub use scratchy_tensors::stored::{Axis, CodesElem, Extent, ScaleElem};
 
+/// A storage of `schemes.json`, as written: the parameters it declares (each with the values it
+/// takes) and its roles' tensors, whose strings may name a parameter (`"u{bits}"`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageDef {
+    #[serde(default)]
+    params: BTreeMap<String, Vec<u32>>,
+    codes: CodesDef,
+    scale: Option<BlockedDef>,
+    offset: Option<BlockedDef>,
+    act: Option<ActDef>,
+}
+
+/// A storage's `codes`: each code an `elem` (`"act"`: the activation's own), packed into `word`s.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodesDef {
+    suffix: String,
+    elem: String,
+    word: Option<String>,
+}
+
+/// A storage's `scale` / `offset`: one `elem` (`"checkpoint"`: as the checkpoint stores it) per
+/// `block` of the operand.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockedDef {
+    suffix: String,
+    elem: String,
+    block: [Side; 2],
+}
+
+/// A storage's `act`: the activation quantized to `elem` per `block`, its scale stored at `suffix`
+/// or computed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActDef {
+    elem: String,
+    block: [Side; 2],
+    suffix: Option<String>,
+}
+
+/// One side of a block: a count, or an axis name (`"K"`) or parameter (`"{group_size}"`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Side {
+    Count(u64),
+    Named(String),
+}
+
 /// A weight's codes: the tensor at `suffix`, each code an `elem`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CodesTensor {
@@ -311,132 +365,67 @@ impl Storage {
         name: &str,
         params: Vec<(String, u32)>,
     ) -> Result<Self, ParseError> {
-        let def = defs
-            .get(name)
-            .and_then(|d| d.as_object())
-            .ok_or_else(|| ParseError::UnknownStorage(name.to_string()))?;
         let bad = |reason: String| ParseError::BadStorage {
             storage: name.to_string(),
             reason,
         };
-        let declared = match def.get("params") {
-            None => serde_json::Map::new(),
-            Some(serde_json::Value::Object(p)) => p.clone(),
-            Some(_) => return Err(bad("`params` is not an object".into())),
-        };
+        let def = defs
+            .get(name)
+            .ok_or_else(|| ParseError::UnknownStorage(name.to_string()))?;
+        let def = StorageDef::deserialize(def).map_err(|e| bad(e.to_string()))?;
         let param_err = |param: &str, reason| ParseError::Param {
             storage: name.to_string(),
             param: param.to_string(),
             reason,
         };
         for (param, value) in &params {
-            let allowed = declared
-                .get(param)
+            let allowed = (def.params.get(param))
                 .ok_or_else(|| param_err(param, "the storage declares no such parameter"))?;
-            let allowed = allowed
-                .as_array()
-                .ok_or_else(|| bad(format!("parameter `{param}` lists no values")))?;
-            if !allowed
-                .iter()
-                .any(|v| v.as_u64() == Some(u64::from(*value)))
-            {
+            if !allowed.contains(value) {
                 return Err(param_err(param, "a value the storage does not declare"));
             }
         }
-        if let Some(missing) = declared
-            .keys()
-            .find(|p| !params.iter().any(|(q, _)| q == *p))
-        {
+        if let Some(missing) = (def.params.keys()).find(|p| !params.iter().any(|(q, _)| q == *p)) {
             return Err(param_err(missing, "not given"));
         }
-        for key in def.keys() {
-            if !matches!(
-                key.as_str(),
-                "params" | "codes" | "scale" | "offset" | "act"
-            ) {
-                return Err(bad(format!("no key `{key}`")));
-            }
-        }
         // `{param}` in a string is the parameter's value.
-        let text = |v: &serde_json::Value, what: &str| -> Result<String, ParseError> {
-            let mut s = v
-                .as_str()
-                .ok_or_else(|| bad(format!("{what} is not a string")))?
-                .to_string();
-            for (param, value) in &params {
-                s = s.replace(&format!("{{{param}}}"), &value.to_string());
-            }
-            Ok(s)
-        };
-        let role = |key: &str| -> Result<&serde_json::Map<String, serde_json::Value>, ParseError> {
-            def.get(key)
-                .and_then(|r| r.as_object())
-                .ok_or_else(|| bad(format!("`{key}` is missing or not an object")))
-        };
-        fn field<'a>(
-            storage: &str,
-            role: &'a serde_json::Map<String, serde_json::Value>,
-            key: &str,
-            of: &str,
-        ) -> Result<&'a serde_json::Value, ParseError> {
-            role.get(key).ok_or_else(|| ParseError::BadStorage {
-                storage: storage.to_string(),
-                reason: format!("`{of}.{key}` is missing"),
+        let text = |s: &str| {
+            (params.iter()).fold(s.to_string(), |s, (param, value)| {
+                s.replace(&format!("{{{param}}}"), &value.to_string())
             })
-        }
+        };
         let number = |s: String, of: &str| {
             parse_number(&s).ok_or_else(|| bad(format!("`{of}` element `{s}` is no number format")))
         };
-        let only = |role: &serde_json::Map<String, serde_json::Value>,
-                    of: &str,
-                    keys: &[&str]|
-         -> Result<(), ParseError> {
-            match role.keys().find(|k| !keys.contains(&k.as_str())) {
-                Some(k) => Err(bad(format!("`{of}` has no key `{k}`"))),
-                None => Ok(()),
-            }
-        };
-        let block = |v: &serde_json::Value, of: &str| -> Result<[Extent; 2], ParseError> {
-            let side = |v: &serde_json::Value| -> Result<Extent, ParseError> {
+        let block = |sides: &[Side; 2], of: &str| -> Result<[Extent; 2], ParseError> {
+            let side = |side: &Side| {
                 let count = |n: u64| {
                     (u32::try_from(n).ok().filter(|&n| n > 0).map(Extent::Count))
                         .ok_or_else(|| bad(format!("`{of}.block` counts from 1")))
                 };
-                match v {
-                    serde_json::Value::Number(n) => count(n.as_u64().unwrap_or(0)),
-                    serde_json::Value::String(_) => match text(v, of)?.as_str() {
+                match side {
+                    Side::Count(n) => count(*n),
+                    Side::Named(s) => match text(s).as_str() {
                         "M" => Ok(Extent::Whole(Axis::M)),
                         "N" => Ok(Extent::Whole(Axis::N)),
                         "K" => Ok(Extent::Whole(Axis::K)),
                         n => count(n.parse().unwrap_or(0)),
                     },
-                    _ => Err(bad(format!("`{of}.block` is counts and axis names"))),
                 }
             };
-            match v.as_array().map(Vec::as_slice) {
-                Some([rows, cols]) => Ok([side(rows)?, side(cols)?]),
-                _ => Err(bad(format!("`{of}.block` is not [rows, cols]"))),
-            }
+            Ok([side(&sides[0])?, side(&sides[1])?])
         };
-        let blocked = |key: &str| -> Result<Blocked, ParseError> {
-            let r = role(key)?;
-            only(r, key, &["suffix", "elem", "block"])?;
-            let elem = match text(field(name, r, "elem", key)?, key)?.as_str() {
-                "checkpoint" => ScaleElem::Checkpoint,
-                s => ScaleElem::Stated(number(s.to_string(), key)?),
-            };
+        let blocked = |b: &BlockedDef, of: &str| -> Result<Blocked, ParseError> {
             Ok(Blocked {
-                suffix: text(field(name, r, "suffix", key)?, key)?,
-                elem,
-                block: block(field(name, r, "block", key)?, key)?,
+                suffix: text(&b.suffix),
+                elem: match text(&b.elem).as_str() {
+                    "checkpoint" => ScaleElem::Checkpoint,
+                    s => ScaleElem::Stated(number(s.to_string(), of)?),
+                },
+                block: block(&b.block, of)?,
             })
         };
-        let codes = role("codes")?;
-        only(codes, "codes", &["suffix", "elem", "word"])?;
-        let elem = match (
-            text(field(name, codes, "elem", "codes")?, "codes")?.as_str(),
-            codes.get("word"),
-        ) {
+        let elem = match (text(&def.codes.elem).as_str(), &def.codes.word) {
             ("act", None) => CodesElem::Act,
             ("act", Some(_)) => {
                 return Err(bad(
@@ -446,43 +435,37 @@ impl Storage {
             (elem, word) => {
                 let elem = number(elem.to_string(), "codes")?;
                 let word = match word {
-                    Some(w) => number(text(w, "codes")?, "codes")?,
+                    Some(w) => number(text(w), "codes")?,
                     None => elem,
                 };
                 CodesElem::Stated { elem, word }
             }
         };
-        let stored = |key: &str| -> Result<Blocks, ParseError> {
-            match def.get(key) {
-                None => Ok(Blocks::Absent),
-                Some(_) => Ok(Blocks::Stored(blocked(key)?)),
-            }
+        let stored = |def: &Option<BlockedDef>, of: &str| match def {
+            None => Ok(Blocks::Absent),
+            Some(b) => Ok(Blocks::Stored(blocked(b, of)?)),
         };
-        let (scale, offset) = (stored("scale")?, stored("offset")?);
+        let (scale, offset) = (stored(&def.scale, "scale")?, stored(&def.offset, "offset")?);
         if let (Blocks::Absent, Blocks::Stored(_)) = (&scale, &offset) {
             return Err(bad(
                 "an `offset` is added to a scaled block, and it has no `scale`".into(),
             ));
         }
-        let act = match def.get("act") {
+        let act = match &def.act {
             None => Act::Unquantized,
-            Some(_) => {
-                let r = role("act")?;
-                only(r, "act", &["elem", "block", "suffix"])?;
-                Act::Quantized {
-                    elem: number(text(field(name, r, "elem", "act")?, "act")?, "act")?,
-                    block: block(field(name, r, "block", "act")?, "act")?,
-                    scale: match r.get("suffix") {
-                        Some(s) => ActScale::Stored(text(s, "act")?),
-                        None => ActScale::Computed,
-                    },
-                }
-            }
+            Some(act) => Act::Quantized {
+                elem: number(text(&act.elem), "act")?,
+                block: block(&act.block, "act")?,
+                scale: match &act.suffix {
+                    Some(s) => ActScale::Stored(text(s)),
+                    None => ActScale::Computed,
+                },
+            },
         };
         Ok(Self {
             name: name.to_string(),
             codes: CodesTensor {
-                suffix: text(field(name, codes, "suffix", "codes")?, "codes")?,
+                suffix: text(&def.codes.suffix),
                 elem,
             },
             scale,
@@ -623,17 +606,9 @@ impl Storage {
     pub fn every() -> Vec<Self> {
         let mut out = Vec::new();
         for (name, def) in storages() {
-            let declared: Vec<(String, Vec<u32>)> = match def.get("params") {
-                Some(serde_json::Value::Object(p)) => (p.iter())
-                    .map(|(k, v)| {
-                        let values = (v.as_array().into_iter().flatten())
-                            .filter_map(|n| u32::try_from(n.as_u64()?).ok())
-                            .collect();
-                        (k.clone(), values)
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+            let declared = (StorageDef::deserialize(def))
+                .unwrap_or_else(|e| panic!("schemes.json, storage `{name}`: {e}"))
+                .params;
             let mut at: Vec<Vec<(String, u32)>> = vec![Vec::new()];
             for (param, values) in &declared {
                 at = (at.iter())

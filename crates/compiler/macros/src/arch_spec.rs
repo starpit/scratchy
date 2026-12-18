@@ -56,10 +56,10 @@ pub struct DeclaredArchSpec {
     pub fingerprint: Option<VisionDModelFingerprint>,
     pub patch_embed_flatten: Option<VisionPatchEmbedFlatten>,
     pub pos_embed_key: Option<String>,
-    /// `"bilinear"` (default) / `"bicubic"`.
-    pub pos_emb_interp: Option<String>,
-    /// `"neox_hw"` (default) / `"interleaved_xy"`.
-    pub rope_style: Option<String>,
+    /// Bilinear when absent.
+    pub pos_emb_interp: Option<PosEmbInterp>,
+    /// NeoX-style halves when absent.
+    pub rope_style: Option<VisionRopeStyle>,
     pub vision_norm_eps: Option<f64>,
     /// RMSNorm-GAIN tensor dtype the kernels' `_s_<dtype>_`
     /// symbol arm reads: `"f16"` (default — the mlx-community
@@ -69,7 +69,7 @@ pub struct DeclaredArchSpec {
     /// e.g. bf16 0x3E87 (0.264) as f16 1.63 — and garbles every
     /// norm. Per-checkpoint repacks override via the JSON
     /// `scale_dtype` drift key.
-    pub scale_dtype: Option<String>,
+    pub scale_dtype: Option<scratchy_tensors::ScaleDtype>,
     /// `decoder_safetensors_prefix`: a namespace WRAPPING the standard
     /// `model.<...>` decoder tree (Gemma3-MM / mlx-vlm `language_model`
     /// → `language_model.model.<...>`); a value that itself starts with
@@ -134,6 +134,24 @@ pub struct DeclaredArchSpec {
 }
 
 pub use crate::hf_config::{ParamField, ParamSource};
+
+/// How a vision tower's 2D RoPE pairs its rotary halves (`vision_rope_style`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionRopeStyle {
+    /// Qwen's: the (h, w) halves NeoX-split.
+    NeoxHw,
+    /// MoonViT / LocateAnything's: x and y interleaved.
+    InterleavedXy,
+}
+
+/// How a vision tower resamples its position embedding to a grid (`vision_pos_emb_interp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PosEmbInterp {
+    Bilinear,
+    Bicubic,
+}
 
 // ── Schema evaluation ───────────────────────────────────────────────
 

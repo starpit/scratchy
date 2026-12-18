@@ -28,7 +28,7 @@
 5	backends/spyre/crates/spyre/src/wiring.rs	SliceRefusal
 1	crates/compiler/frontend/src/weights_manifest.rs	ManifestError
 3	crates/compiler/macros/src/cfg.rs	CfgError
-10	crates/compiler/macros/src/config.rs	ConfigError
+9	crates/compiler/macros/src/config.rs	ConfigError
 4	crates/compiler/macros/src/fuf.rs	UnrollError
 6	crates/compiler/macros/src/quantization.rs	ParseError
 16	crates/compiler/macros/src/to_wavefront.rs	BridgeError
