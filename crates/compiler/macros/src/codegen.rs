@@ -3369,7 +3369,7 @@ pub fn bucket_static_ident(prefix: &str, wp: WorkloadPoint) -> proc_macro2::Iden
 /// Walk the FUF from the end, skipping nodes appended by lowering
 /// passes that aren't the body's terminal output:
 ///
-/// - `OpKind::MmEmbedSplice` — `tp_lowering::insert_mm_splices`
+/// - `OpKind::MmEmbedSplice` — `mm_splice::insert_mm_splices`
 ///   pushes one per image-bearing batch; semantically adjacent to
 ///   the Embed, lives at array tail for `push`-based insertion.
 /// - `OpKind::LoadRows` — `rows_lowering::materialize_rows`
@@ -3381,7 +3381,7 @@ pub fn bucket_static_ident(prefix: &str, wp: WorkloadPoint) -> proc_macro2::Iden
 ///
 /// The "last node" for backbone-output / terminal-subgraph
 /// identification must be the body's actual terminal — the lm_head
-/// Gemm (tp=1) or its AllGather wrapper (tp>1) for decoders, the
+/// Gemm for decoders, the
 /// merger MLP's bias_add for vision encoders.
 pub fn last_non_splice_node(fuf: &Fuf) -> Option<&crate::fuf::FufNode> {
     fuf.nodes.iter().rev().find(|n| {
@@ -3395,7 +3395,7 @@ pub fn last_non_splice_node(fuf: &Fuf) -> Option<&crate::fuf::FufNode> {
 /// How the FUF's terminal node maps onto the backbone/lm_head split.
 ///
 /// - [`BackboneLayout::Decoder`] — the FUF ends in `gemm(<tile>,
-///   lm_head)` (or that gemm followed by an `AllGather` at tp>1).
+///   lm_head)`.
 ///   The backbone is everything except the lm_head Gemm, whose
 ///   hidden-state input is what `forward_backbone` returns.
 /// - [`BackboneLayout::Encoder`] — the FUF's terminal is NOT
@@ -3421,8 +3421,7 @@ pub fn backbone_layout(fuf: &Fuf, program: &Program) -> BackboneLayout {
 }
 
 /// The head weight a decoder's logits read: the terminal `gemm(<tile>, <head weight>)`'s weight
-/// — the [`LM_HEAD_ROLE`] weight — optionally behind an `AllGather` (tp>1's vocab-parallel head
-/// Gemm) and terminal post-ops (granite's `logits_scaling` multiply, gemma2's
+/// — the [`LM_HEAD_ROLE`] weight — optionally behind terminal post-ops (granite's `logits_scaling` multiply, gemma2's
 /// `final_logit_softcapping`). `None` for an encoder: a terminal reading no head weight — text
 /// encoders (ModernBERT) and every `#[vision_forward]` body — or one whose Gemm does not read
 /// the `LM_HEAD_ROLE` weight.
@@ -3461,22 +3460,12 @@ pub fn head_weight(fuf: &Fuf, program: &Program) -> Option<WeightId> {
             _ => break,
         }
     }
-    let lm_head_node = if last_node.op == crate::classified::OpKind::AllGather {
-        // tp>1: walk past the AllGather to the underlying Gemm.
-        // AllGather has exactly one tile input by construction.
-        match last_node.inputs.first() {
-            Some(FufInput::Tile { id, .. }) => fuf.get(*id),
-            _ => return None,
-        }
-    } else {
-        last_node
-    };
 
     // Decoder shape: `gemm(<tile>, <lm_head weight>)`.
-    if lm_head_node.op != crate::classified::OpKind::Gemm {
+    if last_node.op != crate::classified::OpKind::Gemm {
         return None;
     }
-    let head = match lm_head_node.inputs.get(1) {
+    let head = match last_node.inputs.get(1) {
         Some(FufInput::Weight { id, .. })
             if program.weights.path(*id).first().map(|s| s.as_str())
                 == Some(crate::config::LM_HEAD_ROLE) =>
@@ -3485,39 +3474,16 @@ pub fn head_weight(fuf: &Fuf, program: &Program) -> Option<WeightId> {
         }
         _ => return None,
     };
-    matches!(lm_head_node.inputs.first(), Some(FufInput::Tile { .. })).then_some(head)
+    matches!(last_node.inputs.first(), Some(FufInput::Tile { .. })).then_some(head)
 }
 
 /// Build the workload-point bounds map the tape lowering consumes —
 /// model.bounds + the workload-specific `num_tokens` and `sk_bucket`
 /// overrides.
-pub fn bounds_for_wp(
-    model: &ModelParams,
-    wp: WorkloadPoint,
-    tp_world_size: u8,
-) -> BTreeMap<String, u64> {
+pub fn bounds_for_wp(model: &ModelParams, wp: WorkloadPoint) -> BTreeMap<String, u64> {
     let mut bounds = model.bounds.clone();
     bounds.insert("num_tokens".to_string(), wp.num_tokens);
     bounds.insert("sk_bucket".to_string(), wp.sk_bucket);
-    // At tp>1, runtime weights are per-rank shards; the codegen
-    // `gemm_nk_from_fuf` evaluates the FUF's symbolic `Shape`
-    // against this bounds map and bakes the resulting (n, k) into
-    // the emitted `Instruction` for `assert_weight_shape` to check
-    // at runtime. Per-rank weights ⇒ per-rank bounds, or the
-    // assertion (added in 812452cff) panics with a sharded/unsharded
-    // K mismatch on the first row-parallel gemm.
-    if tp_world_size > 1 {
-        let tp = tp_world_size as u64;
-        for k in [
-            "num_attention_heads",
-            "num_key_value_heads",
-            "intermediate_size",
-        ] {
-            if let Some(v) = bounds.get_mut(k) {
-                *v = (*v / tp).max(1);
-            }
-        }
-    }
     bounds
 }
 
@@ -3992,10 +3958,9 @@ pub fn fuf_reads_target_hidden(fuf: &Fuf) -> bool {
     })
 }
 
-/// A canonical's facts at `tp_world_size`, from its config.
+/// A canonical's facts, from its config.
 pub(crate) fn fill_canonical_params(
     model: &ModelParams,
-    tp_world_size: u8,
     // The forward the facts are of: its attention classes ([`attention_operands`]), where its
     // keys rotate and how its rope ops pair lanes ([`fuf_rope`]), the latent rows it caches its
     // KV as ([`mla_of`]) and the layers that cache any ([`KvCacheLayers::of`]).
@@ -4006,8 +3971,6 @@ pub(crate) fn fill_canonical_params(
     // How the target stores a KV cache (`TargetEmitter::kv_store`).
     kv_store: crate::target::KvStore,
 ) -> scratchy_ir::model_facts::ModelFacts {
-    let tp = tp_world_size as u32;
-    let tp_us = tp_world_size as usize;
     let rope = fuf_rope(fuf);
     let latent = mla_of(fuf, model);
     let kv_layers = &KvCacheLayers::of(fuf);
@@ -4019,19 +3982,18 @@ pub(crate) fn fill_canonical_params(
     let head_dim = base.map_or(*model.bounds.get("head_dim").unwrap_or(&0) as u32, |c| {
         c.head_dim
     });
-    let num_q_heads = (*model.bounds.get("num_attention_heads").unwrap_or(&0) as u32) / tp;
+    let num_q_heads = *model.bounds.get("num_attention_heads").unwrap_or(&0) as u32;
     let num_kv_heads = base.map_or(
         *model.bounds.get("num_key_value_heads").unwrap_or(&0) as u32,
         |c| c.kv_heads,
-    ) / tp;
+    );
     // For text bodies this comes straight off `intermediate_size`. For
     // vision-only bodies (like Qwen2.5-VL) the bound is absent, but
     // `vision_intermediate_size_padded` carries the SwiGLU intermediate
     // width that `silu_and_mul_fused`'s split-point reads out of
-    // `W::INTERMEDIATE_SIZE` at runtime — so fall back to that. Vision
-    // is replicated per-rank, so don't divide by tp.
+    // `W::INTERMEDIATE_SIZE` at runtime — so fall back to that.
     let intermediate_size = if let Some(v) = model.bounds.get("intermediate_size") {
-        (*v as usize) / tp_us
+        *v as usize
     } else if let Some(v) = model.bounds.get("vision_intermediate_size_padded") {
         *v as usize
     } else {
@@ -4199,7 +4161,7 @@ pub(crate) fn fill_canonical_params(
     // attention ops' operands; a forward with one class has the same.
     // `global_partial_rotary_factor` sets its rot window below.
     let global_head_dim: u32 = global.map_or(head_dim, |c| c.head_dim);
-    let num_global_kv_heads: u32 = global.map_or(num_kv_heads, |c| c.kv_heads / tp);
+    let num_global_kv_heads: u32 = global.map_or(num_kv_heads, |c| c.kv_heads);
     let global_rot_dim: u32 = model
         .scalars
         .get("global_partial_rotary_factor")
@@ -4886,7 +4848,6 @@ pub fn emit_model(
     // The arch's traced shapes, which a target's lowering resolves weight shapes by.
     inferred: &crate::shape::Inferred,
     canonical_override: Option<&Ident>,
-    tp_world_size: u8,
     emit_fingerprint: bool,
     // The canonical's packed rows, for a shim whose own accessor set
     // yields none (a shim lowers no tape, so it has no accessors) — its
@@ -4981,7 +4942,6 @@ pub fn emit_model(
     // re-reads a config or a bound for a fact it states.
     let model_facts = fill_canonical_params(
         model,
-        tp_world_size,
         fuf,
         fuf_reads_target_hidden(fuf).then(|| target_width(program, inferred)),
         emitter.kv_store(),
@@ -4994,7 +4954,6 @@ pub fn emit_model(
         fuf,
         workloads,
         inferred,
-        tp_world_size,
         dump_dir,
         struct_with: &emit_struct,
         dims_of: &model_dims,
@@ -5279,7 +5238,7 @@ mod tests {
             let Some(fuf) = crate::fixtures::baked_fuf(&arch, &model) else {
                 continue;
             };
-            let facts = fill_canonical_params(&model, 1, &fuf, None, crate::target::KvStore::Dense);
+            let facts = fill_canonical_params(&model, &fuf, None, crate::target::KvStore::Dense);
             // A body with no decoder attention (a vision tower, a drafter head) states
             // no scale — the law is over the configs that do.
             let Some(attention) = facts.attention() else {
@@ -5329,11 +5288,6 @@ mod tests {
         );
     }
 
-    /// `emit_canonical_params_impl` at `tp_world_size = 1` is
-    /// identity — bounds flow through unchanged. Pinning this so
-    /// task #7's outer-loop fanout cannot accidentally regress the
-    /// single-rank build (which is every per-arch-crate build under
-    /// `--features cuda` until activation lands).
     #[test]
     fn the_generated_impl_states_facts_and_no_derived_const() {
         // Every const `CanonicalParams` derives from `FACTS` (`model_facts::raw`): a generated impl
@@ -5360,13 +5314,8 @@ mod tests {
             "SCALE_DTYPE",
         ];
         let m = shard_test_model(32, 8, 128, 11008);
-        let facts = fill_canonical_params(
-            &m,
-            1,
-            &shard_test_fuf(&m),
-            None,
-            crate::target::KvStore::Dense,
-        );
+        let facts =
+            fill_canonical_params(&m, &shard_test_fuf(&m), None, crate::target::KvStore::Dense);
         let ts = emit_canonical_params_impl(facts).to_string();
         assert!(ts.contains("const FACTS"), "the impl states FACTS: {ts}");
         for name in DERIVED {
@@ -5377,129 +5326,34 @@ mod tests {
         }
     }
 
+    /// The facts state the config's dims unchanged.
     #[test]
-    fn canonical_params_at_tp_eq_1_is_identity() {
+    fn canonical_params_state_the_config_dims() {
         // Llama-2-7B-ish numbers: 32 q heads, 32 kv heads,
         // head_dim=128, intermediate=11008.
         let m = shard_test_model(32, 32, 128, 11008);
-        let facts = fill_canonical_params(
-            &m,
-            1,
-            &shard_test_fuf(&m),
-            None,
-            crate::target::KvStore::Dense,
-        );
+        let facts =
+            fill_canonical_params(&m, &shard_test_fuf(&m), None, crate::target::KvStore::Dense);
         // Q size = 32 * 128 = 4096; KV size = 32 * 128 = 4096.
         assert!(
             raw::num_q_heads(facts) == 32,
-            "tp=1 must keep NUM_Q_HEADS = 32; got {}",
+            "must keep NUM_Q_HEADS = 32; got {}",
             raw::num_q_heads(facts)
         );
         assert!(
             raw::num_kv_heads(facts) == 32,
-            "tp=1 must keep NUM_KV_HEADS = 32; got {}",
+            "must keep NUM_KV_HEADS = 32; got {}",
             raw::num_kv_heads(facts)
         );
         assert!(
             raw::intermediate_size(facts) == 11008,
-            "tp=1 must keep INTERMEDIATE_SIZE = 11008; got {}",
+            "must keep INTERMEDIATE_SIZE = 11008; got {}",
             raw::intermediate_size(facts)
         );
         assert!(
             raw::q_size(facts) == 4096,
-            "tp=1 must keep Q_SIZE = 4096; got {}",
+            "must keep Q_SIZE = 4096; got {}",
             raw::q_size(facts)
-        );
-    }
-
-    /// `emit_canonical_params_impl` at `tp_world_size = 2` shards
-    /// every column-parallel dim by 2. The kernel-launch sizes that
-    /// flow through `<W as CanonicalParams>::…` constants in the
-    /// emitted `Instruction::eval` body MUST be the per-rank values
-    /// — nothing else in the compiled body is tp-aware.
-    #[test]
-    fn canonical_params_at_tp_eq_2_shards_column_parallel_dims() {
-        let m = shard_test_model(32, 32, 128, 11008);
-        let facts = fill_canonical_params(
-            &m,
-            2,
-            &shard_test_fuf(&m),
-            None,
-            crate::target::KvStore::Dense,
-        );
-        assert!(
-            raw::num_q_heads(facts) == 16,
-            "tp=2 must shard NUM_Q_HEADS to 16; got {}",
-            raw::num_q_heads(facts)
-        );
-        assert!(
-            raw::num_kv_heads(facts) == 16,
-            "tp=2 must shard NUM_KV_HEADS to 16; got {}",
-            raw::num_kv_heads(facts)
-        );
-        assert!(
-            raw::intermediate_size(facts) == 5504,
-            "tp=2 must shard INTERMEDIATE_SIZE to 5504; got {}",
-            raw::intermediate_size(facts)
-        );
-        // Q_SIZE = (32/2) * 128 = 2048
-        assert!(
-            raw::q_size(facts) == 2048,
-            "tp=2 must compute Q_SIZE from sharded heads to 2048; got {}",
-            raw::q_size(facts)
-        );
-        let kv_width = facts
-            .attention()
-            .expect("a decoder's attention")
-            .base()
-            .kv_width();
-        assert!(
-            kv_width == 2048,
-            "tp=2 must compute one K or V projection's width from sharded heads to 2048; got {kv_width}"
-        );
-        // HEAD_DIM is per-head and never sharded.
-        assert!(
-            raw::head_dim(facts) == 128,
-            "tp=2 must keep HEAD_DIM = 128; got {}",
-            raw::head_dim(facts)
-        );
-    }
-
-    /// `emit_canonical_params_impl` at `tp_world_size = 8` shards
-    /// every column-parallel dim by 8. Pins the floor-divide
-    /// behavior on a value that's the upper bound of the compile-
-    /// time set — the compile() outer-loop fanout in task #7 stops
-    /// at tp=8 by default, so this is the largest case that ever
-    /// reaches emit.
-    #[test]
-    fn canonical_params_at_tp_eq_8_shards_column_parallel_dims() {
-        // Llama-3-8B-ish numbers: 32 q heads, 8 kv heads,
-        // head_dim=128, intermediate=14336.
-        let m = shard_test_model(32, 8, 128, 14336);
-        let facts = fill_canonical_params(
-            &m,
-            8,
-            &shard_test_fuf(&m),
-            None,
-            crate::target::KvStore::Dense,
-        );
-        // 32 / 8 = 4
-        assert!(
-            raw::num_q_heads(facts) == 4,
-            "tp=8 must shard NUM_Q_HEADS to 4; got {}",
-            raw::num_q_heads(facts)
-        );
-        // 8 / 8 = 1
-        assert!(
-            raw::num_kv_heads(facts) == 1,
-            "tp=8 must shard NUM_KV_HEADS to 1; got {}",
-            raw::num_kv_heads(facts)
-        );
-        // 14336 / 8 = 1792
-        assert!(
-            raw::intermediate_size(facts) == 1792,
-            "tp=8 must shard INTERMEDIATE_SIZE to 1792; got {}",
-            raw::intermediate_size(facts)
         );
     }
 
@@ -5922,7 +5776,7 @@ mod tests {
             let model = crate::config::load_file_declared(&path)
                 .unwrap_or_else(|e| panic!("{stem} loads: {e:?}"));
             let (_, fuf) = crate::fixtures::fuf_of("granite", &model);
-            fill_canonical_params(&model, 1, &fuf, None, store).kv_codec()
+            fill_canonical_params(&model, &fuf, None, store).kv_codec()
         };
         let fp8 = crate::target::KvStore::Fp8E4m3(scratchy_ir::Fp8Heads::new(
             std::num::NonZeroU32::new(128).expect("a stick holds elements"),
@@ -6106,10 +5960,10 @@ mod fingerprint_tests {
                     num_tokens: 1,
                     sk_bucket: 256,
                 };
-                let bounds = bounds_for_wp(&model, wp, 1);
+                let bounds = bounds_for_wp(&model, wp);
                 // #1093: the bridge takes the config params and the typed facts together.
                 let facts =
-                    fill_canonical_params(&model, 1, &fuf, None, crate::target::KvStore::Dense);
+                    fill_canonical_params(&model, &fuf, None, crate::target::KvStore::Dense);
                 let bridge = crate::to_wavefront::BridgeModel {
                     params: &model,
                     facts: &facts,
@@ -7308,61 +7162,6 @@ mod fingerprint_tests {
             matches!(backbone_layout(&fuf, &program), BackboneLayout::Encoder),
             "FUF terminating in Add must classify as Encoder",
         );
-    }
-
-    /// Decoder terminator with a tp>1 AllGather appended after the
-    /// lm_head Gemm. `backbone_layout` walks past the AllGather to
-    /// find the underlying Gemm and reports `Decoder` with the right
-    /// hidden-state input.
-    #[test]
-    fn backbone_layout_walks_past_allgather_to_decoder_gemm() {
-        use crate::classified::{ExternKind, OpKind, WeightId};
-        use crate::fuf::{Fuf, FufInput, FufNode, TileId};
-        use crate::quantization::Storage;
-
-        let program = layout_test_program(&[&["lm_head", "weight"]]);
-        let fuf = Fuf {
-            nodes: vec![
-                FufNode {
-                    id: TileId(0),
-                    op: OpKind::Embed,
-                    inputs: vec![FufInput::Extern {
-                        kind: ExternKind::InputIds,
-                        index: None,
-                    }],
-                    outputs: vec![shape_2d()],
-                },
-                FufNode {
-                    id: TileId(1),
-                    op: OpKind::Gemm,
-                    inputs: vec![
-                        FufInput::Tile {
-                            id: TileId(0),
-                            slot: 0,
-                        },
-                        FufInput::Weight {
-                            id: WeightId(0),
-                            index: None,
-                            storage: std::sync::Arc::new(Storage::dense()),
-                        },
-                    ],
-                    outputs: vec![shape_2d()],
-                },
-                FufNode {
-                    id: TileId(2),
-                    op: OpKind::AllGather,
-                    inputs: vec![FufInput::Tile {
-                        id: TileId(1),
-                        slot: 0,
-                    }],
-                    outputs: vec![shape_2d()],
-                },
-            ],
-        };
-        match backbone_layout(&fuf, &program) {
-            BackboneLayout::Decoder => {}
-            BackboneLayout::Encoder => panic!("expected Decoder past AllGather"),
-        }
     }
 
     /// Terminal Gemm whose second input is some non-`lm_head` weight

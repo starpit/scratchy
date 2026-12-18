@@ -1704,8 +1704,6 @@
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::count
 1	crates/compiler/macros/src/codegen.rs	KvCacheLayers::proper_subset
 6	crates/compiler/macros/src/codegen.rs	RecurrentDims
-1	crates/compiler/macros/src/codegen.rs	bounds_for_wp
-1	crates/compiler/macros/src/codegen.rs	emit_model
 1	crates/compiler/macros/src/codegen.rs	unsigned_tokens
 1	crates/compiler/macros/src/config.rs	HeadDim::get
 1	crates/compiler/macros/src/config.rs	LayerCount::get
@@ -1719,14 +1717,11 @@
 2	crates/compiler/macros/src/stored.rs	Checkpoint
 2	crates/compiler/macros/src/stored.rs	NormLoad
 1	crates/compiler/macros/src/stored.rs	TensorLoad
-1	crates/compiler/macros/src/target.rs	ModelCx
 5	crates/compiler/macros/src/to_wavefront.rs	BridgeStats
 1	crates/compiler/macros/src/to_wavefront.rs	ExtraRows::get
 1	crates/compiler/macros/src/to_wavefront.rs	ExtraRows::new
 1	crates/compiler/macros/src/to_wavefront.rs	PrefixCapacity::get
 1	crates/compiler/macros/src/to_wavefront.rs	lower_decode_to_wavefront
-1	crates/compiler/macros/src/tp_lowering.rs	insert_all_reduces
-1	crates/compiler/macros/src/tp_lowering.rs	insert_lm_head_allgather
 1	crates/compiler/macros/src/typed_shapes.rs	Trace::bind
 2	crates/compiler/macros/src/typed_shapes.rs	Trace::nested
 1	crates/compiler/macros/src/typed_shapes.rs	Trace::weight

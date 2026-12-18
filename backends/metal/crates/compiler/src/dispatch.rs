@@ -8,26 +8,21 @@ use quote::quote;
 use scratchy_forward_compiler_macro::target::DispatchCx;
 use syn::Ident;
 
-/// One compiled model of the arch: its `Weights` variant, its module, its config stem and its
-/// tensor-parallel world.
+/// One compiled model of the arch: its `Weights` variant, its module and its config stem.
 struct Arm {
     variant_ident: Ident,
     model_ident: Ident,
     source_stem: String,
-    tp_world_size: u8,
 }
 
 /// The arch's loaded-model surface on metal.
 pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
     let arms: Vec<Arm> = (cx.variants.iter().zip(cx.models))
-        .map(
-            |((variant_ident, model_ident), (source_stem, tp_world_size))| Arm {
-                variant_ident: variant_ident.clone(),
-                model_ident: model_ident.clone(),
-                source_stem: source_stem.clone(),
-                tp_world_size: *tp_world_size,
-            },
-        )
+        .map(|((variant_ident, model_ident), source_stem)| Arm {
+            variant_ident: variant_ident.clone(),
+            model_ident: model_ident.clone(),
+            source_stem: source_stem.clone(),
+        })
         .collect();
     let arch_name_lit = proc_macro2::Literal::string(cx.arch_name);
     // Per-variant `ScratchyWeights::kv_codec()` / `kv_cache_layers()` arms:
@@ -215,27 +210,23 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
     // registry. Each variant's `mod <model_ident>` emits a
     // `pub fn dump() -> Vec<BucketDump>`; here we name them so a
     // single `BackboneDumpRegistration` per arch can iterate them.
-    // Iterates over EVERY (model, tp) tuple — `scr model info`
-    // shows each tp variant separately (the per-tp module's `dump()`
-    // reflects the sharded canonical's bucket layout).
     let dump_rows: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
             let model_ident = &a.model_ident;
             let stem_lit = proc_macro2::Literal::string(&a.source_stem);
-            let tp_lit = proc_macro2::Literal::u8_unsuffixed(a.tp_world_size);
             quote! {
                 ::scratchy_forward_compiler::VariantDump {
                     variant_stem: #stem_lit,
-                    tp_world_size: #tp_lit,
+                    tp_world_size: 1,
                     buckets: #model_ident::dump(),
                 }
             }
         })
         .collect();
 
-    // One `MetalArchRegistration` per tensor-parallel world the arch compiled, each wrapping the
-    // shared `ArchRegistration` over `dyn MetalWeights`. The submit! block is a static initializer,
+    // The arch's `MetalArchRegistration`, wrapping the shared `ArchRegistration` over
+    // `dyn MetalWeights`. The submit! block is a static initializer,
     // walked once at runtime by `try_load(arch_hint, tp_world_size)`.
     let inventory_submits: Vec<proc_macro2::TokenStream> =
         (cx.arch_rows)(quote! { ::scratchy_target_metal::MetalWeights })
@@ -478,17 +469,12 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             }
         }
 
-        // One target registry row per distinct tp value across
-        // the compiled (variant, tp) tuples. Each closure passes its
-        // own tp constant into `Weights::load(...)` so the matching
-        // arm there walks only the tp-N variants. Only tp = 1 is
-        // emitted, so this expands to a single submission with
-        // `tp_world_size: 1u8`.
+        // The arch's single-rank target registry row.
         #(#inventory_submits)*
 
         // One `BackboneDumpRegistration` per arch, fanning out over
-        // every (model, tp) variant via `dump_rows`. Independent of
-        // the per-tp registry rows above — `scr model
+        // every model via `dump_rows`. Independent of
+        // the registry row above — `scr model
         // info` walks this registry separately, with no runtime GPU
         // or weight loading. Gated on either backend feature so the
         // metal CLI sees compiled-in metal arches too.

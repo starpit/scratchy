@@ -134,8 +134,6 @@
 1	crates/compiler/macros/src/codegen.rs	emit_weights_accessor_methods
 1	crates/compiler/macros/src/codegen.rs	emit_weights_struct
 1	crates/compiler/macros/src/lib.rs	compile_carrier
-1	crates/compiler/macros/src/to_wavefront.rs	(file)
-1	crates/compiler/macros/src/tp_lowering.rs	shard_kind_for_dotted_prefix
 2	crates/compiler/macros/src/vision_glue.rs	emit_per_variant
 1	crates/compiler/src/bin/probe_weights.rs	SizeProbe
 1	crates/compiler/subtile/src/subtile_ir.rs	(file)

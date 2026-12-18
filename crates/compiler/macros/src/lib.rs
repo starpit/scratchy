@@ -50,12 +50,12 @@ mod checkpoint_tests;
 pub mod fixtures;
 #[cfg(test)]
 mod frontend_tests;
+mod mm_splice;
 mod rows_lowering;
 pub mod shape;
 pub mod stored;
 pub mod target;
 pub mod to_wavefront;
-mod tp_lowering;
 #[cfg(any(test, feature = "test-support"))]
 mod typed_bodies;
 mod typed_shapes;
@@ -201,22 +201,6 @@ fn dedup_quant_sig(quantization: Option<&crate::quantization::QuantizationConfig
             qc.modules_to_not_convert
         ),
     }
-}
-
-/// Stable per-tp-world-size discriminator threaded into
-/// `dedup_signature` so the canonical-equivalence-class hash splits
-/// the (variant × tp) fanout — a model compiled at tp=1 cannot share
-/// a canonical with the same model compiled at tp=2 because the
-/// emitted body sees different sharded `INTERMEDIATE_SIZE` /
-/// `NUM_ATTENTION_HEADS` / `NUM_KEY_VALUE_HEADS` constants on
-/// `<W as CanonicalParams>` and (for ShardDim1 weights) inserts
-/// `Instruction::AllReduce` rows the tp=1 body lacks.
-///
-/// Compile-time set: `{1, 2, 4, 8}` (+16 behind the future
-/// `tp-frontier` feature for NVL72-class models). Past 16 is rare
-/// enough to keep behind a cargo feature gate.
-fn dedup_tp_sig(tp_world_size: u8) -> String {
-    format!("tp:{tp_world_size}")
 }
 
 // ── Pipeline entry point ──────────────────────────────────────────
@@ -400,10 +384,6 @@ const DEFAULT_SK_BUCKETS: &[u64] = &[128, 512, 2048, 8192];
 struct CompileMode {
     /// Selects the DSL extern set used by [`classify::classify_with`].
     prelude: classified::Prelude,
-    /// True for `#[forward]` (decoder), false for `#[vision_forward]`.
-    /// Gates the row-parallel AllReduce + lm_head AllGather lowering
-    /// passes: vision is replicated in v1 so they're skipped.
-    apply_tp_lowering: bool,
     /// True for `#[forward]`, false for `#[vision_forward]`. Gates
     /// the post-Embed multimodal splice pass — that splice belongs
     /// on the decoder's text-side hidden states, not the encoder's
@@ -427,13 +407,11 @@ struct CompileMode {
 impl CompileMode {
     const DECODER: Self = Self {
         prelude: classified::Prelude::Decoder,
-        apply_tp_lowering: true,
         apply_mm_splice: true,
         emit_arch_dispatch: true,
     };
     const VISION: Self = Self {
         prelude: classified::Prelude::Vision,
-        apply_tp_lowering: false,
         apply_mm_splice: false,
         emit_arch_dispatch: false,
     };
@@ -739,28 +717,6 @@ pub fn compile_carrier(
         fuf: fuf::Fuf,
         workloads: crate::workload::WorkloadPoints,
         stub_items: proc_macro2::TokenStream,
-        /// Tensor-parallel world size this model was solved at. The
-        /// (variant × tp) fanout constructs one SolvedModel per
-        /// (model, tp_world_size) pair. At `tp_world_size = 1` (the
-        /// only tp emitted) sharding is
-        /// identity. Threaded into `dedup_signature` so the
-        /// canonical-equivalence-class hash keeps each tp on its own
-        /// canonical, and into the `tp_lowering::insert_all_reduces`
-        /// call so the FUF receives a row-parallel AllReduce only
-        /// when it should.
-        tp_world_size: u8,
-        /// Per-(model, tp) Rust-ident form of the emitted module. At
-        /// tp=1 this is `model.name` verbatim (preserves the
-        /// `scratchy_models::<arch>::<model>::Weights` path callers
-        /// already use); at tp>1 it gets a `_tp{N}` suffix.
-        mod_name: String,
-        /// Per-(model, tp) HF-form stem used as the alphabetical
-        /// canonical-selection key inside `compute_canonical_variants`.
-        /// At tp=1 = `model.source_stem`; at tp>1 it's
-        /// `format!("{}_tp{}", model.source_stem, tp_world_size)` so
-        /// every member of a tp-N equivalence class shares the suffix
-        /// and within-class ordering is preserved.
-        canon_stem: String,
     }
 
     impl HasSolvedSig for SolvedModel<'_> {
@@ -804,16 +760,6 @@ pub fn compile_carrier(
             // silently loading the other's paths.
             parts.push(format!("a:{:?}", self.model.arch));
             parts.push(dedup_quant_sig(self.model.quantization.as_ref()));
-            // Tensor-parallel canonicalization axis. The
-            // SolvedModel.tp_world_size field is the per-(model, tp)
-            // discriminator; until task #7's outer-loop fanout lands
-            // every SolvedModel has `tp_world_size = 1`, so every
-            // dedup string still ends in `tp:1`. When the fanout
-            // turns on, two SolvedModels of the same model at tp=1
-            // vs tp=2 hash to different signatures and pick separate
-            // canonicals — pinned by `tp_world_sizes_pick_separate_
-            // canonicals`.
-            parts.push(dedup_tp_sig(self.tp_world_size));
             // Workload points: every (num_tokens, sk_bucket) bucket the
             // variant compiles at.
             for wp in self.workloads.iter() {
@@ -822,148 +768,85 @@ pub fn compile_carrier(
             parts.join("|")
         }
         fn source_stem(&self) -> &str {
-            &self.canon_stem
+            &self.model.source_stem
         }
         fn model_name(&self) -> &str {
-            &self.mod_name
+            &self.model.name
         }
     }
 
-    // Single-rank only: no backend shards a model across devices.
-    let tp_set: &[u8] = &[1];
+    let mut solved: Vec<SolvedModel<'_>> = Vec::with_capacity(models.len());
 
-    let mut solved: Vec<SolvedModel<'_>> = Vec::with_capacity(models.len() * tp_set.len());
-
-    for &tp_world_size in tp_set {
-        for model in &models {
-            // Skip (variant, tp) tuples whose column-parallel dims don't
-            // divide evenly. KV replication when `num_kv_heads < tp_size`
-            // is task #6's loader-sharding work — until then, an
-            // indivisible KV head count drops the (variant, tp) tuple
-            // from emission rather than baking a `NUM_KV_HEADS = 0`
-            // canonical that would silently fail at runtime. Hits e.g.
-            // SmolLM-135M (3 KV heads) at tp ∈ {2, 4, 8}, Llama 3.2-1B
-            // (8 KV heads) at tp=16 (not in the default set).
-            if tp_world_size > 1 {
-                let na = *model.bounds.get("num_attention_heads").unwrap_or(&1);
-                let nkv = *model.bounds.get("num_key_value_heads").unwrap_or(&1);
-                let inter = *model.bounds.get("intermediate_size").unwrap_or(&1);
-                let tp = tp_world_size as u64;
-                if na % tp != 0 || nkv % tp != 0 || inter % tp != 0 {
-                    eprintln!(
-                        "  scratchy · {variant:<30} · skip tp={tp_world_size} (heads={na}/{nkv}, inter={inter} not divisible)",
-                        variant = model.source_stem,
-                    );
-                    continue;
-                }
-            }
-
-            // Per-(model, tp) ident form. tp=1 keeps the existing names
-            // verbatim so callers' `scratchy_models::<arch>::<model>::Weights`
-            // paths stay valid; tp>1 gets a `_tp{N}` suffix.
-            let mod_name = if tp_world_size == 1 {
-                model.name.clone()
-            } else {
-                format!("{}_tp{}", model.name, tp_world_size)
-            };
-            let canon_stem = if tp_world_size == 1 {
-                model.source_stem.clone()
-            } else {
-                format!("{}_tp{}", model.source_stem, tp_world_size)
-            };
-
-            // Each model lowers its OWN copy of the classified body, which its cfg / FUF / solve /
-            // emit all read: the per-model rewrites below (the identity regroupings erased) must
-            // not reach a sibling's.
-            let mut model_prog = classified.clone();
-            if matches!(mode.prelude, classified::Prelude::Decoder) {
-                model_prog.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
-            }
-            model_prog.weight_leaf_renames = model.arch.weight_leaf_renames.clone();
-            let model_inferred = &inferred;
-            // A regrouping that is the identity for this model (a split by a factor of 1) is its
-            // source's view: no node.
-            shape::erase_identity_regroupings(&mut model_prog, model_inferred, &model.bounds);
-            let model_cfg =
-                cfg::build_cfg(&model_prog, model).map_err(|e| CarrierError::Config {
-                    stem: model.source_stem.clone(),
-                    source: syn::Error::new(args.span, format!("cfg: {e}")),
-                })?;
-            let mut model_fuf =
-                fuf::unroll(&model_cfg, model_inferred).map_err(|e| CarrierError::Config {
-                    stem: model.source_stem.clone(),
-                    source: syn::Error::new(args.span, format!("unroll: {e}")),
-                })?;
-            model_fuf.annotate_storage_formats(&model_prog, model);
-            // A drafter reading its target's KV reads, at every layer, the target layer its class
-            // reads: its configs name them.
-            if model.arch.reads_target_kv {
-                model_fuf
-                    .read_target_kv(model)
-                    .map_err(|e| CarrierError::Config {
-                        stem: model.source_stem.clone(),
-                        source: syn::Error::new(args.span, format!("target KV: {e}")),
-                    })?;
-            }
-            // Tensor-parallel lowering pass. At tp=1 (every existing
-            // SolvedModel until task #7's canonical fanout lands) this is
-            // a strict no-op — the FUF flowing into emission is
-            // byte-identical to single-rank builds. Vision encoders
-            // skip the pass entirely (no AllReduce/AllGather; replicated
-            // in v1 per the G.3 handoff resolution).
-            if mode.apply_tp_lowering {
-                tp_lowering::insert_all_reduces(&mut model_fuf, &model_prog, tp_world_size);
-                tp_lowering::insert_lm_head_allgather(&mut model_fuf, &model_prog, tp_world_size);
-            }
-            // Multimodal post-Embed splice. Unconditional at every tp
-            // (including tp=1) — runtime no-op for text-only batches.
-            // Must run AFTER `insert_all_reduces` so at tp>1 the
-            // splice sits on the reduced embedding (not each rank's
-            // partial masked-gather, which the pre-refactor inline
-            // splice inside `Instruction::Embed::eval` mistakenly
-            // overwrote). Vision encoders skip — splice belongs on
-            // the decoder side, not the encoder side.
-            // Inserts a post-Embed `OpKind::MmEmbedSplice` that copies
-            // the vision-encoder embeddings into the image-placeholder
-            // rows, on a target that splices (`splices_mm_embeds`). Text-only batches
-            // make it a runtime no-op (`embed_patches` empty).
-            if mode.apply_mm_splice && emitter.splices_mm_embeds() {
-                tp_lowering::insert_mm_splices(&mut model_fuf, &model_prog);
-            }
-            // Host-staged rows extern → tile materialization: one `OpKind::LoadRows` per row
-            // extern the body reads (a vision tower's `pixels` / `pos_embeds`, an MTP head's
-            // `target_hidden`), every downstream `FufInput::Extern` referencing it rewired to
-            // read its slot 0. No-op for a body that reads none.
-            rows_lowering::materialize_rows(&mut model_fuf);
-
-            // The workload POINTS a tape-scheduled build compiles at: one
-            // bucket per (num_tokens, sk_bucket).
-            let workloads = crate::workload::WorkloadPoints::grid(
-                &model_workloads(&args.workloads, model),
-                &args.sk_buckets,
-            );
-
-            eprintln!(
-                "  scratchy · {variant:<30} · {tiles:>4} tiles · tp={tp:<1}",
-                variant = canon_stem,
-                tp = tp_world_size,
-                tiles = model_fuf.len(),
-            );
-
-            let stub_items = emit_model_stub_items(&model_fuf);
-
-            solved.push(SolvedModel {
-                model,
-                inferred: model_inferred,
-                prog: model_prog,
-                fuf: model_fuf,
-                workloads,
-                stub_items,
-                tp_world_size,
-                mod_name,
-                canon_stem,
-            });
+    for model in &models {
+        // Each model lowers its OWN copy of the classified body, which its cfg / FUF / solve /
+        // emit all read: the per-model rewrites below (the identity regroupings erased) must
+        // not reach a sibling's.
+        let mut model_prog = classified.clone();
+        if matches!(mode.prelude, classified::Prelude::Decoder) {
+            model_prog.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
         }
+        model_prog.weight_leaf_renames = model.arch.weight_leaf_renames.clone();
+        let model_inferred = &inferred;
+        // A regrouping that is the identity for this model (a split by a factor of 1) is its
+        // source's view: no node.
+        shape::erase_identity_regroupings(&mut model_prog, model_inferred, &model.bounds);
+        let model_cfg = cfg::build_cfg(&model_prog, model).map_err(|e| CarrierError::Config {
+            stem: model.source_stem.clone(),
+            source: syn::Error::new(args.span, format!("cfg: {e}")),
+        })?;
+        let mut model_fuf =
+            fuf::unroll(&model_cfg, model_inferred).map_err(|e| CarrierError::Config {
+                stem: model.source_stem.clone(),
+                source: syn::Error::new(args.span, format!("unroll: {e}")),
+            })?;
+        model_fuf.annotate_storage_formats(&model_prog, model);
+        // A drafter reading its target's KV reads, at every layer, the target layer its class
+        // reads: its configs name them.
+        if model.arch.reads_target_kv {
+            model_fuf
+                .read_target_kv(model)
+                .map_err(|e| CarrierError::Config {
+                    stem: model.source_stem.clone(),
+                    source: syn::Error::new(args.span, format!("target KV: {e}")),
+                })?;
+        }
+        // Inserts a post-Embed `OpKind::MmEmbedSplice` that copies
+        // the vision-encoder embeddings into the image-placeholder
+        // rows, on a target that splices (`splices_mm_embeds`). Text-only batches
+        // make it a runtime no-op (`embed_patches` empty). Vision encoders skip —
+        // the splice belongs on the decoder side, not the encoder side.
+        if mode.apply_mm_splice && emitter.splices_mm_embeds() {
+            mm_splice::insert_mm_splices(&mut model_fuf);
+        }
+        // Host-staged rows extern → tile materialization: one `OpKind::LoadRows` per row
+        // extern the body reads (a vision tower's `pixels` / `pos_embeds`, an MTP head's
+        // `target_hidden`), every downstream `FufInput::Extern` referencing it rewired to
+        // read its slot 0. No-op for a body that reads none.
+        rows_lowering::materialize_rows(&mut model_fuf);
+
+        // The workload POINTS a tape-scheduled build compiles at: one
+        // bucket per (num_tokens, sk_bucket).
+        let workloads = crate::workload::WorkloadPoints::grid(
+            &model_workloads(&args.workloads, model),
+            &args.sk_buckets,
+        );
+
+        eprintln!(
+            "  scratchy · {variant:<30} · {tiles:>4} tiles",
+            variant = model.source_stem,
+            tiles = model_fuf.len(),
+        );
+
+        let stub_items = emit_model_stub_items(&model_fuf);
+
+        solved.push(SolvedModel {
+            model,
+            inferred: model_inferred,
+            prog: model_prog,
+            fuf: model_fuf,
+            workloads,
+            stub_items,
+        });
     }
 
     // Cross-variant forward-fn dedup. Key each variant by its
@@ -997,7 +880,7 @@ pub fn compile_carrier(
     let mut arch_dispatch_arms: Vec<DispatchArm> = Vec::new();
 
     for (idx, sm) in solved.iter().enumerate() {
-        let model_mod = Ident::new(&sm.mod_name, Span::call_site());
+        let model_mod = Ident::new(&sm.model.name, Span::call_site());
         let canonical_ident = &canonical_for[&idx];
         let is_canonical = *canonical_ident == model_mod;
         let canonical_override = if is_canonical {
@@ -1021,14 +904,13 @@ pub fn compile_carrier(
             &manifest,
             sm.inferred,
             canonical_override.as_ref(),
-            sm.tp_world_size,
             mode.emit_arch_dispatch,
             canonical_packed_rows,
             dump_dir,
             emitter,
         );
         if is_canonical {
-            emitted_packed_rows.insert(sm.mod_name.clone(), model_packed_rows);
+            emitted_packed_rows.insert(sm.model.name.clone(), model_packed_rows);
         }
         let stub_items = &sm.stub_items;
         // Vision arch glue: per-variant `VisionArchWeights` impl,
@@ -1078,7 +960,6 @@ pub fn compile_carrier(
                 model_ident: model_mod,
                 source_stem: sm.model.source_stem.clone(),
                 bounds: collect_dispatch_bounds(sm.model),
-                tp_world_size: sm.tp_world_size,
             });
         }
     }
@@ -1127,7 +1008,7 @@ pub fn compile_carrier(
                 Option<proc_macro2::TokenStream>,
             > = std::collections::BTreeMap::new();
             for sm in &solved {
-                let key = sm.mod_name.clone();
+                let key = sm.model.name.clone();
                 per_variant
                     .entry(key)
                     .or_insert_with(|| codegen::emit_recurrent_state_arm_body(&sm.fuf, sm.model));
@@ -1169,7 +1050,7 @@ pub fn compile_carrier(
                 Option<proc_macro2::TokenStream>,
             > = std::collections::BTreeMap::new();
             for sm in &solved {
-                let key = sm.mod_name.clone();
+                let key = sm.model.name.clone();
                 per_variant
                     .entry(key)
                     .or_insert_with(|| codegen::emit_kv_layer_geometry_arm_body(&sm.fuf, sm.model));
@@ -1204,7 +1085,7 @@ pub fn compile_carrier(
         };
         let spec_drafts_tokens = {
             let drafts = |a: &DispatchArm| {
-                let sm = solved.iter().find(|sm| a.model_ident == sm.mod_name);
+                let sm = solved.iter().find(|sm| a.model_ident == sm.model.name);
                 sm.and_then(|sm| sm.model.bounds.get("spec_drafts").copied())
                     .unwrap_or(0)
             };
@@ -1255,7 +1136,7 @@ pub fn compile_carrier(
             let mut per_variant: std::collections::BTreeMap<String, bool> =
                 std::collections::BTreeMap::new();
             for sm in &solved {
-                let key = sm.mod_name.clone();
+                let key = sm.model.name.clone();
                 per_variant.entry(key).or_insert_with(|| {
                     codegen::fuf_kv_rope(&sm.fuf) == Some(scratchy_ir::model_facts::KvRope::OnRead)
                 });
@@ -1330,7 +1211,7 @@ pub fn compile_carrier(
                     reads_target_kv: sm.model.arch.reads_target_kv,
                     block: (sm.fuf.nodes.iter()).any(|n| n.op == classified::OpKind::DraftSelect),
                 };
-                (sm.mod_name.clone(), facts)
+                (sm.model.name.clone(), facts)
             })
             .collect();
         let head_tokens = {
@@ -1550,27 +1431,19 @@ const DISPATCH_FIELDS: &[&str] = &[
     "vocab_size",
 ];
 
-/// One row of the arch-dispatch table — a single (variant, tp)
-/// tuple. The compile-loop builds one of these per (model, tp) pair
-/// the outer-loop fanout produced; the dispatcher uses them to build
-/// the unified `Weights` enum, the per-tp `inventory::submit!` blocks,
-/// and the per-variant `BackboneDumpRegistration` rows for
-/// `scr model info`.
+/// One row of the arch-dispatch table — a single compiled model. The
+/// dispatcher uses them to build the unified `Weights` enum and the
+/// per-variant `BackboneDumpRegistration` rows for `scr model info`.
 struct DispatchArm {
     model_ident: Ident,
-    /// Source-config stem (e.g. `"qwen2.5-3b"`). Same for every tp
-    /// of the same model — used as the variant_stem label in
-    /// `BackboneDumpRegistration::dump_all` so `scr model info`
-    /// can print human-readable model names regardless of the
-    /// `_tp{N}`-suffixed module path.
+    /// Source-config stem (e.g. `"qwen2.5-3b"`) — used as the
+    /// variant_stem label in `BackboneDumpRegistration::dump_all` so
+    /// `scr model info` can print human-readable model names.
     source_stem: String,
     /// Values aligned with [`DISPATCH_FIELDS`] — read by the
     /// per-arch accessor methods on the dispatcher's `Weights`
-    /// enum. Same for every tp of the same model (the ScratchyWeights
-    /// trait surface is the un-sharded model config — sharded values
-    /// flow through `<W as CanonicalParams>` instead).
+    /// enum.
     bounds: Vec<u64>,
-    tp_world_size: u8,
 }
 
 fn collect_dispatch_bounds(model: &config::ModelParams) -> Vec<u64> {
@@ -1624,9 +1497,8 @@ fn emit_arch_dispatcher(
     }
 
     // Variant ident = PascalCase of the model ident (e.g.
-    // `llama_3_2_1b` → `Llama_3_2_1b`, `llama_3_2_1b_tp2` →
-    // `Llama_3_2_1b_Tp2`). Keep the underscores — they carry meaning
-    // (dotted-version components, tp suffix) and collapsing them
+    // `llama_3_2_1b` → `Llama_3_2_1b`). Keep the underscores — they carry meaning
+    // (dotted-version components) and collapsing them
     // would create ambiguity between e.g. `llama32` and `llama_3_2`.
     let variants: Vec<proc_macro2::TokenStream> = arms
         .iter()
@@ -1642,26 +1514,16 @@ fn emit_arch_dispatcher(
         })
         .collect();
 
-    // Distinct tp values across all arms, in ascending order. One
-    // `inventory::submit!` per value; one match arm in `Weights::load`
-    // per value. Only tp = 1 is emitted, so this is just `[1]`.
-    let mut tp_values: Vec<u8> = arms.iter().map(|a| a.tp_world_size).collect();
-    tp_values.sort_unstable();
-    tp_values.dedup();
-
-    // `Weights::load` dispatch: one flat `if tp_world_size == N && <fingerprint>`
-    // per variant. Gating tp inside each check (rather than `match tp` or an
-    // outer `if tp == N { .. }` per group) avoids clippy single_match /
-    // collapsible_if on single-variant groups. `arms` is in declaration order,
+    // `Weights::load` dispatch: one flat `if tp_world_size == 1 && <fingerprint>`
+    // per variant — every model compiles single-rank. `arms` is in declaration order,
     // so fingerprint-sharing variants still resolve to the earliest declared.
     let load_match_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
-            let tp_lit = proc_macro2::Literal::u8_unsuffixed(a.tp_world_size);
             let variant_ident = pascal_case(&a.model_ident);
             let model_ident = &a.model_ident;
             quote! {
-                if tp_world_size == #tp_lit && #model_ident::fingerprint_matches(gw, hf) {
+                if tp_world_size == 1 && #model_ident::fingerprint_matches(gw, hf) {
                     return Ok(Some(Self::#variant_ident(::std::boxed::Box::new(
                         #model_ident::load(gw, stream, max_model_len, tp_rank)?,
                     ))));
@@ -1674,10 +1536,7 @@ fn emit_arch_dispatcher(
     // constant from the matched model's bounds. Consumers (e.g.
     // scratchy-serving-worker's CudaModel enum) delegate their own accessor
     // arms to these, replacing N duplicated `m.model.layers[0].foo`
-    // walks with a single method call. Trait surface is un-sharded
-    // — kernel launches read sharded values via `<W as
-    // CanonicalParams>::…` instead, so every (variant, tp) pair of
-    // the same model returns the same num_attention_heads / etc.
+    // walks with a single method call.
     let accessor_methods: Vec<proc_macro2::TokenStream> = DISPATCH_FIELDS
         .iter()
         .map(|field| {
@@ -1716,18 +1575,15 @@ fn emit_arch_dispatcher(
         .map(|s| proc_macro2::Literal::string(s))
         .collect();
 
-    // Per-tp inventory submission, into the target's own registry row (each
-    // target's own), each wrapping the shared `ArchRegistration` over its
-    // `dyn <Target>Weights`. Each closure passes its own tp constant into `Weights::load(...)`;
-    // the matching arm there walks only the tp-N variants. The submit! block is a static
-    // initializer — N submissions at compile time, walked once at runtime by the target's
-    // `try_load(arch_hint, tp_world_size)`.
-    let arch_row = |tp_lit: &proc_macro2::Literal, weights_trait: proc_macro2::TokenStream| {
+    // The single-rank inventory submission, into the target's own registry row, wrapping the
+    // shared `ArchRegistration` over its `dyn <Target>Weights`. The submit! block is a static
+    // initializer, walked once at runtime by the target's `try_load(arch_hint, tp_world_size)`.
+    let arch_row = |weights_trait: proc_macro2::TokenStream| {
         quote! {
             ::scratchy_forward_compiler::ArchRegistration {
                 arch_name: #arch_name_lit,
                 hf_arches: &[#(#hf_arch_lits),*],
-                tp_world_size: #tp_lit,
+                tp_world_size: 1,
                 // The registry fn-pointer names the allocator-erased
                 // `GpuWeightsHandle`; recover the concrete
                 // `&mut GpuWeights<BackendAllocator>` the per-variant
@@ -1737,7 +1593,7 @@ fn emit_arch_dispatcher(
                     let gw: &mut crate::__gpu::weights::GpuWeights =
                         unsafe { __gw_handle.as_mut() };
                     Weights::load(
-                        gw, stream, max_model_len, hf, #tp_lit, tp_rank,
+                        gw, stream, max_model_len, hf, 1, tp_rank,
                     ).map(|opt| {
                         opt.map(|w| ::std::boxed::Box::new(w)
                             as ::std::boxed::Box<dyn #weights_trait>)
@@ -1751,26 +1607,13 @@ fn emit_arch_dispatcher(
         .iter()
         .map(|a| (pascal_case(&a.model_ident), a.model_ident.clone()))
         .collect();
-    let dispatch_models: Vec<(String, u8)> = arms
-        .iter()
-        .map(|a| (a.source_stem.clone(), a.tp_world_size))
-        .collect();
+    let dispatch_models: Vec<String> = arms.iter().map(|a| a.source_stem.clone()).collect();
     let arch_name = arch_ident.to_string();
     let target_loaded_model = emitter.loaded_model(&target::DispatchCx {
         variants: &dispatch_variants,
         models: &dispatch_models,
         arch_name: &arch_name,
-        arch_rows: &|weights_trait| {
-            tp_values
-                .iter()
-                .map(|tp| {
-                    arch_row(
-                        &proc_macro2::Literal::u8_unsuffixed(*tp),
-                        weights_trait.clone(),
-                    )
-                })
-                .collect()
-        },
+        arch_rows: &|weights_trait| vec![arch_row(weights_trait)],
     });
     // The arch's target-neutral facts — one row whatever target compiled it.
     let arch_facts = quote! {
@@ -1922,104 +1765,6 @@ mod tests {
             }
         }
         assert_eq!(dedup_quant_sig(None), "q:dense");
-    }
-
-    /// `dedup_tp_sig` must give different strings for different
-    /// tp_world_size values so the (variant × tp) fanout's canonical
-    /// hash separates them.
-    #[test]
-    fn dedup_tp_sig_separates_each_compile_time_tp() {
-        // The compile-time set is {1,2,4,8}.
-        let sigs: Vec<String> = [1u8, 2, 4, 8].iter().map(|t| dedup_tp_sig(*t)).collect();
-        for i in 0..sigs.len() {
-            for j in (i + 1)..sigs.len() {
-                assert_ne!(
-                    sigs[i],
-                    sigs[j],
-                    "tp={} and tp={} must hash to different signatures",
-                    [1, 2, 4, 8][i],
-                    [1, 2, 4, 8][j],
-                );
-            }
-        }
-    }
-
-    /// `dedup_tp_sig(n)` is deterministic — same input → same output
-    /// across calls. Cargo's incremental cache hashes the dedup
-    /// signature, so non-determinism would force spurious rebuilds.
-    #[test]
-    fn dedup_tp_sig_is_deterministic() {
-        for tp in [1u8, 2, 4, 8, 16] {
-            assert_eq!(dedup_tp_sig(tp), dedup_tp_sig(tp));
-        }
-    }
-
-    /// `dedup_tp_sig` format is `tp:<n>` — pinning this so the
-    /// signature stays human-readable in cargo expand and golden
-    /// diffs, matching the `q:`/`b:`/`r:`/`w:` prefixes already
-    /// used by the other dedup parts.
-    #[test]
-    fn dedup_tp_sig_format() {
-        assert_eq!(dedup_tp_sig(1), "tp:1");
-        assert_eq!(dedup_tp_sig(8), "tp:8");
-    }
-
-    /// `compute_canonical_variants` end-to-end on the (variant × tp)
-    /// fanout: two SolvedModels of the same variant compiled at
-    /// different `tp_world_size` values must NOT collapse to one
-    /// canonical. The dedup string differs only in the `tp:N` part,
-    /// which is enough to keep them in separate equivalence classes.
-    /// This is the regression for task #7's outer-loop fanout — a
-    /// future change that drops `dedup_tp_sig(self.tp_world_size)`
-    /// from the dedup string would fail this test.
-    #[test]
-    fn tp_world_sizes_pick_separate_canonicals() {
-        struct Fake {
-            sig: String,
-            stem: String,
-            name: String,
-        }
-        impl HasSolvedSig for Fake {
-            fn dedup_signature(&self) -> String {
-                self.sig.clone()
-            }
-            fn source_stem(&self) -> &str {
-                &self.stem
-            }
-            fn model_name(&self) -> &str {
-                &self.name
-            }
-        }
-        // Same variant compiled at tp=1, 2, 4, 8 — every other
-        // dedup part identical, only `tp:N` differs.
-        let solved = vec![
-            Fake {
-                sig: format!("x|{}", dedup_tp_sig(1)),
-                stem: "command-r-1l".into(),
-                name: "command_r_1l".into(),
-            },
-            Fake {
-                sig: format!("x|{}", dedup_tp_sig(2)),
-                stem: "command-r-1l_tp2".into(),
-                name: "command_r_1l_tp2".into(),
-            },
-            Fake {
-                sig: format!("x|{}", dedup_tp_sig(4)),
-                stem: "command-r-1l_tp4".into(),
-                name: "command_r_1l_tp4".into(),
-            },
-            Fake {
-                sig: format!("x|{}", dedup_tp_sig(8)),
-                stem: "command-r-1l_tp8".into(),
-                name: "command_r_1l_tp8".into(),
-            },
-        ];
-        let map = compute_canonical_variants(&solved);
-        // Each tp picks its own variant as canonical — no collapse.
-        assert_eq!(map[&0].to_string(), "command_r_1l");
-        assert_eq!(map[&1].to_string(), "command_r_1l_tp2");
-        assert_eq!(map[&2].to_string(), "command_r_1l_tp4");
-        assert_eq!(map[&3].to_string(), "command_r_1l_tp8");
     }
 
     /// `compute_canonical_variants` end-to-end: with the q-sig

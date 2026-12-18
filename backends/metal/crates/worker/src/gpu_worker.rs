@@ -3275,10 +3275,8 @@ impl MetalWorker {
 }
 
 /// Phase 6 K-step chain dispatch — the actual work of
-/// `MetalWorker::forward_chain_k` extracted into a free fn so the
-/// Phase 9 speculative path (worker's lockstep thread, parallel to
-/// target verify) can call it too without `&self` access. Caller
-/// supplies the model + KV cache + GpuDevice + kernel refs.
+/// `MetalWorker::forward_chain_k`. Caller supplies the model + KV
+/// cache + GpuDevice + kernel refs.
 ///
 /// Allocates K argmax_dual_write argument tables + per-iter argmax
 /// output buffers + one stable chain_advance arg table + a packed
@@ -3495,7 +3493,7 @@ fn metal_chain_dispatch(
 
             unsafe {
                 chain_arg_table_for_closure.setAddress_atIndex(runtime.positions.gpuAddress(), 0);
-                // Spec-9 chain is single-group → KV-cache group 0.
+                // The chain is single-group → KV-cache group 0.
                 chain_arg_table_for_closure
                     .setAddress_atIndex(runtime.slot_mappings[0].gpuAddress(), 1);
                 chain_arg_table_for_closure.setAddress_atIndex(runtime.seq_used_k.gpuAddress(), 2);
@@ -3590,10 +3588,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
     /// iter allocator reset.
     ///
     /// Thin wrapper that resolves handles → refs and delegates to the
-    /// free [`metal_chain_dispatch`] helper. The free fn is shared
-    /// with the Phase 9 speculative path (worker's lockstep thread),
-    /// which can't borrow `&self` while the main thread is mid-
-    /// `forward_argmax_blocking` for target verify.
+    /// free [`metal_chain_dispatch`] helper.
     fn forward_chain_k(
         &mut self,
         model: ::scratchy_serving_engine::spec_decode::ModelHandle,
@@ -8474,10 +8469,6 @@ impl Worker for MetalWorker {
             && self.draft_kv_cache.is_some()
             && self.draft_queue.is_some();
         let mut async_lockstep_done = false;
-        // Phase-9 results from the lockstep thread (populated when
-        // enabled + eligible; empty otherwise).
-        let mut spec9_seeds_final: Vec<u32> = Vec::new();
-        let mut spec9_drafts_final: Vec<Vec<u32>> = Vec::new();
         // ── Fused on-GPU sampler prep (peak path) ────────────────────────
         // Compute this step's non-greedy sampling rows BEFORE the forward —
         // every input (sample position, still-prefilling gate, spec check,
@@ -8612,41 +8603,6 @@ impl Worker for MetalWorker {
                 sampled_rows: Some(sampled_rows.rows()),
                 target_hidden: None,
             };
-            // Phase 9: the worker-side speculative K-step chain (runs
-            // in the lockstep thread, overlapped with target verify).
-            // Off until baseline bench validates the projected ~13%
-            // TPOT win.
-            let phase9_speculative_chain = false;
-
-            // Spec-9 eligibility, single-req case only for now.
-            // Derive K from q_lens[0] (= drafts + 1 bonus when the
-            // req was spec-decoded last step; = 1 otherwise). Skip
-            // first-step / multi-req / chunked-prefill cases — they
-            // fall through to the regular chain in the proposer.
-            let spec9_single_req_eligible: bool = phase9_speculative_chain
-                && num_reqs == 1
-                && prepared
-                    .req_inputs
-                    .first()
-                    .is_some_and(|r| !r.spec_token_ids.is_empty())
-                && q_lens.first().copied().unwrap_or(0) >= 2;
-            let spec9_k: usize = if spec9_single_req_eligible {
-                q_lens[0] - 1
-            } else {
-                0
-            };
-            let spec9_tokens_before: usize = if spec9_single_req_eligible {
-                attn.tokens_before[0]
-            } else {
-                0
-            };
-            let spec9_block_ids: Vec<u32> = if spec9_single_req_eligible {
-                attn.block_ids[0].iter().map(|&b| b as u32).collect()
-            } else {
-                Vec::new()
-            };
-            let spec9_block_size: usize = self.config.block_size.get();
-
             if phase8_parallel_lockstep {
                 // Snapshot of inputs the lockstep thread needs.
                 // Raw-pointer borrow of draft_model / draft_kv_cache is
@@ -8670,18 +8626,6 @@ impl Worker for MetalWorker {
                 };
                 let dkv_addr: usize = (self.draft_kv_cache.as_ref().expect("checked above")
                     as *const KvCachePool) as usize;
-                // Spec-9: raw pointers for argmax + chain_advance
-                // kernels so the speculative chain can call
-                // `metal_chain_dispatch` from inside the thread
-                // (no `&self` access while target verify is in flight).
-                let spec9_argmax_addr: usize = self.draft_argmax_kernels.as_ref().map_or(0, |k| {
-                    k as *const scratchy_target_metal::argmax::ArgmaxKernels as usize
-                });
-                let spec9_chain_addr: usize =
-                    self.draft_chain_advance_kernel.as_ref().map_or(0, |k| {
-                        k as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel
-                            as usize
-                    });
                 let main_dev = self.gpu_device.as_ref().expect("init");
                 let mtl_device_clone = main_dev.device.clone();
                 let allocator_clone = main_dev.allocator.clone();
@@ -8699,21 +8643,9 @@ impl Worker for MetalWorker {
                 let lock_num_tokens = num_tokens;
                 let lock_num_reqs = num_reqs;
 
-                // Stage-1 spec9 hypothesis probe: capture draft's
-                // last-row-per-req argmax inside the scoped lockstep
-                // thread so we can compare to target's actual bonus
-                // after the join. Pure measurement — no behavioral
-                // change yet. Spec-9 captures (moved into thread closure).
-                let spec9_eligible_thread = spec9_single_req_eligible;
-                let spec9_k_thread = spec9_k;
-                let spec9_tokens_before_thread = spec9_tokens_before;
-                let spec9_block_ids_thread = spec9_block_ids.clone();
-                let spec9_block_size_thread = spec9_block_size;
-                let spec9_block_table_stride_thread = lock_block_table_stride;
-                let (v, spec9_seeds_out, spec9_drafts_out): (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) =
-                    std::thread::scope(|s| -> ExecutorResult<_> {
-                        let lockstep_handle =
-                        s.spawn(move || -> Result<(Vec<u32>, Vec<Vec<u32>>), String> {
+                let v: Vec<u32> = std::thread::scope(|s| -> ExecutorResult<_> {
+                    let lockstep_handle =
+                        s.spawn(move || -> Result<(), String> {
                         // Build shadow GpuDevice on draft_queue.
                         let mut shadow_device = GpuDevice {
                             device: mtl_device_clone,
@@ -8784,7 +8716,7 @@ impl Worker for MetalWorker {
                             seqused_k: v_su,
                             span_ids: None,
                             block_table: v_bt,
-                            // Spec-9 chain is single-group (no sliding groups).
+                            // The draft is single-group (no sliding groups).
                             sliding_slot_mappings: Vec::new(),
                             sliding_block_tables: Vec::new(),
                             max_seqlen_q: lock_max_q,
@@ -8820,7 +8752,7 @@ impl Worker for MetalWorker {
                         };
                         // A GPU failure fails the step, as the target's forward does, rather than
                         // panicking this thread and, through its join, the executor's.
-                        let logits = unsafe {
+                        unsafe {
                             dm.forward_with_metal_followup(
                                 scratchy_target_metal::ForwardCtxHandle::new(&ctx),
                                 scratchy_target_metal::ForwardDeviceHandle::new(&mut shadow_device),
@@ -8828,182 +8760,36 @@ impl Worker for MetalWorker {
                                 None,
                             )
                         }
-                        .map_err(|e| e.0)?;
-
-                        // Phase-9: argmax of the last verify position
-                        // per req IS draft's prediction of what target
-                        // will sample as the step's bonus token.
-                        // Computed when the speculative chain is
-                        // enabled. Bf16 only (matches `metal_dtype()`
-                        // for our test models).
-                        let need_spec_seed = spec9_eligible_thread;
-                        let spec_seeds: Vec<u32> = if need_spec_seed {
-                            let logits_ptr =
-                                logits.as_gpu_tensor().raw_ptr() as *const u8;
-                            let vocab = dm.vocab_size() as usize;
-                            let mut out = Vec::with_capacity(lock_num_reqs);
-                            // The draft samples each sequence's last row: its logits row `i`.
-                            for i in 0..lock_num_reqs {
-                                let row_off = i * vocab * 2;
-                                let row = unsafe {
-                                    std::slice::from_raw_parts(
-                                        logits_ptr.add(row_off) as *const u16,
-                                        vocab,
-                                    )
-                                };
-                                let mut best_idx: u32 = 0;
-                                let mut best_val: f32 = f32::NEG_INFINITY;
-                                for (j, &bits) in row.iter().enumerate() {
-                                    let v = f32::from_bits((bits as u32) << 16);
-                                    if v > best_val {
-                                        best_val = v;
-                                        best_idx = j as u32;
-                                    }
-                                }
-                                out.push(best_idx);
-                            }
-                            out
-                        } else {
-                            Vec::new()
-                        };
-
-                        // Phase-9 speculative chain (single-req case):
-                        // dispatch the K-step chain on draft_queue using
-                        // spec_seeds[0] as the iter-0 input_ids. Runs
-                        // serially after lockstep on draft_queue, but
-                        // in parallel with target verify on main_queue.
-                        // If target's sampled bonus matches spec_seed
-                        // AND target accepted all K drafts, the proposer
-                        // returns these drafts directly and the chain
-                        // is hidden behind target verify. Otherwise,
-                        // proposer falls back to running the chain
-                        // with the corrected seed (re-overwrites
-                        // draft KV at the now-correct positions —
-                        // see `project-spec-decode-phase6-handoff`).
-                        let spec_drafts: Vec<Vec<u32>> = if spec9_eligible_thread
-                            && !spec_seeds.is_empty()
-                        {
-                            let argmax_kernels_ref: &scratchy_target_metal::argmax::ArgmaxKernels = unsafe {
-                                &*(spec9_argmax_addr
-                                    as *const scratchy_target_metal::argmax::ArgmaxKernels)
-                            };
-                            let chain_kernel_ref: &scratchy_target_metal::chain_advance::ChainAdvanceKernel = unsafe {
-                                &*(spec9_chain_addr
-                                    as *const scratchy_target_metal::chain_advance::ChainAdvanceKernel)
-                            };
-                            // Single-req inputs assuming "all K drafts
-                            // accepted + bonus": position after bonus =
-                            // tokens_before + (q_lens-1) + 1 + 1 ...
-                            // Actually simpler — the K-step chain's
-                            // iter-0 position is `tokens_before + q_lens`
-                            // (= the slot after the bonus that target
-                            // will sample). For was_spec_decode this
-                            // ASSUMES all K drafts accepted (the
-                            // "all-hit" speculative case the proposer
-                            // validates).
-                            let chain_pos = spec9_tokens_before_thread
-                                + spec9_k_thread + 1;
-                            let block_idx = chain_pos / spec9_block_size_thread;
-                            let offset = chain_pos % spec9_block_size_thread;
-                            let mut spec_slot = StepSlotMapping::with_capacity(1);
-                            match spec9_block_ids_thread.get(block_idx) {
-                                Some(&block) => spec_slot.write(
-                                    block as usize * spec9_block_size_thread + offset,
-                                    false,
-                                ),
-                                None => spec_slot.skip(),
-                            }
-                            let spec_input_ids: Vec<u32> = vec![spec_seeds[0]];
-                            let spec_positions: Vec<u32> = vec![chain_pos as u32];
-                            let spec_slot: Vec<u32> = spec_slot.into_slots();
-                            let spec_cu: Vec<u32> = vec![0, 1];
-                            let spec_su: Vec<u32> = vec![(chain_pos + 1) as u32];
-                            let spec_req =
-                                ::scratchy_serving_engine::spec_decode::ForwardArgmaxRequest {
-                                    input_ids: &spec_input_ids,
-                                    positions: &spec_positions,
-                                    slot_mapping: &spec_slot,
-                                    cu_seqlens_q: &spec_cu,
-                                    seqused_k: &spec_su,
-                                    span_ids: None,
-                                    block_table: lock_block_table,
-                                    // Spec-9 chain is single-group (no SWA groups).
-                                    sliding_slot_mappings: &[],
-                                    sliding_block_tables: &[],
-                                    block_table_stride:
-                                        spec9_block_table_stride_thread,
-                                    max_seqlen_q: 1,
-                                    max_seqlen_k: chain_pos + 1,
-                                    num_tokens: 1,
-                                    sampled_rows: None,
-                                    target_hidden: None,
-                                };
-                            metal_chain_dispatch(
-                                dm,
-                                dkv,
-                                &mut shadow_device,
-                                argmax_kernels_ref,
-                                chain_kernel_ref,
-                                &spec_req,
-                                spec9_k_thread,
-                            )
-                            .unwrap_or_else(|_e| Vec::new())
-                        } else {
-                            Vec::new()
-                        };
-
-                        Ok((spec_seeds, spec_drafts))
+                        .map(|_| ())
+                        .map_err(|e| e.0)
                     });
 
-                        let r = self
-                            .forward_argmax_hidden_blocking(
-                                ModelHandle::TARGET,
-                                KvPoolHandle::TARGET,
-                                &req,
-                                &prompt_hidden_rows,
-                            )
-                            .map(|(argmax, hidden)| {
-                                prompt_hidden = hidden;
-                                argmax
-                            })
-                            .map_err(|e| {
-                                ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
-                            });
-                        // join propagates any panic the lockstep thread
-                        // raised; treat as worker execution failure. Each side's error keeps its
-                        // own label, and the target's fails the step rather than reading as an
-                        // empty argmax (the scope joins the draft thread on the way out).
-                        let (spec_seeds, spec_drafts) = (lockstep_handle.join())
-                            .expect("lockstep thread panicked")
-                            .map_err(|e| {
-                                ExecutorError::WorkerExecution(format!("draft forward: {e}"))
-                            })?;
-                        let target_argmax = r?;
-                        if !spec_seeds.is_empty() && !target_argmax.is_empty() {
-                            // Probe: compare draft's predicted bonus
-                            // vs target's actual bonus (per req).
-                            // Each request's last sampled row is its last verify row.
-                            let seeds = spec_seeds.iter().take(lock_num_reqs).enumerate();
-                            for (i, &spec_seed) in seeds {
-                                let target_bonus_idx = sampled_rows.last_of(i);
-                                if target_bonus_idx < target_argmax.len() {
-                                    let target_bonus = target_argmax[target_bonus_idx];
-                                    eprintln!(
-                                        "[spec9-probe] req={} spec_seed={} \
-                                     target_bonus={} match={}",
-                                        i,
-                                        spec_seed,
-                                        target_bonus,
-                                        spec_seed == target_bonus,
-                                    );
-                                }
-                            }
-                        }
-                        Ok((target_argmax, spec_seeds, spec_drafts))
-                    })?;
+                    let r = self
+                        .forward_argmax_hidden_blocking(
+                            ModelHandle::TARGET,
+                            KvPoolHandle::TARGET,
+                            &req,
+                            &prompt_hidden_rows,
+                        )
+                        .map(|(argmax, hidden)| {
+                            prompt_hidden = hidden;
+                            argmax
+                        })
+                        .map_err(|e| {
+                            ExecutorError::WorkerExecution(format!("spec verify forward: {e}"))
+                        });
+                    // join propagates any panic the lockstep thread
+                    // raised; treat as worker execution failure. Each side's error keeps its
+                    // own label, and the target's fails the step rather than reading as an
+                    // empty argmax (the scope joins the draft thread on the way out).
+                    (lockstep_handle.join())
+                        .expect("lockstep thread panicked")
+                        .map_err(|e| {
+                            ExecutorError::WorkerExecution(format!("draft forward: {e}"))
+                        })?;
+                    r
+                })?;
                 async_lockstep_done = true;
-                spec9_seeds_final = spec9_seeds_out;
-                spec9_drafts_final = spec9_drafts_out;
                 v
             } else {
                 let then = match (&head_passes, &block_step) {
@@ -9372,8 +9158,6 @@ impl Worker for MetalWorker {
                     // the worker has already waited for both — the
                     // proposer skips its in-proposer lockstep call.
                     async_lockstep_done,
-                    speculative_seeds: spec9_seeds_final.clone(),
-                    speculative_chain_drafts: spec9_drafts_final.clone(),
                 })
             } else {
                 None

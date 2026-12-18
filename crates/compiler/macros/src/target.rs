@@ -37,12 +37,12 @@ pub struct DispatchCx<'a> {
     /// `(variant, model module)` per compiled model of the arch: `Weights::<variant>` holds the
     /// `<model module>::Weights` of that model.
     pub variants: &'a [(syn::Ident, syn::Ident)],
-    /// Each variant's config stem and tensor-parallel world, in `variants`' order.
-    pub models: &'a [(String, u8)],
+    /// Each variant's config stem, in `variants`' order.
+    pub models: &'a [String],
     /// The arch's name, as its registry rows state it.
     pub arch_name: &'a str,
-    /// The arch's shared registry rows (`::scratchy_forward_compiler::ArchRegistration`), one per
-    /// tensor-parallel world it compiled, whose loaders box the loaded model as
+    /// The arch's shared registry rows (`::scratchy_forward_compiler::ArchRegistration`) — one: every
+    /// model compiles single-rank — whose loaders box the loaded model as
     /// `dyn <weights_trait>` — the target's loaded-model trait, which `Weights` implements.
     pub arch_rows: &'a dyn Fn(TokenStream) -> Vec<TokenStream>,
 }
@@ -98,7 +98,6 @@ pub struct ModelCx<'a> {
     /// The `(num_tokens, sk_bucket)` points the model compiles.
     pub workloads: &'a crate::workload::WorkloadPoints,
     pub inferred: &'a Inferred,
-    pub tp_world_size: u8,
     /// Where a bake writes its device inputs when the build asked (`superdsc-dump`); `None`
     /// writes nothing.
     pub dump_dir: Option<&'a Path>,
@@ -204,7 +203,7 @@ pub trait TargetEmitter: Sync {
         let decode_wp = cx.workloads.iter().find(|w| w.num_tokens == 1);
         let decode_point = decode_wp.or_else(|| cx.workloads.iter().next()).map(|wp| {
             (
-                crate::codegen::bounds_for_wp(cx.model, *wp, cx.tp_world_size),
+                crate::codegen::bounds_for_wp(cx.model, *wp),
                 wp.num_tokens as u32,
             )
         });

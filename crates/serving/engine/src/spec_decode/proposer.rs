@@ -76,32 +76,12 @@ pub struct DraftSeedInputs {
     /// in-proposer lockstep call. Defaults to `false` for backward
     /// compatibility — the proposer issues the lockstep itself.
     pub async_lockstep_done: bool,
-
-    /// Phase 9 signal: when `Some`, the worker speculatively ran the
-    /// K-step draft chain in parallel with target verify on the draft
-    /// queue, using draft's lockstep-last argmax per req as the
-    /// speculative bonus seed (`speculative_seeds[i]`). The chain's
-    /// per-iter argmax IS the `speculative_chain_drafts[req_id]`
-    /// output. The proposer checks whether each req's speculative
-    /// seed matched target's sampled bonus token; on full agreement
-    /// it returns the speculative drafts directly. On any mismatch
-    /// it falls back to running the chain on the (correct) bonus
-    /// seeds — the speculative work is wasted but stayed hidden
-    /// behind target verify so the critical path is unchanged.
-    ///
-    /// Both vectors are indexed parallel to `req_ids` /
-    /// `cu_seqlens_q`. Empty when the backend hasn't wired
-    /// speculative chain (the in-proposer pre-Phase-9 path).
-    pub speculative_seeds: Vec<u32>,
-    pub speculative_chain_drafts: Vec<Vec<u32>>,
 }
 
 impl DraftSeedInputs {
     /// The K-step chain's state for the requests at `rows` (indices into `req_ids`), in that
     /// order, as a seed of its own. It carries no lockstep inputs and marks the lockstep done: the
-    /// lockstep runs once, over every request the target ran. Nor does it carry the worker's
-    /// speculative chain, which ran for every request: the regular chain runs, which is always
-    /// correct (the speculative one only saves its time).
+    /// lockstep runs once, over every request the target ran.
     fn rows(&self, rows: &[usize]) -> Self {
         fn pick<T: Clone>(values: &[T], rows: &[usize]) -> Vec<T> {
             rows.iter().map(|&i| values[i].clone()).collect()
@@ -125,8 +105,6 @@ impl DraftSeedInputs {
             was_spec_decode: pick(&self.was_spec_decode, rows),
             block_size: self.block_size,
             async_lockstep_done: true,
-            speculative_seeds: Vec::new(),
-            speculative_chain_drafts: Vec::new(),
         }
     }
 }
@@ -409,60 +387,6 @@ impl DraftModelProposer {
         let (iter0_positions, iter0_slot, iter0_seqused_k, iter0_max_k) =
             build_iter(&current_positions);
 
-        // ── 3a. Phase 9 fast-fast path: the worker already ran the
-        //       K-step chain speculatively in parallel with target
-        //       verify (on the draft queue), seeded by draft's
-        //       lockstep last-token argmax. Use the speculative
-        //       drafts directly when:
-        //         (a) every req's spec_seed matched target's sampled
-        //             bonus token,
-        //         (b) every req was actually spec-decoded AND all
-        //             of its K drafts were accepted (so the spec
-        //             chain's iter-0 position == proposer's
-        //             current_position),
-        //         (c) the speculative chain output has length K
-        //             (the worker ran the correctly-sized chain).
-        //       Any divergence falls through to the standard chain
-        //       path (worker's speculative work was hidden behind
-        //       target verify, so the miss is free apart from a
-        //       small KV cache transient that gets overwritten by
-        //       the corrected chain at the same slots).
-        if !seed.speculative_seeds.is_empty()
-            && seed.speculative_chain_drafts.len() == k
-            && seed.speculative_seeds.len() == num_reqs
-        {
-            let mut all_hit = true;
-            for (i, sampled_i) in sampled.iter().enumerate().take(num_reqs) {
-                let was_spec = seed.was_spec_decode[i];
-                let accepted_count = sampled_i.taken;
-                let expected_full_accept = seed.q_lens[i];
-                let bonus = sampled_i.last;
-                if !was_spec
-                    || accepted_count != expected_full_accept
-                    || bonus != seed.speculative_seeds[i]
-                {
-                    all_hit = false;
-                    break;
-                }
-            }
-            if all_hit {
-                // Speculation correct on every req — return the
-                // worker-side speculative drafts directly.
-                for iter_drafts in seed.speculative_chain_drafts.iter() {
-                    if iter_drafts.len() != num_reqs {
-                        return HashMap::new();
-                    }
-                    for (i, &draft) in iter_drafts.iter().enumerate().take(num_reqs) {
-                        drafts
-                            .get_mut(&seed.req_ids[i])
-                            .expect("inserted above")
-                            .push(draft);
-                    }
-                }
-                return drafts;
-            }
-        }
-
         // ── 3. Phase 6 fast path: one CB drives K forward + argmax +
         //       chain_advance dispatches. Falls back to the iter-loop
         //       when the backend hasn't implemented the chain
@@ -677,8 +601,6 @@ mod tests {
             was_spec_decode: vec![false; 3],
             block_size: scratchy_core_common::KvBlockTokens::new(16).expect("16 > 0"),
             async_lockstep_done: false,
-            speculative_seeds: Vec::new(),
-            speculative_chain_drafts: Vec::new(),
         }
     }
 

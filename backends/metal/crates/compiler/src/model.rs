@@ -428,7 +428,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         fuf,
         workloads,
         inferred,
-        tp_world_size,
         ..
     } = *cx;
     let model_facts = *cx.facts;
@@ -457,7 +456,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         let mut tape_to_canonical: HashMap<String, WorkloadPoint> = HashMap::new();
         let mut bucket_canonical = Vec::with_capacity(bucket_points.len());
         for wp in &bucket_points {
-            let bounds = bounds_for_wp(model, *wp, tp_world_size);
+            let bounds = bounds_for_wp(model, *wp);
             let fp = match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
                 fuf,
                 inferred,
@@ -658,7 +657,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         use scratchy_forward_compiler_macro::weight_bindings::{MlpPacking, WeightAbi};
         use scratchy_target_metal::tape::step as st;
         let (m, stem) = (canonical.num_tokens, &model.source_stem);
-        let bounds = bounds_for_wp(model, *canonical, tp_world_size);
+        let bounds = bounds_for_wp(model, *canonical);
         let prefix = scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
             scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
                 std::num::NonZeroU32::new(8192).unwrap(),
@@ -1013,7 +1012,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         // the worker pool elementwise-maxes across MetalBucketSpec
         // entries once at init time to size the per-worker arena
         // (init-time alloc, reused across every forward).
-        let bp_bounds = bounds_for_wp(model, wp, tp_world_size);
+        let bp_bounds = bounds_for_wp(model, wp);
         let plays_result = plays_result_through.is_none_or(|through| m <= through);
         // One fold band's bucket facts — its colouring's slot count, terminal, hidden and
         // per-slot bytes; each band's step tape was coloured under its own colouring, so its

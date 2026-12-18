@@ -432,44 +432,15 @@ pub enum OpKind {
     /// mean_x)` legal under same-shape binary elementwise unification.
     /// Like `Silu` / `Mul`, has no singleton Impl.
     Mean,
-    /// Tensor-parallel all-reduce-sum across `tp_world_size` ranks,
-    /// in place. Identity-shape: `(x: [...]) -> [...]`. Never appears
-    /// in any per-arch DSL — produced exclusively by the lowering
-    /// pass that inserts one of these after every `Gemm` whose weight
-    /// has shard-kind `ShardDim1` (row-parallel: `o_proj`,
-    /// `down_proj`). At `tp_world_size = 1` the pass is a no-op so no
-    /// FUF carries this op kind (only tp = 1 is emitted).
-    AllReduce,
-    /// Tensor-parallel all-gather along the LAST dim of one input
-    /// tile across `tp_world_size` ranks. Output shape is the input
-    /// shape with the last dim multiplied by `tp_world_size`. Like
-    /// `AllReduce`, never appears in any DSL — produced exclusively
-    /// by the lowering pass at tp>1. Inserted after the `Gemm` whose
-    /// weight is `lm_head` (vocab-parallel `ShardDim0`): the per-rank
-    /// matmul produces partial logits `[N, vocab/tp]` and the
-    /// AllGather reassembles `[N, vocab]` for the sampler. Mirrors
-    /// Python vLLM's `tensor_model_parallel_all_gather` on the
-    /// `LogitsProcessor` path. Lowers to `Instruction::AllGather`.
-    AllGather,
     /// Multimodal embed splice: D2D-copies projected vision-encoder
     /// embeddings into the placeholder rows of the post-embed hidden
     /// states. Identity-shape in-place mutation: `(x: [...]) -> [...]`.
     /// Never appears in any per-arch DSL — produced exclusively by
-    /// `tp_lowering::insert_mm_splices`, which walks the FUF post-
-    /// `insert_all_reduces` and appends one `MmEmbedSplice` after
-    /// every `OpKind::Embed` (or after the `AllReduce` the tp pass
-    /// chained onto it). Runs on every rank; at runtime the op is a
-    /// no-op for text-only batches (empty `ForwardCtx::embed_patches`).
+    /// `mm_splice::insert_mm_splices`, which appends one `MmEmbedSplice`
+    /// after every `OpKind::Embed`. At runtime the op is a no-op for
+    /// text-only batches (empty `ForwardCtx::embed_patches`).
     ///
-    /// Lives at the TP pass's layer (not the DSL) so the splice runs
-    /// AFTER the vocab-parallel Embed's AllReduce-sum at tp>1, where
-    /// otherwise each rank would overwrite the patch rows and the
-    /// AllReduce would multiply the splice by `tp_world_size`. At
-    /// tp=1 no AllReduce fires, and the splice sits directly on the
-    /// Embed output — same semantics as the pre-refactor
-    /// `Instruction::Embed::eval` inline splice.
-    ///
-    /// CONSTRUCTED ONLY by `tp_lowering::insert_mm_splices`, which runs
+    /// CONSTRUCTED ONLY by `mm_splice::insert_mm_splices`, which runs
     /// only for a target that splices: the op exists on such a target only.
     MmEmbedSplice,
     /// Broadcast-add of a learned per-feature bias vector across the
@@ -623,7 +594,7 @@ pub enum OpKind {
     ///
     /// No DSL surface — `from_name` deliberately omits it. The
     /// lowering pass writes `outputs[0]` directly (same pattern as
-    /// `AllGather` and `MmEmbedSplice`); no typed signature names it.
+    /// `MmEmbedSplice`); no typed signature names it.
     LoadRows(scratchy_tensors::compiler_ids::RowsExtern),
     /// Row-permutation gather: `out = embedding_gather(x, indices)`.
     /// `x` is a rank-2 tile `[L, N]` (any inner-dim factorization);
@@ -817,14 +788,6 @@ impl OpKind {
             Self::GateApply => "gate_apply",
             Self::Concat => "concat",
             Self::GateScale => "gate_scale",
-            // No DSL surface — produced only by the post-FUF lowering
-            // pass at tp>1. `from_name` deliberately omits it so a
-            // user can't write `all_reduce(...)` in a `#[forward]`
-            // body; the canonical path is the lowering pass.
-            Self::AllReduce => "all_reduce",
-            // Same DSL-omission story as AllReduce — only the
-            // lowering pass produces this op kind.
-            Self::AllGather => "all_gather",
             // Lowering-pass-only op kind — see `OpKind::MmEmbedSplice`
             // doc-comment. No DSL surface.
             Self::MmEmbedSplice => "mm_embed_splice",

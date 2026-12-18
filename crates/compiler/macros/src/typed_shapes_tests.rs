@@ -480,13 +480,7 @@ fn head_facts(
     let width = crate::codegen::target_width(program, inferred);
     let cfg = crate::cfg::build_cfg(program, model).expect("cfg");
     let fuf = crate::fuf::unroll(&cfg, inferred).expect("unroll");
-    crate::codegen::fill_canonical_params(
-        model,
-        1,
-        &fuf,
-        Some(width),
-        crate::target::KvStore::Dense,
-    )
+    crate::codegen::fill_canonical_params(model, &fuf, Some(width), crate::target::KvStore::Dense)
 }
 
 /// An in-checkpoint head reads its target's lent lm_head through `as_dim`: its own width stated as

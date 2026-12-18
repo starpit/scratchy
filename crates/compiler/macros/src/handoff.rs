@@ -34,13 +34,7 @@ fn target_model_input(
     cx: &ModelCx<'_>,
     context: crate::to_wavefront::PrefixCapacity,
 ) -> scratchy_subtile::handoff::TargetModelInput {
-    let (program, fuf, inferred, workloads, tp_world_size) = (
-        cx.program,
-        cx.fuf,
-        cx.inferred,
-        cx.workloads,
-        cx.tp_world_size,
-    );
+    let (program, fuf, inferred, workloads) = (cx.program, cx.fuf, cx.inferred, cx.workloads);
     let bridge_model = &crate::to_wavefront::BridgeModel {
         params: cx.model,
         facts: cx.facts,
@@ -61,7 +55,7 @@ fn target_model_input(
     let mut unlowered = Vec::new();
     let prefix = crate::to_wavefront::KvPool::at_context(context);
     for wp in workloads.iter() {
-        let bounds = bounds_for_wp(model, *wp, tp_world_size);
+        let bounds = bounds_for_wp(model, *wp);
         let at = point(wp);
         match crate::to_wavefront::lower_decode_to_wavefront(
             fuf,
