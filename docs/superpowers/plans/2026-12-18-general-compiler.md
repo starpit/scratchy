@@ -107,18 +107,20 @@ What we write instead:
 
 ## The proof
 
-Branch `feat/generated-forward`. Every step's gate: tokens identical to main on the same UTC date (a short prompt and a long one crossing `Sk` rungs), the same dispatch count per bucket, no more fences, arena bytes no larger, TPOT and TTFT within noise.
+Branch `feat/generated-forward`. **First, and alone: a few text models on Metal, with their performance, purely as a proc-macro preprocessor** — the macro translates, rustc compiles, nothing else. Nothing past this section starts until it holds.
 
-1. **smollm2-135m on Metal, as main runs it by default: bf16 weights, int8 KV** (main's probe: `int8 KV: 30/30 layers coded`).
+Every model's gate: tokens identical to main on the same UTC date (a short prompt and a long one crossing `Sk` rungs), the same dispatch count per bucket, no more fences, arena bytes no larger, TPOT and TTFT within noise.
+
+1. **smollm2-135m, as main runs it by default: bf16 weights, int8 KV** (main's probe: `int8 KV: 30/30 layers coded`). The iteration model.
    - Declared kernels, the ones main runs for it: `embed`, `rmsnorm`, `fused_add_rmsnorm` / `row_program`, the dense gemms (`gemv`, `gemm`, `gemm_blocked`, `gemm_nax`), `fused_gate_up_silu_mul` (decode and steel), `rope_append`, `kv_stage`, `rope_once_nax`, `attention_prefill_sdpa_paged`, `attention_via_cache`, `attention_decode_int8` + combine, `gather_sampled_rows`.
    - Generated: dim types, `Weights`, `State { kv: PagedKv<3, 64, Int8> }`, the scopes, the rung table, `impl Ops for Metal`.
    - smollm2's `MetalWeights::forward` calls the generated forward.
-2. **The same model with a dense bf16 KV cache** (`--kv-cache-dtype`). The state's codec type selects the kernels.
-3. **The same model under an MLX affine 4-bit preset.** The storage type selects the kernels.
-4. **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4**, its Triton kernels declared. Build with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host.
-   - Gate: the baked bundles are byte-identical to the sha256 pins in `backends/spyre/crates/models/tests/bake_artifacts/` (granite 2b tp1 and 8b fp8 tp4).
-   - Then `spyre chat --temperature 0` produces tokens identical to main.
+2. **llama-3.2-1b**: the same arch at a size where TPOT and TTFT mean something.
+3. **qwen3-0.6b**: a second arch (per-head q/k norms, bf16 gains), the same gates.
 
-5. **A non-chat forward on Metal, against PyTorch**: `wan_step` (the guidance and Euler update: three declared row inputs, no weights) or umT5 (declared inputs, no KV cache, an fp32 checkpoint). It exercises declared inputs, element types, optional rungs and the new op signatures before anything old is deleted.
+After the text proof holds, in order:
+- the same models with a dense bf16 KV cache (`--kv-cache-dtype`) and under an MLX affine 4-bit preset — the codec and storage types select the kernels;
+- **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4**, its Triton kernels declared, built with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host. Gate: the baked bundles byte-identical to the sha256 pins in `backends/spyre/crates/models/tests/bake_artifacts/`, then `spyre chat --temperature 0` tokens identical to main;
+- a non-chat forward on Metal against PyTorch (`wan_step` or umT5), for the world-model requirements above.
 
 Nothing is deleted until the proof holds. After it does, each arch moves to the generated forward, and the old pipeline goes when its last caller does.
