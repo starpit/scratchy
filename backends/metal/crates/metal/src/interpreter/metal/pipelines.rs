@@ -171,6 +171,11 @@ impl SpecializedPipelines {
         self.variant
     }
 
+    /// The pipeline cache.
+    pub fn cache(&self) -> &SpecializedPipelineCache {
+        &self.cache
+    }
+
     /// Return the specialized pipeline a [`LoweredCommand`] names
     /// directly. The lowering pass already baked `library` /
     /// `function` / `constants` from `W` + `bucket_m` + `dtype`, so

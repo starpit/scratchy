@@ -36,8 +36,8 @@ use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
-    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, BindSources, GuestArena, HostArena, Hosting,
-    MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
+    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, GuestArena, HostArena, Hosting, MetalWorker,
+    Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
 use crate::tape::constants::TapeVariant;
@@ -393,6 +393,8 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
     hosting: HostArena,
+    /// The model's forward on Metal, where it has one: its binds and the arena its values take.
+    genfwd: Option<GenFwd>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
 }
@@ -400,6 +402,15 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
 /// Pool-owned MTL4 surface. The command buffer is re-created per forward
 /// (cheap — Metal pools internally). The shared event is monotonically
 /// signaled after each commit.
+/// A model's forward on Metal, bound: its binds, and its arena (resident with the pool's).
+struct GenFwd {
+    binds: crate::run::Binds,
+    arena: crate::residency::Pinned,
+}
+
+/// The bytes a decode step's forward takes of its arena: its values, every layer's.
+const GENFWD_ARENA_BYTES: usize = 16 << 20;
+
 struct Mtl4Pool {
     queue: crate::interpreter::metal::__re::Mtl4Queue,
     /// Command allocators, each with the staging a deferred forward's input writes ride in, taken
@@ -820,6 +831,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: HostArena::default(),
             role: share.role(),
+            genfwd: None,
         };
         let first = pool.spawn_worker(&share, &ranks)?;
         pool.hosting = HostArena {
@@ -874,7 +886,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         terminal: TerminalReads,
     ) -> Result<Self, PoolBuildError>
     where
-        W: BindSources,
+        W: crate::run::Forward,
     {
         if share.role() == ArenaRole::Guest && terminal == TerminalReads::Host {
             return Err(PoolBuildError::GuestReadsLogits);
@@ -886,6 +898,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let host_slots = rung.host_slots(&share, terminal);
         let ranks = rung.ranks;
         let sources = weights.bind_sources(rope);
+        let binds = weights.binds(rope);
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -907,7 +920,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             host_slots,
         };
 
-        Self::new(
+        let mut pool = Self::new(
             device,
             sources,
             allocator,
@@ -922,7 +935,20 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             ranks,
             Some(sparse_plan),
         )
-        .map_err(PoolBuildError::Worker)
+        .map_err(PoolBuildError::Worker)?;
+        pool.genfwd = binds.map(|binds| {
+            let arena = (pool.device)
+                .newBufferWithLength_options(
+                    GENFWD_ARENA_BYTES,
+                    objc2_metal::MTLResourceOptions::StorageModePrivate,
+                )
+                .expect("the forward's arena");
+            GenFwd {
+                binds,
+                arena: pool.allocator.residency().pin(arena),
+            }
+        });
+        Ok(pool)
     }
 
     pub fn max_workers(&self) -> usize {
@@ -1104,6 +1130,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
     fn run_bucket_mtl4_with_tail<F>(
         &self,
         worker: &MetalWorker<W>,
+        runtime: &RuntimeBindings,
         bucket: &W::Bucket,
         num_seqs: u32,
         sampled_rows: crate::tape::ids::SampledRowCount,
@@ -1168,9 +1195,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
         >| {
-            worker
-                .run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc)
-                .map_err(ForwardError::Worker)?;
+            // A one-row decode step of a model with a forward on Metal runs it; every other
+            // step plays its tape.
+            match (self.genfwd.as_ref()).filter(|_| {
+                bucket.row().bucket_m == 1 && num_seqs == 1 && reads == ForwardReads::Outputs
+            }) {
+                Some(g) => self.encode_genfwd(g, worker, runtime, bucket, enc),
+                None => worker
+                    .run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc)
+                    .map_err(ForwardError::Worker)?,
+            }
             // Caller-supplied encoder-tail hook (e.g. argmax dispatch)
             // runs on the SAME MTL4 compute encoder as the forward —
             // forward + tail share one CB, one commit, one host wait.
@@ -1193,6 +1227,45 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             );
         }
         Ok(())
+    }
+
+    /// Encode a decode step's forward on Metal onto `enc`: its logits landed in the bucket's
+    /// terminal slot, where the pool reads them.
+    fn encode_genfwd(
+        &self,
+        g: &GenFwd,
+        worker: &MetalWorker<W>,
+        runtime: &RuntimeBindings,
+        bucket: &W::Bucket,
+        enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+    ) where
+        W: BakedBuckets,
+    {
+        use objc2_metal::{MTLBuffer as _, MTLDevice as _};
+        let desc = objc2_metal::MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(31);
+        let table = (self.device)
+            .newArgumentTableWithDescriptor_error(&desc)
+            .expect("an argument table");
+        let logits = worker.arena[bucket.row().terminal_slot as usize].gpuAddress();
+        let partials = worker.op_scratch().unwrap_or((0, 0));
+        let parts = crate::run::RunParts {
+            enc,
+            table: &table,
+            cache: self.pipelines.cache(),
+            weights: &g.binds.addrs,
+            rope: g.binds.rope,
+            step: crate::run::Step {
+                num_tokens: 1,
+                num_seqs: 1,
+                kv_cap: self.pipelines.variant().cap.get(),
+            },
+            rt: runtime,
+            partials,
+            arena: (g.arena.gpuAddress(), g.arena.length() as u64),
+        };
+        let (dispatches, fences, peak) = (g.binds.decode)(parts, logits);
+        tracing::trace!(dispatches, fences, peak, "genfwd decode step");
     }
 
     /// ONE command buffer on the pool's MTL4 queue, returned once the GPU is done with it
@@ -1507,6 +1580,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         );
         self.run_bucket_mtl4_with_tail(
             &guard.worker,
+            runtime,
             &bucket,
             num_seqs,
             sampled_rows,
@@ -2436,6 +2510,7 @@ mod tests {
     use crate::interpreter::metal::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, WeightTensor,
     };
+    use crate::interpreter::metal::worker::BindSources;
     use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
@@ -2472,6 +2547,8 @@ mod tests {
 
     /// The synthetic tapes' one slot, as a model's generated impl binds it: the RmsNorm's weight
     /// at layer 0, every synthetic tape's one block of slots ([`synthetic_tape`]).
+    impl crate::run::Forward for TestWeights {}
+
     impl BindSources for TestWeights {
         type RopeTables = ();
 

@@ -45,7 +45,11 @@ fn struct_fields(weights: &TokenStream) -> Vec<String> {
                     {
                         let body: Vec<TokenTree> = body.stream().into_iter().collect();
                         for w in body.windows(3) {
-                            if let [TokenTree::Ident(p), TokenTree::Ident(f), TokenTree::Punct(c)] = w
+                            if let [
+                                TokenTree::Ident(p),
+                                TokenTree::Ident(f),
+                                TokenTree::Punct(c),
+                            ] = w
                                 && p == "pub"
                                 && c.as_char() == ':'
                             {
@@ -67,8 +71,12 @@ fn struct_fields(weights: &TokenStream) -> Vec<String> {
 /// The model's `genfwd` module, when Metal runs every op its carrier calls; `weights` is the
 /// model's `Weights` struct, whose tensors its forward reads.
 pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
+    let none = quote! {
+        #[cfg(scratchy_target = "metal")]
+        impl ::scratchy_target_metal::run::Forward for Weights {}
+    };
     let Some(parts) = forward_parts::of(cx.arch) else {
-        return TokenStream::new();
+        return none;
     };
     let calls = parts.body.split("ops::").skip(1).map(|s| {
         s.split('(')
@@ -79,10 +87,10 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
             .unwrap_or_default()
     });
     let Some(attention) = cx.facts.attention() else {
-        return TokenStream::new();
+        return none;
     };
     if calls.clone().any(|c| !OPS.contains(&c)) || parts.result.is_none() {
-        return TokenStream::new();
+        return none;
     }
     // Every bound the model states, and every derived dim its rules reach.
     let mut bounds: BTreeMap<String, u64> = cx.model.bounds.clone();
@@ -135,9 +143,17 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
         let (f, t) = (tokens(field), tokens(ty));
         decls.push(quote! { pub #f: Decl<#t> });
         inits.push(quote! { #f: Decl::slot(#slot) });
-        let n = if parts.layered.contains(field) { layers } else { 1 };
+        let n = if parts.layered.contains(field) {
+            layers
+        } else {
+            1
+        };
         slot += n;
-        let member = tokens(if ty.starts_with("W1") { "weight" } else { "codes" });
+        let member = tokens(if ty.starts_with("W1") {
+            "weight"
+        } else {
+            "codes"
+        });
         // The tensor it is: its own field, or its part of a field packing it with another
         // (`<a>__fused__<b>`: `a` first, `b` after `a`'s bytes).
         let (held, after) = match fields.iter().find(|h| h == field) {
@@ -145,7 +161,9 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
             None => {
                 let packed = (fields.iter())
                     .find(|h| h.split("__fused__").any(|p| p == *field))
-                    .unwrap_or_else(|| panic!("forward: weight `{field}` is no field of `Weights`"));
+                    .unwrap_or_else(|| {
+                        panic!("forward: weight `{field}` is no field of `Weights`")
+                    });
                 let first = packed.split("__fused__").next().unwrap_or_default();
                 let before = (parts.weights.iter())
                     .find(|(f, _)| *f == first)
@@ -201,6 +219,13 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
                 #(#pushes)*
                 a
             }
+            /// One decode step: the forward at one row, its logits landed at `logits`.
+            pub fn decode(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
+                let tr = Run::<Consts>::new(parts);
+                let out = forward::<Rows<1>>(&tr, &WEIGHTS, tr.inputs());
+                tr.land(out, logits);
+                tr.counts()
+            }
             /// The forward at `T` rows.
             pub fn forward<T: Dim>(
                 tr: &Run<'_, Consts>,
@@ -209,6 +234,17 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
             ) -> Act<T, VocabSize> {
                 #body
                 #result
+            }
+        }
+
+        #[cfg(scratchy_target = "metal")]
+        impl ::scratchy_target_metal::run::Forward for Weights {
+            fn binds(&self, rope: &RopeTables) -> Option<::scratchy_target_metal::run::Binds> {
+                Some(::scratchy_target_metal::run::Binds {
+                    addrs: genfwd::addresses(self),
+                    rope: ::scratchy_target_metal::run::tensor_addr(rope.rotary.cos_sin_cache),
+                    decode: genfwd::decode,
+                })
             }
         }
     }

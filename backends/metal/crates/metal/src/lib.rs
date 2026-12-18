@@ -354,15 +354,15 @@ pub mod off_tape;
 pub mod owned_metal;
 pub mod quantized;
 pub mod residency;
+/// The pure tape-construction layer (no objc) — shared with the
+/// `#[forward]` macro, which constructs these values at expansion.
+pub mod run;
 pub mod sampling;
 pub mod shader_cache;
 pub mod sparse_arena;
 pub mod sparse_kv;
 pub mod specialized_pipeline_cache;
 pub mod stream;
-/// The pure tape-construction layer (no objc) — shared with the
-/// `#[forward]` macro, which constructs these values at expansion.
-pub mod run;
 pub mod tape;
 /// Apple Silicon target profiles and cost models.
 pub mod targets;

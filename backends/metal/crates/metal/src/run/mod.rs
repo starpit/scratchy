@@ -23,8 +23,8 @@ use objc2_metal::MTLBuffer as _;
 
 use crate::interpreter::metal::runtime::RuntimeBindings;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
-use crate::tape::lowered::RuntimeBindingKind;
 use crate::tape::lowered::Fence;
+use crate::tape::lowered::RuntimeBindingKind;
 
 /// A dim's value: a constant of the model it is a dim of.
 pub trait Dim {
@@ -585,5 +585,46 @@ pub struct Scope<'r, 'a, M> {
 impl<M> Drop for Scope<'_, '_, M> {
     fn drop(&mut self) {
         self.run.top.set(self.top);
+    }
+}
+
+/// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
+/// decode step.
+pub struct Binds {
+    pub addrs: Vec<u64>,
+    pub rope: u64,
+    /// Encode one decode step (one row): the forward over `RunParts`, its logits landed at the
+    /// address given; returns its dispatches, fences and arena peak.
+    pub decode: fn(RunParts<'_>, u64) -> (u32, u32, u64),
+}
+
+/// A model whose forward Metal runs: implemented by every model's emission, its
+/// [`Forward::binds`] `Some` where its carrier's ops are all [`ops`]'.
+pub trait Forward: crate::interpreter::metal::BindSources {
+    /// The forward's binds, its rotary tables `rope`'s.
+    fn binds(&self, rope: &Self::RopeTables) -> Option<Binds> {
+        let _ = rope;
+        None
+    }
+}
+
+impl<M> Run<'_, M> {
+    /// The step's inputs at `T` rows.
+    pub fn inputs<T>(&self) -> Inputs<T> {
+        Inputs {
+            input_ids: Tokens::at(self.runtime(RuntimeBindingKind::InputIds).start),
+            positions: Tokens::at(self.runtime(RuntimeBindingKind::Positions).start),
+            rotary: Rotary,
+            kv_cache: KvCache,
+            block_table: BlockTable,
+        }
+    }
+
+    /// Land the forward's result `out` at `at`: its deferred GEMM writes there.
+    pub fn land<T: Dim, D: Dim>(&self, out: Act<T, D>, at: u64) {
+        let mut g = (self.take_lazy(out.addr))
+            .expect("a forward's result is its lm_head GEMM, not yet encoded");
+        g.out = Span::new(at, Act::<T, D>::BYTES);
+        self.encode_gemm(g);
     }
 }

@@ -1174,6 +1174,13 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// wait. Returns an error if MTL4 was not baked for this bucket
     /// (e.g. a kernel exceeds the 31-binding argument-table cap).
     /// The token count it plays is the bucket's proof's: at most its rows.
+    /// The op scratch (a split attention's partials): its address and bytes.
+    pub fn op_scratch(&self) -> Option<(u64, u64)> {
+        use objc2_metal::MTLBuffer as _;
+        let b = self.scratch[ScratchKind::Moe].as_ref()?.buffer();
+        Some((b.gpuAddress(), b.length() as u64))
+    }
+
     pub fn run_bucket_mtl4(
         &self,
         bucket: &W::Bucket,

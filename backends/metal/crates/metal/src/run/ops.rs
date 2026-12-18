@@ -3,9 +3,7 @@
 //! (`typed_shapes::ops`), its body the kernels it encodes. A value an op defers (a GEMM, a
 //! residual sum) is encoded by the op that reads it — fused, where the reader's kernel takes it.
 
-use super::{
-    Act, BlockTable, Dim, KvLayer, LazyGemm, Model, Rotary, Run, Span, Tokens, W1, W2,
-};
+use super::{Act, BlockTable, Dim, KvLayer, LazyGemm, Model, Rotary, Run, Span, Tokens, W1, W2};
 use crate::kv_int8::Int8DecodeShape;
 use crate::specialized_pipeline_cache::ConstantValue as C;
 use crate::tape::ids::LayerId;
@@ -31,8 +29,11 @@ impl<M> Run<'_, M> {
         }
     }
 
-    fn encode_gemm(&self, g: LazyGemm) {
-        assert!(!g.silu, "a GEMM read through `silu` is a gated MLP's, fused by its product");
+    pub(super) fn encode_gemm(&self, g: LazyGemm) {
+        assert!(
+            !g.silu,
+            "a GEMM read through `silu` is a gated MLP's, fused by its product"
+        );
         self.need(g.x.start);
         let body = crate::interpreter::metal::pipelines::gemm_body(
             g.dims.m,
@@ -184,8 +185,12 @@ pub fn silu<M, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
 /// `a · b`: a gated MLP's `silu(x · gate) · (x · up)`, one kernel over the packed `[gate; up]`
 /// rows.
 pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
-    let gate = tr.take_lazy(a.addr).expect("the product of a gated MLP reads its gate GEMM");
-    let up = tr.take_lazy(b.addr).expect("the product of a gated MLP reads its up GEMM");
+    let gate = tr
+        .take_lazy(a.addr)
+        .expect("the product of a gated MLP reads its gate GEMM");
+    let up = tr
+        .take_lazy(b.addr)
+        .expect("the product of a gated MLP reads its up GEMM");
     let packed = gate.w + gate.dims.n as u64 * gate.dims.k as u64 * 2;
     assert!(
         gate.silu && !up.silu && gate.x == up.x && up.w == packed,
@@ -235,18 +240,9 @@ pub fn rope_append<M, T: Dim, Q: Dim, K: Dim, V: Dim>(
     _kv: KvLayer,
 ) -> (Folded<T, Q>, Folded<T, K>, Folded<T, V>) {
     (
-        Folded {
-            act: q,
-            positions,
-        },
-        Folded {
-            act: k,
-            positions,
-        },
-        Folded {
-            act: v,
-            positions,
-        },
+        Folded { act: q, positions },
+        Folded { act: k, positions },
+        Folded { act: v, positions },
     )
 }
 
@@ -346,7 +342,9 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
             scales_k,
             scales_v,
         ],
-        writes: &[partials, cache_k, cache_v, codes_k, codes_v, scales_k, scales_v],
+        writes: &[
+            partials, cache_k, cache_v, codes_k, codes_v, scales_k, scales_v,
+        ],
     });
     let out = tr.act::<T, super::Mul<Vd, H>>();
     tr.launch(super::Launch {
