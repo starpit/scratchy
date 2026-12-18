@@ -22,7 +22,7 @@ In the new design, that generated function **is** the program.
 | **Model** | `crates/models/arch/dsl/*.py` (1,665 lines, 32 arches) | `fn forward<O: Ops, M, Sk, Cap, G>(o, w: &Weights<O>, s: &mut State<O>, i: Inputs<O, M>)`: the same body `typed_emit` emits today. The layer loop is a real `for`, run over layer classes. Composites live in a DSL `prelude.py` once the DSL has `def`. |
 | **Checkpoint** | `configs/<arch>/<stem>.json` (dim values), `weights.json` (shapes in dims), `arch.json` (names, renames) | Dim marker types with const values per config (`HiddenSize::N = 576`), plus the generated `Weights` struct with typed fields and its load code (checkpoint name → field). |
 | **Quant** | `crates/models/quantization/schemes.json` + `presets/*.json` | Each weight's storage type, e.g. `W2<K, N, MlxAffine<B4, G64>>`, `Dense<Bf16>`, `Fp8Block<…>`, with its load code (codes, scales, offsets by suffix and elem). A new preset is data; a new scheme with a new kernel is one `impl`. |
-| **Workload rungs** | `@forward(workloads=[…], sk_buckets=[…])`, Metal's KV cap ladder (`static_tape.rs:1372`), device classes (`:1322`) | Const type parameters `M`, `Sk`, `Cap`, `G`. Each rung is one monomorphized instantiation, and per-rung choices are `const` branches rustc folds. A generated `static FORWARD_TABLE` maps `(m, sk, cap, codec)` to fn pointers. Load-time pruning drops rows. |
+| **Workload rungs** | `@forward(workloads=[…], sk_buckets=[…])`, Metal's KV cap ladder (`static_tape.rs:1372`), device classes (`:1322`) | Const type parameters `M`, `Sk`, `Cap`, `G`, and the tensor-parallel world `Tp` (`TpWorld<N>`, `crates/core/tp-world`, selected by `tp/N`). A weight's shard is part of its `Weights` field type, and the all-reduce is an op the forward calls, so `crates/compiler/subtile/src/tensor_parallel.rs` has no role. Each rung is one monomorphized instantiation, and per-rung choices are `const` branches rustc folds. A generated `static FORWARD_TABLE` maps `(m, sk, cap, codec)` to fn pointers. Load-time pruning drops rows. |
 | **State** | `KvCachePool`, sliding groups in `ForwardCtx`, `GdnStatePool`, MLA `Values::KeyLeading`, the `kv_codec` pass + `kv_int8.rs`, `draft_ring` | Typed state: `PagedKv<KvHeads, HeadDim, Codec>`, `SlidingKv<Window, …>`, `GdnState<ConvDim, StateDim>`, `MlaLatent<KvLoraRank, RopeDim>`, `DraftRing<…>`. A generated `State` struct has one field per layer class. Ops take state by `&`/`&mut`, so the borrow checker enforces append-before-attend and the type picks the kernel. Pool sizing reads the state type's consts. `--kv-cache-dtype` selects a table row. |
 | **Kernels** | hand-written `.metal` (23.2k), Spyre Triton `kernels/*.py` (11, behind 43k lines of front end and splice) | Each target's op library (`impl Ops for Metal`) is the whole per-target surface: one body per op signature, specialized on storage, state and rung types. Kernel sources stay as they are first. Generating them from a kernel DSL comes after. |
 
@@ -45,9 +45,15 @@ What we write instead:
 
 ## Open problems (to be solved in code, not assumed)
 
-1. **Compile-time arena offsets.** Ownership gives liveness. Keeping buffer offsets compile-time constants (the invariant) needs either const evaluation of the forward's allocation sequence or a build-time recording run. The proof uses a runtime free list and measures what it costs.
+1. **Compile-time arena offsets.** Ownership gives liveness. Offsets stay compile-time constants through a **build-time recording run**: the generated forward, run once per rung under a recording `Ops` impl, emits its allocation sequence as `const` offsets. This is mandatory on Spyre, where SuperDSC carries HBM and LX addresses as literals, so Metal uses the same run and no runtime free list exists even in the proof. Spyre's LX residency plan (`ktir-superdsc/src/emit/lx_plan.rs`) is an output of that run, not a pass after it.
 2. **Fusion.** rustc does not fuse GPU kernels. A fused kernel is an op the prelude calls explicitly.
-3. **Spyre** compiles a per-layer graph with its device compiler. Its op library records a graph instead of dispatching, so its compiler's inputs stay constants.
+3. **Spyre** has two `Ops` impls:
+   - a build-time recorder, whose graph feeds dxp in the bake (`backends/spyre/crates/compiler/src/bake.rs`) and whose output is the `static` bundles;
+   - a runtime player that issues the baked bundles in order and binds the per-step data (page tables, positions, token ids).
+   - **Re-roll is the forward's own structure.** The DSL's `for` over a layer class records one graph per class, launched per layer at that layer's weight addresses. This keeps granite-3.1-2b at 361 bundles.
+   - **The device element is a target const.** Spyre computes in dl16, staged as fp16 images, with i32 index tables. `impl Ops for Spyre` states the element and index types once, as associated consts. Two readers use them: the kernel bindings, and the load code that restages a bf16 checkpoint (`stage_weight.rs`). That replaces the `*fp16` / `*i32` literals in the splice and in `paged_step.rs`.
+   - **Kernel binding is the op library's body.** Each `impl Ops for Spyre` method binds one of the 11 Triton kernels, with constexprs read off the storage, state and rung types. This replaces `kernel_spec` in `triton/splice`. Triton → TTIR → KTIR → SuperDSC stays and runs at build time.
+   - **MoE is one op signature**, `moe(x, router_logits, …)`, with token count as a rung type. It is never a prelude composite, so nothing pattern-matches it back together. This replaces the `RoutedBlock` fold, `routed_block.rs`.
 4. **tk-rs** reads `macros/src/handoff.rs` and `GpuWeights`. It moves to an op library of its own.
 5. **Performance parity.** Host-side encode cost per step versus today's tape player is measured, not assumed.
 
@@ -62,5 +68,9 @@ Branch `feat/generated-forward`.
    - Gate: `scr chat -m smollm2-135m --temperature 0` produces tokens identical to main on the same UTC date, on a short prompt and on a long one that crosses `Sk` rungs. Also measured: TPOT and TTFT against main.
 2. **The same model under an MLX affine 4-bit preset.** The storage type selects the kernel. Gate: token parity with main.
 3. **The same model with int8 KV.** The state codec type selects the kernel. Gate: token parity with main.
+
+4. **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4.** Build with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host.
+   - Gate: the baked bundles are byte-identical to the sha256 pins in `backends/spyre/crates/models/tests/bake_artifacts/` (granite 2b tp1 and 8b fp8 tp4).
+   - Then `spyre chat --temperature 0` produces tokens identical to main.
 
 Nothing is deleted until the proof holds. After it does, each arch moves to the generated forward, and the old pipeline goes when its last caller does.
