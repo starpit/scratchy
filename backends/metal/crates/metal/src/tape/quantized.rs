@@ -277,58 +277,16 @@ impl QmvKernel {
     ) -> &'static str {
         let batch = u32::from(batched);
         match self {
-            Self::Quad { d } => kernel_symbol!(
-                "affine_qmv_quad_{}_s_{}_gs_{}_b_{}_d_{}_batch_{}",
-                act,
-                scale,
-                group,
-                bits,
-                d,
-                batch
-            ),
-            Self::Fast => kernel_symbol!(
-                "affine_qmv_fast_{}_s_{}_gs_{}_b_{}_batch_{}",
-                act,
-                scale,
-                group,
-                bits,
-                batch
-            ),
-            Self::FastFold => kernel_symbol!(
-                "affine_qmv_fast_{}_s_{}_gs_{}_b_{}_t8_batch_{}",
-                act,
-                scale,
-                group,
-                bits,
-                batch
-            ),
+            Self::Quad { d } => kernel_symbol!(AFFINE_QMV_QUAD, act, scale, group, bits, d, batch),
+            Self::Fast => kernel_symbol!(AFFINE_QMV_FAST, act, scale, group, bits, batch),
+            Self::FastFold => kernel_symbol!(AFFINE_QMV_FAST_T8, act, scale, group, bits, batch),
             Self::Generic => {
-                kernel_symbol!(
-                    "affine_qmv_{}_s_{}_gs_{}_b_{}_batch_{}",
-                    act,
-                    scale,
-                    group,
-                    bits,
-                    batch
-                )
+                kernel_symbol!(AFFINE_QMV, act, scale, group, bits, batch)
             }
-            Self::Tiny => kernel_symbol!(
-                "affine_qmv_tiny_{}_s_{}_gs_{}_b_{}_batch_{}",
-                act,
-                scale,
-                group,
-                bits,
-                batch
-            ),
-            Self::Wide { nv } => kernel_symbol!(
-                "affine_qmv_wide_{}_s_{}_gs_{}_b_{}_nv_{}_kl_8_batch_{}",
-                act,
-                scale,
-                group,
-                bits,
-                nv,
-                batch
-            ),
+            Self::Tiny => kernel_symbol!(AFFINE_QMV_TINY, act, scale, group, bits, batch),
+            Self::Wide { nv } => {
+                kernel_symbol!(AFFINE_QMV_WIDE, act, scale, group, bits, nv, batch)
+            }
         }
     }
 }
@@ -661,7 +619,7 @@ impl QmmTKernel {
         let c = (compute != act && bits == 4).then_some(compute);
         match self {
             Self::Standard => kernel_symbol!(
-                "affine_qmm_t_{}{}{}_s_{}_gs_{}_b_{}_alN_{}_batch_0",
+                AFFINE_QMM_T,
                 act,
                 c.map(|_| "_c_"),
                 c,
@@ -672,7 +630,7 @@ impl QmmTKernel {
             ),
             // A split-K kernel names the int4 width it was picked for.
             Self::SplitK { bits, .. } => kernel_symbol!(
-                "affine_qmm_t_splitk_{}{}{}_s_{}_gs_{}_b_{}_alN_{}",
+                AFFINE_QMM_T_SPLITK,
                 act,
                 c.map(|_| "_c_"),
                 c,
@@ -682,7 +640,7 @@ impl QmmTKernel {
                 aligned_n
             ),
             Self::Nax(dequant) => kernel_symbol!(
-                "affine_{}_{}{}{}_s_{}_gs_{}_b_{}_alN_{}_batch_0",
+                AFFINE_QMM_T_NAX,
                 dequant.symbol_stem(),
                 act,
                 c.map(|_| "_c_"),
@@ -722,13 +680,7 @@ impl QmmN {
     /// `affine_qmm_n_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
         let (bits, group) = self.format();
-        kernel_symbol!(
-            "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
-            dtype,
-            scale,
-            group.get(),
-            bits.get()
-        )
+        kernel_symbol!(AFFINE_QMM_N, dtype, scale, group.get(), bits.get())
     }
 }
 
@@ -767,13 +719,7 @@ impl QmmNNax {
     /// `affine_qmm_n_nax_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
     pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
         let (bits, group) = qmm_n::AFFINE_QMM_N_NAX_TYPED[self.0];
-        kernel_symbol!(
-            "affine_qmm_n_nax_{}_s_{}_gs_{}_b_{}_batch_0",
-            dtype,
-            scale,
-            group.get(),
-            bits.get()
-        )
+        kernel_symbol!(AFFINE_QMM_N_NAX, dtype, scale, group.get(), bits.get())
     }
 }
 
@@ -838,7 +784,7 @@ impl SmallMTile {
     /// (`quantized_qmm_nax.metal`).
     pub fn symbol(self, act: DequantDtype, scale: ScaleDtype, group: u32) -> &'static str {
         kernel_symbol!(
-            "affine_qmm_small_m_{}_s_{}_gs_{}_b_4_tm_{}_tn_{}_nsg_{}",
+            AFFINE_QMM_SMALL_M,
             act,
             scale,
             group,
@@ -1079,7 +1025,7 @@ impl W4a8Gemm {
         match self {
             Self::Tiled(tile) => tile.symbol(W4a8Rows::Dense, act, scale, group),
             Self::SplitK(split) => kernel_symbol!(
-                "affine_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                AFFINE_QMM_W4A8_SPLITK,
                 act,
                 scale,
                 group,
@@ -1087,7 +1033,7 @@ impl W4a8Gemm {
                 split.ways()
             ),
             Self::SmallM(split) => kernel_symbol!(
-                "affine_qmm_w4a8_splitk_{}_s_{}_gs_{}_tm_{}_tn_{}_ks_{}",
+                AFFINE_QMM_W4A8_SPLITK_TM,
                 act,
                 scale,
                 group,
@@ -1170,7 +1116,7 @@ impl W4a8Tile {
         group: u32,
     ) -> &'static str {
         kernel_symbol!(
-            "{}_qmm_w4a8_{}_s_{}_gs_{}_tn_{}_nsg_{}",
+            QMM_W4A8,
             rows,
             act,
             scale,
@@ -1317,21 +1263,9 @@ impl QvmKernel {
         bits: u32,
     ) -> &'static str {
         match self {
-            Self::Standard => kernel_symbol!(
-                "affine_qvm_{}_s_{}_gs_{}_b_{}_batch_0",
-                act,
-                scale,
-                group,
-                bits
-            ),
+            Self::Standard => kernel_symbol!(AFFINE_QVM, act, scale, group, bits),
             Self::SplitK { .. } => {
-                kernel_symbol!(
-                    "affine_qvm_split_k_{}_s_{}_gs_{}_b_{}",
-                    act,
-                    scale,
-                    group,
-                    bits
-                )
+                kernel_symbol!(AFFINE_QVM_SPLIT_K, act, scale, group, bits)
             }
         }
     }
@@ -1778,24 +1712,13 @@ mod tests {
 
     #[test]
     fn qmm_n_kernel_name_matches_metallib_symbols() {
+        // `QMM_N_FORMATS`' rows 1 and 0: int4 in groups of 64, and of 32.
         assert_eq!(
-            kernel_symbol!(
-                "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
-                DequantDtype::Bf16,
-                ScaleDtype::F16,
-                64,
-                4
-            ),
+            QmmN(1).symbol(DequantDtype::Bf16, ScaleDtype::F16),
             "affine_qmm_n_bf16_s_f16_gs_64_b_4_batch_0"
         );
         assert_eq!(
-            kernel_symbol!(
-                "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
-                DequantDtype::F16,
-                ScaleDtype::F16,
-                32,
-                4
-            ),
+            QmmN(0).symbol(DequantDtype::F16, ScaleDtype::F16),
             "affine_qmm_n_f16_s_f16_gs_32_b_4_batch_0"
         );
     }

@@ -58,8 +58,10 @@
 use std::sync::Arc;
 
 use crate::interpreter::metal::__re::ComputePipelineState;
+use crate::kernel_symbol;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
 use crate::stream::MetalStreamError;
+use crate::tape::kernel_symbols;
 use scratchy_ir::CanonicalParams;
 
 use super::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
@@ -254,20 +256,21 @@ pub fn gemm_pipeline(
             ConstantValue::int(2, m as i32),
         ];
         return Ok((
-            PipelineKey::new("quantized_qmm_nax", "gemm_nax_bf16_dense", constants),
+            PipelineKey::new(
+                "quantized_qmm_nax",
+                kernel_symbol!(GEMM_NAX_DENSE, dtype),
+                constants,
+            ),
             dispatch,
         ));
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
-    let (function, tile, threads) = match (dtype, gemv, body) {
-        (MetalDtype::F16, false, _) => ("gemm_f16_specialized", 8, 32),
-        (MetalDtype::Bf16, false, GemmBody::Tile | GemmBody::Nax) => {
-            ("gemm_bf16_specialized", 8, 32)
-        }
-        (MetalDtype::Bf16, false, GemmBody::Blocked) => ("gemm_bf16_blocked", 32, 128),
-        (MetalDtype::F16, true, _) => ("gemv_f16_specialized", GEMV_ROWS, 256),
-        (MetalDtype::Bf16, true, _) => ("gemv_bf16_specialized", GEMV_ROWS, 256),
+    let (family, tile, threads) = match (dtype, gemv, body) {
+        (MetalDtype::Bf16, false, GemmBody::Blocked) => (kernel_symbols::GEMM_BLOCKED, 32, 128),
+        (_, false, _) => (kernel_symbols::GEMM, 8, 32),
+        (_, true, _) => (kernel_symbols::GEMV, GEMV_ROWS, 256),
     };
+    let function = family.symbol([dtype.into()]);
     let dispatch = DispatchShape {
         threadgroups: (
             n.div_ceil(tile),
@@ -4139,10 +4142,7 @@ mod tests {
         // model-shape change surfaces clearly.
         assert_eq!(k % 16, 0);
 
-        let symbol = match dtype {
-            MetalDtype::F16 => "fused_gate_up_silu_mul_gemm_steel_f16_specialized",
-            MetalDtype::Bf16 => "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
-        };
+        let symbol = kernel_symbol!(FUSED_GATE_UP_SILU_MUL_GEMM_STEEL, dtype);
         let key = PipelineKey::new(
             "fused_gate_up_silu_mul",
             symbol,

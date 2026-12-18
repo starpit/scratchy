@@ -41,13 +41,7 @@ fn qmm_n_pipeline(
     k: u32,
     group_size: u32,
 ) -> BakedPipeline {
-    let name = kernel_symbol!(
-        "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
-        dtype,
-        scale_dtype,
-        group_size,
-        4
-    );
+    let name = kernel_symbol!(AFFINE_QMM_N, dtype, scale_dtype, group_size, 4);
     let constants = vec![
         ConstantValue::int(0, k as i32),
         ConstantValue::int(1, n as i32),

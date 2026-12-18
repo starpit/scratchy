@@ -37,6 +37,7 @@ use crate::tape::constants::ConstantValue;
 
 use crate::tape::kernel_bindings::AttentionPrefillPagedBindingSet;
 use crate::tape::kernel_constants::AttentionPrefillPagedConstants;
+use crate::tape::kernel_symbols::{ATTENTION_PREFILL_SDPA_V2_PAGED, Part};
 use crate::tape::lowered::{Binding, KernelId};
 
 /// One-of identifier for a single kernel pipeline + its parameter
@@ -88,7 +89,8 @@ impl MetalKernel for AttentionSdpaPagedBf16 {
     type Constants = AttentionPrefillPagedConstants;
     type BindingSet = AttentionPrefillPagedBindingSet;
     const LIBRARY: &'static str = "attention";
-    const FUNCTION: &'static str = "attention_prefill_sdpa_v2_paged_bf16_specialized";
+    const FUNCTION: &'static str =
+        (ATTENTION_PREFILL_SDPA_V2_PAGED.lookup([Part::Word("bf16")])).expect("instantiated");
     const KERNEL_ID: KernelId = KernelId::AttentionPrefillSdpaPaged;
 }
 
@@ -99,6 +101,7 @@ impl MetalKernel for AttentionSdpaPagedF16 {
     type Constants = AttentionPrefillPagedConstants;
     type BindingSet = AttentionPrefillPagedBindingSet;
     const LIBRARY: &'static str = "attention";
-    const FUNCTION: &'static str = "attention_prefill_sdpa_v2_paged_f16_specialized";
+    const FUNCTION: &'static str =
+        (ATTENTION_PREFILL_SDPA_V2_PAGED.lookup([Part::Word("f16")])).expect("instantiated");
     const KERNEL_ID: KernelId = KernelId::AttentionPrefillSdpaPaged;
 }

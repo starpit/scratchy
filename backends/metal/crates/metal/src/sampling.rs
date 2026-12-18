@@ -21,6 +21,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer as _, MTLComputePipelineState, MTLDevice, MTLSize};
 use scratchy_core_common::RequestId;
 
+use crate::kernel_symbol;
 use crate::mtl4_dispatch::{Buffer, shared_zeroed};
 use crate::off_tape::OffTapePipeline;
 use crate::residency::{MetalResidencySet, Pinned};
@@ -82,15 +83,13 @@ impl SamplerStage {
     ];
 
     fn function(self, cast: CastDtype) -> &'static str {
-        match (self, cast) {
-            (Self::SoftmaxReduce, CastDtype::F16) => "sample_softmax_reduce_f16",
-            (Self::SoftmaxReduce, CastDtype::Bf16) => "sample_softmax_reduce_bf16",
-            (Self::SoftmaxReduce, CastDtype::F32) => "sample_softmax_reduce_f32",
-            (Self::SoftmaxMaterialize, _) => "sample_softmax_materialize",
-            (Self::DescentRound1, _) => "sample_descent_round_1",
-            (Self::DescentRound2, _) => "sample_descent_round_2",
-            (Self::CountCompact, _) => "sample_count_compact",
-            (Self::Finalize, _) => "sample_finalize",
+        match self {
+            Self::SoftmaxReduce => kernel_symbol!(SAMPLE_SOFTMAX_REDUCE, cast),
+            Self::SoftmaxMaterialize => kernel_symbol!(SAMPLE_SOFTMAX_MATERIALIZE),
+            Self::DescentRound1 => kernel_symbol!(SAMPLE_DESCENT_ROUND, 1u32),
+            Self::DescentRound2 => kernel_symbol!(SAMPLE_DESCENT_ROUND, 2u32),
+            Self::CountCompact => kernel_symbol!(SAMPLE_COUNT_COMPACT),
+            Self::Finalize => kernel_symbol!(SAMPLE_FINALIZE),
         }
     }
 

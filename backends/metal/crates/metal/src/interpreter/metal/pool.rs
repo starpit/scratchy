@@ -3330,7 +3330,7 @@ mod tests {
             &cache,
             &crate::specialized_pipeline_cache::PipelineKey::new(
                 "select_rows",
-                "select_rows",
+                crate::kernel_symbol!(SELECT_ROWS),
                 Vec::new(),
             ),
         )

@@ -63,7 +63,7 @@ fn run_splitk_reduce_mtl4(
         ConstantValue::uint(1, n),
         ConstantValue::uint(2, split_k),
     ];
-    let kernel_name = kernel_symbol!("splitk_reduce_sum_{}", dtype);
+    let kernel_name = kernel_symbol!(SPLITK_REDUCE_SUM, dtype);
     let pso = baked_pipeline(device, "quantized_splitk_reduce", kernel_name, constants)
         .expect("splitk_reduce pipeline");
 

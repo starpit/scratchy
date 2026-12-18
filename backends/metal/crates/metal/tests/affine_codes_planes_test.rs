@@ -20,7 +20,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
 use scratchy_target_metal::tape::kernel_constants::{AFFINE_PLANE_ROW_BYTES, CodesLayout};
-use scratchy_target_metal::tape::quantized::{W4a8SplitK, w4a8_scratch_bytes};
+use scratchy_target_metal::tape::quantized::{W4a8Rows, W4a8SplitK, w4a8_scratch_bytes};
 
 const GROUP: u32 = 64;
 
@@ -323,7 +323,8 @@ fn every_planes_reader_matches_its_rows_twin_bit_for_bit() {
                         qc.extend(CodesLayout::Offset8.constant());
                         vec![(
                             kernel_symbol!(
-                                "affine_w4a8_quant_{}",
+                                W4A8_QUANT,
+                                W4a8Rows::Dense,
                                 scratchy_target_metal::tape::quantized::DequantDtype::Bf16
                             ),
                             qc,

@@ -267,17 +267,17 @@ fn write_baked_shaders_rs(out_dir: &Path, shader_dir: &Path, baked: &[PathBuf]) 
 }
 
 /// The kernel table (`kernel_symbols_generated.rs`, read by `src/tape/kernel_symbols.rs`): every
-/// kernel symbol a shader instantiates, sorted — the symbol of each call its text expands to (with
-/// its quoted includes, the instantiation headers generated here among them) of the kernel macro
-/// `baked.h` declares a kernel's `host_name` with, and each plain kernel a `#if` guards with the
-/// probe that macro gates on.
-fn write_kernel_symbols_rs(out_dir: &Path, shader_dir: &Path, shaders: &[PathBuf]) {
+/// kernel symbol a baked shader instantiates, sorted — the symbol of each call its text expands to
+/// (with its quoted includes, the instantiation headers generated here among them) of the kernel
+/// macro `baked.h` declares a kernel's `host_name` with, and each plain kernel it declares.
+fn write_kernel_symbols_rs(out_dir: &Path, shader_dir: &Path, baked: &[PathBuf]) {
     let mut symbols = std::collections::BTreeSet::new();
-    for shader in shaders {
+    for shader in baked {
         let mut unit = Unit::default();
         let tokens = unit.read(shader, &[shader_dir, out_dir]);
-        unit.expand(tokens.into());
+        let tokens = unit.expand(tokens.into());
         symbols.append(&mut unit.symbols);
+        symbols.extend(plain_kernels(&tokens));
     }
     let mut s = String::from(
         "// SPDX-License-Identifier: Apache-2.0\n\
@@ -313,15 +313,12 @@ struct Unit {
     symbols: std::collections::BTreeSet<String>,
     /// The kernel macro: the function-like one whose body names a kernel's `host_name`.
     kernel: Option<String>,
-    /// The probe the kernel macro gates on, called with its symbol in its body; a `#if` calls it
-    /// to guard a plain kernel.
-    probe: Option<String>,
     expansions: usize,
 }
 
 impl Unit {
     /// `file`'s tokens outside directives, its quoted includes' read in place (each once); its
-    /// `#define`s and `#undef`s applied, and the kernels its `#if`s probe recorded.
+    /// `#define`s and `#undef`s applied.
     fn read(&mut self, file: &Path, dirs: &[&Path]) -> Vec<String> {
         if !self.seen.insert(file.to_path_buf()) {
             return Vec::new();
@@ -347,14 +344,6 @@ impl Unit {
                         tokens.extend(self.read(&path, dirs));
                     }
                 }
-                Some("if" | "elif") => {
-                    let condition = tokenize(rest);
-                    let probed = condition.windows(4).filter_map(|w| {
-                        let probe = Some(&w[0]) == self.probe.as_ref() && w[1] == "(";
-                        (probe && w[3] == ")").then(|| w[2].clone())
-                    });
-                    self.symbols.extend(probed);
-                }
                 _ => {}
             }
         }
@@ -377,13 +366,10 @@ impl Unit {
             None => (None, rest),
         };
         let body = tokenize(body);
-        if let Some(sym) = params.as_ref().and_then(|p: &Vec<String>| p.first())
+        if params.as_ref().is_some_and(|p: &Vec<String>| !p.is_empty())
             && body.iter().any(|t| t == "host_name")
         {
             self.kernel = Some(name.to_owned());
-            self.probe = (body.windows(4))
-                .find(|w| w[1] == "(" && w[2] == *sym && w[3] == ")")
-                .map(|w| w[0].clone());
         }
         self.macros.insert(name.to_owned(), Macro { params, body });
     }
@@ -467,6 +453,26 @@ impl Unit {
         }
         out
     }
+}
+
+/// The plain kernels `tokens` declare — `kernel void <name>(`, `[[kernel…]] void <name>(` — a
+/// template's apart.
+fn plain_kernels(tokens: &[String]) -> impl Iterator<Item = String> + '_ {
+    let t = |i: usize| tokens.get(i).map_or("", String::as_str);
+    (0..tokens.len())
+        .filter(move |&i| t(i) == "kernel")
+        .filter_map(move |i| {
+            let attribute = i >= 2 && (t(i - 2), t(i - 1)) == ("[", "[");
+            let mut j = i + 1;
+            while attribute && j < tokens.len() && (t(j), t(j + 1)) != ("]", "]") {
+                j += 1;
+            }
+            j += if attribute { 2 } else { 0 };
+            let template = i
+                .checked_sub(if attribute { 3 } else { 1 })
+                .is_some_and(|b| t(b) == ">");
+            (!template && t(j) == "void" && t(j + 2) == "(").then(|| t(j + 1).to_owned())
+        })
 }
 
 /// The parenthesized arguments `input` starts with, split at their top-level commas.
@@ -591,8 +597,8 @@ fn main() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("metal"))
         .collect();
     entries.sort();
-    write_kernel_symbols_rs(&out_dir, &shader_dir, &entries);
     let (baked, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|p| is_baked(p));
+    write_kernel_symbols_rs(&out_dir, &shader_dir, &baked);
     write_baked_shaders_rs(&out_dir, &shader_dir, &baked);
     // A baked library has no metallib of its own: drop one an earlier build left.
     for shader in &baked {

@@ -183,12 +183,6 @@ impl Dtype {
         }
     }
 
-    /// `<kernel>_<tag>`: the dtype's instantiation symbol, as the specialized
-    /// pipeline cache keys it. Leaks its string — a handful per caller.
-    pub fn symbol(self, kernel: &str) -> &'static str {
-        Box::leak(format!("{kernel}_{}", self.tag()).into_boxed_str())
-    }
-
     /// The output buffer's first `n` raw bit patterns, widened to `u32` (an
     /// f16/bf16 pattern zero-extends): two outputs are equal iff these are.
     pub fn bits(self, buf: &Buffer, n: usize) -> Vec<u32> {

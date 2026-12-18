@@ -56,7 +56,7 @@ use crate::quantized::{
     w4a8_scratch_bytes,
 };
 use crate::specialized_pipeline_cache::ConstantValue;
-use crate::tape::kernel_symbols;
+use crate::tape::kernel_symbols::{self, Family};
 
 use crate::tape::lowered::{
     Activation, ActivationWidth, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm,
@@ -660,8 +660,14 @@ fn linear_bias(w: RowSources<'_>) -> Result<(SourceIx, WeightTensor), LoweringEr
 }
 
 /// The sampled rows' gather and put-back kernels, each with its family.
-const GATHER: (KernelId, &str) = (KernelId::GatherSampledRows, "gather_sampled_rows");
-const PUT_BACK: (KernelId, &str) = (KernelId::PutSampledRowsBack, "put_sampled_rows_back");
+const GATHER: (KernelId, Family<1>) = (
+    KernelId::GatherSampledRows,
+    kernel_symbols::GATHER_SAMPLED_ROWS,
+);
+const PUT_BACK: (KernelId, Family<1>) = (
+    KernelId::PutSampledRowsBack,
+    kernel_symbols::PUT_SAMPLED_ROWS_BACK,
+);
 
 /// The step's sampled rows of `slot` to its front, in order, in place: row `i` swapped with
 /// sampled row `i` — the lm_head slice's input, or every row's logits compacted.
@@ -686,7 +692,7 @@ fn sample_slice_command(
     p: &ModelFacts,
     slot: Slot,
     row_stride: RowStride,
-    (kernel, family): (KernelId, &'static str),
+    (kernel, family): (KernelId, Family<1>),
 ) -> LoweredCommand {
     // One thread per column, walking the sampled rows in order: the rows
     // move in place, so one thread per row would race (see the shader).
@@ -694,7 +700,7 @@ fn sample_slice_command(
     LoweredCommand {
         kernel,
         library: "sample_rows",
-        function: kernel_symbol!("{}_{}_specialized", family, p.act_dtype()),
+        function: family.symbol([p.act_dtype().into()]),
         constants: super::kernel_constants::SampleRowsConstants { row_stride }.into_baked(),
         dispatch: DispatchShape {
             threadgroups: (row_stride.get().div_ceil(THREADS_PER_TG), 1, 1),
@@ -739,7 +745,7 @@ fn kv_stage_command(
     Ok(LoweredCommand {
         kernel: KernelId::KvStage,
         library: "attention",
-        function: kernel_symbol!("kv_stage_{}", p.act_dtype()),
+        function: kernel_symbol!(KV_STAGE, p.act_dtype()),
         constants: super::kernel_constants::KvStageConstants {
             head_dim: super::ids::HeadDim(global.head_dim().get()),
             num_kv_heads: super::ids::NumKvHeads(global.kv_heads().get()),
@@ -898,7 +904,7 @@ fn slice_cols_command(
     LoweredCommand {
         kernel: KernelId::SliceCols,
         library: "slice_cols",
-        function: kernel_symbol!("slice_cols_{}", p.act_dtype()),
+        function: kernel_symbol!(SLICE_COLS, p.act_dtype()),
         constants: super::kernel_constants::SliceColsConstants {
             in_cols: in_width,
             offset,
@@ -1067,7 +1073,7 @@ fn mla_attend(
     let attend = LoweredCommand {
         kernel: KernelId::MlaAttend,
         library: "mla",
-        function: kernel_symbol!("mla_attend_{}", p.act_dtype()),
+        function: kernel_symbol!(MLA_ATTEND, p.act_dtype()),
         constants: constants(),
         dispatch: DispatchShape {
             threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
@@ -1088,7 +1094,7 @@ fn mla_attend(
     let merge = LoweredCommand {
         kernel: KernelId::MlaAttendMerge,
         library: "mla",
-        function: kernel_symbol!("mla_attend_merge_{}", p.act_dtype()),
+        function: kernel_symbol!(MLA_ATTEND_MERGE, p.act_dtype()),
         constants: constants(),
         dispatch: DispatchShape {
             threadgroups: (eff_m, mla.heads().get(), 1),
@@ -1160,7 +1166,7 @@ fn mla_own_rows(
     let own_keys = LoweredCommand {
         kernel: KernelId::MlaOwnKeys,
         library: "mla",
-        function: kernel_symbol!("mla_own_keys_{}", p.act_dtype()),
+        function: kernel_symbol!(MLA_OWN_KEYS, p.act_dtype()),
         constants: super::kernel_constants::MlaConstants {
             mla,
             cache: None,
@@ -1561,7 +1567,7 @@ fn route_small_m(
         let quant = LoweredCommand {
             kernel: KernelId::PackedW4a8Quant,
             library: "quantized_qmm_nax",
-            function: kernel_symbol!("affine_w4a8_quant_{}", dtype),
+            function: kernel_symbol!(W4A8_QUANT, W4a8Rows::Dense, dtype),
             // The scratch's rows are the tile's: the GEMM reads its chunk scales past them.
             constants: baked(
                 [
@@ -1769,13 +1775,13 @@ fn route_gdn(
     let decodes = cmds.iter().any(|c| library(c) == Some("gdn_decode"));
     let hv = gdn.v_dim().get();
     let pipelines = gdn.k_dim().get() == 128 && hv.is_multiple_of(GDN_PIPE_ROWS);
-    let simd = kernel_symbol!("gdn_scan_simd_{}", dequant_dtype_for(p));
+    let simd = kernel_symbol!(GDN_SCAN_SIMD, dequant_dtype_for(p));
     // A plain step's scan: the simd scan's geometry (0-4) and Mamba-2's selective form (5-7), not
     // its drafts (8) nor their lanes.
     let pipelined = |scan: &LoweredCommand| LoweredCommand {
         kernel: KernelId::GatedDeltaNet,
         library: "gdn_scan_pipelined",
-        function: kernel_symbol!("gdn_scan_pipelined_{}", dequant_dtype_for(p)),
+        function: kernel_symbol!(GDN_SCAN_PIPELINED, dequant_dtype_for(p)),
         constants: baked(
             (scan.constants.iter())
                 .filter(|c| c.index != GDN_SCAN_DRAFTS_SLOT)
@@ -1974,7 +1980,6 @@ fn int8_decode_commands(
     let (cache, rope_on_read) = decode_cache(p, mask.class(), chunked, w)?;
     let query_rows = QueryRows::for_bucket(bucket_m);
     let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
-    let symbol = |family| kernel_symbol!("{}_{}_specialized", family, p.act_dtype());
     let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
@@ -1984,7 +1989,7 @@ fn int8_decode_commands(
     let attention = LoweredCommand {
         kernel: KernelId::AttentionDecodeInt8,
         library: "attention",
-        function: symbol("attention_decode_gqa_int8"),
+        function: kernel_symbol!(ATTENTION_DECODE_GQA_INT8, p.act_dtype()),
         constants: AttentionDecodeInt8Constants {
             cache,
             query_rows,
@@ -2008,7 +2013,7 @@ fn int8_decode_commands(
     let combine = LoweredCommand {
         kernel: KernelId::AttentionDecodeCombine,
         library: "attention",
-        function: symbol("attention_via_cache_v2_combine"),
+        function: kernel_symbol!(ATTENTION_VIA_CACHE_V2_COMBINE, p.act_dtype()),
         constants: AttentionDecodeCombineConstants {
             cache,
             query_rows,
@@ -2159,8 +2164,9 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
 /// The quantizing twin of an RMSNorm kernel (`rmsnorm.metal`'s `INST_RMSNORM_W4A8Q`,
 /// `fused_add_rmsnorm.metal`'s `INST_FUSED_ARN_W4A8Q`).
 fn quantizing_twin(plain: &'static str) -> Option<&'static str> {
-    (["rmsnorm", "fused_add_rmsnorm"].into_iter())
-        .find_map(|family| kernel_symbols::twin(plain, family, "w4a8q"))
+    use kernel_symbols::{FUSED_ADD_RMSNORM, FUSED_ADD_RMSNORM_W4A8Q, RMSNORM, RMSNORM_W4A8Q};
+    (RMSNORM.twin(plain, RMSNORM_W4A8Q))
+        .or_else(|| FUSED_ADD_RMSNORM.twin(plain, FUSED_ADD_RMSNORM_W4A8Q))
 }
 
 /// A loop span the walk has entered but not yet left.
@@ -2590,7 +2596,8 @@ fn pair_w4a8_gemms(
         if !same {
             return None;
         }
-        let function = kernel_symbols::twin(x.function, "affine_qmm_w4a8_splitk", "pair")?;
+        let pair = kernel_symbols::AFFINE_QMM_W4A8_SPLITK_PAIR;
+        let function = kernel_symbols::AFFINE_QMM_W4A8_SPLITK.twin(x.function, pair)?;
         let n2 = n_of(y)?;
         let moved = (y.bindings.iter()).filter_map(|b| match *b {
             Binding::Source {
@@ -2882,10 +2889,7 @@ fn verify_lane_attention(
     let combine = LoweredCommand {
         kernel: KernelId::AttentionDecodeCombine,
         library: "attention",
-        function: kernel_symbol!(
-            "attention_via_cache_v2_combine_{}_specialized",
-            p.act_dtype()
-        ),
+        function: kernel_symbol!(ATTENTION_VIA_CACHE_V2_COMBINE, p.act_dtype()),
         // The combine's own slots (`attention.metal`): the geometry, ATTN_SPLITS and its
         // simdgroups, ATTN_INT8 unset.
         constants: baked(vec![
@@ -3140,7 +3144,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::RowProgram,
                 library: "row_program",
-                function: kernel_symbol!("row_program_{}_s_{}", p.act_dtype(), scale_dtype_for(p)),
+                function: kernel_symbol!(ROW_PROGRAM, p.act_dtype(), scale_dtype_for(p)),
                 constants: Vec::<ConstantValue>::from(&**r).into_baked(),
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
@@ -3159,7 +3163,7 @@ fn lower_one(
         I::Embed(Slot(out_slot), width) => LoweredCommand {
             kernel: KernelId::Embed,
             library: "embed",
-            function: kernel_symbol!("embed_{}_specialized", p.act_dtype()),
+            function: kernel_symbol!(EMBED, p.act_dtype()),
             constants: super::kernel_constants::EmbedConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 // Embedding-table row stride = the rows the step writes: the residual-stream
@@ -3219,11 +3223,7 @@ fn lower_one(
             // `scale_dtype_for(p)` flips between `_s_f16_` (Llama
             // family) and `_s_bf16_` (Qwen3 family) based on the
             // canonical's on-disk scale-storage convention.
-            function: kernel_symbol!(
-                "rmsnorm_{}_s_{}_specialized",
-                p.act_dtype(),
-                scale_dtype_for(p)
-            ),
+            function: kernel_symbol!(RMSNORM, p.act_dtype(), scale_dtype_for(p)),
             constants: super::kernel_constants::RmsNormConstants {
                 // Total row count = bucket_m * m_multiplier. For
                 // standard residual-stream norms m_multiplier=1
@@ -3290,11 +3290,7 @@ fn lower_one(
         ) => LoweredCommand {
             kernel: KernelId::RmsNorm,
             library: "rmsnorm",
-            function: kernel_symbol!(
-                "rmsnorm_{}_s_{}_specialized",
-                p.act_dtype(),
-                scale_dtype_for(p)
-            ),
+            function: kernel_symbol!(RMSNORM, p.act_dtype(), scale_dtype_for(p)),
             constants: super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
                 q_size: super::ids::QSize(*hidden_size),
@@ -3342,7 +3338,7 @@ fn lower_one(
         ) => LoweredCommand {
             kernel: KernelId::RmsNormUnit,
             library: "rmsnorm",
-            function: kernel_symbol!("rmsnorm_unit_{}_specialized", p.act_dtype()),
+            function: kernel_symbol!(RMSNORM_UNIT, p.act_dtype()),
             // The unit kernel declares fn-consts 0..2 only (no
             // WEIGHT_OFFSET slot 3); RmsNormConstants sets 0..3 and the
             // extra constant is tolerated.
@@ -3381,7 +3377,7 @@ fn lower_one(
         I::ScalarWeightMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => LoweredCommand {
             kernel: KernelId::ScalarWeightMul,
             library: "elementwise",
-            function: kernel_symbol!("scalar_weight_mul_{}_specialized", p.act_dtype()),
+            function: kernel_symbol!(SCALAR_WEIGHT_MUL, p.act_dtype()),
             constants: &[],
             dispatch: {
                 let mut d = DispatchShape::dispatch_1d(
@@ -3424,11 +3420,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::FusedAddRmsNorm,
                 library: "fused_add_rmsnorm",
-                function: kernel_symbol!(
-                    "fused_add_rmsnorm_{}_s_{}_specialized",
-                    p.act_dtype(),
-                    scale_dtype_for(p)
-                ),
+                function: kernel_symbol!(FUSED_ADD_RMSNORM, p.act_dtype(), scale_dtype_for(p)),
                 constants: super::kernel_constants::RmsNormConstants {
                     bucket_m: super::ids::BucketM(bucket_m),
                     // Per-instruction hidden_size — see I::RmsNorm
@@ -3484,11 +3476,7 @@ fn lower_one(
         ) => LoweredCommand {
             kernel: KernelId::FusedAddRmsNorm,
             library: "fused_add_rmsnorm",
-            function: kernel_symbol!(
-                "fused_add_rmsnorm_{}_s_{}_specialized",
-                p.act_dtype(),
-                scale_dtype_for(p)
-            ),
+            function: kernel_symbol!(FUSED_ADD_RMSNORM, p.act_dtype(), scale_dtype_for(p)),
             constants: super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 q_size: super::ids::QSize(p.hidden().get() as u32),
@@ -3541,11 +3529,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::NormAddScalarMul,
                 library: "fused_add_rmsnorm",
-                function: kernel_symbol!(
-                    "norm_add_scalar_mul_{}_s_{}_specialized",
-                    p.act_dtype(),
-                    scale_dtype_for(p)
-                ),
+                function: kernel_symbol!(NORM_ADD_SCALAR_MUL, p.act_dtype(), scale_dtype_for(p)),
                 constants: constants.into_baked(),
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
@@ -3579,11 +3563,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::NormAddScalarMul,
                 library: "fused_add_rmsnorm",
-                function: kernel_symbol!(
-                    "norm_add_scalar_mul_{}_s_{}_specialized",
-                    p.act_dtype(),
-                    scale_dtype_for(p)
-                ),
+                function: kernel_symbol!(NORM_ADD_SCALAR_MUL, p.act_dtype(), scale_dtype_for(p)),
                 // Same fn-const quartet as FusedAddRmsNorm (M, hidden,
                 // eps, weight_offset) — the kernel reuses FUSED_ARN_*.
                 constants: super::kernel_constants::RmsNormConstants {
@@ -3850,7 +3830,7 @@ fn lower_one(
                         Some((
                             KernelId::PackedQmmW8a8,
                             kernel_symbol!(
-                                "affine_qmm_w8a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                                AFFINE_QMM_W8A8_SPLITK,
                                 dtype,
                                 scale_dtype,
                                 gs,
@@ -3876,7 +3856,7 @@ fn lower_one(
                     let quant = LoweredCommand {
                         kernel: KernelId::PackedW4a8Quant,
                         library: "quantized_qmm_nax",
-                        function: kernel_symbol!("affine_w4a8_quant_{}", dtype),
+                        function: kernel_symbol!(W4A8_QUANT, W4a8Rows::Dense, dtype),
                         // No N: the matmuls of one activation share its pre-pass.
                         constants: baked(
                             [
@@ -4069,7 +4049,7 @@ fn lower_one(
                         let reduce_cmd = LoweredCommand {
                             kernel: KernelId::SplitKReduceSum,
                             library: "quantized_splitk_reduce",
-                            function: kernel_symbol!("splitk_reduce_sum_{}", dtype),
+                            function: kernel_symbol!(SPLITK_REDUCE_SUM, dtype),
                             constants: super::kernel_constants::SplitKReduceSumConstants {
                                 bucket_m: super::ids::BucketM(bucket_m),
                                 n: super::ids::NDim(n_v),
@@ -4128,7 +4108,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::SiluMul,
                 library: "silu_mul",
-                function: kernel_symbol!("silu_mul_{}", dtype),
+                function: kernel_symbol!(SILU_MUL, dtype),
                 constants: super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
@@ -4177,7 +4157,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::GeluMul,
                 library: "silu_mul",
-                function: kernel_symbol!("gelu_mul_{}", dtype),
+                function: kernel_symbol!(GELU_MUL, dtype),
                 constants: super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
@@ -4217,7 +4197,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::GateApply,
                 library: "gate_apply",
-                function: kernel_symbol!("gate_apply_{}", dtype),
+                function: kernel_symbol!(GATE_APPLY, dtype),
                 constants: super::kernel_constants::SiluMulConstants {
                     n: super::ids::HiddenSize(n),
                 }
@@ -4258,7 +4238,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::CaptureRows,
                 library: "dflash2_capture",
-                function: kernel_symbol!("capture_rows_{}", dtype),
+                function: kernel_symbol!(CAPTURE_ROWS, dtype),
                 constants: super::kernel_constants::CaptureConstants {
                     hidden,
                     slot: capture.slot,
@@ -4291,7 +4271,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::DraftConv,
                 library: "dflash2",
-                function: kernel_symbol!("draft_conv_{}", dtype),
+                function: kernel_symbol!(DRAFT_CONV, dtype),
                 constants: draft_constants(p, c.residual.is_some())?,
                 dispatch: draft_lanes_grid(groups, g, bucket_m, 1),
                 bindings: baked(vec![
@@ -4332,7 +4312,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftAttentionQkv,
                     library: "dflash2",
-                    function: kernel_symbol!("draft_attention_qkv_{}_rope_{}", dtype, dtype),
+                    function: kernel_symbol!(DRAFT_ATTENTION_QKV_ROPE, dtype, dtype),
                     constants,
                     dispatch: draft_lanes_grid(prepare_groups, g, bucket_m, 1),
                     bindings: baked(vec![
@@ -4362,7 +4342,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftAttentionSplit,
                     library: "dflash2",
-                    function: kernel_symbol!("draft_attention_split_{}", dtype),
+                    function: kernel_symbol!(DRAFT_ATTENTION_SPLIT, dtype),
                     constants,
                     dispatch: draft_lanes_grid(g.kv_heads, g, bucket_m, splits),
                     bindings: baked(vec![
@@ -4379,7 +4359,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftAttentionReduce,
                     library: "dflash2",
-                    function: kernel_symbol!("draft_attention_reduce_{}", dtype),
+                    function: kernel_symbol!(DRAFT_ATTENTION_REDUCE, dtype),
                     constants,
                     dispatch: draft_lanes_grid(g.kv_heads, g, bucket_m, 1),
                     bindings: baked(vec![scratch(s.queries, 0), scratch(s.partials, 1)]),
@@ -4387,7 +4367,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftAttentionReorder,
                     library: "dflash2",
-                    function: kernel_symbol!("draft_attention_reorder_{}", dtype),
+                    function: kernel_symbol!(DRAFT_ATTENTION_REORDER, dtype),
                     constants,
                     dispatch: draft_lanes_grid(reorder_groups, g, bucket_m, 1),
                     bindings: baked(vec![
@@ -4432,7 +4412,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftContextCommit,
                     library: "dflash2",
-                    function: kernel_symbol!("draft_context_kv_commit_{}_rope_{}", dtype, dtype),
+                    function: kernel_symbol!(DRAFT_CONTEXT_KV_COMMIT_ROPE, dtype, dtype),
                     constants,
                     dispatch: draft_tasks(tasks, bucket_m),
                     bindings: baked(
@@ -4448,7 +4428,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftContextPrefill,
                     library: "dflash2",
-                    function: kernel_symbol!("prefill_draft_context_kv_{}_rope_{}", dtype, dtype),
+                    function: kernel_symbol!(PREFILL_DRAFT_CONTEXT_KV_ROPE, dtype, dtype),
                     constants,
                     dispatch: draft_tasks(tasks, bucket_m),
                     bindings: baked(
@@ -4482,10 +4462,10 @@ fn lower_one(
                 runtime(RuntimeBindingKind::Positions, 2),
                 runtime(RuntimeBindingKind::DraftRingSlots, 3),
             ];
-            let command = |kernel, family: &'static str, tail: &[Binding]| LoweredCommand {
+            let command = |kernel, family: Family<1>, tail: &[Binding]| LoweredCommand {
                 kernel,
                 library: "dflash2",
-                function: kernel_symbol!("{}_{}", family, dtype),
+                function: family.symbol([dtype.into()]),
                 constants,
                 dispatch,
                 bindings: baked(head.iter().chain(tail).copied().collect()),
@@ -4499,7 +4479,7 @@ fn lower_one(
                 I::DraftWindowStore(_) => vec![
                     command(
                         KernelId::DraftWindowStoreCommit,
-                        "draft_window_store_commit",
+                        kernel_symbols::DRAFT_WINDOW_STORE_COMMIT,
                         &[
                             runtime(RuntimeBindingKind::DraftRetained, 4),
                             runtime(RuntimeBindingKind::CuSeqlensQ, 5),
@@ -4508,13 +4488,13 @@ fn lower_one(
                     ),
                     command(
                         KernelId::DraftWindowStorePrefill,
-                        "prefill_draft_window_store",
+                        kernel_symbols::PREFILL_DRAFT_WINDOW_STORE,
                         &rows,
                     ),
                 ],
                 _ => vec![command(
                     KernelId::DraftWindowLoad,
-                    "draft_window_load",
+                    kernel_symbols::DRAFT_WINDOW_LOAD,
                     &rows,
                 )],
             });
@@ -4553,7 +4533,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftSelectTop16,
                     library: "dflash2_select",
-                    function: kernel_symbol!("draft_select_top16_sharded_{}", dtype),
+                    function: kernel_symbol!(DRAFT_SELECT_TOP16_SHARDED, dtype),
                     constants,
                     dispatch: one(rows * SAMPLING_SHARDS, THREADS_PER_GROUP),
                     bindings: baked(vec![
@@ -4568,7 +4548,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftSelectEdges,
                     library: "dflash2_select",
-                    function: kernel_symbol!("draft_select_edges_{}", dtype),
+                    function: kernel_symbol!(DRAFT_SELECT_EDGES, dtype),
                     constants,
                     dispatch: one(rows, crate::dflash2::EDGE_THREADS),
                     bindings: baked(vec![
@@ -4599,7 +4579,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftSelectWalk,
                     library: "dflash2_select",
-                    function: "draft_select_dflash",
+                    function: kernel_symbol!(DRAFT_SELECT_DFLASH),
                     constants,
                     dispatch: one(lanes, 1),
                     bindings: baked(vec![
@@ -4616,7 +4596,7 @@ fn lower_one(
                 LoweredCommand {
                     kernel: KernelId::DraftVerifyRows,
                     library: "dflash2_select",
-                    function: "draft_verify_rows",
+                    function: kernel_symbol!(DRAFT_VERIFY_ROWS),
                     constants,
                     dispatch: DispatchShape {
                         threadgroups: (1, 1, 1),
@@ -4646,7 +4626,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::GateScale,
                 library: "gate_scale",
-                function: kernel_symbol!("gate_scale_{}", dtype),
+                function: kernel_symbol!(GATE_SCALE, dtype),
                 constants: super::kernel_constants::GateScaleConstants {
                     n: super::ids::HiddenSize(n),
                     cols,
@@ -4691,7 +4671,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::GateSplit,
                 library: "gate_split",
-                function: kernel_symbol!("gate_split_{}", dtype),
+                function: kernel_symbol!(GATE_SPLIT, dtype),
                 constants: super::kernel_constants::GateSplitConstants {
                     n: super::ids::HiddenSize(n),
                     head_dim: base(p)?.head_dim().get(),
@@ -4779,7 +4759,7 @@ fn lower_one(
                 kernel: KernelId::PackedEmbed,
                 library: "quantized_dequantize",
                 function: kernel_symbol!(
-                    "affine_embed_{}_s_{}_gs_{}_b_{}",
+                    AFFINE_EMBED,
                     dtype,
                     scale_dtype,
                     group.get(),
@@ -4895,7 +4875,7 @@ fn lower_one(
             // kernel then runs (`gated_tile_rows`).
             let fast = crate::tape::quantized::qmv_fast_covers(n, k);
             let symbol = kernel_symbol!(
-                "affine_qmv_gated{}_{}_s_{}_gs_{}_b_{}",
+                AFFINE_QMV_GATED,
                 fast.then_some("_fast"),
                 dequant_dtype_for(p),
                 scale_dtype_for(p),
@@ -5001,7 +4981,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::RopeAppend,
                 library: "rope",
-                function: kernel_symbol!("rope_append_{}_specialized", p.act_dtype()),
+                function: kernel_symbol!(ROPE_APPEND, p.act_dtype()),
                 constants: super::kernel_constants::RopeAppendConstants {
                     head_dim: super::ids::HeadDim(hd),
                     num_q_heads: super::ids::NumQHeads(q_heads(p)?),
@@ -5058,7 +5038,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::KvAppend,
                 library: "kv_append",
-                function: kernel_symbol!("kv_append_{}", p.act_dtype()),
+                function: kernel_symbol!(KV_APPEND, p.act_dtype()),
                 constants: super::kernel_constants::KvAppendConstants {
                     head_dim: super::ids::HeadDim(hd),
                     num_kv_heads: super::ids::NumKvHeads(n_kv),
@@ -5119,11 +5099,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::RopeAppendNormed,
                 library: "rope",
-                function: kernel_symbol!(
-                    "rope_append_normed_{}_s_{}_specialized",
-                    p.act_dtype(),
-                    scale_dtype_for(p)
-                ),
+                function: kernel_symbol!(ROPE_APPEND_NORMED, p.act_dtype(), scale_dtype_for(p)),
                 constants: super::kernel_constants::RopeAppendNormedConstants {
                     head_dim: staged,
                     num_q_heads: super::ids::NumQHeads(n_q_heads),
@@ -5198,7 +5174,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
                 library: "attention",
-                function: kernel_symbol!("attention_via_cache_v2_{}_specialized", p.act_dtype()),
+                function: kernel_symbol!(ATTENTION_VIA_CACHE_V2, p.act_dtype()),
                 constants: super::kernel_constants::AttentionViaCacheConstants {
                     cache,
                     sinks: match w.sinks() {
@@ -5539,7 +5515,7 @@ fn lower_one(
                     None => match steel_wide_kernel.filter(|_| use_steel_wide) {
                         Some(wide) => (
                             "attention_steel_wide_paged",
-                            kernel_symbol!("attention_steel_wide_paged_{}", steel_dtype_tag),
+                            kernel_symbol!(ATTENTION_STEEL_WIDE_PAGED, steel_dtype_tag),
                             wide.threads(),
                         ),
                         None => (
@@ -5584,24 +5560,20 @@ fn lower_one(
                         (
                             KernelId::RopeOnceNax,
                             "attention_steel_nax_paged",
-                            kernel_symbol!("rope_once_nax_{}", steel_dtype_tag),
+                            kernel_symbol!(ROPE_ONCE_NAX, steel_dtype_tag),
                         )
                     } else if use_steel_wide {
                         (
                             KernelId::RopeOnceSteel,
                             "attention_steel_wide_paged",
-                            kernel_symbol!("rope_once_steel_wide_{}", steel_dtype_tag),
+                            kernel_symbol!(ROPE_ONCE_STEEL_WIDE, steel_dtype_tag),
                         )
                     } else {
                         (
                             KernelId::RopeOnceSteel,
                             "attention_steel_paged",
                             // Instantiated at every steel head dim (`INST_STEEL_PAGED`).
-                            kernel_symbol!(
-                                "rope_once_steel_{}_bd{}_bs16",
-                                steel_dtype_tag,
-                                head_dim
-                            ),
+                            kernel_symbol!(ROPE_ONCE_STEEL, steel_dtype_tag, head_dim),
                         )
                     };
                     let elem_bytes = match p.act_dtype() {
@@ -5675,7 +5647,7 @@ fn lower_one(
                     LoweredCommand {
                         kernel: KernelId::AttentionPrefillSdpaPaged,
                         library: "attention",
-                        function: kernel_symbol!("attention_prefill_sdpa_gqa_shared_{}_specialized", p.act_dtype()),
+                        function: kernel_symbol!(ATTENTION_PREFILL_SDPA_GQA_SHARED, p.act_dtype()),
                         constants: constants.into_baked(),
                         dispatch: DispatchShape {
                             // One TG per (kv_head, query); `32 × gqa`
@@ -5702,8 +5674,7 @@ fn lower_one(
                     // in smem, for steps with several sequences. head_dim 512
                     // (gemma4 global) has no steel/NAX instantiation, so this is
                     // the path launch-claude takes.
-                    let rope_sym =
-                        kernel_symbol!("rope_once_gqa_shared_{}_specialized", steel_dtype_tag);
+                    let rope_sym = kernel_symbol!(ROPE_ONCE_GQA_SHARED, steel_dtype_tag);
                     // f16 and bf16 are both 2 B/elem.
                     let elem_bytes = 2u32;
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
@@ -5771,7 +5742,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
                 library: "attention",
-                function: kernel_symbol!("attention_via_cache_v2_{}_specialized", p.act_dtype()),
+                function: kernel_symbol!(ATTENTION_VIA_CACHE_V2, p.act_dtype()),
                 constants: super::kernel_constants::AttentionViaCacheConstants {
                     cache,
                     sinks: match w.sinks() {
@@ -5807,7 +5778,7 @@ fn lower_one(
         I::Add(Slot(delta_slot), Slot(residual_slot), width) => LoweredCommand {
             kernel: KernelId::Add,
             library: "elementwise",
-            function: kernel_symbol!("residual_add_{}_specialized", p.act_dtype()),
+            function: kernel_symbol!(RESIDUAL_ADD, p.act_dtype()),
             // Token-parallel kernel reads element count from dispatch
             // shape; no function constants.
             constants: &[],
@@ -5840,7 +5811,7 @@ fn lower_one(
         I::ScalarMul(Slot(in_slot), Slot(out_slot), Scale(scale), width) => LoweredCommand {
             kernel: KernelId::ScalarMul,
             library: "elementwise",
-            function: kernel_symbol!("scalar_mul_{}_specialized", p.act_dtype()),
+            function: kernel_symbol!(SCALAR_MUL, p.act_dtype()),
             constants: super::kernel_constants::ScalarMulConstants {
                 scale: *scale,
                 elements: super::ids::ElementCount(eff_m * width.get()),
@@ -5893,13 +5864,13 @@ fn lower_one(
             let (kernel, family, constants, [input, output]) = match op {
                 LogitOp::SoftCap => (
                     KernelId::TanhSoftCap,
-                    "tanh_soft_cap_sampled",
+                    kernel_symbols::TANH_SOFT_CAP_SAMPLED,
                     ConstantValue::float(1, final_softcap(p)?.get()),
                     [0, 1],
                 ),
                 LogitOp::Scale(Scale(scale)) => (
                     KernelId::ScalarMul,
-                    "scalar_mul_sampled",
+                    kernel_symbols::SCALAR_MUL_SAMPLED,
                     ConstantValue::float(2, *scale),
                     [1, 0],
                 ),
@@ -5907,7 +5878,7 @@ fn lower_one(
             LoweredCommand {
                 kernel,
                 library: "elementwise",
-                function: kernel_symbol!("{}_{}", family, p.act_dtype()),
+                function: family.symbol([p.act_dtype().into()]),
                 constants: baked(vec![constants, ConstantValue::uint(6, width)]),
                 dispatch: DispatchShape {
                     threadgroups: (width.div_ceil(THREADS_PER_GROUP), bucket_m, 1),
@@ -5942,7 +5913,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::TanhSoftCap,
                 library: "elementwise",
-                function: kernel_symbol!("tanh_soft_cap_{}_specialized", p.act_dtype()),
+                function: kernel_symbol!(TANH_SOFT_CAP, p.act_dtype()),
                 // Slot 1: elementwise.metal's fn-const indices are
                 // file-scoped (slot 0 = BIAS_ADD_NUM_COLS).
                 constants: baked(vec![ConstantValue::float(1, final_softcap(p)?.get())]),
@@ -5988,7 +5959,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::BiasAdd,
                 library: "elementwise",
-                function: kernel_symbol!("bias_add_{}_specialized", p.act_dtype()),
+                function: kernel_symbol!(BIAS_ADD, p.act_dtype()),
                 constants: baked(vec![ConstantValue::uint(0, *n)]),
                 dispatch: {
                     // `eff_m * n` baseline (eff_m shrinks by the merge factor
@@ -6072,7 +6043,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::MlaRopeQ,
                 library: "mla",
-                function: kernel_symbol!("mla_rope_q_{}", p.act_dtype()),
+                function: kernel_symbol!(MLA_ROPE_Q, p.act_dtype()),
                 constants: super::kernel_constants::MlaConstants {
                     mla: *mla,
                     cache: None,
@@ -6116,7 +6087,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::MlaAppend,
                 library: "mla",
-                function: kernel_symbol!("mla_append_{}", p.act_dtype()),
+                function: kernel_symbol!(MLA_APPEND, p.act_dtype()),
                 constants: super::kernel_constants::MlaConstants {
                     mla: *mla,
                     cache: Some(mla_cache(p, crate::BLOCKS_PER_CHUNK)?),
@@ -6339,7 +6310,7 @@ fn lower_one(
                 .then(|| {
                     fused(
                         "gdn_decode",
-                        kernel_symbol!("gdn_decode_{}", dtype),
+                        kernel_symbol!(GDN_DECODE, dtype),
                         &[],
                         false,
                         nk,
@@ -6385,14 +6356,14 @@ fn lower_one(
                     // threadgroup a (sequence, key head).
                     let qk_state = fused(
                         "gdn_verify",
-                        kernel_symbol!("gdn_verify_qk_state_{}", dtype),
+                        kernel_symbol!(GDN_VERIFY_QK_STATE, dtype),
                         &rows,
                         lanes,
                         nk,
                     );
                     let verify = fused(
                         "gdn_verify",
-                        kernel_symbol!("gdn_verify_{}", dtype),
+                        kernel_symbol!(GDN_VERIFY, dtype),
                         &rows,
                         lanes,
                         nv,
@@ -6549,7 +6520,7 @@ fn lower_one(
                 kernel: KernelId::VisionLayerNorm,
                 library: "vision_layernorm",
                 function: kernel_symbol!(
-                    "vision_layernorm_{}_s_{}",
+                    VISION_LAYERNORM,
                     p.act_dtype(),
                     norm_gain_dtype(p, WeightKind::RmsNorm)
                 ),
@@ -6598,7 +6569,7 @@ fn lower_one(
                 kernel: KernelId::VisionLayerNorm,
                 library: "vision_layernorm",
                 function: kernel_symbol!(
-                    "vision_layernorm_{}_s_{}",
+                    VISION_LAYERNORM,
                     p.act_dtype(),
                     norm_gain_dtype(p, WeightKind::LayerNorm)
                 ),
@@ -6645,15 +6616,15 @@ fn lower_one(
         I::Activation(Slot(in_slot), Slot(out_slot), width, act) => {
             let n_elems = eff_m * width.get();
             let family = match act {
-                UnaryAct::GeluTanh => "gelu_tanh",
-                UnaryAct::GeluErf => "gelu_erf",
-                UnaryAct::QuickGelu => "quick_gelu",
-                UnaryAct::Relu2 => "relu2",
+                UnaryAct::GeluTanh => kernel_symbols::GELU_TANH,
+                UnaryAct::GeluErf => kernel_symbols::GELU_ERF,
+                UnaryAct::QuickGelu => kernel_symbols::QUICK_GELU,
+                UnaryAct::Relu2 => kernel_symbols::RELU2,
             };
             LoweredCommand {
                 kernel: KernelId::VisionGelu,
                 library: "activation",
-                function: kernel_symbol!("{}_{}", family, p.act_dtype()),
+                function: family.symbol([p.act_dtype().into()]),
                 constants: gelu_constants(n_elems),
                 dispatch: {
                     let mut d = DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP);
@@ -6687,7 +6658,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::ConcatRows,
                 library: "elementwise",
-                function: kernel_symbol!("concat_rows_{}", p.act_dtype()),
+                function: kernel_symbol!(CONCAT_ROWS, p.act_dtype()),
                 constants: super::kernel_constants::ConcatRowsConstants {
                     elements: super::ids::ElementCount(n_elems),
                     left: *left,
@@ -6745,7 +6716,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::LoadRows,
                 library: "elementwise",
-                function: kernel_symbol!("copy_rows_{}", p.act_dtype()),
+                function: kernel_symbol!(COPY_ROWS, p.act_dtype()),
                 constants: super::kernel_constants::CopyRowsConstants {
                     elements: super::ids::ElementCount(n_elems),
                 }
@@ -6812,15 +6783,11 @@ fn lower_one(
             let rope_cmd = |out_slot: u32, in_slot: u32| LoweredCommand {
                 kernel: KernelId::VisionRope,
                 library: "vision_rope_2d",
-                function: kernel_symbol!(
-                    "{}_{}",
-                    if interleaved {
-                        "vision_rope_2d_interleaved"
-                    } else {
-                        "vision_rope_2d"
-                    },
-                    p.act_dtype()
-                ),
+                function: if interleaved {
+                    kernel_symbol!(VISION_ROPE_2D_INTERLEAVED, p.act_dtype())
+                } else {
+                    kernel_symbol!(VISION_ROPE_2D, p.act_dtype())
+                },
                 constants: baked(consts()),
                 dispatch: dispatch(),
                 bindings: baked(vec![
@@ -6875,7 +6842,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::VisionVarlenAttn,
                 library: "vision_varlen_attn",
-                function: kernel_symbol!("vision_varlen_attn_{}", p.act_dtype()),
+                function: kernel_symbol!(VISION_VARLEN_ATTN, p.act_dtype()),
                 constants: baked(vec![
                     ConstantValue::uint(0, hd),
                     ConstantValue::uint(1, nh),
@@ -6937,7 +6904,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::VisionVarlenAttn,
                 library: "vision_varlen_attn",
-                function: kernel_symbol!("vision_varlen_attn_{}", p.act_dtype()),
+                function: kernel_symbol!(VISION_VARLEN_ATTN, p.act_dtype()),
                 constants: baked(vec![
                     ConstantValue::uint(0, hd),
                     ConstantValue::uint(1, nh),
@@ -7002,7 +6969,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::EmbeddingGather,
                 library: "embedding_gather",
-                function: kernel_symbol!("embedding_gather_rows_{}", p.act_dtype()),
+                function: kernel_symbol!(EMBEDDING_GATHER_ROWS, p.act_dtype()),
                 constants: super::kernel_constants::EmbeddingGatherConstants {
                     elements: super::ids::ElementCount(n_elems),
                     width: *width,
@@ -7061,7 +7028,7 @@ fn lower_one(
             LoweredCommand {
                 kernel: KernelId::MmEmbedSplice,
                 library: "elementwise",
-                function: kernel_symbol!("mm_embed_splice_{}", p.act_dtype()),
+                function: kernel_symbol!(MM_EMBED_SPLICE, p.act_dtype()),
                 constants: super::kernel_constants::MmEmbedSpliceConstants {
                     hidden: HiddenSize(hidden),
                 }
@@ -7481,12 +7448,12 @@ fn lower_head_matmul(
     }
     let (function, affine, mut bindings) = match hm.weight {
         HeadWeight::Packed { group_size, bits } => (
-            kernel_symbol!("head_qmv_{}_s_{}", p.act_dtype(), scale_dtype_for(p)),
+            kernel_symbol!(HEAD_QMV, p.act_dtype(), scale_dtype_for(p)),
             Some((group_size, bits)),
             affine_weight_bindings(ix, layer).to_vec(),
         ),
         HeadWeight::Dense => (
-            kernel_symbol!("head_mv_{}", p.act_dtype()),
+            kernel_symbol!(HEAD_MV, p.act_dtype()),
             None,
             vec![source(ix, WeightTensor::Weight, layer, 0)],
         ),
@@ -7609,15 +7576,9 @@ fn fused_gate_up_mul_cmd(
     // decode (slots 3/4/5/9) and steel (6/7/8/10) variants keep distinct
     // fn-const slots so they don't clash when the library is loaded.
     let function = if bucket_m == 1 {
-        kernel_symbol!(
-            "fused_gate_up_silu_mul_decode_{}_specialized",
-            p.act_dtype()
-        )
+        kernel_symbol!(FUSED_GATE_UP_SILU_MUL_DECODE, p.act_dtype())
     } else {
-        kernel_symbol!(
-            "fused_gate_up_silu_mul_gemm_steel_{}_specialized",
-            p.act_dtype()
-        )
+        kernel_symbol!(FUSED_GATE_UP_SILU_MUL_GEMM_STEEL, p.act_dtype())
     };
     let constants: Vec<ConstantValue> = if bucket_m == 1 {
         super::kernel_constants::FusedGateUpSiluMulDecodeConstants {
@@ -7872,7 +7833,7 @@ fn recurrent_conv(
     Ok(LoweredCommand {
         kernel: KernelId::GatedDeltaNet,
         library: "gdn_conv1d_varlen",
-        function: kernel_symbol!("gdn_conv1d_varlen_{}", dequant_dtype_for(p)),
+        function: kernel_symbol!(GDN_CONV1D_VARLEN, dequant_dtype_for(p)),
         constants: baked(constants),
         dispatch: DispatchShape {
             threadgroups: (1, conv_dim.div_ceil(tg_y), bucket_m.div_ceil(block.get())),
@@ -8006,7 +7967,7 @@ fn recurrent_scan(
             weight(WeightTensor::GdnALog, 8),
             weight(WeightTensor::GdnDtBias, 9),
         ];
-        let function = kernel_symbol!("gdn_scan_simd_{}", dtype);
+        let function = kernel_symbol!(GDN_SCAN_SIMD, dtype);
         let dispatch = ((1, nv * hv / 4, 1), (32, 4, 1));
         let inputs = [arena(a, 2), arena(b, 3)];
         return vec![scan(
@@ -8029,7 +7990,7 @@ fn recurrent_scan(
     let gating = LoweredCommand {
         kernel: KernelId::GatedDeltaNet,
         library: "gdn_gating",
-        function: kernel_symbol!("gdn_gating_{}", dtype),
+        function: kernel_symbol!(GDN_GATING, dtype),
         constants: baked(gating_constants),
         dispatch: {
             let mut d = DispatchShape::dispatch_1d(bucket_m * nv, THREADS_PER_GROUP);
@@ -8055,7 +8016,7 @@ fn recurrent_scan(
     vec![
         gating,
         scan(
-            "gdn_scan_varlen_f32",
+            kernel_symbol!(GDN_SCAN_VARLEN, "f32"),
             scan_constants,
             inputs,
             &[],
@@ -8120,13 +8081,13 @@ fn recurrent_norm(
     let (function, threadgroups_x, threads_x) = if simd_form {
         constants.push(ConstantValue::uint(6, rows_per_tg));
         (
-            kernel_symbol!("gdn_rms_norm_gated_simd_{}", dequant_dtype_for(p)),
+            kernel_symbol!(GDN_RMS_NORM_GATED_SIMD, dequant_dtype_for(p)),
             rows / rows_per_tg,
             32 * rows_per_tg,
         )
     } else {
         (
-            kernel_symbol!("gdn_rms_norm_gated_{}", dequant_dtype_for(p)),
+            kernel_symbol!(GDN_RMS_NORM_GATED, dequant_dtype_for(p)),
             rows,
             width.next_power_of_two().min(THREADS_PER_GROUP),
         )
@@ -8297,23 +8258,23 @@ fn gather_qmv_kernel(
     // sensitive edge layers; the `_b_{bits}` suffix selects the matching
     // gather-qmv monomorphization.
     let fast = crate::tape::quantized::qmv_fast_covers(n_out, k_in);
-    let (id, name) = match kernel {
-        GatherQmv::Plain if fast => (KernelId::PackedGatherQmvFast, "gather_qmv"),
-        GatherQmv::Plain => (KernelId::PackedGatherQmv, "gather_qmv"),
-        GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, "gather_qmv_gated"),
-        GatherQmv::DownCombine => (KernelId::MoeDownCombine, "gather_qmv_combine"),
+    let (id, family) = match kernel {
+        GatherQmv::Plain if fast => (KernelId::PackedGatherQmvFast, kernel_symbols::GATHER_QMV),
+        GatherQmv::Plain => (KernelId::PackedGatherQmv, kernel_symbols::GATHER_QMV),
+        GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, kernel_symbols::GATHER_QMV_GATED),
+        GatherQmv::DownCombine => (KernelId::MoeDownCombine, kernel_symbols::GATHER_QMV_COMBINE),
     };
-    let symbol = kernel_symbol!(
-        "{}_{}{}_{}_s_{}_gs_{}_b_{}",
-        format.mode(),
-        name,
-        fast.then_some("_fast"),
-        dtype,
-        scale_dtype,
+    let fast = fast.then_some("_fast");
+    let (mode, group_size, bits) = (format.mode(), group_size.into(), bits.into());
+    let parts = [
+        mode.into(),
+        fast.into(),
+        dtype.into(),
+        scale_dtype.into(),
         group_size,
-        bits
-    );
-    (id, symbol)
+        bits,
+    ];
+    (id, family.symbol(parts))
 }
 
 /// The MoE router argsort's block over `num_experts` (`c_arg_block_sort_*_bn<bn>_tn4`,
@@ -8660,7 +8621,7 @@ fn lower_moe_step(
         Ok(cmd(
             KernelId::PackedGatherW4a8ActQuant,
             "quantized_qmm_nax",
-            kernel_symbol!("affine_gather_w4a8_quant_{}_{}", tag, dtype),
+            kernel_symbol!(AFFINE_GATHER_W4A8_QUANT_ACT, tag, dtype),
             constants,
             grid(((inter / 64).div_ceil(16), mpad, 1), (128, 1, 1), None),
             bindings,
@@ -8689,11 +8650,11 @@ fn lower_moe_step(
                 )?]);
             }
             let (kernel, symbol) = match act {
-                GatedAct::Silu => (KernelId::SiluMul, kernel_symbol!("silu_mul_{}", dtype)),
-                GatedAct::Gelu => (KernelId::GeluMul, kernel_symbol!("gelu_mul_{}", dtype)),
+                GatedAct::Silu => (KernelId::SiluMul, kernel_symbol!(SILU_MUL, dtype)),
+                GatedAct::Gelu => (KernelId::GeluMul, kernel_symbol!(GELU_MUL, dtype)),
                 GatedAct::SwigluOai => (
                     KernelId::SwigluOaiMul,
-                    kernel_symbol!("swiglu_oai_mul_{}", dtype),
+                    kernel_symbol!(SWIGLU_OAI_MUL, dtype),
                 ),
             };
             let (rows, m_scaling) = match s.grouping {
@@ -8756,7 +8717,7 @@ fn lower_moe_step(
             Ok(vec![cmd(
                 KernelId::MoeWeightedSum,
                 "moe_weighted_sum",
-                kernel_symbol!("moe_weighted_sum_{}", kernel_symbols::mlx(p.act_dtype())),
+                kernel_symbol!(MOE_WEIGHTED_SUM, kernel_symbols::mlx(p.act_dtype())),
                 constants,
                 shape,
                 bindings,
@@ -8900,7 +8861,7 @@ fn lower_moe_step(
         S::RouterNorm(Slot(x), l, eps) => vec![LoweredCommand {
             kernel: KernelId::RmsNorm,
             library: "rmsnorm",
-            function: kernel_symbol!("rmsnorm_{}_s_{}_specialized", p.act_dtype(), scale_dtype),
+            function: kernel_symbol!(RMSNORM, p.act_dtype(), scale_dtype),
             constants: super::kernel_constants::RmsNormConstants {
                 bucket_m: super::ids::BucketM(bucket_m),
                 q_size: super::ids::QSize(router_in),
@@ -8940,16 +8901,11 @@ fn lower_moe_step(
             vec![LoweredCommand {
                 kernel: KernelId::NormedGemv,
                 library: "gemm",
-                function: kernel_symbol!(
-                    "{}_{}_s_{}",
-                    if (super::ids::BucketM(bucket_m)).0 == 1 {
-                        "gemv_normed"
-                    } else {
-                        "gemv_normed_rows"
-                    },
-                    p.act_dtype(),
-                    scale_dtype
-                ),
+                function: if one_row {
+                    kernel_symbol!(GEMV_NORMED, p.act_dtype(), scale_dtype)
+                } else {
+                    kernel_symbol!(GEMV_NORMED_ROWS, p.act_dtype(), scale_dtype)
+                },
                 constants: super::kernel_constants::NormedGemvConstants {
                     n: super::ids::NDim(e),
                     k: super::ids::KDim(router_in),
@@ -9001,10 +8957,7 @@ fn lower_moe_step(
             vec![cmd(
                 KernelId::Softmax,
                 "softmax",
-                kernel_symbol!(
-                    "block_softmax_precise_{}",
-                    kernel_symbols::mlx(p.act_dtype())
-                ),
+                kernel_symbol!(BLOCK_SOFTMAX_PRECISE, kernel_symbols::mlx(p.act_dtype())),
                 SoftmaxConstants { row }.into(),
                 shape,
                 bindings,
@@ -9016,7 +8969,7 @@ fn lower_moe_step(
             let bindings = vec![s.at(0, R::RouterLogits), s.at(1, R::SortedExperts)];
             let shape = grid((1, bucket_m, 1), (bn, 1, 1), ms(A::Y));
             let symbol = kernel_symbol!(
-                "c_arg_block_sort_{}_uint32_{}_tn4",
+                C_ARG_BLOCK_SORT,
                 kernel_symbols::mlx(p.act_dtype()),
                 sort_block(e)
             );
@@ -9035,7 +8988,7 @@ fn lower_moe_step(
             vec![cmd(
                 kernel,
                 library,
-                "slice_trailing_cols_u32",
+                kernel_symbol!(SLICE_TRAILING_COLS_U32),
                 top_k_constants().into(),
                 per_k(k),
                 bindings,
@@ -9045,7 +8998,7 @@ fn lower_moe_step(
             let (from, at_inds) = (s.at(0, R::RouterLogits), s.at(1, R::TopKIndices));
             let bindings = vec![from, at_inds, s.at(2, R::TopKScores)];
             let symbol = kernel_symbol!(
-                "take_along_axis_2d_contig_{}",
+                TAKE_ALONG_AXIS_2D_CONTIG,
                 kernel_symbols::mlx(p.act_dtype())
             );
             let kernel = KernelId::TakeAlongAxis;
@@ -9059,7 +9012,7 @@ fn lower_moe_step(
             )]
         }
         S::Scale(scale) => {
-            let symbol = kernel_symbol!("scalar_mul_{}_specialized", p.act_dtype());
+            let symbol = kernel_symbol!(SCALAR_MUL, p.act_dtype());
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = rows_1d(pairs, THREADS_PER_GROUP, A::X);
             let constants = super::kernel_constants::ScalarMulConstants {
@@ -9077,7 +9030,7 @@ fn lower_moe_step(
             )]
         }
         S::Renorm => {
-            let symbol = kernel_symbol!("topk_renorm_{}", kernel_symbols::mlx(p.act_dtype()));
+            let symbol = kernel_symbol!(TOPK_RENORM, kernel_symbols::mlx(p.act_dtype()));
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = grid((bucket_m, 1, 1), (256, 1, 1), ms(A::X));
             let row = ScoresRow::TopK(b.top_k);
@@ -9095,10 +9048,7 @@ fn lower_moe_step(
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKIndices), scale];
             let (kernel, library) = (KernelId::MoePerExpertScale, "moe_per_expert_scale");
             let shape = rows_1d(pairs, THREADS_PER_GROUP, A::X);
-            let symbol = kernel_symbol!(
-                "moe_per_expert_scale_{}",
-                kernel_symbols::mlx(p.act_dtype())
-            );
+            let symbol = kernel_symbol!(MOE_PER_EXPERT_SCALE, kernel_symbols::mlx(p.act_dtype()));
             vec![cmd(
                 kernel,
                 library,
@@ -9135,11 +9085,8 @@ fn lower_moe_step(
                 program,
             }
             .into();
-            let symbol = kernel_symbol!(
-                "moe_route_{}_{}",
-                kernel_symbols::mlx(p.act_dtype()),
-                sort_block(e)
-            );
+            let symbol =
+                kernel_symbol!(MOE_ROUTE, kernel_symbols::mlx(p.act_dtype()), sort_block(e));
             vec![cmd(
                 KernelId::MoeRoute,
                 "moe_route",
@@ -9178,7 +9125,7 @@ fn lower_moe_step(
                 cmd(
                     KernelId::PackedW4a8Quant,
                     "quantized_qmm_nax",
-                    kernel_symbol!("affine_w4a8_quant_{}", dtype),
+                    kernel_symbol!(W4A8_QUANT, W4a8Rows::Dense, dtype),
                     vec![C::int(0, hidden as i32), C::int(2, bucket_m as i32)],
                     grid(
                         ((hidden / 64).div_ceil(16), bucket_m, 1),
@@ -9191,14 +9138,14 @@ fn lower_moe_step(
             let (scatter_kernel, scatter_symbol, scatter_src, scatter_threads) = if w4a8 {
                 (
                     KernelId::MoeGroupScatterQ8,
-                    "moe_group_scatter_q8",
+                    kernel_symbol!(MOE_GROUP_SCATTER, "q8"),
                     scratch_at(2, l.down_out),
                     (hidden / 16).min(256),
                 )
             } else {
                 (
                     KernelId::MoeGroupScatter,
-                    kernel_symbol!("moe_group_scatter_{}", kernel_symbols::mlx(p.act_dtype())),
+                    kernel_symbol!(MOE_GROUP_SCATTER, kernel_symbols::mlx(p.act_dtype())),
                     arena_at(2, x),
                     hidden.min(256),
                 )
@@ -9210,7 +9157,7 @@ fn lower_moe_step(
                     cmd(
                         KernelId::MoeGroupOffsets,
                         lib,
-                        "moe_group_offsets",
+                        kernel_symbol!(MOE_GROUP_OFFSETS),
                         offsets,
                         grid((l.mpad_max.max(e).div_ceil(256), 1, 1), (256, 1, 1), None),
                         vec![
@@ -9303,7 +9250,7 @@ fn lower_moe_step(
                         let scale = crate::quantized::codes_scale_infix(format, scale_dtype);
                         (
                             kernel_symbol!(
-                                "{}_gather_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                                GATHER_QMM_W4A8_SPLITK,
                                 format.mode(),
                                 dtype,
                                 scale,
@@ -9348,7 +9295,7 @@ fn lower_moe_step(
                 let nax = (at.is_nax && n_out.is_multiple_of(64) && format.nax().takes(group))
                     .then(|| {
                         kernel_symbol!(
-                            "{}_gather_{}_{}_s_{}_gs_{}_b_{}_alN_true_batch_0",
+                            GATHER_QMM_T_NAX,
                             format.mode(),
                             dequant.symbol_stem(),
                             dtype,
@@ -9378,7 +9325,7 @@ fn lower_moe_step(
                         && matches!(dtype, DequantDtype::Bf16))
                     .then_some(DequantDtype::F16);
                     let symbol = kernel_symbol!(
-                        "{}_gather_qmm_t_{}{}{}_s_{}_gs_{}_b_{}_alN_{}_batch_0",
+                        GATHER_QMM_T,
                         format.mode(),
                         dtype,
                         c.map(|_| "_c_"),
@@ -9559,7 +9506,7 @@ fn lower_moe_step(
                 MoeGrouping::Grouped => (s.l.mpad_max, None),
             };
             let n = rows * inter;
-            let symbol = kernel_symbol!("relu2_{}", p.act_dtype());
+            let symbol = kernel_symbol!(RELU2, p.act_dtype());
             let shape = grid((n.div_ceil(256), 1, 1), (256, 1, 1), m_scaling);
             let bindings = vec![s.at(0, R::ExpertUp), s.at(1, R::ExpertUp)];
             let kernel = KernelId::VisionGelu;
@@ -12670,19 +12617,11 @@ mod tests {
             for (norm, plain) in [
                 (
                     RmsNorm,
-                    kernel_symbol!(
-                        "rmsnorm_{}_s_{}_specialized",
-                        p.act_dtype(),
-                        scale_dtype_for(&p)
-                    ),
+                    kernel_symbol!(RMSNORM, p.act_dtype(), scale_dtype_for(&p)),
                 ),
                 (
                     FusedAddRmsNorm,
-                    kernel_symbol!(
-                        "fused_add_rmsnorm_{}_s_{}_specialized",
-                        p.act_dtype(),
-                        scale_dtype_for(&p)
-                    ),
+                    kernel_symbol!(FUSED_ADD_RMSNORM, p.act_dtype(), scale_dtype_for(&p)),
                 ),
             ] {
                 let i = at(norm);
@@ -12726,12 +12665,8 @@ mod tests {
             let p = tp();
             assert_eq!(
                 c.lowered().function,
-                quantizing_twin(kernel_symbol!(
-                    "rmsnorm_{}_s_{}_specialized",
-                    p.act_dtype(),
-                    scale_dtype_for(&p)
-                ))
-                .expect("a twin"),
+                quantizing_twin(kernel_symbol!(RMSNORM, p.act_dtype(), scale_dtype_for(&p)))
+                    .expect("a twin"),
                 "{case}"
             );
             assert_eq!(c.gate, None, "{case}: the norm runs on every step");
@@ -14138,7 +14073,7 @@ mod tests {
         assert_eq!(
             act.lowered().function,
             kernel_symbol!(
-                "affine_gather_w4a8_quant_{}_{}",
+                AFFINE_GATHER_W4A8_QUANT_ACT,
                 W4a8Act::Silu,
                 dequant_dtype_for(&p)
             )
@@ -14200,7 +14135,7 @@ mod tests {
         assert_eq!(
             relu2[0].lowered().function,
             kernel_symbol!(
-                "affine_gather_w4a8_quant_{}_{}",
+                AFFINE_GATHER_W4A8_QUANT_ACT,
                 W4a8Act::Relu2,
                 dequant_dtype_for(&p)
             )

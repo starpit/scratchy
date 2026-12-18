@@ -1653,13 +1653,11 @@ impl MlaAttendTiles {
 
     /// The kernel's library and symbol at activation dtype `act`.
     pub fn kernel(self, act: crate::tape::lowered::MetalDtype) -> (&'static str, &'static str) {
-        use crate::tape::lowered::MetalDtype::Bf16;
-        match (self.unit, act) {
-            (MlaTileUnit::Simdgroup, Bf16) => ("mla", "mla_attend_tiles_bf16"),
-            (MlaTileUnit::Simdgroup, _) => ("mla", "mla_attend_tiles_f16"),
-            (MlaTileUnit::Matrix, Bf16) => ("mla_nax", "mla_attend_tiles_nax_bf16"),
-            (MlaTileUnit::Matrix, _) => ("mla_nax", "mla_attend_tiles_nax_f16"),
-        }
+        let (library, nax) = match self.unit {
+            MlaTileUnit::Simdgroup => ("mla", None),
+            MlaTileUnit::Matrix => ("mla_nax", Some("_nax")),
+        };
+        (library, crate::kernel_symbol!(MLA_ATTEND_TILES, nax, act))
     }
 
     /// The tile's slots (`mla.metal` 16 to 22).

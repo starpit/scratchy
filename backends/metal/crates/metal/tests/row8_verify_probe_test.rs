@@ -30,7 +30,7 @@ use scratchy_target_metal::tape::ids::{PackedBits, PackedGroupSize};
 use scratchy_target_metal::tape::kernel_constants::{CodesLayout, PackedQmvWideConstants};
 use scratchy_target_metal::tape::quantized::{
     DequantDtype, SMALL_M_SIMDGROUPS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4a8Gemm,
-    pick_qmv_kernel_wide, qmv_dispatch_shape, w4a8_scratch_bytes,
+    W4a8Rows, pick_qmv_kernel_wide, qmv_dispatch_shape, w4a8_scratch_bytes,
 };
 
 /// Weight bytes one timed command buffer streams, so its submit costs a few percent at most.
@@ -203,7 +203,7 @@ fn small_m_steps_in_the_eight_row_bucket_at_qwen38_27b_shapes() {
                             // The scratch is laid out for the 16-row tile in either bucket.
                             quant: pso(
                                 "quantized_qmm_nax",
-                                kernel_symbol!("affine_w4a8_quant_{}", act),
+                                kernel_symbol!(W4A8_QUANT, W4a8Rows::Dense, act),
                                 consts(PAIR_BUCKET),
                             ),
                             gemm: pso(

@@ -163,7 +163,7 @@ fn w4a8_prepass(
         cache,
         &PipelineKey::new(
             "quantized_qmm_nax",
-            kernel_symbol!("affine_w4a8_quant_{}", g.act.act()),
+            kernel_symbol!(W4A8_QUANT, W4a8Rows::Dense, g.act.act()),
             quant_consts,
         ),
     )
@@ -329,7 +329,7 @@ fn run(device: &Device, cache: &SpecializedPipelineCache, g: &Gemm) -> Vec<f32> 
         Kernel::W8a8(split) => {
             let scratch = w4a8_prepass(device, cache, g, &x_buf, W4A8_TILE_ROWS, &mut batch);
             let name = kernel_symbol!(
-                "affine_qmm_w8a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                AFFINE_QMM_W8A8_SPLITK,
                 g.act.act(),
                 g.scale.scale(),
                 gs as u32,
@@ -820,7 +820,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 let pair = shared(device, &vec![0xffu8; scratch_bytes]);
                 let quant = PipelineKey::new(
                     "quantized_qmm_nax",
-                    kernel_symbol!("affine_gather_w4a8_quant_{}", dtype.act()),
+                    kernel_symbol!(W4A8_QUANT, W4a8Rows::Grouped, dtype.act()),
                     quant_consts.clone(),
                 );
                 let quant = baked_build(cache, &quant).expect("quant pipeline");
@@ -852,7 +852,7 @@ fn w4a8_act_quant_matches_the_separated_pair() {
                 }
                 let fused = PipelineKey::new(
                     "quantized_qmm_nax",
-                    kernel_symbol!("affine_gather_w4a8_quant_{}_{}", act, dtype.act()),
+                    kernel_symbol!(AFFINE_GATHER_W4A8_QUANT_ACT, act, dtype.act()),
                     fused_consts,
                 );
                 let fused = baked_build(cache, &fused).expect("fused act+quant pipeline");
@@ -988,7 +988,7 @@ fn run_grouped_at(
                     .expect("the family's one scheme, at this group");
                 let scale = codes_scale_infix(codes.format(), scale.scale());
                 kernel_symbol!(
-                    "{}_gather_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{}_ks_{}",
+                    GATHER_QMM_W4A8_SPLITK,
                     codes.format().mode(),
                     act.act(),
                     scale,
@@ -1003,7 +1003,7 @@ fn run_grouped_at(
     };
     let mut batch = Mtl4DispatchBatch::begin(device).expect("mtl4");
     batch.encode(
-        &pipeline(kernel_symbol!("affine_gather_w4a8_quant_{}", act.act())),
+        &pipeline(kernel_symbol!(W4A8_QUANT, W4a8Rows::Grouped, act.act())),
         &[(&x_buf, 0), (&scratch, 1), (&i_buf, 2)],
         &[],
         &[],

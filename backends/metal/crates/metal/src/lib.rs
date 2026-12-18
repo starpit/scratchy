@@ -49,12 +49,7 @@ pub mod steel_paged {
         pub fn symbol(self, bf16: bool) -> &'static str {
             let (bk, bd) = (STEEL_PAGED_BK[self.0], STEEL_PAGED_HEAD_DIMS[self.0]);
             let dtype = if bf16 { "bf16" } else { "f16" };
-            crate::kernel_symbol!(
-                "attention_steel_paged_{}_bq32_bk{}_bd{}_wm4_wn1_bs16",
-                dtype,
-                bk,
-                bd
-            )
+            crate::kernel_symbol!(ATTENTION_STEEL_PAGED, dtype, bk, bd)
         }
     }
 
@@ -138,7 +133,7 @@ pub mod steel_paged {
         /// The kernel's symbol at `dtype_tag`: one slice's, or the wide kernel's.
         pub fn symbol(self, dtype_tag: &'static str) -> &'static str {
             let wide = (self.wn > 1).then_some("_wide");
-            crate::kernel_symbol!("attention_nax_paged{}_{}", wide, dtype_tag)
+            crate::kernel_symbol!(ATTENTION_NAX_PAGED, wide, dtype_tag)
         }
 
         /// The verify lanes' kernels at `dtype_tag` — `attention_verify_pack_q`, then the wide
@@ -150,8 +145,8 @@ pub mod steel_paged {
         ) -> Option<(&'static str, &'static str)> {
             (self.wn > 1).then(|| {
                 (
-                    crate::kernel_symbol!("attention_verify_pack_q_{}", dtype_tag),
-                    crate::kernel_symbol!("attention_nax_paged_verify_split_{}", dtype_tag),
+                    crate::kernel_symbol!(ATTENTION_VERIFY_PACK_Q, dtype_tag),
+                    crate::kernel_symbol!(ATTENTION_NAX_PAGED_VERIFY_SPLIT, dtype_tag),
                 )
             })
         }

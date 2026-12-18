@@ -26,6 +26,7 @@ use scratchy_state_decoder_gdn::reference::{
 use scratchy_target_metal::aot::{bake, baked_build};
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE;
+use scratchy_target_metal::kernel_symbol;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -583,8 +584,8 @@ fn gdn_rms_norm_gated_simd_is_bit_identical_to_the_threadgroup_form() {
     let shifted = |n: usize, by: usize| fill(n + by)[by..].to_vec();
     for dt in [Dtype::F32, Dtype::F16, Dtype::Bf16] {
         let (threadgroup_sym, simd_sym) = (
-            dt.symbol("gdn_rms_norm_gated"),
-            dt.symbol("gdn_rms_norm_gated_simd"),
+            kernel_symbol!(GDN_RMS_NORM_GATED, dt.tag()),
+            kernel_symbol!(GDN_RMS_NORM_GATED_SIMD, dt.tag()),
         );
         for &(d, groups, rpts) in cases {
             let mamba = groups > 1;
