@@ -42,7 +42,6 @@
 1	crates/compiler/macros/src/config.rs	VISION_ARCH_FOR_STEM
 1	crates/compiler/macros/src/lib.rs	DISPATCH_FIELDS
 1	crates/compiler/macros/src/quantization.rs	LOADER_PREFIX_ALIASES
-1	crates/compiler/macros/src/quantization.rs	SCHEME_KEYS
 1	crates/compiler/subtile/src/handoff.rs	BUNDLE_PREFIX_REWRITES
 1	crates/compiler/subtile/src/handoff.rs	BUNDLE_TENSOR_LEAVES
 1	crates/compiler/subtile/src/handoff.rs	PER_EXPERT_TENSOR_LEAVES

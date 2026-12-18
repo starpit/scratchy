@@ -752,8 +752,9 @@ mod tests {
     fn if_in_named_layer_set_resolves_to_members() {
         let mut params = llama_3_2_1b_params();
         let json = serde_json::json!({ "hybrid_override_pattern": "M*MEM*" });
+        let schedule = serde::Deserialize::deserialize(&json).expect("a schedule");
         params.layer_sets =
-            crate::config::derive_layer_sets(&json, &mut BTreeMap::new()).expect("derive");
+            crate::config::derive_layer_sets(&schedule, &mut BTreeMap::new()).expect("derive");
         let p = classify_src(
             "
             for layer in range(6):

@@ -43,8 +43,10 @@ pub struct QuantizationConfig {
     pub experts: ExpertLayout,
 }
 
-/// How a quantized checkpoint holds an expert bank's projections: the exporter's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How a quantized checkpoint holds an expert bank's projections: the exporter's (the scheme's
+/// `experts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExpertLayout {
     /// Each projection's experts one `[E, N, K]` tensor (mlx_lm).
     Stacked,
@@ -65,64 +67,79 @@ pub enum Tables {
     Quantized { embedding: bool },
 }
 
-/// How a checkpoint stores the gain of a norm the model computes zero-centered (`1 + weight`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// How a checkpoint stores the gain of a norm the model computes zero-centered (`1 + weight`): the
+/// scheme's `norm_gain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NormGain {
     /// As the model's weight, the offset from one (the scheme states no `norm_gain`: HF's).
+    #[default]
+    #[serde(skip_deserializing)]
     Offset,
     /// As the full gain, the one already added (`"norm_gain": "full"`: `mlx_lm.convert`
     /// sanitizes such norms so).
     Full,
 }
 
-/// A `scheme` block's `tables`, with the `embedding` read beneath it.
-fn tables(scheme: &serde_json::Map<String, serde_json::Value>) -> Result<Tables, ParseError> {
-    let embedding = match scheme.get("embedding") {
-        None => false,
-        Some(v) => v.as_bool().ok_or(ParseError::BadField {
-            field: "scheme.embedding",
-            reason: "not a bool",
-        })?,
-    };
-    match (scheme.get("tables"), embedding) {
-        (None, false) => Ok(Tables::Dense),
-        (None, true) => Err(ParseError::BadField {
-            field: "scheme.embedding",
-            reason: "read only under `\"tables\": \"quantized\"`",
-        }),
-        (Some(v), embedding) if v.as_str() == Some("quantized") => {
-            Ok(Tables::Quantized { embedding })
+/// A config's `scheme` block, as written: the storages it states ([`EntryDef`]) and its exporter's
+/// conventions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemeDef {
+    default: EntryDef,
+    experts: ExpertLayout,
+    /// `"quantized"`: the tables it gathers are stored as its matmuls' weights ([`Tables`]).
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
+    tables: Option<QuantizedTables>,
+    #[serde(default)]
+    embedding: bool,
+    #[serde(default)]
+    norm_gain: NormGain,
+    #[serde(default)]
+    overrides: BTreeMap<String, EntryDef>,
+    #[serde(default)]
+    modules: BTreeMap<String, EntryDef>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    /// Stated (an object) or absent ([`KvCacheScheme`]).
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
+    kv_cache: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
+    sidecar: Option<EntryDef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum QuantizedTables {
+    Quantized,
+}
+
+/// An entry of a scheme (`{"storage": <name>, <param>: <value>, …}`): the storage it names, and
+/// the parameters it gives that storage.
+#[derive(Deserialize)]
+struct EntryDef {
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
+    storage: Option<String>,
+    #[serde(flatten)]
+    params: BTreeMap<String, u32>,
+}
+
+impl SchemeDef {
+    /// A config's `scheme`, `None` where it states none.
+    fn of(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
+        (root.get("scheme").map(Self::deserialize).transpose()).map_err(ParseError::Scheme)
+    }
+
+    /// Its `tables`, with the `embedding` read beneath it.
+    fn tables(&self) -> Result<Tables, ParseError> {
+        match (&self.tables, self.embedding) {
+            (None, false) => Ok(Tables::Dense),
+            (None, true) => Err(ParseError::BadField {
+                field: "scheme.embedding",
+                reason: "read only under `\"tables\": \"quantized\"`",
+            }),
+            (Some(QuantizedTables::Quantized), embedding) => Ok(Tables::Quantized { embedding }),
         }
-        (Some(_), _) => Err(ParseError::BadField {
-            field: "scheme.tables",
-            reason: "not `quantized`",
-        }),
-    }
-}
-
-/// A `scheme` block's `norm_gain`.
-fn norm_gain(scheme: &serde_json::Map<String, serde_json::Value>) -> Result<NormGain, ParseError> {
-    match scheme.get("norm_gain") {
-        None => Ok(NormGain::Offset),
-        Some(v) if v.as_str() == Some("full") => Ok(NormGain::Full),
-        Some(_) => Err(ParseError::BadField {
-            field: "scheme.norm_gain",
-            reason: "not `full`",
-        }),
-    }
-}
-
-/// A `scheme` block's `experts`.
-fn expert_layout(
-    scheme: &serde_json::Map<String, serde_json::Value>,
-) -> Result<ExpertLayout, ParseError> {
-    match scheme.get("experts").and_then(|v| v.as_str()) {
-        Some("stacked") => Ok(ExpertLayout::Stacked),
-        Some("per_expert") => Ok(ExpertLayout::PerExpert),
-        _ => Err(ParseError::BadField {
-            field: "scheme.experts",
-            reason: "missing, or neither `stacked` nor `per_expert`",
-        }),
     }
 }
 
@@ -141,10 +158,9 @@ pub enum KvCacheScheme {
 /// `compile_error!` in the macro drive.
 #[derive(Debug)]
 pub enum ParseError {
-    /// A block that must be an object is not one.
-    NotAnObject(&'static str),
-    /// A block states a key the schema does not have.
-    UnknownKey { block: &'static str, key: String },
+    /// A `scheme` its schema ([`SchemeDef`]) refuses: a key it does not have, a value of the wrong
+    /// shape, or one a closed key does not take.
+    Scheme(serde_json::Error),
     /// A scheme names a storage `schemes.json` does not define.
     UnknownStorage(String),
     /// A storage's parameter is given that it does not declare, is missing, or takes a value
@@ -166,8 +182,7 @@ pub enum ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotAnObject(block) => write!(f, "`{block}` is not an object"),
-            Self::UnknownKey { block, key } => write!(f, "`{block}` has no key `{key}`"),
+            Self::Scheme(e) => write!(f, "`scheme`: {e}"),
             Self::UnknownStorage(s) => {
                 write!(f, "storage `{s}` is not defined in schemes.json")
             }
@@ -231,8 +246,11 @@ struct StorageDef {
     #[serde(default)]
     params: BTreeMap<String, Vec<u32>>,
     codes: CodesDef,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     scale: Option<BlockedDef>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     offset: Option<BlockedDef>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     act: Option<ActDef>,
 }
 
@@ -242,6 +260,7 @@ struct StorageDef {
 struct CodesDef {
     suffix: String,
     elem: String,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     word: Option<String>,
 }
 
@@ -262,6 +281,7 @@ struct BlockedDef {
 struct ActDef {
     elem: String,
     block: [Side; 2],
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     suffix: Option<String>,
 }
 
@@ -475,66 +495,33 @@ impl Storage {
         })
     }
 
-    /// The storage an entry of a scheme states whole (`{"storage": <name>, <param>: <value>, …}`):
-    /// the scheme's `default`, or its `sidecar`.
-    fn of_stated(entry: &serde_json::Value, block: &'static str) -> Result<Self, ParseError> {
-        let obj = entry.as_object().ok_or(ParseError::NotAnObject(block))?;
-        let name = obj.get("storage").ok_or(ParseError::BadField {
-            field: "storage",
-            reason: "missing from an entry that inherits none",
-        })?;
-        Self::with_params(obj, Self::storage_name(name)?, Vec::new())
-    }
-
-    /// The storage an entry of `overrides` or `modules` states: its own storage and parameters,
-    /// the scheme default's where it states none of its own (a parameter is inherited only by an
-    /// entry of the default's storage).
-    fn of_entry(
-        entry: &serde_json::Value,
-        block: &'static str,
-        default: &Self,
-    ) -> Result<Self, ParseError> {
-        let obj = entry.as_object().ok_or(ParseError::NotAnObject(block))?;
-        let name = match obj.get("storage") {
-            Some(name) => Self::storage_name(name)?,
-            None => default.name.as_str(),
+    /// The storage an entry of a scheme states: its own storage and parameters, over `default`'s
+    /// for an entry of `overrides` or `modules` (it inherits the default's storage where it states
+    /// none, and its parameters only where it is of the default's storage). The scheme's `default`
+    /// and `sidecar` inherit nothing: they name their storage.
+    fn of_entry(entry: EntryDef, default: Option<&Self>) -> Result<Self, ParseError> {
+        let name = match (entry.storage, default) {
+            (Some(name), _) => name,
+            (None, Some(default)) => default.name.clone(),
+            (None, None) => {
+                return Err(ParseError::BadField {
+                    field: "storage",
+                    reason: "missing from an entry that inherits none",
+                });
+            }
         };
-        let inherited = match default.name == name {
-            true => default.params.clone(),
-            false => Vec::new(),
+        let mut params = match default {
+            Some(default) if default.name == name => default.params.clone(),
+            _ => Vec::new(),
         };
-        Self::with_params(obj, name, inherited)
-    }
-
-    fn storage_name(name: &serde_json::Value) -> Result<&str, ParseError> {
-        name.as_str().ok_or(ParseError::BadField {
-            field: "storage",
-            reason: "not a string",
-        })
-    }
-
-    /// The storage `name` at `params` with an entry's own parameters (its keys but `storage`)
-    /// stated over them.
-    fn with_params(
-        obj: &serde_json::Map<String, serde_json::Value>,
-        name: &str,
-        mut params: Vec<(String, u32)>,
-    ) -> Result<Self, ParseError> {
-        for (key, value) in obj.iter().filter(|(k, _)| *k != "storage") {
-            let value = (value.as_u64())
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| ParseError::Param {
-                    storage: name.to_string(),
-                    param: key.clone(),
-                    reason: "not an unsigned integer",
-                })?;
-            match params.iter_mut().find(|(p, _)| p == key) {
+        for (key, value) in entry.params {
+            match params.iter_mut().find(|(p, _)| *p == key) {
                 Some(slot) => slot.1 = value,
-                None => params.push((key.clone(), value)),
+                None => params.push((key, value)),
             }
         }
         params.sort();
-        Self::instantiate(name, params)
+        Self::instantiate(&name, params)
     }
 
     /// Whether its codes pack into words.
@@ -684,38 +671,6 @@ impl Storage {
     }
 }
 
-/// The keys of a config's `scheme` block.
-const SCHEME_KEYS: [&str; 10] = [
-    "default",
-    "experts",
-    "tables",
-    "embedding",
-    "norm_gain",
-    "overrides",
-    "modules",
-    "ignore",
-    "sidecar",
-    "kv_cache",
-];
-
-/// A `scheme` block's map of entries (`overrides` by path suffix, `modules` by checkpoint path),
-/// each the storage it states, sorted by key.
-fn entries(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    block: &'static str,
-    default: &Storage,
-) -> Result<Vec<(String, Storage)>, ParseError> {
-    let Some(map) = obj.get(block) else {
-        return Ok(Vec::new());
-    };
-    let map = map.as_object().ok_or(ParseError::NotAnObject(block))?;
-    let mut out = (map.iter())
-        .map(|(k, v)| Ok((k.clone(), Storage::of_entry(v, block, default)?)))
-        .collect::<Result<Vec<_>, ParseError>>()?;
-    out.sort();
-    Ok(out)
-}
-
 impl QuantizationConfig {
     /// Every storage it states: its default, then each override's and each module's.
     pub fn storages(&self) -> impl Iterator<Item = &Storage> {
@@ -726,28 +681,17 @@ impl QuantizationConfig {
     /// Read a config's `scheme` block. `Ok(None)` when it has none (the model is dense); `Err` on
     /// a malformed scheme.
     pub fn parse(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
-        let Some(scheme) = root.get("scheme") else {
+        let Some(scheme) = SchemeDef::of(root)? else {
             return Ok(None);
         };
-        let obj = scheme
-            .as_object()
-            .ok_or(ParseError::NotAnObject("scheme"))?;
-        if let Some(key) = obj.keys().find(|k| !SCHEME_KEYS.contains(&k.as_str())) {
-            return Err(ParseError::UnknownKey {
-                block: "scheme",
-                key: key.clone(),
-            });
-        }
-        let default = Storage::of_stated(
-            obj.get("default").ok_or(ParseError::BadField {
-                field: "scheme.default",
-                reason: "missing",
-            })?,
-            "default",
-        )?;
-        let tables = tables(obj)?;
-        let overrides = entries(obj, "overrides", &default)?;
-        let modules = entries(obj, "modules", &default)?;
+        let tables = scheme.tables()?;
+        let default = Storage::of_entry(scheme.default, None)?;
+        let entries = |map: BTreeMap<String, EntryDef>| {
+            (map.into_iter())
+                .map(|(k, entry)| Ok((k, Storage::of_entry(entry, Some(&default))?)))
+                .collect::<Result<Vec<_>, ParseError>>()
+        };
+        let (overrides, modules) = (entries(scheme.overrides)?, entries(scheme.modules)?);
         if !default.packs_codes()
             && (tables != Tables::Dense || !overrides.is_empty() || !modules.is_empty())
         {
@@ -757,38 +701,18 @@ impl QuantizationConfig {
                          codes pack into words only",
             });
         }
-        let modules_to_not_convert = match obj.get("ignore") {
-            None => Vec::new(),
-            Some(v) => (v.as_array().ok_or(ParseError::BadField {
-                field: "scheme.ignore",
-                reason: "not an array",
-            })?)
-            .iter()
-            .map(|e| {
-                e.as_str().map(str::to_string).ok_or(ParseError::BadField {
-                    field: "scheme.ignore",
-                    reason: "an entry is not a string",
-                })
-            })
-            .collect::<Result<_, _>>()?,
-        };
-        let experts = expert_layout(obj)?;
-        let kv_cache_scheme = match obj.get("kv_cache") {
-            None => KvCacheScheme::Absent,
-            Some(serde_json::Value::Object(_)) => KvCacheScheme::Stated,
-            Some(_) => {
-                return Err(ParseError::NotAnObject("scheme.kv_cache"));
-            }
-        };
         Ok(Some(Self {
             default,
             tables,
-            norm_gain: norm_gain(obj)?,
+            norm_gain: scheme.norm_gain,
             overrides,
             modules,
-            modules_to_not_convert,
-            kv_cache_scheme,
-            experts,
+            modules_to_not_convert: scheme.ignore,
+            kv_cache_scheme: match scheme.kv_cache {
+                None => KvCacheScheme::Absent,
+                Some(_) => KvCacheScheme::Stated,
+            },
+            experts: scheme.experts,
         }))
     }
 
@@ -798,21 +722,21 @@ impl QuantizationConfig {
     /// target stores them (`ModelParams::lent_quantization`). `Ok(None)` when the scheme states no
     /// sidecar.
     pub fn parse_sidecar(root: &serde_json::Value) -> Result<Option<Self>, ParseError> {
-        let Some(scheme) = root.get("scheme").and_then(|s| s.as_object()) else {
+        let Some(mut scheme) = SchemeDef::of(root)? else {
             return Ok(None);
         };
-        let Some(sidecar) = scheme.get("sidecar") else {
+        let Some(sidecar) = scheme.sidecar.take() else {
             return Ok(None);
         };
         Ok(Some(Self {
-            default: Storage::of_stated(sidecar, "sidecar")?,
-            tables: tables(scheme)?,
-            norm_gain: norm_gain(scheme)?,
+            default: Storage::of_entry(sidecar, None)?,
+            tables: scheme.tables()?,
+            norm_gain: scheme.norm_gain,
             overrides: Vec::new(),
             modules: Vec::new(),
             modules_to_not_convert: Vec::new(),
             kv_cache_scheme: KvCacheScheme::Absent,
-            experts: expert_layout(scheme)?,
+            experts: scheme.experts,
         }))
     }
 }
@@ -2065,7 +1989,7 @@ mod tests {
         );
         assert!(matches!(
             QuantizationConfig::parse(&v),
-            Err(ParseError::UnknownKey { block: "scheme", ref key }) if key == "x"
+            Err(ParseError::Scheme(ref e)) if e.to_string().starts_with("unknown field `x`")
         ));
     }
 
@@ -2099,13 +2023,19 @@ mod tests {
                 NormGain::Offset
             )))
         ));
-        for (keys, field) in [
-            (r#", "embedding": true"#, "scheme.embedding"),
-            (r#", "tables": "dense""#, "scheme.tables"),
-            (r#", "norm_gain": "offset""#, "scheme.norm_gain"),
+        assert!(matches!(
+            read(r#", "embedding": true"#),
+            Err(ParseError::BadField {
+                field: "scheme.embedding",
+                ..
+            })
+        ));
+        for (keys, refused) in [
+            (r#", "tables": "dense""#, "unknown variant `dense`"),
+            (r#", "norm_gain": "offset""#, "unknown variant `offset`"),
         ] {
             assert!(
-                matches!(read(keys), Err(ParseError::BadField { field: f, .. }) if f == field),
+                matches!(read(keys), Err(ParseError::Scheme(ref e)) if e.to_string().starts_with(refused)),
                 "{keys}"
             );
         }

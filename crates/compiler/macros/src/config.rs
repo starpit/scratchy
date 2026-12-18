@@ -1486,9 +1486,7 @@ struct QuantizationsJson {
 }
 
 /// A preset an arch's `quantizations.json` declares, and the arch's configs it applies to: a bare
-/// preset name (`"fp8-..."`), or a single-key object stating its preset's `"configs"`.
-#[derive(Deserialize)]
-#[serde(try_from = "PresetEntry")]
+/// preset name (`"fp8-..."`), or an object of the one preset stating its `"configs"`.
 struct DeclaredPreset {
     name: String,
     /// The object form's `"configs"` (`{"<preset>": {"configs": ["<stem>", ...]}}`): the configs
@@ -1497,36 +1495,42 @@ struct DeclaredPreset {
     configs: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PresetEntry {
-    Every(String),
-    Scoped(BTreeMap<String, PresetScope>),
-}
-
+/// The object form's body: the configs it scopes its preset to.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresetScope {
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     configs: Option<Vec<String>>,
 }
 
-impl TryFrom<PresetEntry> for DeclaredPreset {
-    type Error = String;
-
-    fn try_from(entry: PresetEntry) -> Result<Self, String> {
-        match entry {
-            PresetEntry::Every(name) => Ok(Self {
-                name,
-                configs: None,
-            }),
-            PresetEntry::Scoped(scoped) => {
-                let mut scoped = scoped.into_iter();
-                match (scoped.next(), scoped.next()) {
-                    (Some((name, PresetScope { configs })), None) => Ok(Self { name, configs }),
-                    _ => Err("a scoped preset is an object of one key".to_string()),
+impl<'de> Deserialize<'de> for DeclaredPreset {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entry;
+        impl<'de> serde::de::Visitor<'de> for Entry {
+            type Value = DeclaredPreset;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a preset's name, or an object of one preset and its `configs`")
+            }
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<DeclaredPreset, E> {
+                Ok(DeclaredPreset {
+                    name: name.to_string(),
+                    configs: None,
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<DeclaredPreset, A::Error> {
+                let Some((name, PresetScope { configs })) = map.next_entry()? else {
+                    return Err(serde::de::Error::invalid_length(0, &self));
+                };
+                match map.next_key::<serde::de::IgnoredAny>()? {
+                    Some(_) => Err(serde::de::Error::invalid_length(2, &self)),
+                    None => Ok(DeclaredPreset { name, configs }),
                 }
             }
         }
+        d.deserialize_any(Entry)
     }
 }
 
@@ -1626,63 +1630,37 @@ pub struct PublishedDrafter {
 /// variant's base, whose own stem carries its preset); else its config's own (it is its target's,
 /// verbatim) — for the variant `source_stem` of the drafter its target drafts with by default
 /// (`published_as`), where it is published and its target's shape, and the experts its target
-/// routes each row through ([`routed_experts`]).
+/// routes each row through ([`Checkpoint::routed_experts`]).
 fn head_target(
     spec: &crate::arch_spec::DeclaredArchSpec,
-    json: &serde_json::Value,
+    keys: &Checkpoint,
     source_stem: &str,
     source_path: &Path,
 ) -> Result<(Vec<String>, Option<PublishedDrafter>, u64), ConfigError> {
     let stem = stem_of(source_path)?;
     let Some((_, target)) = spec.head_targets.iter().find(|(s, _)| *s == stem) else {
-        return Ok((parse_architectures(json), None, routed_experts(json)));
+        return Ok((keys.architectures(), None, keys.routed_experts()));
     };
     let configs = (source_path.parent().and_then(Path::parent))
         .ok_or_else(|| ConfigError::NotADirectory(source_path.to_path_buf()))?;
     let path = configs.join(format!("{target}.json"));
-    let target_json: serde_json::Value = read_json(&path)?;
-    // A composite checkpoint config (gemma4's) nests its text backbone's fields under
-    // `text_config`.
-    let backbone = |key: &str| {
-        (target_json.get(key))
-            .or_else(|| target_json.get("text_config")?.get(key))
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ConfigError::ArchJson {
-                path: path.clone(),
-                reason: format!("the target of `{stem}` declares no `{key}`"),
-            })
+    let target: Checkpoint = read_json(&path)?;
+    let backbone = |field: fn(&Backbone) -> Option<u64>, key: &str| {
+        target.backbone(field).ok_or_else(|| ConfigError::ArchJson {
+            path: path.clone(),
+            reason: format!("the target of `{stem}` declares no `{key}`"),
+        })
     };
     let published = (spec.published_as.iter().find(|p| p.variant == source_stem))
         .map(|p| -> Result<_, ConfigError> {
             Ok(PublishedDrafter {
                 repo: p.repo.clone(),
-                target_hidden_size: backbone("hidden_size")?,
-                target_num_hidden_layers: backbone("num_hidden_layers")?,
+                target_hidden_size: backbone(|b| b.hidden_size, "hidden_size")?,
+                target_num_hidden_layers: backbone(|b| b.num_hidden_layers, "num_hidden_layers")?,
             })
         })
         .transpose()?;
-    let experts = routed_experts(&target_json);
-    Ok((parse_architectures(&target_json), published, experts))
-}
-
-/// The experts a target config's MoE layers route among (`num_experts`, under a composite
-/// checkpoint's `text_config`); 0 for a dense target.
-fn routed_experts(json: &serde_json::Value) -> u64 {
-    (json.get("num_experts"))
-        .or_else(|| json.get("text_config")?.get("num_experts"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-}
-
-fn parse_architectures(json: &serde_json::Value) -> Vec<String> {
-    json.get("architectures")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    Ok((target.architectures(), published, target.routed_experts()))
 }
 
 fn parse_quantization(
@@ -1743,13 +1721,6 @@ fn refuse_unlowered_module_storages(
     Ok(())
 }
 
-/// `None` (field absent) lets `apply_arch_semantic_defaults` supply
-/// the family's modeling-code default (HF's own default is TRUE;
-/// gemma2/gemma3 checkpoints rely on it); explicit json wins.
-fn parse_tie_word_embeddings(json: &serde_json::Value) -> Option<bool> {
-    json.get("tie_word_embeddings").and_then(|v| v.as_bool())
-}
-
 /// Resolve the final per-variant arch spec: the arch crate's DECLARED
 /// values as the base, with per-checkpoint JSON drift (explicit config
 /// fields / `.overrides.json`) winning field-by-field. Consumers read
@@ -1760,11 +1731,18 @@ fn resolve_arch_spec(
     json: &serde_json::Value,
     source_path: &Path,
 ) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
-    let drift = Drift::deserialize(json).map_err(|source| ConfigError::Json {
-        path: source_path.to_path_buf(),
+    schema::<Drift>(json, source_path)?.over(declared.clone(), source_path)
+}
+
+/// `json` (read from `path`) as `T`, the schema of the keys a reader takes from it.
+fn schema<T: serde::de::DeserializeOwned>(
+    json: &serde_json::Value,
+    path: &Path,
+) -> Result<T, ConfigError> {
+    T::deserialize(json).map_err(|source| ConfigError::Json {
+        path: path.to_path_buf(),
         source,
-    })?;
-    drift.over(declared.clone(), source_path)
+    })
 }
 
 /// The arch facts a checkpoint may restate over its arch's, by the same key in its config or its
@@ -1774,17 +1752,28 @@ fn resolve_arch_spec(
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Drift {
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_safetensors_layout: Option<VisionSafetensorsLayout>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_d_model_fingerprint: Option<VisionDModelFingerprint>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_patch_embed_flatten: Option<VisionPatchEmbedFlatten>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_pos_embed_key: Option<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_rope_style: Option<crate::arch_spec::VisionRopeStyle>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_pos_emb_interp: Option<crate::arch_spec::PosEmbInterp>,
     /// Block-norm eps (modeling-code hardcodes differ per arch); 1e-6 where none states one.
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     vision_norm_eps: Option<f64>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     decoder_safetensors_prefix: Option<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     decoder_safetensors_root: Option<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     scale_dtype: Option<scratchy_tensors::ScaleDtype>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     weight_leaf_renames: Option<BTreeMap<String, String>>,
 }
 
@@ -1845,14 +1834,16 @@ fn model_params_from_json(
     spec: &crate::arch_spec::DeclaredArchSpec,
 ) -> Result<ModelParams, ConfigError> {
     let json = &normalize_hf_config(json, &spec.config_aliases);
+    let keys: Checkpoint = schema(json, source_path)?;
     let name = parse_name(source_stem, source_path)?;
     let mut bounds = extract_bounds(json);
-    derive_sliding_window_pattern(json, &mut bounds);
-    let layer_sets =
-        derive_layer_sets(json, &mut bounds).map_err(|reason| ConfigError::LayerPattern {
+    derive_sliding_window_pattern(&keys.schedule, &mut bounds);
+    let layer_sets = derive_layer_sets(&keys.schedule, &mut bounds).map_err(|reason| {
+        ConfigError::LayerPattern {
             path: source_path.to_path_buf(),
             reason,
-        })?;
+        }
+    })?;
     if let Some(limit) = binding_time_step_limit(json) {
         return Err(ConfigError::TimeStepLimit {
             path: source_path.to_path_buf(),
@@ -1913,26 +1904,26 @@ fn model_params_from_json(
     // TARGET keeps its lm_head (Qwen3.5-0.8B: in its embedding table). The head's lm_head is a
     // slot of its own the target lends either way (`target.lent_weight_prefix`), never its embedding.
     let tie_word_embeddings = spec.checkpoint_of.is_empty()
-        && parse_tie_word_embeddings(json)
+        && (keys.tie_word_embeddings)
             .or(spec.tie_default)
             .unwrap_or(false);
     // An arch that is a part of another model's checkpoint (an MTP head) registers under the
     // identity it declares, not the architecture its (the whole checkpoint's) config names.
     let (architectures, (drafts_for, published, target_experts)) =
         match spec.hf_architectures.is_empty() {
-            true => (parse_architectures(json), (Vec::new(), None, 0)),
+            true => (keys.architectures(), (Vec::new(), None, 0)),
             false => (
                 spec.hf_architectures.clone(),
-                head_target(spec, json, source_stem, source_path)?,
+                head_target(spec, &keys, source_stem, source_path)?,
             ),
         };
     // A head's verify budget prices the expert routes of the rows its target verifies.
     if target_experts > 0 {
         bounds.insert("target_num_experts".to_string(), target_experts);
     }
-    let rope_scaling = extract_rope_scaling(json);
+    let rope_scaling = keys.rope_scaling();
     let rope_scaling_hash = json.get("rope_scaling").map(hash_json_value);
-    let mrope_section = extract_mrope_section(json);
+    let mrope_section = keys.mrope_section();
     let arch = resolve_arch_spec(spec, json, source_path)?;
     let expert_activation = ExpertActivation::of(json);
 
@@ -1994,7 +1985,7 @@ fn vision_params_from_json(
     spec: &crate::arch_spec::DeclaredArchSpec,
 ) -> Result<ModelParams, ConfigError> {
     let name = parse_name(source_stem, source_path)?;
-    let architectures = parse_architectures(json);
+    let keys: Checkpoint = schema(json, source_path)?;
 
     // Flat harvest restricted to the vision namespace: `d_model` +
     // `vision_*` integers, minus the wrapper's `vision_*_token_id`
@@ -2035,7 +2026,7 @@ fn vision_params_from_json(
         arch.vision_norm_eps.unwrap_or(1e-6),
     );
 
-    let tie_word_embeddings = parse_tie_word_embeddings(json)
+    let tie_word_embeddings = (keys.tie_word_embeddings)
         .or(spec.tie_default)
         .unwrap_or(false);
     let quantization = parse_quantization(json, source_path)?;
@@ -2079,7 +2070,7 @@ fn vision_params_from_json(
     let text = {
         let text_json = normalize_hf_config(json, &spec.config_aliases);
         let mut text_bounds = extract_bounds(&text_json);
-        derive_layer_sets(&text_json, &mut text_bounds).map_err(|reason| {
+        derive_layer_sets(&schema(&text_json, source_path)?, &mut text_bounds).map_err(|reason| {
             ConfigError::LayerPattern {
                 path: source_path.to_path_buf(),
                 reason,
@@ -2103,7 +2094,7 @@ fn vision_params_from_json(
         quantization,
         lender_quantization: None,
         tie_word_embeddings,
-        architectures,
+        architectures: keys.architectures(),
         drafts_for: Vec::new(),
         drafter_repo_infix: None,
         checkpoint_prefix: None,
@@ -2225,19 +2216,24 @@ struct ArchJson {
     facts: crate::hf_config::ArchFacts,
     #[serde(default)]
     hf_architectures: Vec<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     drafter_repo_infix: Option<String>,
     #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
     head_targets: Vec<(String, String)>,
     /// Each compiled variant a target drafts with by default, and its Hub repo.
     #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
     published_as: Vec<(String, String)>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     checkpoint_prefix: Option<String>,
     #[serde(default)]
     reads_target_kv: bool,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     borrows: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     target_capture_layers: Option<String>,
     #[serde(default)]
     top_level_weights: Vec<String>,
+    #[serde(default, deserialize_with = "crate::hf_config::present")]
     tie_default: Option<bool>,
     #[serde(default, deserialize_with = "crate::hf_config::sorted_pairs")]
     scalar_defaults: Vec<(String, f64)>,
@@ -2253,32 +2249,6 @@ struct HeadFacts {
     drafts: Option<u64>,
     /// The target layers whose outputs one reads.
     capture_layers: Option<Vec<u64>>,
-}
-
-/// Extract `mrope_section` as a fixed `[u32; 3]`, from a TOP-LEVEL
-/// `mrope_section` first, else `rope_scaling.mrope_section`. Returns
-/// `None` when absent (every text-only arch) or malformed (<3 entries).
-/// Qwen2-VL/2.5-VL ship it under `rope_scaling` in the HF config (so the
-/// checkpoint carries it and the rope_scaling fingerprint still matches).
-/// Qwen3.5-VL DOESN'T carry it in the checkpoint (it's a model-code
-/// default `[11,11,10]`) — so its scratchy config sets it TOP-LEVEL,
-/// keeping `rope_scaling` absent (== the checkpoint) so the
-/// `HfFingerprint` rope_scaling_hash disambiguation still matches.
-fn extract_mrope_section(json: &serde_json::Value) -> Option<[u32; 3]> {
-    let arr = json
-        .get("mrope_section")
-        .or_else(|| {
-            json.get("rope_scaling")
-                .and_then(|rs| rs.get("mrope_section"))
-        })?
-        .as_array()?;
-    if arr.len() < 3 {
-        return None;
-    }
-    let a = arr[0].as_u64()? as u32;
-    let b = arr[1].as_u64()? as u32;
-    let c = arr[2].as_u64()? as u32;
-    Some([a, b, c])
 }
 
 /// Macro-side mirror of `scratchy_forward_compiler::hash_json_value` — the
@@ -2328,120 +2298,244 @@ fn hash_json_value(v: &serde_json::Value) -> u64 {
     h.finish()
 }
 
-/// Parse the `rope_scaling` subobject into a [`RopeScaling`]. Returns
-/// `None` when the key is absent or the `type`/`rope_type` is neither
-/// `llama3`, `longrope`, nor `su`. Integer-ish fields are extracted
-/// via `as_u64` / `as_f64` so HF configs that write `4096` or `4096.0`
-/// both parse. `attention_factor` falls back to the Phi-3 paper
-/// formula when the config omits it.
-fn extract_rope_scaling(json: &serde_json::Value) -> Option<RopeScaling> {
-    let rs = json.get("rope_scaling")?;
-    let rope_type = rs
-        .get("rope_type")
-        .or_else(|| rs.get("type"))
-        .and_then(|v| v.as_str())?;
-    match rope_type {
-        "llama3" => {
-            let factor = rs.get("factor").and_then(|v| v.as_f64())?;
-            let low_freq_factor = rs
-                .get("low_freq_factor")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0);
-            let high_freq_factor = rs
-                .get("high_freq_factor")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(4.0);
-            let original_max_position_embeddings = rs
-                .get("original_max_position_embeddings")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(8192);
-            Some(RopeScaling::Llama3 {
-                factor,
-                low_freq_factor,
-                high_freq_factor,
-                original_max_position_embeddings,
-            })
+/// The keys of a checkpoint config the loader reads by name, beside the numbers every bound and
+/// scalar takes ([`extract_bounds`], [`extract_scalars`]). A verbatim HF config states any of them
+/// `null` where it means none.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Checkpoint {
+    architectures: Option<Vec<String>>,
+    /// `None` lets the arch's `tie_default` supply the family's modeling-code default (HF's own is
+    /// true; gemma2/gemma3 checkpoints rely on it); a stated value wins.
+    tie_word_embeddings: Option<bool>,
+    #[serde(flatten)]
+    backbone: Backbone,
+    /// A composite checkpoint's (gemma4's) text backbone.
+    text_config: Option<Backbone>,
+    rope_scaling: Option<RopeScalingJson>,
+    /// Qwen3.5-VL's: a model-code default (`[11,11,10]`) its checkpoint omits, so its scratchy
+    /// config states it top-level and keeps `rope_scaling` the checkpoint's, which the
+    /// `HfFingerprint`'s rope_scaling hash matches. Qwen2-VL's sits under `rope_scaling`.
+    mrope_section: Option<Vec<u32>>,
+    max_position_embeddings: Option<u64>,
+    original_max_position_embeddings: Option<u64>,
+    #[serde(flatten)]
+    schedule: Schedule,
+}
+
+/// The shape a drafter of a target is published against, and the experts its MoE layers route
+/// among.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Backbone {
+    hidden_size: Option<u64>,
+    num_hidden_layers: Option<u64>,
+    num_experts: Option<u64>,
+}
+
+impl Checkpoint {
+    fn architectures(&self) -> Vec<String> {
+        self.architectures.clone().unwrap_or_default()
+    }
+
+    /// A field of its backbone: its own, else its `text_config`'s.
+    fn backbone(&self, field: fn(&Backbone) -> Option<u64>) -> Option<u64> {
+        field(&self.backbone).or_else(|| field(self.text_config.as_ref()?))
+    }
+
+    /// The experts its MoE layers route among; 0 for a dense model.
+    fn routed_experts(&self) -> u64 {
+        self.backbone(|b| b.num_experts).unwrap_or(0)
+    }
+
+    /// Its `mrope_section` (top-level, else `rope_scaling`'s): `None` when absent (every text-only
+    /// arch) or of fewer than 3 sections.
+    fn mrope_section(&self) -> Option<[u32; 3]> {
+        let section = (self.mrope_section.as_ref())
+            .or_else(|| self.rope_scaling.as_ref()?.mrope_section.as_ref())?;
+        section.get(..3)?.try_into().ok()
+    }
+
+    /// Its `rope_scaling`, where it names a flavour the rotary tables compute (every other leaves
+    /// the rotary unscaled).
+    fn rope_scaling(&self) -> Option<RopeScaling> {
+        use RopeFlavour::{Named, Typed};
+        match &self.rope_scaling.as_ref()?.flavour {
+            Named(NamedRope::Llama3(r)) | Typed(TypedRope::Llama3(r)) => Some(r.scaling()),
+            Named(NamedRope::Longrope(r)) | Typed(TypedRope::Longrope(r)) => Some(r.scaling(self)),
+            Named(NamedRope::Yarn(r)) | Typed(TypedRope::Yarn(r)) => Some(r.scaling()),
+            Named(NamedRope::Other) | Typed(TypedRope::Other) => None,
         }
-        "longrope" | "su" => {
-            let parse_factors = |key: &str| -> Option<Vec<f64>> {
-                rs.get(key)?
-                    .as_array()?
-                    .iter()
-                    .map(|v| v.as_f64())
-                    .collect()
-            };
-            let short_factor = parse_factors("short_factor")?;
-            let long_factor = parse_factors("long_factor")?;
-            let original_max_position_embeddings = rs
-                .get("original_max_position_embeddings")
-                .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    json.get("original_max_position_embeddings")
-                        .and_then(|v| v.as_u64())
-                })
-                .unwrap_or(4096);
-            let max_pos = json
-                .get("max_position_embeddings")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(4096);
-            // Python vLLM's `Phi3LongRoPEScaledRotaryEmbedding.__init__`:
-            //   scale = max_pos / orig_max
-            //   scaling_factor = 1.0 if scale <= 1.0 else sqrt(1 + log(scale)/log(orig_max))
-            //   short_mscale = short_mscale or scaling_factor
-            //   long_mscale  = long_mscale  or scaling_factor
-            let scaling_factor = {
-                let scale = max_pos as f64 / original_max_position_embeddings as f64;
-                if scale <= 1.0 {
-                    1.0
-                } else {
-                    (1.0 + scale.ln() / (original_max_position_embeddings as f64).ln()).sqrt()
-                }
-            };
-            let short_mscale = rs
-                .get("short_mscale")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(scaling_factor);
-            let long_mscale = rs
-                .get("long_mscale")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(scaling_factor);
-            Some(RopeScaling::LongRope {
-                short_factor,
-                long_factor,
-                original_max_position_embeddings,
-                short_mscale,
-                long_mscale,
-            })
+    }
+}
+
+/// A config's `rope_scaling`: the flavour its `rope_type` names (an older config's `type`), and the
+/// `mrope_section` a Qwen2-VL config states beneath it.
+#[derive(Deserialize)]
+struct RopeScalingJson {
+    #[serde(default)]
+    mrope_section: Option<Vec<u32>>,
+    #[serde(flatten)]
+    flavour: RopeFlavour,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a `rope_scaling` naming its flavour by `rope_type` (or, older, `type`)"
+)]
+enum RopeFlavour {
+    Named(NamedRope),
+    Typed(TypedRope),
+}
+
+/// A rotary flavour, by `rope_type`.
+#[derive(Deserialize)]
+#[serde(tag = "rope_type", rename_all = "lowercase")]
+enum NamedRope {
+    Llama3(Llama3Rope),
+    #[serde(alias = "su")]
+    Longrope(LongRope),
+    Yarn(YarnRope),
+    #[serde(other)]
+    Other,
+}
+
+/// [`NamedRope`], by an older config's `type`.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum TypedRope {
+    Llama3(Llama3Rope),
+    #[serde(alias = "su")]
+    Longrope(LongRope),
+    Yarn(YarnRope),
+    #[serde(other)]
+    Other,
+}
+
+/// A serde default of `N`.
+fn float<const N: u32>() -> f64 {
+    f64::from(N)
+}
+
+/// A serde default of `N`.
+fn int<const N: u64>() -> u64 {
+    N
+}
+
+/// A serde default of true.
+fn yes() -> bool {
+    true
+}
+
+/// Llama-3.x's frequency-bucketed scaling.
+#[derive(Clone, Copy, Deserialize)]
+struct Llama3Rope {
+    factor: f64,
+    #[serde(default = "float::<1>")]
+    low_freq_factor: f64,
+    #[serde(default = "float::<4>")]
+    high_freq_factor: f64,
+    #[serde(default = "int::<8192>")]
+    original_max_position_embeddings: u64,
+}
+
+impl Llama3Rope {
+    fn scaling(&self) -> RopeScaling {
+        let Self {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } = *self;
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
         }
-        "yarn" => {
-            let factor = rs.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
-            let beta_fast = rs.get("beta_fast").and_then(|v| v.as_f64()).unwrap_or(32.0);
-            let beta_slow = rs.get("beta_slow").and_then(|v| v.as_f64()).unwrap_or(1.0);
-            // A config that omits the pair (gpt-oss) gets YaRN's attention temperature
-            // `0.1·ln(factor)+1` on its cos/sin, as every reference computes it: HF's
-            // `_compute_yarn_parameters` falls back to `get_mscale(factor)` when the pair is
-            // absent, mlx-lm's `YarnRoPE` defaults to `mscale=1, mscale_all_dim=0`, and vLLM's
-            // `YaRNScalingRotaryEmbedding` scales by `yarn_get_mscale(factor)`. An absent
-            // `mscale_all_dim` stays absent: the table divides by nothing.
-            let mscale = rs.get("mscale").and_then(|v| v.as_f64()).unwrap_or(1.0);
-            let mscale_all_dim = rs.get("mscale_all_dim").and_then(|v| v.as_f64());
-            let original_max_position_embeddings = rs
-                .get("original_max_position_embeddings")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(4096);
-            // HF's `_compute_yarn_parameters`: `truncate` defaults to true; gpt-oss states false.
-            let truncate = rs.get("truncate").and_then(|v| v.as_bool()).unwrap_or(true);
-            Some(RopeScaling::Yarn {
-                factor,
-                beta_fast,
-                beta_slow,
-                mscale,
-                mscale_all_dim,
-                original_max_position_embeddings,
-                truncate,
-            })
+    }
+}
+
+/// Phi-3's LongRoPE (su-scaling).
+#[derive(Deserialize)]
+struct LongRope {
+    short_factor: Vec<f64>,
+    long_factor: Vec<f64>,
+    original_max_position_embeddings: Option<u64>,
+    short_mscale: Option<f64>,
+    long_mscale: Option<f64>,
+}
+
+impl LongRope {
+    /// Its scaling in `config`: the context it extends is its own, else the config's, else 4096;
+    /// an mscale it omits is the one Python vLLM's `Phi3LongRoPEScaledRotaryEmbedding.__init__`
+    /// materializes — `sqrt(1 + ln(scale) / ln(orig_max))` for `scale = max_pos / orig_max`, 1 where
+    /// the context is not extended.
+    fn scaling(&self, config: &Checkpoint) -> RopeScaling {
+        let original = (self.original_max_position_embeddings)
+            .or(config.original_max_position_embeddings)
+            .unwrap_or(4096);
+        let max_pos = config.max_position_embeddings.unwrap_or(4096);
+        let scale = max_pos as f64 / original as f64;
+        let scaling_factor = match scale <= 1.0 {
+            true => 1.0,
+            false => (1.0 + scale.ln() / (original as f64).ln()).sqrt(),
+        };
+        RopeScaling::LongRope {
+            short_factor: self.short_factor.clone(),
+            long_factor: self.long_factor.clone(),
+            original_max_position_embeddings: original,
+            short_mscale: self.short_mscale.unwrap_or(scaling_factor),
+            long_mscale: self.long_mscale.unwrap_or(scaling_factor),
         }
-        _ => None,
+    }
+}
+
+/// DeepSeek-V2's YaRN NTK-by-parts interpolation. A config that omits the mscale pair (gpt-oss)
+/// gets YaRN's attention temperature `0.1·ln(factor)+1` on its cos/sin, as every reference
+/// computes it: HF's `_compute_yarn_parameters` falls back to `get_mscale(factor)` when the pair is
+/// absent, mlx-lm's `YarnRoPE` defaults to `mscale=1, mscale_all_dim=0`, and vLLM's
+/// `YaRNScalingRotaryEmbedding` scales by `yarn_get_mscale(factor)`. An absent `mscale_all_dim`
+/// stays absent: the table divides by nothing.
+#[derive(Clone, Copy, Deserialize)]
+struct YarnRope {
+    #[serde(default = "float::<1>")]
+    factor: f64,
+    #[serde(default = "float::<32>")]
+    beta_fast: f64,
+    #[serde(default = "float::<1>")]
+    beta_slow: f64,
+    #[serde(default = "float::<1>")]
+    mscale: f64,
+    mscale_all_dim: Option<f64>,
+    #[serde(default = "int::<4096>")]
+    original_max_position_embeddings: u64,
+    /// HF's `_compute_yarn_parameters` defaults it to true; gpt-oss states false.
+    #[serde(default = "yes")]
+    truncate: bool,
+}
+
+impl YarnRope {
+    fn scaling(&self) -> RopeScaling {
+        let Self {
+            factor,
+            beta_fast,
+            beta_slow,
+            mscale,
+            mscale_all_dim,
+            original_max_position_embeddings,
+            truncate,
+        } = *self;
+        RopeScaling::Yarn {
+            factor,
+            beta_fast,
+            beta_slow,
+            mscale,
+            mscale_all_dim,
+            original_max_position_embeddings,
+            truncate,
+        }
     }
 }
 
@@ -2517,19 +2611,40 @@ fn extract_scalars(json: &serde_json::Value) -> BTreeMap<String, f64> {
 /// The schedule is regular (every Nth layer is global), so the period
 /// is the index of the first layer whose type differs from layer 0,
 /// plus one. Explicit `sliding_window_pattern` in the config wins.
-fn derive_sliding_window_pattern(json: &serde_json::Value, bounds: &mut BTreeMap<String, u64>) {
+fn derive_sliding_window_pattern(schedule: &Schedule, bounds: &mut BTreeMap<String, u64>) {
     if bounds.contains_key("sliding_window_pattern") {
         return;
     }
-    let Some(types) = json.get("layer_types").and_then(|v| v.as_array()) else {
+    let Some(types) = &schedule.layer_types else {
         return;
     };
-    let Some(first) = types.first().and_then(|v| v.as_str()) else {
+    let Some(first) = types.first() else {
         return;
     };
-    if let Some(idx) = types.iter().position(|t| t.as_str() != Some(first)) {
+    if let Some(idx) = types.iter().position(|t| t != first) {
         bounds.insert("sliding_window_pattern".to_string(), (idx + 1) as u64);
     }
+}
+
+/// A config's per-layer schedules: a hybrid's blocks, in each spelling ([`derive_layer_sets`]),
+/// and an attention schedule (`layer_types`, [`derive_sliding_window_pattern`]).
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Schedule {
+    hybrid_override_pattern: Option<Pattern>,
+    layers_block_type: Option<Vec<String>>,
+    layer_types: Option<Vec<String>>,
+}
+
+/// A `hybrid_override_pattern`: one block character per layer, as a string or a list.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a `hybrid_override_pattern` string, or a list of block characters"
+)]
+enum Pattern {
+    Chars(String),
+    List(Vec<String>),
 }
 
 /// One block of a hybrid per-layer schedule — what mlx-lm's
@@ -2615,45 +2730,34 @@ impl LayerSet {
 /// inserted once a schedule exists, so an absent block kind reads as the
 /// empty set rather than an unknown name.
 pub(crate) fn derive_layer_sets(
-    json: &serde_json::Value,
+    schedule: &Schedule,
     bounds: &mut BTreeMap<String, u64>,
 ) -> Result<BTreeMap<String, LayerSet>, String> {
     let pattern_block = |c: char| {
         HybridBlock::from_pattern_char(c)
             .ok_or_else(|| format!("hybrid_override_pattern: unknown block `{c}`"))
     };
-    let schedule: Vec<HybridBlock> = match json.get("hybrid_override_pattern") {
-        Some(serde_json::Value::String(p)) => {
-            p.chars().map(pattern_block).collect::<Result<_, _>>()?
-        }
-        Some(serde_json::Value::Array(items)) => items
+    let schedule: Vec<HybridBlock> = match &schedule.hybrid_override_pattern {
+        Some(Pattern::Chars(p)) => p.chars().map(pattern_block).collect::<Result<_, _>>()?,
+        Some(Pattern::List(items)) => items
             .iter()
-            .map(|v| {
-                let s = v.as_str().unwrap_or_default();
+            .map(|s| {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) => pattern_block(c),
                     _ => Err(format!(
-                        "hybrid_override_pattern: `{v}` is not one block character"
+                        "hybrid_override_pattern: {s:?} is not one block character"
                     )),
                 }
             })
             .collect::<Result<_, _>>()?,
-        Some(other) => {
-            return Err(format!(
-                "hybrid_override_pattern: expected a string or a list, got {other}"
-            ));
-        }
         None => {
-            let Some(types) = ["layers_block_type", "layer_types"]
-                .iter()
-                .find_map(|k| json.get(k).and_then(|v| v.as_array()))
+            let Some(types) = (schedule.layers_block_type.as_ref()).or(schedule.layer_types.as_ref())
             else {
                 return Ok(BTreeMap::new());
             };
-            let Some(schedule) = types
-                .iter()
-                .map(|t| t.as_str().and_then(HybridBlock::from_block_type))
+            let Some(schedule) = (types.iter())
+                .map(|t| HybridBlock::from_block_type(t))
                 .collect::<Option<Vec<_>>>()
             else {
                 return Ok(BTreeMap::new());
@@ -3208,8 +3312,13 @@ mod tests {
         assert_eq!(bounds.get("k_global_dim"), Some(&512)); // 8 * 64
     }
 
+    /// A config's [`Checkpoint`] keys.
+    fn keys(json: &serde_json::Value) -> Checkpoint {
+        Checkpoint::deserialize(json).expect("a checkpoint config")
+    }
+
     fn layer_sets(json: serde_json::Value) -> Result<BTreeMap<String, Vec<u64>>, String> {
-        derive_layer_sets(&json, &mut BTreeMap::new()).map(|sets| {
+        derive_layer_sets(&keys(&json).schedule, &mut BTreeMap::new()).map(|sets| {
             sets.into_iter()
                 .map(|(k, v)| (k, v.members().to_vec()))
                 .collect()
@@ -3263,11 +3372,11 @@ mod tests {
     #[test]
     fn layer_sets_check_the_layer_count_and_the_vocabulary() {
         let mut bounds = BTreeMap::new();
-        let json = serde_json::json!({ "hybrid_override_pattern": "M*E" });
-        derive_layer_sets(&json, &mut bounds).expect("derive");
+        let json = keys(&serde_json::json!({ "hybrid_override_pattern": "M*E" }));
+        derive_layer_sets(&json.schedule, &mut bounds).expect("derive");
         assert_eq!(bounds.get("num_hidden_layers"), Some(&3));
         bounds.insert("num_hidden_layers".to_string(), 4);
-        assert!(derive_layer_sets(&json, &mut bounds).is_err());
+        assert!(derive_layer_sets(&json.schedule, &mut bounds).is_err());
         assert!(layer_sets(serde_json::json!({ "hybrid_override_pattern": "M*X" })).is_err());
         assert!(layer_sets(serde_json::json!({ "hybrid_override_pattern": ["ME"] })).is_err());
         assert!(layer_sets(serde_json::json!({ "hybrid_override_pattern": "" })).is_err());
@@ -3805,9 +3914,9 @@ mod tests {
     #[test]
     fn sliding_window_pattern_derives_from_layer_types() {
         let mk = |types: serde_json::Value| {
-            let json = serde_json::json!({ "layer_types": types });
+            let json = keys(&serde_json::json!({ "layer_types": types }));
             let mut bounds = BTreeMap::new();
-            derive_sliding_window_pattern(&json, &mut bounds);
+            derive_sliding_window_pattern(&json.schedule, &mut bounds);
             bounds.get("sliding_window_pattern").copied()
         };
         let period6 = serde_json::json!([
@@ -3823,13 +3932,13 @@ mod tests {
         assert_eq!(mk(period6), Some(6));
 
         // Explicit scalar already present → not overwritten.
-        let json = serde_json::json!({
+        let json = keys(&serde_json::json!({
             "sliding_window_pattern": 4,
             "layer_types": ["sliding_attention", "sliding_attention", "full_attention"]
-        });
+        }));
         let mut bounds = BTreeMap::new();
         bounds.insert("sliding_window_pattern".to_string(), 4);
-        derive_sliding_window_pattern(&json, &mut bounds);
+        derive_sliding_window_pattern(&json.schedule, &mut bounds);
         assert_eq!(bounds.get("sliding_window_pattern"), Some(&4));
 
         // No layer_types → no-op.
@@ -3902,7 +4011,7 @@ mod tests {
                 "original_max_position_embeddings": 4096
             }
         });
-        match extract_rope_scaling(&json) {
+        match keys(&json).rope_scaling() {
             Some(RopeScaling::Yarn {
                 factor,
                 beta_fast,
@@ -3935,7 +4044,7 @@ mod tests {
             "../../../models/arch/configs/gpt-oss/gpt-oss-20b.json"
         ))
         .unwrap();
-        match extract_rope_scaling(&json) {
+        match keys(&json).rope_scaling() {
             Some(RopeScaling::Yarn { truncate, .. }) => assert!(!truncate),
             other => panic!("expected Yarn scaling, got {other:?}"),
         }

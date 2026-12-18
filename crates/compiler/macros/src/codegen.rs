@@ -1147,7 +1147,7 @@ fn emit_fingerprint_check(
         Some(crate::config::RopeScaling::Llama3 { .. }) => Some("llama3"),
         Some(crate::config::RopeScaling::LongRope { .. }) => Some("longrope"),
         Some(crate::config::RopeScaling::Yarn { .. }) => Some("yarn"),
-        // Qwen2-VL / Qwen2.5-VL: `extract_rope_scaling` doesn't fold
+        // Qwen2-VL / Qwen2.5-VL: `Checkpoint::rope_scaling` doesn't fold
         // `"mrope"` into a `RopeScaling` variant (it doesn't drive the
         // text-side `RotaryCache` — `mrope_section` lives on
         // `CanonicalParams::MROPE_SECTION` instead), but the fingerprint

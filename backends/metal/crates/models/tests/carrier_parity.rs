@@ -268,7 +268,7 @@ mod imp {
         let vocab = golden.len() / n;
         let rope_theta = cfg["rope_theta"].as_f64();
         let rope_scaling = cfg.get("rope_scaling");
-        // Mirror `extract_rope_scaling` (config.rs): only llama3 / longrope
+        // Mirror `Checkpoint::rope_scaling` (config.rs): only llama3 / longrope
         // / su / yarn / mrope types count as a scaling. Other types the
         // manifest ignores ("linear" on gemma3) must read as None here or
         // the baked fingerprint — which encoded the manifest's ignored

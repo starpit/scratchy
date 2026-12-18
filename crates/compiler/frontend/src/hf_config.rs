@@ -265,6 +265,17 @@ fn sum(toks: &[&str], pos: &mut usize) -> Result<ParamExpr, String> {
 
 // ── arch.json ───────────────────────────────────────────────────────
 
+/// An optional key a file scratchy authors states as a value of its type, never `null`: absent is
+/// `None` (with `#[serde(default)]`), and a stated `null` is refused as the wrong type, where a plain
+/// `Option` would read it as absent.
+pub fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
 /// An arch.json object of string keys (`config_aliases`, `bound_defaults`, …), as its pairs sorted
 /// by key, so the emit is order-stable however the file was written.
 pub fn sorted_pairs<'de, D, V>(d: D) -> Result<Vec<(String, V)>, D::Error>
@@ -277,7 +288,7 @@ where
 
 /// One `params` entry of an arch.json: the bound it defines + where its value comes from.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(try_from = "ParamEntry")]
+#[serde(from = "ParamEntry")]
 pub struct ParamField {
     pub name: String,
     pub source: ParamSource,
@@ -303,40 +314,71 @@ pub enum ParamSource {
 
 /// A `params` entry as written: its name and EXACTLY one source (`default` beside `from` only).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ParamEntry {
-    name: String,
-    #[serde(default)]
-    replaces: bool,
-    from: Option<String>,
-    default: Option<u64>,
-    expr: Option<String>,
-    value: Option<u64>,
-    len_of: Option<String>,
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a `params` entry: a `name` and EXACTLY one of `from` / `expr` / `value` / \
+                 `len_of` (and `default` only beside `from`)"
+)]
+enum ParamEntry {
+    From {
+        name: String,
+        #[serde(default)]
+        replaces: bool,
+        from: String,
+        #[serde(default, deserialize_with = "present")]
+        default: Option<u64>,
+    },
+    Expr {
+        name: String,
+        #[serde(default)]
+        replaces: bool,
+        expr: String,
+    },
+    Value {
+        name: String,
+        #[serde(default)]
+        replaces: bool,
+        value: u64,
+    },
+    LenOf {
+        name: String,
+        #[serde(default)]
+        replaces: bool,
+        len_of: String,
+    },
 }
 
-impl TryFrom<ParamEntry> for ParamField {
-    type Error = String;
-
-    fn try_from(f: ParamEntry) -> Result<Self, String> {
-        let source = match (f.from, f.expr, f.value, f.len_of, f.default) {
-            (Some(path), None, None, None, default) => ParamSource::From { path, default },
-            (None, Some(e), None, None, None) => ParamSource::Expr(e),
-            (None, None, Some(v), None, None) => ParamSource::Value(v),
-            (None, None, None, Some(path), None) => ParamSource::LenOf(path),
-            _ => {
-                return Err(format!(
-                    "`params` entry `{}` needs EXACTLY one of `from` / `expr` / `value` / \
-                     `len_of` (and `default` only beside `from`)",
-                    f.name
-                ));
-            }
+impl From<ParamEntry> for ParamField {
+    fn from(entry: ParamEntry) -> Self {
+        let (name, replaces, source) = match entry {
+            ParamEntry::From {
+                name,
+                replaces,
+                from,
+                default,
+            } => (name, replaces, ParamSource::From { path: from, default }),
+            ParamEntry::Expr {
+                name,
+                replaces,
+                expr,
+            } => (name, replaces, ParamSource::Expr(expr)),
+            ParamEntry::Value {
+                name,
+                replaces,
+                value,
+            } => (name, replaces, ParamSource::Value(value)),
+            ParamEntry::LenOf {
+                name,
+                replaces,
+                len_of,
+            } => (name, replaces, ParamSource::LenOf(len_of)),
         };
-        Ok(Self {
-            name: f.name,
+        Self {
+            name,
             source,
-            replaces: f.replaces,
-        })
+            replaces,
+        }
     }
 }
 
