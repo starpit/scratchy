@@ -1000,7 +1000,7 @@ pub fn compile_carrier(
         // returns its own (conv_dim, num_v_heads, linear_layers) literal or
         // None for non-hybrid variants. Load-bearing for arches with
         // multiple sizes (Qwen3.5 0.8b vs 9b: 24 vs 32 layers, different
-        // conv_dim). Workload-bucket dups collapse via `mod_name` dedup;
+        // conv_dim). Workload-bucket dups collapse via `model.name` dedup;
         // FUF op graph is bucket-invariant for the GDN predicate.
         let recurrent_state_tokens = {
             let mut per_variant: std::collections::BTreeMap<
@@ -1514,16 +1514,15 @@ fn emit_arch_dispatcher(
         })
         .collect();
 
-    // `Weights::load` dispatch: one flat `if tp_world_size == 1 && <fingerprint>`
-    // per variant — every model compiles single-rank. `arms` is in declaration order,
-    // so fingerprint-sharing variants still resolve to the earliest declared.
+    // `Weights::load` dispatch: one flat `if <fingerprint>` per variant. `arms` is in
+    // declaration order, so fingerprint-sharing variants still resolve to the earliest declared.
     let load_match_arms: Vec<proc_macro2::TokenStream> = arms
         .iter()
         .map(|a| {
             let variant_ident = pascal_case(&a.model_ident);
             let model_ident = &a.model_ident;
             quote! {
-                if tp_world_size == 1 && #model_ident::fingerprint_matches(gw, hf) {
+                if #model_ident::fingerprint_matches(gw, hf) {
                     return Ok(Some(Self::#variant_ident(::std::boxed::Box::new(
                         #model_ident::load(gw, stream, max_model_len, tp_rank)?,
                     ))));
@@ -1592,9 +1591,7 @@ fn emit_arch_dispatcher(
                 try_load: |__gw_handle: ::scratchy_forward_compiler::GpuWeightsHandle<'_>, stream, max_model_len, tp_rank, hf| {
                     let gw: &mut crate::__gpu::weights::GpuWeights =
                         unsafe { __gw_handle.as_mut() };
-                    Weights::load(
-                        gw, stream, max_model_len, hf, 1, tp_rank,
-                    ).map(|opt| {
+                    Weights::load(gw, stream, max_model_len, hf, tp_rank).map(|opt| {
                         opt.map(|w| ::std::boxed::Box::new(w)
                             as ::std::boxed::Box<dyn #weights_trait>)
                     })
@@ -1656,7 +1653,6 @@ fn emit_arch_dispatcher(
                 stream: crate::__gpu::LoadStream,
                 max_model_len: usize,
                 hf: ::scratchy_forward_compiler::HfFingerprint<'_>,
-                tp_world_size: u8,
                 tp_rank: u8,
             ) -> ::anyhow::Result<Option<Self>> {
                 #(#load_match_arms)*

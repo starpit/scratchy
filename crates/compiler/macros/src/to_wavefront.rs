@@ -871,7 +871,7 @@ pub struct BridgeModel<'a> {
 
 /// Translate a decode FUF into a wavefront `LoweringInput`.
 ///
-/// `bounds` is the per-model integer bounds (tp-sharded if tp>1).
+/// `bounds` is the per-model integer bounds.
 /// `pool` ([`KvPool`]) models the resident KV pool: its context is the
 /// attention `Source` segments' valid rows and the length-mask columns
 /// (structural only — the real length binds at run time); its rows are the
