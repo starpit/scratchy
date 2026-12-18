@@ -4,44 +4,70 @@ Base: main at 798d647292.
 
 ## The idea
 
-scratchy is a proc-macro compiler. A proc macro translates; it should not compile. Every input is a DSL. `#[forward]` translates each DSL into types and generated Rust, and **rustc is the general-purpose compiler underneath**. rustc does the constant folding, the per-rung monomorphization, inlining, shape type-checking and ownership-based liveness.
+scratchy is a proc-macro compiler. A proc macro translates; it should not compile. Every input is a DSL, including the kernels. `#[forward]` translates each DSL into types and generated Rust, and **rustc is the general-purpose compiler underneath**: it does the constant folding, the per-rung monomorphization, inlining, shape type-checking, the kernel choice (trait selection and `const` branches) and the lifetime checks on every buffer.
 
-The ~70k lines of shared-compiler + Metal-compiler code (10 IRs, tapes, folding, colouring, re-roll, `MetalStep`, `lower_one`, kernel constants, pickers) are a second compiler we wrote by hand inside the macro. It goes.
+The ~70k lines of shared-compiler + Metal-compiler code (10 IRs, tapes, folding, colouring, re-roll, `MetalStep`, `lower_one`, kernel constants, pickers) and Spyre's splice registry are a second compiler we wrote by hand inside the macro. They go.
 
 The seed already exists:
 - `crates/compiler/frontend/src/typed_emit.rs` emits each DSL forward as a Rust function over the op signatures in `crates/compiler/macros/src/typed_shapes.rs`, which have empty bodies (`rmsnorm` :567, `gemm` :572).
 - rustc type-checks that function and `Trace` (:295) runs it once to record shapes.
 - Then the custom pipeline compiles the model a second time.
 
-In the new design, that generated function **is** the program.
+In the new design, that generated function **is** the program, on every target.
 
 ## The six DSLs and what each one becomes
 
 | DSL | Source today | Becomes |
 |---|---|---|
-| **Model** | `crates/models/arch/dsl/*.py` (1,665 lines, 32 arches) | `fn forward<O: Ops, M, Sk, Cap, G>(o, w: &Weights<O>, s: &mut State<O>, i: Inputs<O, M>)`: the same body `typed_emit` emits today. The layer loop is a real `for`, run over layer classes. Composites live in a DSL `prelude.py` once the DSL has `def`. |
+| **Model** | `crates/models/arch/dsl/*.py` (1,665 lines, 32 arches) | `fn forward<O: Ops, M, Sk, Cap, G, Tp>(o, w: &Weights<O>, s: &mut State<O>, i: Inputs<O, M>)`: the body `typed_emit` emits today. The layer loop is a real `for` over layers; its body is one arena scope. Composites live in a DSL `prelude.py` once the DSL has `def`. |
 | **Checkpoint** | `configs/<arch>/<stem>.json` (dim values), `weights.json` (shapes in dims), `arch.json` (names, renames) | Dim marker types with const values per config (`HiddenSize::N = 576`), plus the generated `Weights` struct with typed fields and its load code (checkpoint name → field). |
-| **Quant** | `crates/models/quantization/schemes.json` + `presets/*.json` | Each weight's storage type, e.g. `W2<K, N, MlxAffine<B4, G64>>`, `Dense<Bf16>`, `Fp8Block<…>`, with its load code (codes, scales, offsets by suffix and elem). A new preset is data; a new scheme with a new kernel is one `impl`. |
-| **Workload rungs** | `@forward(workloads=[…], sk_buckets=[…])`, Metal's KV cap ladder (`static_tape.rs:1372`), device classes (`:1322`) | Const type parameters `M`, `Sk`, `Cap`, `G`, and the tensor-parallel world `Tp` (`TpWorld<N>`, `crates/core/tp-world`, selected by `tp/N`). A weight's shard is part of its `Weights` field type, and the all-reduce is an op the forward calls, so `crates/compiler/subtile/src/tensor_parallel.rs` has no role. Each rung is one monomorphized instantiation, and per-rung choices are `const` branches rustc folds. A generated `static FORWARD_TABLE` maps `(m, sk, cap, codec)` to fn pointers. Load-time pruning drops rows. |
+| **Quant** | `crates/models/quantization/schemes.json` + `presets/*.json` | Each weight's storage type, e.g. `W2<K, N, MlxAffine<B4, G64>>`, `Dense<Bf16>`, `Fp8Block<…>`, with its load code (codes, scales, offsets by suffix and elem). A new preset is data. A new scheme is a new storage type and the kernels that declare it. |
+| **Workload rungs** | `@forward(workloads=[…], sk_buckets=[…])`, Metal's KV cap ladder (`static_tape.rs:1372`), device classes (`:1322`), `tp/N` | Const type parameters `M`, `Sk`, `Cap`, `G`, and the tensor-parallel world `Tp` (`TpWorld<N>`, `crates/core/tp-world`). A weight's shard is part of its `Weights` field type, and the all-reduce is an op the forward calls, so `crates/compiler/subtile/src/tensor_parallel.rs` has no role. Each rung is one monomorphized instantiation, and per-rung choices are `const` branches rustc folds. A generated `static FORWARD_TABLE` maps `(m, sk, cap, codec)` to fn pointers. Load-time pruning drops rows. |
 | **State** | `KvCachePool`, sliding groups in `ForwardCtx`, `GdnStatePool`, MLA `Values::KeyLeading`, the `kv_codec` pass + `kv_int8.rs`, `draft_ring` | Typed state: `PagedKv<KvHeads, HeadDim, Codec>`, `SlidingKv<Window, …>`, `GdnState<ConvDim, StateDim>`, `MlaLatent<KvLoraRank, RopeDim>`, `DraftRing<…>`. A generated `State` struct has one field per layer class. Ops take state by `&`/`&mut`, so the borrow checker enforces append-before-attend and the type picks the kernel. Pool sizing reads the state type's consts. `--kv-cache-dtype` selects a table row. |
-| **Kernels** | hand-written `.metal` (23.2k), Spyre Triton `backends/spyre/kernels/*.py` (behind 43k lines of front end and splice) | **The splice is the op body.** Each target's `impl Ops` is its whole per-target surface: one body per op signature, binding that op to its kernel, with the kernel's constants (Spyre's Triton `tl.constexpr`s, Metal's function constants) read off the op's storage, state, rung and tp types. The kernel's own parameter list is the DSL the macro translates into a typed Rust kernel item, so a body is a typed call rustc checks — not `kernel_spec`'s strings (`"desc_x"`, `ce("M", …)`, `triton/splice/src/lib.rs:4589`). A fused kernel is spliced by the body of the op impl that selects it. Kernel sources stay as they are first. |
+| **Kernels** | `.metal` (`backends/metal/crates/metal/shaders`, 23.2k lines), Triton `backends/spyre/kernels/*.py` (11 files, behind 43k lines of front end and splice) | Each kernel declares itself in its own source (next section). The macro translates the declarations into typed Rust kernel items and generates each target's `impl Ops`: **the splice is the generated op body.** Kernel bodies stay; each kernel's parameter and constant names become the op's, and it gains its declaration. |
 
 ## Kernels are declared once, in their own source
 
-The inventory is each target's kernel directory (`backends/spyre/kernels/*.py`, `backends/metal/crates/metal/shaders/*.metal`); nothing lists the kernels or restates their ABI. A kernel states, in its own language:
+Today both targets keep the kernel inventory twice: in the kernel source, and again by hand in Rust.
+- **Spyre.** `rmsnorm.py` declares `rmsnorm_fwd(desc_x, desc_w, desc_o, M, D_MODEL, BLOCK_M, EPS, INV_D)`. The splice restates it three times: a registry row per kernel (`rmsnorm_row`, `matmul_row`, … in `triton/splice/src/lib.rs`, each with its own `include_str!`), `kernel_spec` (`:4589`, every parameter and constexpr as a string: `"desc_x"`, `ce("M", …)`, `ce("INV_D", 1/D)`), and the kernel's docstring, which states the contract in prose.
+- **Metal.** `rmsnorm.metal` declares `SCRATCHY_CONSTANT(uint, RMSNORM_HIDDEN_SIZE, 1)` and its `[[buffer(n)]]`s. Rust restates them as `RmsNormConstants` and its slot list (`kernel_constants.rs`), `KernelId`, the symbol tables, a lowering arm whose bindings the shader's own comment says "must match `lower_one`", and the pickers.
+
+In the new form **the kernel file is the only declaration, and the inventory is the kernel directory.** Nothing lists the kernels or restates their ABI. A kernel states, in its own language:
 
 - **the op it implements**, a row of the `ops!` table, and what it requires of that op's types (weight storage, KV codec, gain form, rows, device class) when several kernels implement one op;
 - **its parameters, named as the op's operands** (`x`, `w`, `out`), bound by name and never by position;
-- **its constants, named as the op's dims and config scalars** (`T`, `D`, `rms_norm_eps`). Anything derived from them (`BLOCK_M`, `INV_D`, threads per row) is computed in the kernel as a constexpr, never folded on the host;
+- **its constants, named as the op's dims and config scalars** (`T`, `D`, `rms_norm_eps`). Anything derived from them (`BLOCK_M`, `INV_D`, threads per row) is a constexpr computed in the kernel, never folded on the host;
 - **its grid**, as arithmetic over the same names.
 
-The macro translates each declaration into a typed Rust kernel item, and each op's `impl Ops` body (the splice) into a `const` choice among the kernels declared for that op. A call that no kernel accepts is a rustc error at the forward's generated line, through an unimplemented trait whose `on_unimplemented` names the op and its types. That is the totality Spyre's registry holds by E0004 today, without the registry.
+For rmsnorm, roughly:
 
-Per target, only the launch primitive stays hand-written. Metal's compiles the specialized kernel (as `aot.rs` already does at build time, through `baked.h`) and encodes the dispatch. Spyre's runs Triton → TTIR → KTIR → SuperDSC into a bundle.
+```python
+@scratchy.kernel(op="rmsnorm", gain="scale", grid=lambda T, D: (1,))
+@triton.jit
+def rmsnorm_fwd(x, w, out, T: tl.constexpr, D: tl.constexpr, rms_norm_eps: tl.constexpr):
+    INV_D = 1.0 / D
+```
 
-Deleted by this:
-- **Spyre:** the registry rows (`rmsnorm_row` and the other `*_row` functions, `triton/splice/src/lib.rs`) and `kernel_spec` (`:4589`), which restates each kernel's parameters and constexprs as strings.
-- **Metal:** `KernelId`, `kernel_constants.rs` (each kernel's `SCRATCHY_CONSTANT` slots restated as a struct), the symbol tables, the lowering arms (whose bindings "must match" the shader), and the pickers. Today's tuned choice thresholds become the kernels' declared requirements, carried over unchanged.
+```metal
+SCRATCHY_KERNEL(rmsnorm, gain = scale)
+SCRATCHY_CONSTANT(uint, T, 0)
+SCRATCHY_CONSTANT(uint, D, 1)
+SCRATCHY_CONSTANT(float, rms_norm_eps, 2)
+SCRATCHY_GRID(T, 1, 1)
+```
+
+What the macro generates from them:
+- one typed Rust kernel item per kernel;
+- each op's `impl Ops` body, which is the splice: a `const` choice among the kernels declared for that op, constants bound by name. A fused kernel is spliced by the op impl that receives the lazy value it fuses.
+
+A call that no kernel accepts is a rustc error at the forward's generated line, through an unimplemented trait whose `on_unimplemented` names the op and its types. That is the totality Spyre's registry holds by E0004 today, without the registry.
+
+Per target, only the **launch primitive** stays hand-written. Metal's compiles the specialized kernel (as `aot.rs` already does at build time, through `baked.h`) and encodes the dispatch. Spyre's runs Triton → TTIR → KTIR → SuperDSC into a bundle.
+
+To prove, not assume:
+- **Numerics of moving host folds into kernels.** Spyre's eps and `INV_D` are bit-pinned (the f16-image law in `kernel_spec`). The pinned bundle hashes (`bake_artifacts`) and Metal's tape hashes show whether in-kernel constexprs give the same bits.
+- **The rename is every kernel.** 11 Spyre files and about 80 Metal ones change their parameter and constant names. They migrate one model at a time, llama's kernels on Metal first; until a kernel migrates, the old path keeps it.
+- **Metal's tuned choices** (gemv / gemm / steel / nax, split-k) become the kernels' declared requirements, carried over unchanged.
 
 ## What gets deleted
 
@@ -49,27 +75,29 @@ All of the following has no role once rustc compiles the generated forward:
 
 - the classified / `cfg` / `fuf` / `to_wavefront` chain;
 - `SubtileIR` → `SubtileTape` → folding → colouring → re-roll;
-- `MetalStep`, `steps_from_tape`, `lower_one`, `kernel_constants.rs`, the pickers, `KernelId`, `quantized.rs` selection, `RuntimeGate`;
+- `MetalStep`, `steps_from_tape`, `lower_one`, `kernel_constants.rs`, the pickers, `KernelId`, the symbol tables, `quantized.rs` selection, `RuntimeGate`;
+- Spyre's splice registry (`*_row`) and `kernel_spec`;
 - `static_tape.rs`'s rung loop;
 - the per-case `quote!` in `codegen.rs` / `lib.rs`;
 - the hand JSON parsing of the checkpoint and quant DSLs.
 
 What we write instead:
-- the DSL → Rust translator;
-- the op signatures;
-- one op library per target;
-- the runtime player and pools.
+- the translator, one per DSL: model, checkpoint, quant, rungs, state, kernel declarations;
+- the op signatures (`ops!`);
+- per target, its launch primitive;
+- the runtime pools (KV, recurrent state).
 
 ## Open problems (to be solved in code, not assumed)
 
 1. **Compile-time arena offsets: scoped bump arenas** (Goose's memory model, done in Rust). The generated forward allocates every intermediate from a scope (a layer; within it, its halves), which bumps from its parent's base and resets when it ends. Every buffer borrows its scope (`Buf<'s, …>`), so a use after its scope is a borrow-check error. Every size is a const, so the macro emits each offset as a literal (stable Rust has no `generic_const_exprs`) and rustc checks the lifetimes. The forward's crate is `#![no_std]` without `alloc`. This is the one form for both targets: SuperDSC holds HBM and LX addresses as literals, and Metal keeps the compile-time offsets today's tape carries. Gate: arena bytes no larger than main's colouring.
 2. **Optimizations are not dropped.** Each of today's passes becomes something rustc does:
-   - fusion: an op returns a lazy value, and the consuming op's trait impl selects (and splices) the fused kernel;
-   - kernel choice per rung and device: `const` branches on the rung's parameters;
+   - fusion: an op returns a lazy value, and the consuming op's trait impl selects (and splices) the fused kernel. Across the layer loop's back edge the residual is carried as a pending sum from the start, the embed's delta a zero buffer (`x + 0` is exact), so layer 0's fused norm is the plain one's bits — checked against main's tokens;
+   - kernel choice per rung and device: `const` branches on the rung's parameters, from the kernels' declared requirements;
    - re-roll: the Rust `for` over layers;
-   - fences and play-live: from each statement's reads and writes, which the macro reads off the DSL text.
+   - fences and play-live: from each statement's reads and writes, which the macro reads off the DSL text;
+   - the sampled-rows head: the head op's signature takes the sampled rows.
    Gate: the same dispatch count, no more fences, and no larger arena than main's.
-3. **Spyre is not a special case.** It is the same generated forward and the same `Ops` trait. `impl Ops for Spyre` is evaluated at build time, and rustc produces its bundles as it produces every other compile-time constant: no graph recorder, no separate graph, no per-layer-class machinery beyond what the forward's types state.
+3. **Spyre is not a special case.** It is the same generated forward and the same `Ops` trait. `impl Ops for Spyre` is evaluated at build time (a build script running the compiled forward: dxp cannot run in rustc's const evaluation), and each op body emits its bundle directly: no graph recorder, no separate graph, no per-layer-class machinery beyond what the forward's types state.
    - **The device element is a target const.** Spyre computes in dl16, staged as fp16 images, with i32 index tables. `impl Ops for Spyre` states the element and index types once, as associated consts, read by the kernel bindings and by the load code that restages a bf16 checkpoint (`stage_weight.rs`).
    - **MoE is one op signature**, `moe(x, router_logits, …)`, with token count as a rung type. It is never a prelude composite, so nothing pattern-matches it back together (replaces the `RoutedBlock` fold, `routed_block.rs`).
 4. **tk-rs** reads `macros/src/handoff.rs` and `GpuWeights`. It moves to an op library of its own.
@@ -77,17 +105,15 @@ What we write instead:
 
 ## The proof
 
-Branch `feat/generated-forward`.
+Branch `feat/generated-forward`. Every step's gate: tokens identical to main on the same UTC date (a short prompt and a long one crossing `Sk` rungs), the same dispatch count per bucket, no more fences, arena bytes no larger, TPOT and TTFT within noise.
 
-1. **smollm2-135m, dense bf16.**
-   - Generated: dim types, `Weights`, `State { kv: PagedKv<3, 64, Bf16> }` and the rung table.
-   - `impl Ops for Metal` covers embed, rmsnorm, gemm, rope_append, attention, add, silu·mul and lm_head. Each body uses today's kernel.
+1. **smollm2-135m on Metal, as main runs it by default: bf16 weights, int8 KV** (main's probe: `int8 KV: 30/30 layers coded`).
+   - Declared kernels, the ones main runs for it: `embed`, `rmsnorm`, `fused_add_rmsnorm` / `row_program`, the dense gemms (`gemv`, `gemm`, `gemm_blocked`, `gemm_nax`), `fused_gate_up_silu_mul` (decode and steel), `rope_append`, `kv_stage`, `rope_once_nax`, `attention_prefill_sdpa_paged`, `attention_via_cache`, `attention_decode_int8` + combine, `gather_sampled_rows`.
+   - Generated: dim types, `Weights`, `State { kv: PagedKv<3, 64, Int8> }`, the scopes, the rung table, `impl Ops for Metal`.
    - smollm2's `MetalWeights::forward` calls the generated forward.
-   - Gate: `scr chat -m smollm2-135m --temperature 0` produces tokens identical to main on the same UTC date, on a short prompt and on a long one that crosses `Sk` rungs. Also measured: TPOT and TTFT against main.
-2. **The same model under an MLX affine 4-bit preset.** The storage type selects the kernel. Gate: token parity with main.
-3. **The same model with int8 KV.** The state codec type selects the kernel. Gate: token parity with main.
-
-4. **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4.** Build with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host.
+2. **The same model with a dense bf16 KV cache** (`--kv-cache-dtype`). The state's codec type selects the kernels.
+3. **The same model under an MLX affine 4-bit preset.** The storage type selects the kernels.
+4. **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4**, its Triton kernels declared. Build with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host.
    - Gate: the baked bundles are byte-identical to the sha256 pins in `backends/spyre/crates/models/tests/bake_artifacts/` (granite 2b tp1 and 8b fp8 tp4).
    - Then `spyre chat --temperature 0` produces tokens identical to main.
 
