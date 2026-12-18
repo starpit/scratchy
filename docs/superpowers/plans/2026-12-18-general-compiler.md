@@ -26,6 +26,23 @@ In the new design, that generated function **is** the program.
 | **State** | `KvCachePool`, sliding groups in `ForwardCtx`, `GdnStatePool`, MLA `Values::KeyLeading`, the `kv_codec` pass + `kv_int8.rs`, `draft_ring` | Typed state: `PagedKv<KvHeads, HeadDim, Codec>`, `SlidingKv<Window, …>`, `GdnState<ConvDim, StateDim>`, `MlaLatent<KvLoraRank, RopeDim>`, `DraftRing<…>`. A generated `State` struct has one field per layer class. Ops take state by `&`/`&mut`, so the borrow checker enforces append-before-attend and the type picks the kernel. Pool sizing reads the state type's consts. `--kv-cache-dtype` selects a table row. |
 | **Kernels** | hand-written `.metal` (23.2k), Spyre Triton `backends/spyre/kernels/*.py` (behind 43k lines of front end and splice) | **The splice is the op body.** Each target's `impl Ops` is its whole per-target surface: one body per op signature, binding that op to its kernel, with the kernel's constants (Spyre's Triton `tl.constexpr`s, Metal's function constants) read off the op's storage, state, rung and tp types. The kernel's own parameter list is the DSL the macro translates into a typed Rust kernel item, so a body is a typed call rustc checks — not `kernel_spec`'s strings (`"desc_x"`, `ce("M", …)`, `triton/splice/src/lib.rs:4589`). A fused kernel is spliced by the body of the op impl that selects it. Kernel sources stay as they are first. |
 
+## Kernels are declared once, in their own source
+
+The inventory is each target's kernel directory (`backends/spyre/kernels/*.py`, `backends/metal/crates/metal/shaders/*.metal`); nothing lists the kernels or restates their ABI. A kernel states, in its own language:
+
+- **the op it implements**, a row of the `ops!` table, and what it requires of that op's types (weight storage, KV codec, gain form, rows, device class) when several kernels implement one op;
+- **its parameters, named as the op's operands** (`x`, `w`, `out`), bound by name and never by position;
+- **its constants, named as the op's dims and config scalars** (`T`, `D`, `rms_norm_eps`). Anything derived from them (`BLOCK_M`, `INV_D`, threads per row) is computed in the kernel as a constexpr, never folded on the host;
+- **its grid**, as arithmetic over the same names.
+
+The macro translates each declaration into a typed Rust kernel item, and each op's `impl Ops` body (the splice) into a `const` choice among the kernels declared for that op. A call that no kernel accepts is a rustc error at the forward's generated line, through an unimplemented trait whose `on_unimplemented` names the op and its types. That is the totality Spyre's registry holds by E0004 today, without the registry.
+
+Per target, only the launch primitive stays hand-written. Metal's compiles the specialized kernel (as `aot.rs` already does at build time, through `baked.h`) and encodes the dispatch. Spyre's runs Triton → TTIR → KTIR → SuperDSC into a bundle.
+
+Deleted by this:
+- **Spyre:** the registry rows (`rmsnorm_row` and the other `*_row` functions, `triton/splice/src/lib.rs`) and `kernel_spec` (`:4589`), which restates each kernel's parameters and constexprs as strings.
+- **Metal:** `KernelId`, `kernel_constants.rs` (each kernel's `SCRATCHY_CONSTANT` slots restated as a struct), the symbol tables, the lowering arms (whose bindings "must match" the shader), and the pickers. Today's tuned choice thresholds become the kernels' declared requirements, carried over unchanged.
+
 ## What gets deleted
 
 All of the following has no role once rustc compiles the generated forward:
