@@ -20,6 +20,8 @@ pub mod const_tokens;
 mod dispatch;
 /// The emitter the shared pipeline calls.
 mod emitter;
+/// A model's forward: its carrier's body over the run's ops.
+mod forward;
 /// One canonical model's emission on metal.
 mod model;
 /// The `const`-emitting bake: step tape -> per-bucket static tapes.

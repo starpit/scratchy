@@ -362,6 +362,7 @@ pub mod specialized_pipeline_cache;
 pub mod stream;
 /// The pure tape-construction layer (no objc) — shared with the
 /// `#[forward]` macro, which constructs these values at expansion.
+pub mod run;
 pub mod tape;
 /// Apple Silicon target profiles and cost models.
 pub mod targets;

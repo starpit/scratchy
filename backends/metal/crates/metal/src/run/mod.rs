@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A model's forward, run on Metal: the carrier's own program (the macro splices its typed body,
+//! [`scratchy_forward_compiler_macro::forward_parts`], into each model's module), its ops this
+//! module's, each encoding the kernels it runs straight onto the step's MTL4 compute encoder.
+//!
+//! Every shape is a constant of the model ([`Dim`]): a kernel's constants, its grid and the bytes
+//! each value takes are known at the call. What the run holds is what a step binds: the encoder,
+//! one argument table it rewrites per dispatch (MTL4 snapshots a table's addresses at each
+//! dispatch), the model's weight addresses, its arena and the step's runtime buffers.
+
+pub mod ops;
+
+use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
+
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTL4ArgumentTable, MTL4CommandEncoder as _, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
+    MTLComputePipelineState, MTLSize, MTLStages,
+};
+
+use objc2_metal::MTLBuffer as _;
+
+use crate::interpreter::metal::runtime::RuntimeBindings;
+use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
+use crate::tape::lowered::RuntimeBindingKind;
+use crate::tape::lowered::Fence;
+
+/// A dim's value: a constant of the model it is a dim of.
+pub trait Dim {
+    const N: u32;
+}
+
+/// `A · B`.
+pub struct Mul<A, B>(PhantomData<(A, B)>);
+impl<A: Dim, B: Dim> Dim for Mul<A, B> {
+    const N: u32 = A::N * B::N;
+}
+/// `A / B`, exact.
+pub struct Div<A, B>(PhantomData<(A, B)>);
+impl<A: Dim, B: Dim> Dim for Div<A, B> {
+    const N: u32 = {
+        assert!(A::N.is_multiple_of(B::N), "an exact division of dims");
+        A::N / B::N
+    };
+}
+/// `⌊A / B⌋`.
+pub struct FloorDiv<A, B>(PhantomData<(A, B)>);
+impl<A: Dim, B: Dim> Dim for FloorDiv<A, B> {
+    const N: u32 = A::N / B::N;
+}
+/// `⌈A / B⌉`.
+pub struct CeilDiv<A, B>(PhantomData<(A, B)>);
+impl<A: Dim, B: Dim> Dim for CeilDiv<A, B> {
+    const N: u32 = A::N.div_ceil(B::N);
+}
+/// `A + B`.
+pub struct Add<A, B>(PhantomData<(A, B)>);
+impl<A: Dim, B: Dim> Dim for Add<A, B> {
+    const N: u32 = A::N + B::N;
+}
+/// A literal dim.
+pub enum Lit<const N: u64> {}
+impl<const V: u64> Dim for Lit<V> {
+    const N: u32 = V as u32;
+}
+/// A step's rows: its bucket's.
+pub enum Rows<const M: u32> {}
+impl<const M: u32> Dim for Rows<M> {
+    const N: u32 = M;
+}
+
+/// A config's layer set (`draft_capture_layers`), a constant of its model.
+pub trait LayerSet {
+    const LAYERS: &'static [u32];
+}
+
+/// A model's config scalar, a constant of the model.
+pub trait ConfigScalar {
+    const VALUE: f32;
+}
+
+/// The bytes of a bf16 activation's element.
+const ACT_BYTES: u64 = 2;
+
+/// An activation: `T` rows of `D` bf16 features at `addr`.
+pub struct Act<T, D> {
+    addr: u64,
+    _shape: PhantomData<(T, D)>,
+}
+/// One index per row, `[T]` u32s (token ids, positions), at `addr`.
+pub struct Tokens<T> {
+    addr: u64,
+    _shape: PhantomData<T>,
+}
+/// A rank-1 weight `[D]` at `addr`.
+pub struct W1<D> {
+    addr: u64,
+    _shape: PhantomData<D>,
+}
+/// A rank-2 weight `[K, N]` at `addr`.
+pub struct W2<K, N> {
+    addr: u64,
+    _shape: PhantomData<(K, N)>,
+}
+
+macro_rules! copy {
+    ($($t:ident<$($p:ident),*>),* $(,)?) => {$(
+        impl<$($p),*> Clone for $t<$($p),*> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+        impl<$($p),*> Copy for $t<$($p),*> {}
+        impl<$($p),*> $t<$($p),*> {
+            /// The value at `addr`.
+            pub fn at(addr: u64) -> Self {
+                Self { addr, _shape: PhantomData }
+            }
+            /// Its address.
+            pub fn addr(self) -> u64 {
+                self.addr
+            }
+        }
+    )*};
+}
+copy!(Act<T, D>, Tokens<T>, W1<D>, W2<K, N>);
+
+impl<T: Dim, D: Dim> Act<T, D> {
+    /// Its bytes.
+    pub const BYTES: u64 = T::N as u64 * D::N as u64 * ACT_BYTES;
+    /// Its bytes, as a span the hazards read.
+    fn span(self) -> Span {
+        Span::new(self.addr, Self::BYTES)
+    }
+}
+
+/// A weight's bytes, as its type states them.
+pub trait Bytes {
+    const BYTES: u64;
+}
+impl<D: Dim> Bytes for W1<D> {
+    const BYTES: u64 = D::N as u64 * ACT_BYTES;
+}
+impl<K: Dim, N: Dim> Bytes for W2<K, N> {
+    const BYTES: u64 = K::N as u64 * N::N as u64 * ACT_BYTES;
+}
+
+/// A loaded tensor's device address.
+pub fn tensor_addr(t: crate::GpuTensor<crate::MetalHome>) -> u64 {
+    let (buffer, offset) = t.home().binding();
+    buffer.gpuAddress() + offset
+}
+
+/// A model weight as its `Weights` declares it: its first slot in the model's address table, every
+/// layer's after it.
+pub struct Decl<W> {
+    slot: u32,
+    _w: PhantomData<W>,
+}
+impl<W> Clone for Decl<W> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<W> Copy for Decl<W> {}
+impl<W> Decl<W> {
+    /// The weight whose layer 0 is slot `slot`.
+    pub const fn slot(slot: u32) -> Self {
+        Self {
+            slot,
+            _w: PhantomData,
+        }
+    }
+}
+
+/// A weight a [`Decl`] resolves to.
+pub trait FromAddr {
+    fn from_addr(addr: u64) -> Self;
+}
+impl<D> FromAddr for W1<D> {
+    fn from_addr(addr: u64) -> Self {
+        Self::at(addr)
+    }
+}
+impl<K, N> FromAddr for W2<K, N> {
+    fn from_addr(addr: u64) -> Self {
+        Self::at(addr)
+    }
+}
+
+/// A scalar operand.
+#[derive(Clone, Copy)]
+pub struct Scalar(pub f32);
+
+/// The opaque inputs: each a handle on the step's runtime buffers ([`StepBuffers`]).
+#[derive(Clone, Copy)]
+pub struct Rotary;
+/// The KV cache, every layer's.
+#[derive(Clone, Copy)]
+pub struct KvCache;
+/// One layer's KV cache: `kv_cache[layer]`.
+#[derive(Clone, Copy)]
+pub struct KvLayer(pub u32);
+#[derive(Clone, Copy)]
+pub struct BlockTable;
+
+/// A run's inputs at `T` rows, each the field its DSL name names.
+pub struct Inputs<T> {
+    pub input_ids: Tokens<T>,
+    pub positions: Tokens<T>,
+    pub rotary: Rotary,
+    pub kv_cache: KvCache,
+    pub block_table: BlockTable,
+}
+
+/// A byte span of device memory a dispatch reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    start: u64,
+    end: u64,
+}
+impl Span {
+    pub fn new(addr: u64, bytes: u64) -> Self {
+        Self {
+            start: addr,
+            end: addr + bytes,
+        }
+    }
+    fn overlaps(self, o: Span) -> bool {
+        self.start < o.end && o.start < self.end
+    }
+}
+
+/// What the dispatches since the last fence read and wrote: the fence a next dispatch needs is
+/// its reads' overlap with their writes (RAW: coherent) or its writes' with either (WAR/WAW:
+/// ordered).
+#[derive(Default)]
+struct Hazards {
+    read: Vec<Span>,
+    written: Vec<Span>,
+}
+impl Hazards {
+    fn fence(&mut self, reads: &[Span], writes: &[Span]) -> Fence {
+        let hit = |set: &[Span], s: &[Span]| s.iter().any(|a| set.iter().any(|b| a.overlaps(*b)));
+        let fence = if hit(&self.written, reads) {
+            Fence::Coherent
+        } else if hit(&self.written, writes) || hit(&self.read, writes) {
+            Fence::Ordered
+        } else {
+            Fence::None
+        };
+        if fence != Fence::None {
+            self.read.clear();
+            self.written.clear();
+        }
+        self.read.extend_from_slice(reads);
+        self.written.extend_from_slice(writes);
+        fence
+    }
+}
+
+/// What the step is: its live rows and sequences, and the most KV blocks a sequence holds at the
+/// tape rung the pool picked (`KvCap`).
+#[derive(Clone, Copy)]
+pub struct Step {
+    pub num_tokens: u32,
+    pub num_seqs: u32,
+    pub kv_cap: u32,
+}
+
+/// The model's scalars its ops read: constants of the model.
+pub trait Model {
+    /// The norms' epsilon (`rms_norm_eps`).
+    const EPS: f32;
+    /// The attention's softmax scale.
+    const SCALE: f32;
+    /// A KV page's tokens.
+    const PAGE: u32;
+}
+
+/// One dispatch: its pipeline, grid, bindings (`(index, address)`), and what it reads and writes.
+pub struct Launch<'k> {
+    pub library: &'static str,
+    pub function: &'static str,
+    pub constants: &'k [ConstantValue],
+    pub threadgroups: (u32, u32, u32),
+    pub threads: (u32, u32, u32),
+    pub binds: &'k [(u8, u64)],
+    pub reads: &'k [Span],
+    pub writes: &'k [Span],
+}
+
+/// What a run is made of: the step's encoder and argument table, the pipelines, the model's weight
+/// addresses and rotary tables, the step and its buffers, and the arena (its address and bytes).
+pub struct RunParts<'a> {
+    pub enc: &'a ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    pub table: &'a ProtocolObject<dyn MTL4ArgumentTable>,
+    pub cache: &'a SpecializedPipelineCache,
+    pub weights: &'a [u64],
+    pub rope: u64,
+    pub step: Step,
+    pub rt: &'a RuntimeBindings,
+    /// The split attention's partials scratch: its address and bytes.
+    pub partials: (u64, u64),
+    pub arena: (u64, u64),
+}
+
+/// A forward's run of model `M`: what its ops encode onto.
+pub struct Run<'a, M> {
+    enc: &'a ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    table: &'a ProtocolObject<dyn MTL4ArgumentTable>,
+    cache: &'a SpecializedPipelineCache,
+    weights: &'a [u64],
+    rope: u64,
+    pub step: Step,
+    rt: &'a RuntimeBindings,
+    partials: Span,
+    arena: u64,
+    arena_bytes: u64,
+    top: Cell<u64>,
+    peak: Cell<u64>,
+    hazards: RefCell<Hazards>,
+    /// Each activation a pending sum lands in, and the value it adds there: `add` defers to the
+    /// norm that reads it (its fused add-norm writes the sum in place).
+    pending: RefCell<Vec<(u64, u64)>>,
+    /// The GEMMs not yet encoded: each `(x, w, out, silu)`, encoded when a reader needs `out` —
+    /// or fused, by the reader that can (a gated MLP's product).
+    lazy: RefCell<Vec<LazyGemm>>,
+    dispatches: Cell<u32>,
+    fences: Cell<u32>,
+    has_nax: bool,
+    _model: PhantomData<fn() -> M>,
+}
+
+/// A GEMM not yet encoded.
+#[derive(Clone, Copy)]
+pub struct LazyGemm {
+    pub x: Span,
+    pub w: u64,
+    pub out: Span,
+    pub dims: crate::tape::lowered::GemmDims,
+    /// Whether its reader takes `silu` of it.
+    pub silu: bool,
+}
+
+impl<'a, M> Run<'a, M> {
+    /// A run of `p`.
+    pub fn new(p: RunParts<'a>) -> Self {
+        let RunParts {
+            enc,
+            table,
+            cache,
+            weights,
+            rope,
+            step,
+            rt,
+            partials,
+            arena,
+        } = p;
+        enc.setArgumentTable(Some(table));
+        Self {
+            enc,
+            table,
+            cache,
+            weights,
+            rope,
+            step,
+            rt,
+            partials: Span::new(partials.0, partials.1),
+            arena: arena.0,
+            arena_bytes: arena.1,
+            top: Cell::new(0),
+            peak: Cell::new(0),
+            hazards: RefCell::default(),
+            pending: RefCell::default(),
+            lazy: RefCell::default(),
+            dispatches: Cell::new(0),
+            fences: Cell::new(0),
+            has_nax: crate::device::known_profile(cache.device())
+                .is_some_and(|p| crate::targets::is_nax_capable(p.generation)),
+            _model: PhantomData,
+        }
+    }
+
+    /// Whether the device has the NAX matrix unit: the body its dense GEMMs run.
+    pub fn has_nax(&self) -> bool {
+        self.has_nax
+    }
+
+    /// The runtime buffer `kind`'s address and bytes.
+    pub fn runtime(&self, kind: RuntimeBindingKind) -> Span {
+        let b = self.rt.buffer_for(kind);
+        Span::new(b.gpuAddress(), b.length() as u64)
+    }
+
+    /// The split attention's partials.
+    pub fn partials(&self) -> Span {
+        self.partials
+    }
+
+    /// Defer a GEMM.
+    pub fn defer_gemm(&self, g: LazyGemm) {
+        self.lazy.borrow_mut().push(g);
+    }
+
+    /// The deferred GEMM writing `addr`, taken.
+    pub fn take_lazy(&self, addr: u64) -> Option<LazyGemm> {
+        let mut l = self.lazy.borrow_mut();
+        let i = l.iter().position(|g| g.out.start == addr)?;
+        Some(l.remove(i))
+    }
+
+    /// Mark the deferred GEMM writing `addr` as read through `silu`; whether one was.
+    pub fn silu_lazy(&self, addr: u64) -> bool {
+        let mut l = self.lazy.borrow_mut();
+        match l.iter_mut().find(|g| g.out.start == addr && !g.silu) {
+            Some(g) => {
+                g.silu = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The rotary tables' address.
+    pub fn rope(&self) -> u64 {
+        self.rope
+    }
+
+    /// The dispatches and fences encoded, and the arena's peak bytes.
+    pub fn counts(&self) -> (u32, u32, u64) {
+        (self.dispatches.get(), self.fences.get(), self.peak.get())
+    }
+
+    /// `bytes` of the arena, 256-aligned.
+    pub fn alloc(&self, bytes: u64) -> u64 {
+        let at = self.top.get();
+        let top = at + bytes.next_multiple_of(256);
+        assert!(
+            top <= self.arena_bytes,
+            "the arena holds the forward's values"
+        );
+        self.top.set(top);
+        self.peak.set(self.peak.get().max(top));
+        self.arena + at
+    }
+
+    /// A fresh activation.
+    pub fn act<T: Dim, D: Dim>(&self) -> Act<T, D> {
+        Act::at(self.alloc(Act::<T, D>::BYTES))
+    }
+
+    /// A scope: what is allocated in it is freed at its end.
+    pub fn scope(&self) -> Scope<'_, 'a, M> {
+        Scope {
+            run: self,
+            top: self.top.get(),
+        }
+    }
+
+    /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
+    pub fn launch(&self, l: Launch<'_>) {
+        let fence = self.hazards.borrow_mut().fence(l.reads, l.writes);
+        if fence != Fence::None {
+            let visibility = match fence {
+                Fence::Coherent => MTL4VisibilityOptions::Device,
+                _ => MTL4VisibilityOptions::None,
+            };
+            self.enc
+                .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Dispatch,
+                    visibility,
+                );
+            self.fences.set(self.fences.get() + 1);
+        }
+        let key = PipelineKey::new(l.library, l.function, l.constants.to_vec());
+        let pipeline = (self.cache.get_or_build(&key))
+            .unwrap_or_else(|e| panic!("{}::{}: {e}", l.library, l.function));
+        let (tpt, cap) = (
+            l.threads.0 * l.threads.1 * l.threads.2,
+            pipeline.maxTotalThreadsPerThreadgroup(),
+        );
+        assert!(
+            tpt as usize <= cap,
+            "{}: {tpt} threads per threadgroup past its pipeline's {cap}",
+            l.function
+        );
+        self.enc.setComputePipelineState(&pipeline);
+        for &(index, addr) in l.binds {
+            // SAFETY: `addr` is a resident buffer's device address the step binds.
+            unsafe { self.table.setAddress_atIndex(addr, index as usize) };
+        }
+        let size = |(w, h, d): (u32, u32, u32)| MTLSize {
+            width: w as usize,
+            height: h as usize,
+            depth: d as usize,
+        };
+        self.enc
+            .dispatchThreadgroups_threadsPerThreadgroup(size(l.threadgroups), size(l.threads));
+        self.dispatches.set(self.dispatches.get() + 1);
+    }
+
+    /// The pending addend of the sum landing at `addr`, taken.
+    pub fn take_pending(&self, addr: u64) -> Option<u64> {
+        let mut p = self.pending.borrow_mut();
+        let i = p.iter().position(|&(at, _)| at == addr)?;
+        Some(p.swap_remove(i).1)
+    }
+
+    /// `addend` is to be added to the value at `addr`, by whichever op reads it first.
+    pub fn defer_add(&self, addr: u64, addend: u64) {
+        self.pending.borrow_mut().push((addr, addend));
+    }
+
+    // ── What the emitted body calls on its run. ──
+
+    /// Pass a local's value on.
+    pub fn bind<A>(&self, _id: u32, value: A) -> A {
+        value
+    }
+
+    /// Pass a tuple on.
+    pub fn bind_tuple<const N: usize, A>(&self, _ids: [u32; N], value: A) -> A {
+        value
+    }
+
+    /// Pass a nested value on.
+    pub fn nested<A>(&self, _target: u32, _n: u32, value: A) -> A {
+        value
+    }
+
+    /// Weight `decl` at `layer`.
+    pub fn weight<W: FromAddr>(&self, _id: u32, layer: Option<u32>, decl: Decl<W>) -> W {
+        W::from_addr(self.weights[(decl.slot + layer.unwrap_or(0)) as usize])
+    }
+
+    /// Layer `layer`'s KV cache.
+    pub fn indexed(&self, _of: KvCache, layer: u32) -> KvLayer {
+        KvLayer(layer)
+    }
+
+    /// The loop from `start` to `End`.
+    pub fn range<End: Dim>(&self, start: u32) -> std::ops::Range<u32> {
+        start..End::N
+    }
+
+    /// `layer % D == R` (`!=` when `!eq`).
+    pub fn modulo<D: Dim, R: Dim>(&self, layer: u32, eq: bool) -> bool {
+        (layer % D::N == R::N) == eq
+    }
+
+    /// `layer < B`.
+    pub fn less<B: Dim>(&self, layer: u32) -> bool {
+        layer < B::N
+    }
+
+    /// Whether `layer` is one of `set`.
+    pub fn in_lits(&self, set: &[u32], layer: u32) -> bool {
+        set.contains(&layer)
+    }
+
+    /// Whether `layer` is in the model's layer set `S`.
+    pub fn in_set<S: LayerSet>(&self, layer: u32) -> bool {
+        S::LAYERS.contains(&layer)
+    }
+
+    /// An `if`: the arm `cond` takes.
+    pub fn branch<R>(
+        &self,
+        cond: bool,
+        then_arm: impl FnOnce() -> R,
+        else_arm: impl FnOnce() -> R,
+    ) -> R {
+        if cond { then_arm() } else { else_arm() }
+    }
+}
+
+/// A [`Run::scope`]: frees what was allocated in it when it ends.
+pub struct Scope<'r, 'a, M> {
+    run: &'r Run<'a, M>,
+    top: u64,
+}
+impl<M> Drop for Scope<'_, '_, M> {
+    fn drop(&mut self) {
+        self.run.top.set(self.top);
+    }
+}

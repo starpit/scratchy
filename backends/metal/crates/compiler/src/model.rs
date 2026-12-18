@@ -2703,6 +2703,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             FORWARD_TABLE.to_vec()
         }
     };
+    let genfwd = crate::forward::module(cx, &weights);
+    let items = quote! {
+        #items
+        #genfwd
+    };
     ModelEmission {
         weights: (weights, weights_packed_rows),
         items,

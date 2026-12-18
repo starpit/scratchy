@@ -91,6 +91,8 @@ pub struct LoadCx<'a> {
 /// What a target's emission of one canonical model reads: the model, its facts and fused graph,
 /// the workload points it compiles, and the shared emission of its weights struct.
 pub struct ModelCx<'a> {
+    /// The carrier's arch: its typed forward's key ([`crate::forward_parts::of`]).
+    pub arch: &'a str,
     pub program: &'a Program,
     pub model: &'a ModelParams,
     pub facts: &'a scratchy_ir::model_facts::ModelFacts,

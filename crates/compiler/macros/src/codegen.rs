@@ -4898,6 +4898,8 @@ pub fn emit_model(
     dump_dir: Option<&std::path::Path>,
     // The target this build compiles for: what it bakes per model is its own.
     emitter: &dyn crate::target::TargetEmitter,
+    // The carrier's arch: its typed forward's key (`forward_parts::of`).
+    arch: &str,
 ) -> (TokenStream, Vec<PackedRow>) {
     // Vision encoders have no terminal `gemm(<tile>, lm_head)`; the
     // entire FUF is the backbone. The `BackboneLayout::Encoder` arm
@@ -4988,6 +4990,7 @@ pub fn emit_model(
     );
     let canonical_params_impl = emit_canonical_params_impl(model_facts);
     let crate::target::ModelEmission { weights, items } = emitter.model(&crate::target::ModelCx {
+        arch,
         program,
         model,
         facts: &model_facts,

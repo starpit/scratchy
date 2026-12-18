@@ -58,6 +58,7 @@ pub mod to_wavefront;
 mod tp_lowering;
 #[cfg(any(test, feature = "test-support"))]
 mod typed_bodies;
+pub mod forward_parts;
 mod typed_shapes;
 #[cfg(test)]
 mod typed_shapes_tests;
@@ -1026,6 +1027,7 @@ pub fn compile_carrier(
             canonical_packed_rows,
             dump_dir,
             emitter,
+            &arch_name,
         );
         if is_canonical {
             emitted_packed_rows.insert(sm.mod_name.clone(), model_packed_rows);

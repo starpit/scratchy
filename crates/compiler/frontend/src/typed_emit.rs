@@ -157,9 +157,93 @@ impl Default for CarrierFacts {
     }
 }
 
+/// A carrier's typed program, in the parts every target's module is assembled from: the shape
+/// check's ([`emit`]) and each target's forward, which runs the same body over its own ops.
+#[derive(Clone, Debug, Default)]
+pub struct Parts {
+    /// Each weight field and its type, in field order.
+    pub weights: Vec<(String, String)>,
+    /// Each weight field the program reads at a layer: it holds one tensor per layer.
+    pub layered: BTreeSet<String>,
+    /// Each derived dim the program names, and its type (`KvDim` → `Mul<HeadDim, NumKeyValueHeads>`).
+    pub aliases: BTreeMap<String, String>,
+    /// Each config layer set a predicate names (`draft_capture_layers`).
+    pub sets: Vec<String>,
+    /// The program, statement for statement, over `tr`, `w` and `inputs`.
+    pub body: String,
+    /// Each local's name, by `LocalId`.
+    pub locals: Vec<String>,
+    /// The local the program ends by binding: its result (`logits`), named in the body.
+    pub result: Option<String>,
+}
+
 /// The carrier's module: its `Weights`, typed from its manifest, and `forward`, its program over
 /// the signatures. Every bound a weight names goes into `bounds`.
 pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<String, String> {
+    let p = parts(c, base_bounds)?;
+    let weights: String = (p.weights.iter())
+        .map(|(f, ty)| format!("        pub {f}: {ty},\n"))
+        .collect();
+    let init: String = (p.weights.iter())
+        .map(|(f, _)| format!("            {f}: Fresh::fresh(),\n"))
+        .collect();
+    let sets: String = (p.sets.iter())
+        .map(|s| format!("        {},\n", marker(s)))
+        .collect();
+    let sets = match sets.is_empty() {
+        true => String::new(),
+        false => format!("    layer_sets! {{\n{sets}    }}\n\n"),
+    };
+    let types: String = (p.aliases.iter())
+        .map(|(name, ty)| {
+            format!(
+                "    /// `{name}`, a derived dim.\n    pub type {} = {ty};\n",
+                marker(name)
+            )
+        })
+        .collect();
+    let rows: String = (p.aliases.keys())
+        .map(|name| {
+            format!(
+                "            ({name:?}, <{} as DimType>::dim()),\n",
+                marker(name)
+            )
+        })
+        .collect();
+    let aliases = format!(
+        "{types}\n    /// Each derived dim's type, as the dim it states (for the tests: every one must equal \
+         the\n    /// config loader's value under each config's bounds).\n    #[cfg(test)]\n    \
+         pub fn derived_dims() -> Vec<(&'static str, Dim)> {{\n        vec![\n{rows}        ]\n    }}\n\n"
+    );
+    Ok(format!(
+        "/// `{file}`, typed: its weights as `weights.json` declares them (its bundles as its configs\n\
+         /// derive them), and its program over the op signatures.\n\
+         pub mod {module} {{\n\
+         \x20   use super::*;\n\n{aliases}{sets}\
+         \x20   /// The weights it reads, at their declared shapes.\n\
+         \x20   pub struct Weights {{\n{weights}    }}\n\n\
+         \x20   /// `{file}`'s program, statement for statement.\n\
+         \x20   pub fn forward<T: DimType>(tr: &Trace) {{\n\
+         \x20       tr.program(&[{locals}]);\n\
+         \x20       let inputs = Inputs::<T, {input_widths}>::declared();\n\
+         \x20       let w = Weights {{\n{init}        }};\n{body}    }}\n\
+         }}\n",
+        file = c.file,
+        module = c.module,
+        body = match &p.result {
+            Some(r) => format!("{}        let _ = {r};\n", p.body),
+            None => p.body,
+        },
+        input_widths = INPUT_BOUNDS.map(marker).join(", "),
+        locals = (p.locals.iter())
+            .map(|l| format!("{l:?}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    ))
+}
+
+/// The carrier's [`Parts`]. Every base bound they name goes into `base_bounds`.
+pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Parts, String> {
     let mut named: BTreeSet<String> = BTreeSet::new();
     let bounds = &mut named;
     let bundles = (c.facts.bundles.as_ref()).map_err(|e| format!("{}: {e}", c.file))?;
@@ -172,10 +256,19 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
         fields: BTreeMap::new(),
         bounds: BTreeSet::new(),
         sets: BTreeSet::new(),
+        layered: BTreeSet::new(),
         out: String::new(),
     };
     cx.scan(&c.program.statements);
-    let mut weights = String::new();
+    // The program's result: the local its last statement binds, which a target's forward returns.
+    let result = match c.program.statements.last() {
+        Some(Stmt::Assign { target, .. }) => {
+            cx.named.insert(*target);
+            Some(format!("l{}", target.0))
+        }
+        _ => None,
+    };
+    let mut weights = Vec::new();
     for id in c.program.weights.ids() {
         let path = c.program.weights.path(id);
         let dotted = path.join(".");
@@ -205,46 +298,25 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
                     c.file
                 ));
             }
-            let _ = writeln!(weights, "        pub {field}: {ty},");
+            weights.push((field, ty));
         }
     }
-    let init: String = (cx.fields.keys())
-        .map(|f| format!("            {f}: Fresh::fresh(),\n"))
-        .collect();
     cx.stmts(&c.program.statements, 2)?;
     named.append(&mut cx.bounds);
-    let sets: String = (cx.sets.iter())
-        .map(|s| format!("        {},\n", marker(s)))
-        .collect();
-    let sets = match sets.is_empty() {
-        true => String::new(),
-        false => format!("    layer_sets! {{\n{sets}    }}\n\n"),
-    };
     // The inputs' widths, which a carrier's arch.json may derive (`Inputs`' `Px`, `Rh`).
     named.extend(INPUT_BOUNDS.map(str::to_string));
     let aliases = carrier_aliases(c, named, base_bounds)?;
-    Ok(format!(
-        "/// `{file}`, typed: its weights as `weights.json` declares them (its bundles as its configs\n\
-         /// derive them), and its program over the op signatures.\n\
-         pub mod {module} {{\n\
-         \x20   use super::*;\n\n{aliases}{sets}\
-         \x20   /// The weights it reads, at their declared shapes.\n\
-         \x20   pub struct Weights {{\n{weights}    }}\n\n\
-         \x20   /// `{file}`'s program, statement for statement.\n\
-         \x20   pub fn forward<T: DimType>(tr: &Trace) {{\n\
-         \x20       tr.program(&[{locals}]);\n\
-         \x20       let inputs = Inputs::<T, {input_widths}>::declared();\n\
-         \x20       let w = Weights {{\n{init}        }};\n{body}    }}\n\
-         }}\n",
-        file = c.file,
-        module = c.module,
-        body = cx.out,
-        input_widths = INPUT_BOUNDS.map(marker).join(", "),
-        locals = (c.program.locals.ids())
-            .map(|id| format!("{:?}", c.program.locals.name(id).to_string()))
-            .collect::<Vec<_>>()
-            .join(", "),
-    ))
+    Ok(Parts {
+        weights,
+        layered: cx.layered,
+        aliases,
+        sets: cx.sets.into_iter().collect(),
+        body: cx.out,
+        locals: (c.program.locals.ids())
+            .map(|id| c.program.locals.name(id).to_string())
+            .collect(),
+        result,
+    })
 }
 
 /// The marker of every base bound in `bounds` and in [`SIGNATURE_BOUNDS`]: every derived dim is a
@@ -267,7 +339,7 @@ fn carrier_aliases(
     c: &Carrier<'_>,
     named: BTreeSet<String>,
     base: &mut BTreeSet<String>,
-) -> Result<String, String> {
+) -> Result<BTreeMap<String, String>, String> {
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut pending: Vec<String> = named.into_iter().collect();
     while let Some(name) = pending.pop() {
@@ -293,27 +365,7 @@ fn carrier_aliases(
             }
         }
     }
-    let types: String = (aliases.iter())
-        .map(|(name, ty)| {
-            format!(
-                "    /// `{name}`, a derived dim.\n    pub type {} = {ty};\n",
-                marker(name)
-            )
-        })
-        .collect();
-    let rows: String = (aliases.keys())
-        .map(|name| {
-            format!(
-                "            ({name:?}, <{} as DimType>::dim()),\n",
-                marker(name)
-            )
-        })
-        .collect();
-    Ok(format!(
-        "{types}\n    /// Each derived dim's type, as the dim it states (for the tests: every one must equal \
-         the\n    /// config loader's value under each config's bounds).\n    #[cfg(test)]\n    \
-         pub fn derived_dims() -> Vec<(&'static str, Dim)> {{\n        vec![\n{rows}        ]\n    }}\n\n"
-    ))
+    Ok(aliases)
 }
 
 /// A [`DERIVED_DIMS`] rule as a dim, a gated rule's arm chosen by the carrier's resolved flag.
@@ -441,6 +493,8 @@ struct Cx<'a, 'c> {
     bounds: BTreeSet<String>,
     /// Every config layer set a predicate names (`draft_capture_layers`).
     sets: BTreeSet<String>,
+    /// Every weight field the program reads at a layer (`input_layernorm[layer]`).
+    layered: BTreeSet<String>,
     out: String,
 }
 
@@ -494,9 +548,14 @@ impl Cx<'_, '_> {
             }
             Expr::Call { args, .. } => args.iter().for_each(|a| self.scan_expr(a)),
             Expr::Weight {
-                index: Some(id), ..
+                id: weight,
+                index: Some(id),
+            } => {
+                self.reads.insert(*id);
+                self.named.insert(*id);
+                (self.layered).insert(field_name(self.c.program.weights.path(*weight)));
             }
-            | Expr::Extern {
+            Expr::Extern {
                 index: Some(id), ..
             } => {
                 self.reads.insert(*id);

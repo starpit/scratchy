@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A model's forward on Metal: its carrier's typed body ([`forward_parts`]) spliced into the
+//! model's module over [`scratchy_target_metal::run`]'s ops, every dim the model's constant.
+//!
+//! [`forward_parts`]: scratchy_forward_compiler_macro::forward_parts
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use proc_macro2::{TokenStream, TokenTree};
+use quote::quote;
+use scratchy_forward_compiler_frontend::dim::DERIVED_DIMS;
+use scratchy_forward_compiler_frontend::typed_emit::marker;
+use scratchy_forward_compiler_macro::forward_parts;
+use scratchy_forward_compiler_macro::target::ModelCx;
+
+/// The ops [`scratchy_target_metal::run::ops`] runs: a carrier whose body calls only these has a
+/// forward on Metal.
+const OPS: &[&str] = &[
+    "embed",
+    "rmsnorm",
+    "gemm",
+    "silu",
+    "mul",
+    "add",
+    "rope_append",
+    "attention",
+    "capture_hidden",
+];
+
+fn tokens(s: &str) -> TokenStream {
+    TokenStream::from_str(s).unwrap_or_else(|e| panic!("forward: `{s}`: {e}"))
+}
+
+/// The fields of the model's `Weights` struct (`pub <field>:`).
+fn struct_fields(weights: &TokenStream) -> Vec<String> {
+    fn walk(ts: TokenStream, out: &mut Vec<String>) {
+        let tts: Vec<TokenTree> = ts.into_iter().collect();
+        for (i, tt) in tts.iter().enumerate() {
+            match tt {
+                TokenTree::Ident(id) if id == "struct" => {
+                    if let (Some(TokenTree::Ident(name)), Some(TokenTree::Group(body))) =
+                        (tts.get(i + 1), tts.get(i + 2))
+                        && name == "Weights"
+                    {
+                        let body: Vec<TokenTree> = body.stream().into_iter().collect();
+                        for w in body.windows(3) {
+                            if let [TokenTree::Ident(p), TokenTree::Ident(f), TokenTree::Punct(c)] = w
+                                && p == "pub"
+                                && c.as_char() == ':'
+                            {
+                                out.push(f.to_string());
+                            }
+                        }
+                    }
+                }
+                TokenTree::Group(g) => walk(g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(weights.clone(), &mut out);
+    out
+}
+
+/// The model's `genfwd` module, when Metal runs every op its carrier calls; `weights` is the
+/// model's `Weights` struct, whose tensors its forward reads.
+pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
+    let Some(parts) = forward_parts::of(cx.arch) else {
+        return TokenStream::new();
+    };
+    let calls = parts.body.split("ops::").skip(1).map(|s| {
+        s.split('(')
+            .next()
+            .unwrap_or_default()
+            .split("::<")
+            .next()
+            .unwrap_or_default()
+    });
+    let Some(attention) = cx.facts.attention() else {
+        return TokenStream::new();
+    };
+    if calls.clone().any(|c| !OPS.contains(&c)) || parts.result.is_none() {
+        return TokenStream::new();
+    }
+    // Every bound the model states, and every derived dim its rules reach.
+    let mut bounds: BTreeMap<String, u64> = cx.model.bounds.clone();
+    for d in DERIVED_DIMS.iter() {
+        if !bounds.contains_key(d.name)
+            && let Some(v) = d.rule.eval(&bounds)
+        {
+            bounds.insert(d.name.to_string(), v);
+        }
+    }
+    let aliased: Vec<&str> = parts.aliases.iter().map(|(n, _)| *n).collect();
+    let dims: TokenStream = (bounds.iter())
+        .filter(|(name, _)| !aliased.contains(&name.as_str()))
+        .filter_map(|(name, v)| Some((marker(name), u32::try_from(*v).ok()?)))
+        .filter(|(m, _)| syn::parse_str::<syn::Ident>(m).is_ok())
+        .map(|(m, v)| {
+            let m = tokens(&m);
+            quote! {
+                pub enum #m {}
+                impl Dim for #m {
+                    const N: u32 = #v;
+                }
+            }
+        })
+        .collect();
+    let aliases: TokenStream = (parts.aliases.iter())
+        .map(|(name, ty)| tokens(&format!("pub type {} = {ty};", marker(name))))
+        .collect();
+    let sets: TokenStream = (parts.sets.iter())
+        .map(|s| {
+            let m = tokens(&marker(s));
+            let layers: Vec<u32> = (cx.model.layer_sets.get(*s))
+                .map(|set| set.members().iter().map(|&l| l as u32).collect())
+                .unwrap_or_default();
+            quote! {
+                pub enum #m {}
+                impl LayerSet for #m {
+                    const LAYERS: &'static [u32] = &[#(#layers),*];
+                }
+            }
+        })
+        .collect();
+    // Each weight field's slots in the address table: one per layer when the body reads it at a
+    // layer, else one.
+    let layers = bounds.get("num_hidden_layers").copied().unwrap_or(1) as u32;
+    let fields = struct_fields(weights);
+    let mut slot = 0u32;
+    let (mut decls, mut inits, mut pushes) = (Vec::new(), Vec::new(), Vec::new());
+    for (field, ty) in parts.weights {
+        let (f, t) = (tokens(field), tokens(ty));
+        decls.push(quote! { pub #f: Decl<#t> });
+        inits.push(quote! { #f: Decl::slot(#slot) });
+        let n = if parts.layered.contains(field) { layers } else { 1 };
+        slot += n;
+        let member = tokens(if ty.starts_with("W1") { "weight" } else { "codes" });
+        // The tensor it is: its own field, or its part of a field packing it with another
+        // (`<a>__fused__<b>`: `a` first, `b` after `a`'s bytes).
+        let (held, after) = match fields.iter().find(|h| h == field) {
+            Some(h) => (h.clone(), None),
+            None => {
+                let packed = (fields.iter())
+                    .find(|h| h.split("__fused__").any(|p| p == *field))
+                    .unwrap_or_else(|| panic!("forward: weight `{field}` is no field of `Weights`"));
+                let first = packed.split("__fused__").next().unwrap_or_default();
+                let before = (parts.weights.iter())
+                    .find(|(f, _)| *f == first)
+                    .map(|(_, t)| *t)
+                    .filter(|_| first != *field);
+                (packed.clone(), before)
+            }
+        };
+        let held = tokens(&held);
+        let offset = match after {
+            Some(t) => {
+                let t = tokens(t);
+                quote! { + <#t as Bytes>::BYTES }
+            }
+            None => quote! {},
+        };
+        pushes.push(quote! {
+            for l in 0..#n {
+                a.push(tensor_addr(w.#held(l).#member) #offset);
+            }
+        });
+    }
+    let body = tokens(parts.body);
+    let result = tokens(parts.result.unwrap_or_default());
+    let eps = cx.facts.eps().get();
+    let scale = attention.scale().get();
+    let page = attention.base().page().get();
+    quote! {
+        /// The model's forward on Metal: its carrier's program over `run`'s ops.
+        #[cfg(scratchy_target = "metal")]
+        pub mod genfwd {
+            use ::scratchy_target_metal::run::*;
+            #dims
+            #aliases
+            #sets
+            /// The model's scalars.
+            pub enum Consts {}
+            impl Model for Consts {
+                const EPS: f32 = #eps;
+                const SCALE: f32 = #scale;
+                const PAGE: u32 = #page;
+            }
+            /// The weights the forward reads, each at its slots in [`addresses`]'.
+            pub struct Weights {
+                #(#decls,)*
+            }
+            pub const WEIGHTS: Weights = Weights {
+                #(#inits,)*
+            };
+            /// The address of every tensor the forward reads, in slot order.
+            pub fn addresses(w: &super::Weights) -> ::std::vec::Vec<u64> {
+                let mut a = ::std::vec::Vec::new();
+                #(#pushes)*
+                a
+            }
+            /// The forward at `T` rows.
+            pub fn forward<T: Dim>(
+                tr: &Run<'_, Consts>,
+                w: &Weights,
+                inputs: Inputs<T>,
+            ) -> Act<T, VocabSize> {
+                #body
+                #result
+            }
+        }
+    }
+}
