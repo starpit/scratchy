@@ -218,7 +218,6 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
             quote! {
                 ::scratchy_forward_compiler::VariantDump {
                     variant_stem: #stem_lit,
-                    tp_world_size: 1,
                     buckets: #model_ident::dump(),
                 }
             }
@@ -227,7 +226,7 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
 
     // The arch's `MetalArchRegistration`, wrapping the shared `ArchRegistration` over
     // `dyn MetalWeights`. The submit! block is a static initializer,
-    // walked once at runtime by `try_load(arch_hint, tp_world_size)`.
+    // walked once at runtime by `try_load(arch_hint, ..)`.
     let inventory_submits: Vec<proc_macro2::TokenStream> =
         (cx.arch_rows)(quote! { ::scratchy_target_metal::MetalWeights })
             .into_iter()

@@ -36,33 +36,22 @@ pub type ArchTryLoadFn<W> = fn(
     GpuWeightsHandle<'_>,
     LoadStream,
     usize, // max_model_len — runtime value (CLI --max-model-len or HF config fallback)
-    u8,    // tp_rank — runtime value, must be < tp_world_size
+    u8,    // tp_rank — runtime value
     HfFingerprint<'_>,
 ) -> ::anyhow::Result<Option<Box<W>>>;
 
-/// One registration per compiled `(arch, tp_world_size)`, inside the target's own row type.
+/// One registration per compiled arch, inside the target's own row type.
 pub struct ArchRegistration<W: ?Sized + 'static> {
     /// The arch's identifier — `"llama"`, `"qwen2"`, … — from the carrier fn name. Used in logs.
     pub arch_name: &'static str,
     /// HF `architectures` strings this arch claims to handle. Harvested from the union of every
     /// compiled model's `config.json` `architectures: [..]` field.
     pub hf_arches: &'static [&'static str],
-    /// Compile-time tensor-parallel world size this registration covers — one registration per
-    /// `(arch, tp_world_size)` the build baked. [`try_load`] matches on it, so the runtime tp
-    /// size picks the right pre-compiled variant set.
-    pub tp_world_size: u8,
     /// Try to load the arch's compiled variants. Internally iterates per-variant fingerprint
     /// sniffs. Returns `Ok(Some(..))` on a variant hit, `Ok(None)` when the arch matched by
     /// name but no compiled variant's fingerprint sniff accepted the live `GpuWeights`, or
     /// `Err(..)` only on a genuine load failure (I/O, shape mismatch inside a matched variant).
     pub try_load: ArchTryLoadFn<W>,
-}
-
-impl<W: ?Sized> ArchRegistration<W> {
-    /// Whether this row claims the checkpoint architecture `arch_hint` at `tp_world_size`.
-    pub fn claims(&self, arch_hint: &str, tp_world_size: u8) -> bool {
-        self.hf_arches.contains(&arch_hint) && self.tp_world_size == tp_world_size
-    }
 }
 
 /// A target's registration row: the type its crate collects (`inventory::collect!`), wrapping
@@ -91,7 +80,7 @@ inventory::collect!(ArchFacts);
 /// Outcome of [`try_load`]. The two miss cases are DISTINCT, and callers want different
 /// diagnostics for them:
 ///
-/// * [`ArchLoad::ArchNotCompiled`] — nothing claims this HF arch at this tp size. The build
+/// * [`ArchLoad::ArchNotCompiled`] — nothing claims this HF arch. The build
 ///   genuinely has no implementation, so "unsupported arch" is the honest answer.
 /// * [`ArchLoad::NoVariantMatched`] — the arch IS compiled, but no compiled variant's
 ///   fingerprint accepted the live `GpuWeights`: none of its `(stem, preset)` pairs describes
@@ -108,8 +97,7 @@ pub enum ArchLoad<W: ?Sized> {
 }
 
 /// Top-level architecture loader over the target registry `R`. Walks every row of `R`; the first
-/// whose `hf_arches` list contains `arch_hint` AND whose `tp_world_size` matches the runtime
-/// `tp_world_size` wins and attempts to load. See [`ArchLoad`] for the two miss cases.
+/// whose `hf_arches` list contains `arch_hint` wins and attempts to load. See [`ArchLoad`] for the two miss cases.
 ///
 /// Generic over the backend allocator `A`: the worker passes its concrete `&mut GpuWeights<A>`
 /// and `A` is inferred. The borrow is wrapped in a [`GpuWeightsHandle`] (allocator-erased)
@@ -119,13 +107,12 @@ pub fn try_load<R: TargetRegistration, A: DeviceAllocator>(
     gw: &mut scratchy_layers::weights::GpuWeights<A>,
     stream: LoadStream,
     arch_hint: &str,
-    tp_world_size: u8,
     tp_rank: u8,
     max_model_len: usize,
     hf: HfFingerprint<'_>,
 ) -> ::anyhow::Result<ArchLoad<R::Weights>> {
     let handle = GpuWeightsHandle::new(gw);
-    // Walk every registration that claims this HF arch identifier for this TP world size. A
+    // Walk every registration that claims this HF arch identifier. A
     // variant hit and an `Err` terminate; a registration whose variants all rejected the live
     // `GpuWeights` falls through to the next claimant — required when more than one
     // registration claims the same HF arch (e.g. the `deepseek-v3` LoRA-Q variants alongside the
@@ -137,7 +124,7 @@ pub fn try_load<R: TargetRegistration, A: DeviceAllocator>(
     let mut claimed = false;
     for reg in inventory::iter::<R>()
         .map(TargetRegistration::arch)
-        .filter(|reg| reg.claims(arch_hint, tp_world_size))
+        .filter(|reg| reg.hf_arches.contains(&arch_hint))
     {
         claimed = true;
         if let Some(weights) = (reg.try_load)(handle, stream, max_model_len, tp_rank, hf)? {
@@ -198,7 +185,6 @@ pub type MmTryLoadFn = fn(
 pub struct ScratchyMmRegistration {
     pub arch_name: &'static str,
     pub hf_arches: &'static [&'static str],
-    pub tp_world_size: u8,
     pub try_load_mm: MmTryLoadFn,
     pub mm_metadata: scratchy_vision::MmMetadata,
 }
@@ -211,11 +197,6 @@ inventory::collect!(ScratchyMmRegistration);
 /// supplied HF architecture strings. Returns `None` for text-
 /// only models. Used by serve at startup to pick MM metadata
 /// without knowing any arch names itself.
-///
-/// `tp_world_size` filter is intentionally not applied here —
-/// MM metadata is identical across the tp variants of an arch
-/// (preprocessing is host-side and replicated), so the first
-/// hit is sufficient.
 #[cfg(feature = "vision")]
 pub fn resolve_mm_metadata(hf_arches: &[String]) -> Option<&'static ScratchyMmRegistration> {
     inventory::iter::<ScratchyMmRegistration>().find(|reg| {
@@ -227,7 +208,7 @@ pub fn resolve_mm_metadata(hf_arches: &[String]) -> Option<&'static ScratchyMmRe
 
 /// MM-handle counterpart to [`try_load`]. Walks
 /// [`ScratchyMmRegistration`] rows for the same
-/// `(arch_hint, tp_world_size)` filter. Returns `Ok(None)`
+/// `arch_hint` filter. Returns `Ok(None)`
 /// when no MM-capable arch claims the HF identifier — the
 /// expected case for text-only checkpoints, where the gpu worker
 /// proceeds with `embed_patches: &[]`. Phase D of the
@@ -237,14 +218,13 @@ pub fn try_load_mm<A: DeviceAllocator>(
     gw: &mut scratchy_layers::weights::GpuWeights<A>,
     stream: LoadStream,
     arch_hint: &str,
-    tp_world_size: u8,
     tp_rank: u8,
     max_model_len: usize,
     hf: HfFingerprint<'_>,
 ) -> ::anyhow::Result<Option<Box<dyn MultimodalForward>>> {
     let handle = GpuWeightsHandle::new(gw);
     inventory::iter::<ScratchyMmRegistration>()
-        .filter(|reg| reg.hf_arches.contains(&arch_hint) && reg.tp_world_size == tp_world_size)
+        .filter(|reg| reg.hf_arches.contains(&arch_hint))
         .find_map(|reg| (reg.try_load_mm)(handle, stream, max_model_len, tp_rank, hf).transpose())
         .transpose()
 }

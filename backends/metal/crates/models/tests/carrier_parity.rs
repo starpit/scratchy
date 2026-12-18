@@ -324,42 +324,42 @@ mod imp {
         // The gate reads the logits on the host: the pool keeps its terminal slot shared.
         device.terminal_reads = scratchy_target_metal::interpreter::metal::TerminalReads::Host;
         let mut gw = GpuWeights::from_dir(&ckpt, allocator.clone()).expect("GpuWeights::from_dir");
-        let model =
-            match try_load(&mut gw, (), &arch_hint, 1, 0, max_model_len, hf).expect("try_load") {
-                ArchLoad::Loaded(m) => m,
-                ArchLoad::ArchNotCompiled => {
-                    // No compiled variant claims this arch string — the build's
-                    // feature scope names other arches. A skip, not a failure:
-                    // the same goldens dir runs green in a build that scopes
-                    // the arch in.
-                    eprintln!(
-                        "skip {}/{}: {arch_hint} not compiled into this build",
-                        case.arch, case.stem
-                    );
-                    return;
-                }
-                // The arch IS compiled and every variant declined. The build's
-                // quant scope explains that only when the golden was generated
-                // for another (stem, preset) emission than this build makes — a
-                // selected preset REPLACES its arch's dense emission.
-                ArchLoad::NoVariantMatched if !case.emitted_by_this_build() => {
-                    eprintln!(
-                        "skip {}/{}: generated for preset {:?}, which is not the emission \
+        let model = match try_load(&mut gw, (), &arch_hint, 0, max_model_len, hf).expect("try_load")
+        {
+            ArchLoad::Loaded(m) => m,
+            ArchLoad::ArchNotCompiled => {
+                // No compiled variant claims this arch string — the build's
+                // feature scope names other arches. A skip, not a failure:
+                // the same goldens dir runs green in a build that scopes
+                // the arch in.
+                eprintln!(
+                    "skip {}/{}: {arch_hint} not compiled into this build",
+                    case.arch, case.stem
+                );
+                return;
+            }
+            // The arch IS compiled and every variant declined. The build's
+            // quant scope explains that only when the golden was generated
+            // for another (stem, preset) emission than this build makes — a
+            // selected preset REPLACES its arch's dense emission.
+            ArchLoad::NoVariantMatched if !case.emitted_by_this_build() => {
+                eprintln!(
+                    "skip {}/{}: generated for preset {:?}, which is not the emission \
                          this build's quant scope makes for {}",
-                        case.arch, case.stem, case.preset, case.arch
-                    );
-                    return;
-                }
-                // Otherwise no feature scope explains it — the synthetic
-                // checkpoint and the compiled variant disagree about shapes or
-                // quantization layout. That is a real failure, not a scope skip.
-                ArchLoad::NoVariantMatched => panic!(
-                    "{}/{}: {arch_hint} is compiled, but no compiled variant matches this \
+                    case.arch, case.stem, case.preset, case.arch
+                );
+                return;
+            }
+            // Otherwise no feature scope explains it — the synthetic
+            // checkpoint and the compiled variant disagree about shapes or
+            // quantization layout. That is a real failure, not a scope skip.
+            ArchLoad::NoVariantMatched => panic!(
+                "{}/{}: {arch_hint} is compiled, but no compiled variant matches this \
                      checkpoint — its shapes or quantization layout differ from every \
                      (stem, preset) pair in this build",
-                    case.arch, case.stem,
-                ),
-            };
+                case.arch, case.stem,
+            ),
+        };
 
         // ── pools, sized from the loaded model (no per-arch constants) ──
         let layers = model.num_hidden_layers() as usize;
@@ -677,7 +677,7 @@ mod imp {
         device.terminal_reads = scratchy_target_metal::interpreter::metal::TerminalReads::Host;
         let mut weights = GpuWeights::from_dir(dir.join("checkpoint"), allocator.clone())
             .expect("GpuWeights::from_dir");
-        let model = match try_load_mm(&mut weights, (), arch_hint, 1, 0, max_model_len, hf)
+        let model = match try_load_mm(&mut weights, (), arch_hint, 0, max_model_len, hf)
             .expect("try_load_mm")
         {
             Some(m) => m,

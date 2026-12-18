@@ -15,10 +15,6 @@ pub struct BucketDump {
 #[derive(Clone, Debug)]
 pub struct VariantDump {
     pub variant_stem: &'static str,
-    /// Tensor-parallel world size this variant was compiled for (always
-    /// 1 today). `scr model info` displays this on each row and includes
-    /// it in its substring filter as `tp=N`.
-    pub tp_world_size: u8,
     pub buckets: Vec<BucketDump>,
 }
 

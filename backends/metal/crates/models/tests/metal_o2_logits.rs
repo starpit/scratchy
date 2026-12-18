@@ -254,7 +254,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     .iter()
     .filter_map(|p| weights.tensor_shape_any(p).map(|s| format!("{p}={s:?}")))
     .collect();
-    let model = match try_load(&mut weights, (), &arch, 1, 0, max_model_len, fingerprint)
+    let model = match try_load(&mut weights, (), &arch, 0, max_model_len, fingerprint)
         .expect("try_load")
     {
         ArchLoad::Loaded(m) => m,

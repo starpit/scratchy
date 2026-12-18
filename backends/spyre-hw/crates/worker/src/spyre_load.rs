@@ -813,7 +813,7 @@ impl SpyreWorker {
         // the whole instrument lives inside the pass this times.
         scratchy_layers::load_time::arm();
         let model =
-            scratchy_target_spyre::try_load(&mut gw, (), arch.as_str(), 1, 0, max_model_len, hf_fp)
+            scratchy_target_spyre::try_load(&mut gw, (), arch.as_str(), 0, max_model_len, hf_fp)
                 .map_err(|e| werr(format!("try_load {arch:?}: {e}")))?;
         let model = match model {
             scratchy_forward_compiler::ArchLoad::Loaded(m) => m,

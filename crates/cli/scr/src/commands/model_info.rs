@@ -4,7 +4,7 @@
 //! Walks `inventory::iter::<scratchy_forward_compiler::BackboneDumpRegistration>`,
 //! invokes each arch's `dump_all` to materialize the per-variant
 //! `Vec<BucketDump>`, optionally filters by AND-substring match
-//! against `<arch>/<variant_stem>/tp=<n>`, and prints each variant's
+//! against `<arch>/<variant_stem>`, and prints each variant's
 //! buckets by the `num_tokens` and `seqlen_k` bounds they serve. No GPU,
 //! no weight loading.
 //!
@@ -43,25 +43,11 @@ fn run_info_inner<W: Write>(out: &mut W, args: &ModelInfoArgs) -> io::Result<()>
     for reg in scratchy_forward_compiler::inventory::iter::<BackboneDumpRegistration> {
         let arch = reg.arch_name;
         for variant in (reg.dump_all)() {
-            // Include `tp=N` in the substring-match key so callers can
-            // filter on it the same way they filter on arch/variant
-            // (e.g. `scr model info qwen 2.5 3b tp=2`).
-            let key = format!(
-                "{arch}/{}/tp={}",
-                variant.variant_stem, variant.tp_world_size
-            )
-            .to_lowercase();
+            let key = format!("{arch}/{}", variant.variant_stem).to_lowercase();
             if !needles.iter().all(|n| key.contains(n)) {
                 continue;
             }
-            print_variant(
-                out,
-                arch,
-                variant.variant_stem,
-                variant.tp_world_size,
-                &variant.buckets,
-                &style,
-            )?;
+            print_variant(out, arch, variant.variant_stem, &variant.buckets, &style)?;
             shown += 1;
         }
     }
@@ -120,16 +106,11 @@ fn print_variant<W: Write>(
     out: &mut W,
     arch: &str,
     stem: &str,
-    tp_world_size: u8,
     buckets: &[BucketDump],
     style: &Style,
 ) -> io::Result<()> {
     writeln!(out)?;
-    writeln!(
-        out,
-        "{}",
-        style.bold(&format!("══ {arch} / {stem} · tp={tp_world_size} ══"))
-    )?;
+    writeln!(out, "{}", style.bold(&format!("══ {arch} / {stem} ══")))?;
     writeln!(
         out,
         "  {} {}",

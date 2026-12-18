@@ -1899,7 +1899,6 @@ impl MetalWorker {
             &mut draft_weights,
             (),
             draft_arch.as_str(),
-            1,
             0,
             max_model_len,
             hf_fp,
@@ -6457,7 +6456,6 @@ impl Worker for MetalWorker {
             &mut weights,
             (),
             arch.as_str(),
-            1, // tp_world_size — metal is tp=1 only
             0, // tp_rank
             max_model_len,
             hf_fp,
@@ -6498,7 +6496,6 @@ impl Worker for MetalWorker {
             &mut weights,
             (),
             arch.as_str(),
-            1, // tp_world_size — metal is tp=1 only
             0, // tp_rank
             max_model_len,
             hf_fp,

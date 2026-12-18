@@ -1576,13 +1576,12 @@ fn emit_arch_dispatcher(
 
     // The single-rank inventory submission, into the target's own registry row, wrapping the
     // shared `ArchRegistration` over its `dyn <Target>Weights`. The submit! block is a static
-    // initializer, walked once at runtime by the target's `try_load(arch_hint, tp_world_size)`.
+    // initializer, walked once at runtime by the target's `try_load(arch_hint, ..)`.
     let arch_row = |weights_trait: proc_macro2::TokenStream| {
         quote! {
             ::scratchy_forward_compiler::ArchRegistration {
                 arch_name: #arch_name_lit,
                 hf_arches: &[#(#hf_arch_lits),*],
-                tp_world_size: 1,
                 // The registry fn-pointer names the allocator-erased
                 // `GpuWeightsHandle`; recover the concrete
                 // `&mut GpuWeights<BackendAllocator>` the per-variant

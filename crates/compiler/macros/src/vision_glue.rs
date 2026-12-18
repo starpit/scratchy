@@ -410,7 +410,6 @@ pub fn emit_per_variant(
             ::scratchy_forward_compiler::ScratchyMmRegistration {
                 arch_name: #arch_name_lit,
                 hf_arches: &[#(#hf_arch_lits),*],
-                tp_world_size: 1,
                 try_load_mm: __try_load_mm_erased,
                 mm_metadata: #processor,
             }
