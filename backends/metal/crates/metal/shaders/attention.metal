@@ -487,7 +487,7 @@ SCRATCHY_DECLARE(KvStage,
          ATTN_HEAD_DIM = head_dim, ATTN_NUM_KV_HEADS = nkv, ATTN_BLOCK_SIZE = page,
          ATTN_MAX_BLOCKS_PER_SEQ = cap, ATTN_BLOCKS_PER_CHUNK = blocks_per_chunk, ATTN_WINDOW = 0,
          ATTN_KV_INT8 = 1),
-    grid(stage_blocks, nkv, max(seqs, 1)),
+    grid(stage_blocks, nkv, max(step.seqs, 1)),
     threads(32 * min(page, 32), 1, 1),
     writes(cache))
 
@@ -1546,7 +1546,7 @@ SCRATCHY_DECLARE(DecodeInt8Fold,
 SCRATCHY_DECLARE(DecodeInt8,
     symbol(attention_decode_gqa_int8_{act}_specialized),
     claims(attention(q) -> output),
-    requires(rows <= verify_rows || decode_step),
+    requires(rows <= verify_rows || step.decode),
     priority(5),
     ATTN_INT8_DECODE,
     bind(seq_used_k = seq_used, block_table = table, k_cache = cache_k, v_cache = cache_v,
@@ -2101,8 +2101,7 @@ SCRATCHY_DECLARE(DecodeInt8,
 
 // The paged prefill attention of any sequences: a threadgroup a (query head, query row), each row
 // reading its sequence's keys through its own block-table row, re-roping its unrotated (span)
-// blocks as it reads them — every prefill's last resort, its cache staged first. Slot 13 is the
-// tape's span-index unit (`AttentionPrefillPagedConstants`).
+// blocks as it reads them — every prefill's last resort, its cache staged first.
 SCRATCHY_DECLARE(SdpaPaged,
     symbol(attention_prefill_sdpa_v2_paged_{act}_specialized),
     claims(attention(q) -> output),
@@ -2116,7 +2115,6 @@ SCRATCHY_DECLARE(SdpaPaged,
          ATTN_PAIR_OFF = when(rope_on_read, pair_off),
          ATTN_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step),
          ATTN_ROPE_ON_READ = when(rope_on_read, 1)),
-    tape(13 = 1),
     grid(nq, rows, 1),
     threads(1024, 1, 1),
     scale(y),

@@ -1,36 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The selected models, compiled for metal: the scope `scratchy-models` publishes, through the
-//! shared models build driver with metal's emitter — then the two crate-root tables that span
-//! every arch: the baked kernels the models name (`metal_bake.rs`), and every model that bakes a
-//! tape (`metal_models.rs`).
+//! shared models build driver with metal's emitter — then the crate-root tables that span every
+//! arch: the baked kernels the models name (`metal_bake.rs`), every model that bakes a tape
+//! (`metal_models.rs`), and every model with a forward on Metal (`metal_forwards.rs`).
 use proc_macro2::{TokenStream, TokenTree};
 use scratchy_models_build::{ModelsBuild, ScopeMetadata, write_if_changed};
 use std::path::{Path, PathBuf};
 
-/// The model modules of one arch's emit that carry a metal tape: each top-level
-/// `pub mod <model> { … }` whose body names `METAL_BUCKETS` (a canonical's
-/// `static`, a shim's re-export of its canonical's).
-fn metal_tape_models(arch: &TokenStream) -> Vec<String> {
-    fn names_metal_buckets(ts: TokenStream) -> bool {
+/// The model modules of one arch's emit that carry a metal tape — each top-level
+/// `pub mod <model> { … }` whose body names `METAL_BUCKETS` (a canonical's `static`, a shim's
+/// re-export of its canonical's) — as `<model>`, and each whose body holds a forward on Metal
+/// (`mod genfwd`) as `<model>::genfwd`.
+fn metal_models(arch: &TokenStream) -> Vec<String> {
+    fn names(ts: TokenStream, ident: &str) -> bool {
         ts.into_iter().any(|tt| match tt {
-            TokenTree::Ident(i) => i == "METAL_BUCKETS",
-            TokenTree::Group(g) => names_metal_buckets(g.stream()),
+            TokenTree::Ident(i) => i == ident,
+            TokenTree::Group(g) => names(g.stream(), ident),
             _ => false,
         })
     }
     let tts: Vec<TokenTree> = arch.clone().into_iter().collect();
     (tts.windows(4))
-        .filter_map(|w| match w {
+        .flat_map(|w| match w {
             [
                 TokenTree::Ident(vis),
                 TokenTree::Ident(kw),
                 TokenTree::Ident(model),
                 TokenTree::Group(body),
-            ] if vis == "pub" && kw == "mod" && names_metal_buckets(body.stream()) => {
-                Some(model.to_string())
+            ] if vis == "pub" && kw == "mod" => {
+                let tape = names(body.stream(), "METAL_BUCKETS").then(|| model.to_string());
+                let fwd = names(body.stream(), "genfwd").then(|| format!("{model}::genfwd"));
+                [tape, fwd]
             }
-            _ => None,
+            _ => [None, None],
         })
+        .flatten()
         .collect()
 }
 
@@ -50,6 +54,20 @@ fn write_metal_models(out_dir: &Path, models: &[String]) {
          )] = &[\n{rows}];\n"
     );
     write_if_changed(&out_dir.join("metal_models.rs"), &rendered);
+}
+
+/// Write `$OUT_DIR/metal_forwards.rs`: `METAL_FORWARDS`, every model with a forward on Metal
+/// (`<arch>::<model>`, sorted) beside its bake (`genfwd::bake`). `src/lib.rs` includes it.
+fn write_metal_forwards(out_dir: &Path, forwards: &[&str]) {
+    let rows: String = (forwards.iter())
+        .map(|m| format!("    ({m:?}, crate::{m}::genfwd::bake),\n"))
+        .collect();
+    let rendered = format!(
+        "/// Every model with a forward on Metal (`<arch>::<model>`), beside its bake: read off the\n\
+         /// emitted modules by the build script, sorted.\n\
+         pub static METAL_FORWARDS: &[(&str, ::scratchy_target_metal::run::Bake)] = &[\n{rows}];\n"
+    );
+    write_if_changed(&out_dir.join("metal_forwards.rs"), &rendered);
 }
 
 /// Write `$OUT_DIR/metal_bake.rs`: the crate-root `__metal_bake` module (`src/lib.rs`) the
@@ -78,8 +96,12 @@ fn main() {
         out_dir: &out_dir,
         emitter: &scratchy_target_metal_compiler::Metal,
         dump_dir: None,
-        inspect: &metal_tape_models,
+        inspect: &metal_models,
     });
     write_metal_bake(&out_dir);
-    write_metal_models(&out_dir, &built.inspected);
+    let (forwards, tapes): (Vec<String>, Vec<String>) =
+        (built.inspected.into_iter()).partition(|m| m.ends_with("::genfwd"));
+    let forwards: Vec<&str> = forwards.iter().filter_map(|m| m.strip_suffix("::genfwd")).collect();
+    write_metal_models(&out_dir, &tapes);
+    write_metal_forwards(&out_dir, &forwards);
 }

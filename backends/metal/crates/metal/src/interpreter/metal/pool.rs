@@ -916,6 +916,13 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             .iter()
             .map(|&(spec, rung)| (spec, rung.tape))
             .collect();
+        // A model with a forward on Metal builds its pipelines from the kernels the binary's build
+        // baked for every forward it runs.
+        if binds.is_some() {
+            for k in inventory::iter::<crate::run::ForwardKernels> {
+                cache.register_baked(k.0);
+            }
+        }
         let pipelines = Arc::new(SpecializedPipelines::new(Arc::new(cache), variant));
         let sparse_plan = SparsePlan {
             bucket_arena,

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A model's forward, run on Metal: the carrier's own program (the macro splices its typed body,
 //! [`scratchy_forward_compiler_macro::forward_parts`], into each model's module), its ops this
-//! module's, each encoding the kernels it runs straight onto the step's MTL4 compute encoder.
+//! module's, each launching the kernels it runs onto its [`Sink`] — straight onto the step's MTL4
+//! compute encoder ([`Encode`]), or, at build time, into the keys the bake compiles ([`Keys`]):
+//! the same forward, run by the build, names every kernel a step launches.
 //!
 //! Every shape is a constant of the model ([`Dim`]): a kernel's constants, its grid and the bytes
-//! each value takes are known at the call. What the run holds is what a step binds: the encoder,
-//! one argument table it rewrites per dispatch (MTL4 snapshots a table's addresses at each
-//! dispatch), the model's weight addresses, its arena and the step's runtime buffers.
+//! each value takes are known at the call. What the run holds is what a step binds: its sink, the
+//! model's weight addresses, its arena and the step.
 
 pub mod kernels;
 pub mod ops;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -28,6 +30,7 @@ pub use crate::interpreter::metal::worker::StepFacts;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
 use crate::tape::lowered::{Fence, MScaling};
 use crate::tape::lowered::RuntimeBindingKind;
+pub use kernels::StepView;
 pub use scratchy_ir::model_facts::ModelFacts;
 
 /// A dim's value: a constant of the model it is a dim of.
@@ -379,6 +382,43 @@ pub struct Step {
     pub max_blocks: u32,
 }
 
+impl Step {
+    /// A bake's step of a bucket of `rows` rows at KV cap rung `cap`: its rows each a sequence's
+    /// one, sampled — its view the bake's to vary ([`Sink::steps`]).
+    pub fn baking(rows: u32, cap: u32) -> Self {
+        Self {
+            rows,
+            facts: StepFacts {
+                num_tokens: rows,
+                num_seqs: rows,
+                sampled_rows: crate::tape::ids::SampledRowCount(rows),
+                unrotated_blocks: false,
+                gdn_plain: true,
+                gdn_plain_rows: false,
+                draft_cycle: false,
+                lane_rows: false,
+            },
+            variant: crate::tape::constants::TapeVariant {
+                cap: crate::tape::ids::MaxBlocksPerSeq(cap),
+            },
+            live_blocks: 0,
+            max_blocks: cap,
+        }
+    }
+
+    /// What it is, as the kernels' declarations read it.
+    pub fn view(&self) -> StepView {
+        let f = self.facts;
+        StepView {
+            decode: f.num_tokens == f.num_seqs,
+            one_seq: f.num_seqs == 1,
+            unrotated: f.unrotated_blocks,
+            gathers: f.sampled_rows.get() < f.num_tokens,
+            seqs: f.num_seqs,
+        }
+    }
+}
+
 /// What a model's ops read of it: constants of the model.
 pub trait Model {
     /// Its facts: its dtypes, its norms' epsilon and gain offset.
@@ -401,6 +441,160 @@ pub struct Dispatch<'k> {
     pub scaling: Option<MScaling>,
 }
 
+/// Where a run's launches go: a step's encoder ([`Encode`]), or a bake's keys ([`Keys`]).
+pub trait Sink {
+    /// Launch `d`, `fence` before it, at `step`.
+    fn launch(&self, d: &Dispatch<'_>, fence: Fence, step: &Step);
+    /// The runtime buffer `kind`.
+    fn runtime(&self, kind: RuntimeBindingKind) -> Span;
+    /// Whether the device has the NAX matrix unit: the body its dense GEMMs run.
+    fn nax(&self) -> bool;
+    /// The steps a kernel is chosen for: on a step's encoder, `view`, its own; on a bake, each one
+    /// a key is baked for.
+    fn steps(&self, view: StepView) -> impl Iterator<Item = StepView>;
+}
+
+/// A step's MTL4 compute encoder, the argument table it rewrites per dispatch (MTL4 snapshots a
+/// table's addresses at each dispatch), the pipelines and the step's runtime buffers.
+pub struct Encode<'a> {
+    enc: &'a ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    table: &'a ProtocolObject<dyn MTL4ArgumentTable>,
+    cache: &'a SpecializedPipelineCache,
+    rt: &'a RuntimeBindings,
+    nax: bool,
+}
+
+impl Sink for Encode<'_> {
+    fn launch(&self, d: &Dispatch<'_>, fence: Fence, step: &Step) {
+        if fence != Fence::None {
+            let visibility = match fence {
+                Fence::Coherent => MTL4VisibilityOptions::Device,
+                _ => MTL4VisibilityOptions::None,
+            };
+            self.enc
+                .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    MTLStages::Dispatch,
+                    MTLStages::Dispatch,
+                    visibility,
+                );
+        }
+        let key = PipelineKey::new(d.library, d.function, d.constants.to_vec());
+        let pipeline = (self.cache.get_or_build(&key))
+            .unwrap_or_else(|e| panic!("{}::{}: {e}", d.library, d.function));
+        let (tpt, cap) = (
+            d.threads.0 * d.threads.1 * d.threads.2,
+            pipeline.maxTotalThreadsPerThreadgroup(),
+        );
+        assert!(
+            tpt as usize <= cap,
+            "{}: {tpt} threads per threadgroup past its pipeline's {cap}",
+            d.function
+        );
+        self.enc.setComputePipelineState(&pipeline);
+        for &(index, span, _) in d.buffers {
+            // SAFETY: `span` is a resident buffer's device address the step binds.
+            unsafe { self.table.setAddress_atIndex(span.start, index as usize) };
+        }
+        let size = |(w, h, d): (u32, u32, u32)| MTLSize {
+            width: w as usize,
+            height: h as usize,
+            depth: d as usize,
+        };
+        let grid = crate::interpreter::metal::worker::scale_tg_for_num_tokens(
+            size(d.threadgroups),
+            d.scaling,
+            step.facts,
+        );
+        self.enc
+            .dispatchThreadgroups_threadsPerThreadgroup(grid, size(d.threads));
+    }
+
+    fn runtime(&self, kind: RuntimeBindingKind) -> Span {
+        let b = self.rt.buffer_for(kind);
+        Span::new(b.gpuAddress(), b.length() as u64)
+    }
+
+    fn nax(&self) -> bool {
+        self.nax
+    }
+
+    fn steps(&self, view: StepView) -> impl Iterator<Item = StepView> {
+        std::iter::once(view)
+    }
+}
+
+/// A bake's keys: every pipeline the forwards it runs launch, each once, in the order first
+/// launched — on a device with the NAX matrix unit or without.
+pub struct Keys {
+    keys: RefCell<(HashSet<PipelineKey>, Vec<PipelineKey>)>,
+    nax: bool,
+}
+
+impl Keys {
+    /// No keys yet, for a device with the NAX matrix unit or without.
+    pub fn new(nax: bool) -> Self {
+        Self {
+            keys: RefCell::default(),
+            nax,
+        }
+    }
+
+    /// The keys, in the order first launched.
+    pub fn into_keys(self) -> Vec<PipelineKey> {
+        self.keys.into_inner().1
+    }
+
+    /// Whether its device has the NAX matrix unit.
+    pub fn nax(&self) -> bool {
+        self.nax
+    }
+
+    /// Where a bake lays tensor `t`'s layer `l`: apart from every other, so a weight packed with
+    /// another lies after it as it does when loaded.
+    pub fn weight(t: u32, l: u32) -> u64 {
+        (u64::from(t) + 1) << 48 | u64::from(l) << 36
+    }
+
+    /// Where a bake lands the logits.
+    pub const LOGITS: u64 = 1 << 41;
+}
+
+/// A model's bake: every pipeline its forward launches, keyed in the [`Keys`] given.
+pub type Bake = fn(&Keys);
+
+/// Every kernel the forwards a binary runs launch, baked by its build (`scr`'s build script runs
+/// each selected model's [`Bake`] and compiles the keys): submitted once by the binary, registered
+/// by every pool of a model with a forward on Metal.
+pub struct ForwardKernels(pub &'static [crate::tape::lowered::BakedKernel]);
+inventory::collect!(ForwardKernels);
+
+/// Where a bake's run lays what it binds — nothing runs there, every value apart: the arena (its
+/// base, and its bytes), and every runtime buffer and scratch.
+const BAKE_ARENA: u64 = 1 << 40;
+const BAKE_RUNTIME: u64 = 1 << 39;
+
+impl Sink for &Keys {
+    fn launch(&self, d: &Dispatch<'_>, _: Fence, _: &Step) {
+        let key = PipelineKey::new(d.library, d.function, d.constants.to_vec());
+        let (seen, keys) = &mut *self.keys.borrow_mut();
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+
+    fn runtime(&self, _: RuntimeBindingKind) -> Span {
+        Span::new(BAKE_RUNTIME, 1)
+    }
+
+    fn nax(&self) -> bool {
+        self.nax
+    }
+
+    fn steps(&self, view: StepView) -> impl Iterator<Item = StepView> {
+        view.every()
+    }
+}
+
 /// What a run is made of: the step's encoder and argument table, the pipelines, the model's weight
 /// addresses and rotary tables, the step and its buffers, and the arena (its address and bytes).
 pub struct RunParts<'a> {
@@ -418,17 +612,14 @@ pub struct RunParts<'a> {
     pub arena: (u64, u64),
 }
 
-/// A forward's run of model `M`: what its ops encode onto.
-pub struct Run<'a, M> {
+/// A forward's run of model `M`: what its ops encode, onto `S`.
+pub struct Run<'a, M, S = Encode<'a>> {
     /// Where the embedded rows lie, until a write lands over them.
     pub(super) embedded: Cell<u64>,
-    enc: &'a ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    table: &'a ProtocolObject<dyn MTL4ArgumentTable>,
-    cache: &'a SpecializedPipelineCache,
+    sink: S,
     weights: &'a [u64],
     rope: u64,
     pub step: Step,
-    rt: &'a RuntimeBindings,
     partials: Span,
     roped_k: Span,
     arena: Rc<RefCell<Arena>>,
@@ -441,7 +632,6 @@ pub struct Run<'a, M> {
     lazy: RefCell<Vec<Lazy>>,
     dispatches: Cell<u32>,
     fences: Cell<u32>,
-    has_nax: bool,
     _model: PhantomData<fn() -> M>,
 }
 
@@ -481,14 +671,43 @@ impl<'a, M> Run<'a, M> {
             arena,
         } = p;
         enc.setArgumentTable(Some(table));
-        Self {
+        let nax = crate::device::known_profile(cache.device())
+            .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+        let sink = Encode {
             enc,
             table,
             cache,
+            rt,
+            nax,
+        };
+        Self::of(sink, weights, rope, step, partials, roped_k, arena)
+    }
+}
+
+impl<'a, M> Run<'a, M, &'a Keys> {
+    /// A bake's run of a step `step` of the model whose weights lie at `weights`: what it launches
+    /// keyed in `keys`.
+    pub fn baking(keys: &'a Keys, weights: &'a [u64], step: Step) -> Self {
+        let scratch = (BAKE_RUNTIME, 1);
+        Self::of(keys, weights, BAKE_RUNTIME, step, scratch, scratch, (BAKE_ARENA, BAKE_ARENA))
+    }
+}
+
+impl<'a, M, S: Sink> Run<'a, M, S> {
+    fn of(
+        sink: S,
+        weights: &'a [u64],
+        rope: u64,
+        step: Step,
+        partials: (u64, u64),
+        roped_k: (u64, u64),
+        arena: (u64, u64),
+    ) -> Self {
+        Self {
+            sink,
             weights,
             rope,
             step,
-            rt,
             partials: Span::new(partials.0, partials.1),
             roped_k: Span::new(roped_k.0, roped_k.1),
             arena: Rc::new(RefCell::new(Arena::new(arena.0, arena.1))),
@@ -498,21 +717,28 @@ impl<'a, M> Run<'a, M> {
             dispatches: Cell::new(0),
             fences: Cell::new(0),
             embedded: Cell::new(0),
-            has_nax: crate::device::known_profile(cache.device())
-                .is_some_and(|p| crate::targets::is_nax_capable(p.generation)),
             _model: PhantomData,
         }
     }
 
     /// Whether the device has the NAX matrix unit: the body its dense GEMMs run.
     pub fn has_nax(&self) -> bool {
-        self.has_nax
+        self.sink.nax()
     }
 
     /// The runtime buffer `kind`'s address and bytes.
     pub fn runtime(&self, kind: RuntimeBindingKind) -> Span {
-        let b = self.rt.buffer_for(kind);
-        Span::new(b.gpuAddress(), b.length() as u64)
+        self.sink.runtime(kind)
+    }
+
+    /// The step, as the kernels' declarations read it.
+    pub fn view(&self) -> StepView {
+        self.step.view()
+    }
+
+    /// The steps a kernel is chosen for ([`Sink::steps`]).
+    pub fn steps(&self) -> impl Iterator<Item = StepView> {
+        self.sink.steps(self.view())
     }
 
     /// The split attention's partials.
@@ -578,53 +804,15 @@ impl<'a, M> Run<'a, M> {
         p.addr.get()
     }
 
-    /// Encode declared kernel launch `d`: its fence, its pipeline, its bindings, its dispatch.
+    /// Launch declared kernel `d`: its fence, then it.
     pub fn dispatch(&self, d: Dispatch<'_>) {
         let reads: Vec<Span> = d.buffers.iter().map(|b| b.1).collect();
         let writes: Vec<Span> = (d.buffers.iter()).filter(|b| b.2).map(|b| b.1).collect();
         let fence = self.hazards.borrow_mut().fence(&reads, &writes);
         if fence != Fence::None {
-            let visibility = match fence {
-                Fence::Coherent => MTL4VisibilityOptions::Device,
-                _ => MTL4VisibilityOptions::None,
-            };
-            self.enc
-                .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    MTLStages::Dispatch,
-                    MTLStages::Dispatch,
-                    visibility,
-                );
             self.fences.set(self.fences.get() + 1);
         }
-        let key = PipelineKey::new(d.library, d.function, d.constants.to_vec());
-        let pipeline = (self.cache.get_or_build(&key))
-            .unwrap_or_else(|e| panic!("{}::{}: {e}", d.library, d.function));
-        let (tpt, cap) = (
-            d.threads.0 * d.threads.1 * d.threads.2,
-            pipeline.maxTotalThreadsPerThreadgroup(),
-        );
-        assert!(
-            tpt as usize <= cap,
-            "{}: {tpt} threads per threadgroup past its pipeline's {cap}",
-            d.function
-        );
-        self.enc.setComputePipelineState(&pipeline);
-        for &(index, span, _) in d.buffers {
-            // SAFETY: `span` is a resident buffer's device address the step binds.
-            unsafe { self.table.setAddress_atIndex(span.start, index as usize) };
-        }
-        let size = |(w, h, d): (u32, u32, u32)| MTLSize {
-            width: w as usize,
-            height: h as usize,
-            depth: d as usize,
-        };
-        let grid = crate::interpreter::metal::worker::scale_tg_for_num_tokens(
-            size(d.threadgroups),
-            d.scaling,
-            self.step.facts,
-        );
-        self.enc
-            .dispatchThreadgroups_threadsPerThreadgroup(grid, size(d.threads));
+        self.sink.launch(&d, fence, &self.step);
         self.dispatches.set(self.dispatches.get() + 1);
         // A write over the embedded rows leaves them there no longer.
         let embedded = Span::new(self.embedded.get(), 1);
@@ -695,8 +883,8 @@ impl<'a, M> Run<'a, M> {
     }
 
     /// Whether `layer` is in the model's layer set `S`.
-    pub fn in_set<S: LayerSet>(&self, layer: u32) -> bool {
-        S::LAYERS.contains(&layer)
+    pub fn in_set<L: LayerSet>(&self, layer: u32) -> bool {
+        L::LAYERS.contains(&layer)
     }
 
     /// An `if`: the arm `cond` takes.
@@ -724,13 +912,18 @@ pub struct Binds {
 }
 
 impl Binds {
+    /// Whether the forward runs a bucket of `rows` rows on a device whose GPU has the NAX matrix
+    /// unit when `nax`: past a verify-sized bucket, the prefill attention is NAX's.
+    pub fn serves(rows: u32, nax: bool) -> bool {
+        nax || rows <= crate::op_abi::METAL_VERIFY_ROWS
+    }
+
     /// The step of a bucket of `rows` rows, on a device whose GPU has the NAX matrix unit when
-    /// `nax`: past a verify-sized bucket, the prefill attention is NAX's.
+    /// `nax` ([`Binds::serves`]).
     pub fn step(&self, rows: u32, nax: bool) -> Option<StepFn> {
-        let prefill = rows > crate::op_abi::METAL_VERIFY_ROWS;
         (self.steps.iter())
             .find(|(m, _)| *m == rows)
-            .filter(|_| nax || !prefill)
+            .filter(|_| Self::serves(rows, nax))
             .map(|(_, f)| *f)
     }
 }
@@ -745,7 +938,7 @@ pub trait Forward: crate::interpreter::metal::BindSources {
     }
 }
 
-impl<M: Model> Run<'_, M> {
+impl<M: Model, S: Sink> Run<'_, M, S> {
     /// The step's inputs at `T` rows.
     pub fn inputs<T>(&self) -> Inputs<T> {
         Inputs {
@@ -764,6 +957,6 @@ impl<M: Model> Run<'_, M> {
             .expect("a forward's result is its lm_head GEMM, not yet encoded");
         k.out = Act::<T, D>::at(at).place;
         self.encode(k);
-        ops::gather_sampled_rows::<M, T, D>(self, at);
+        ops::gather_sampled_rows::<M, T, D, S>(self, at);
     }
 }

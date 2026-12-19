@@ -40,8 +40,6 @@
 //! - `bind(NAME = when(condition, expression))`: an optional constant, bound only where the
 //!   condition holds. `bind` may repeat; a clause may be an object-like macro naming clauses (one
 //!   constant set several kernels of a shader share).
-//! - `tape(slot = value)`: a slot the tape's pipeline key carries that the shader does not
-//!   declare — what the bake, built from the tape, keys the pipeline by.
 //! - `before(Step, …)`, `after(Step, …)`: the launches a candidate runs around its own, each a
 //!   declaration that claims nothing (a step), `Step(a = b, …)` its name `a` read as `b`. A
 //!   claim's buffers bind by name in every launch; any other is the op's fact.
@@ -51,9 +49,14 @@
 //!
 //! Expressions: integers, `+ - * / %`, comparisons, `&& || !`, parentheses, `max`, `min`, `multiple_of`,
 //! `div_ceil`, `next_pow2`, `clamp`, and names: a bound constant (its value), `<NAME>_SET` for an
-//! optional one (whether bound), else one of the op's facts — a `u32`, a `bool` where it stands as a
-//! condition, an `f32`/`i32`/`bool` bound whole to a constant of that type, a `Span` bound to a
-//! buffer, an `Elem` naming a symbol's element.
+//! optional one (whether bound), `step.<name>` a fact of the step ([`STEP`]: in a condition or a
+//! grid, never in what keys a launch), else one of the op's facts — a `u32`, a `bool` where it
+//! stands as a condition, an `f32`/`i32`/`bool` bound whole to a constant of that type, a `Span`
+//! bound to a buffer, an `Elem` naming a symbol's element.
+//!
+//! A pattern whose conditions read the step chooses once for each step its run presents
+//! (`Run::steps`): a run's own, one; a bake's, every value of those facts — so the bake keys every
+//! kernel some step can choose.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -61,6 +64,29 @@ use std::path::{Path, PathBuf};
 
 /// The element tags a symbol's `{name}` stands for, and the `Elem` each is.
 const ELEMS: [(&str, &str); 2] = [("f16", "F16"), ("bf16", "Bf16")];
+
+/// What a step is, as a declaration reads it (`step.<name>`): each a fact of the step, never of the
+/// model, with its type and what it is. A step's facts choose a kernel and size its launch but never
+/// key it — no constant, symbol or buffer reads one — and a condition reads only its `bool`s, every
+/// value of which the bake takes ([`write_kernels_rs`]'s `StepView::every`).
+const STEP: [(&str, &str, &str); 5] = [
+    ("decode", "bool", "Every sequence brings one row."),
+    ("one_seq", "bool", "It runs one sequence."),
+    ("unrotated", "bool", "Some sequence's block table holds an unrotated (bit-31) block."),
+    ("gathers", "bool", "It samples fewer rows than it runs: its sampled rows are gathered."),
+    ("seqs", "u32", "Its sequences."),
+];
+
+/// Where an expression may read the step (`step.<name>`).
+#[derive(Clone, Copy, PartialEq)]
+enum Steps {
+    /// Nowhere: a constant, a symbol, a buffer — what keys a launch.
+    No,
+    /// Its `bool`s: a condition.
+    Bools,
+    /// Any of it: a grid.
+    Any,
+}
 
 /// Write `kernels_generated.rs`: one function per pattern the `baked` shaders' kernels claim, and
 /// per op the facts its kernels read.
@@ -115,6 +141,25 @@ pub fn write_kernels_rs(out_dir: &Path, shader_dir: &Path, baked: &[PathBuf]) {
             camel(op)
         );
     }
+    let fields: String = (STEP.iter())
+        .map(|(n, t, doc)| format!("    /// {doc}\n    pub {n}: {t},\n"))
+        .collect();
+    let bools: Vec<&str> = STEP.iter().filter(|(_, t, _)| *t == "bool").map(|(n, _, _)| *n).collect();
+    let every: String = (bools.iter().enumerate())
+        .map(|(i, n)| format!("            {n}: b & {} != 0,\n", 1u32 << i))
+        .collect();
+    let _ = write!(
+        s,
+        "\n/// What a step is, as the kernels' declarations read it (`step.<name>`).\n\
+         #[derive(Clone, Copy, Debug)]\n\
+         pub struct StepView {{\n{fields}}}\n\n\
+         impl StepView {{\n    \
+             /// Every value of its conditions' facts, the rest `self`'s: each step a bake keys.\n    \
+             pub fn every(self) -> impl Iterator<Item = Self> {{\n        \
+                 (0..1u32 << {n}).map(move |b| Self {{\n{every}            ..self\n        }})\n    \
+             }}\n}}\n",
+        n = bools.len(),
+    );
     s.push_str(&code);
     std::fs::write(out_dir.join("kernels_generated.rs"), s).expect("write kernels_generated.rs");
 }
@@ -265,8 +310,6 @@ struct Candidate {
     requires: Vec<Vec<String>>,
     priority: i64,
     binds: Vec<Bind>,
-    /// Each slot the tape's key carries that its shader does not declare, and its value.
-    tape: Vec<(u32, String)>,
     grid: Vec<Vec<String>>,
     threads: Vec<Vec<String>>,
     scale: Option<(String, Option<String>)>,
@@ -346,14 +389,6 @@ impl Candidate {
                     when: Some(cond.clone()),
                     rhs: value.clone(),
                 }
-            })
-            .collect();
-        let tape = (take("tape").unwrap_or_default().iter())
-            .map(|t| match &t[..] {
-                [slot, eq, value] if eq == "=" && value.chars().all(|c| c.is_ascii_digit()) => {
-                    (slot.parse().unwrap_or_else(|_| panic!("{here}: tape slot `{slot}`")), value.clone())
-                }
-                other => panic!("{here}: `tape(slot = value)`: {other:?}"),
             })
             .collect();
         let three = |v: Option<Vec<Vec<String>>>, key: &str| {
@@ -471,7 +506,6 @@ impl Candidate {
             requires,
             priority,
             binds,
-            tape,
             grid,
             threads,
             scale,
@@ -540,12 +574,12 @@ impl Scope<'_> {
         Some(bind)
     }
 
-    /// `e` in Rust, of type `ty` (`u32`, `bool`): its names the kernel's constants and the op's
-    /// facts.
-    fn expr(&self, e: &[String], ty: &'static str, facts: &mut Facts) -> String {
+    /// `e` in Rust, of type `ty` (`u32`, `bool`): its names the kernel's constants, the op's facts
+    /// and, where `steps` allows, the step's.
+    fn expr(&self, e: &[String], ty: &'static str, steps: Steps, facts: &mut Facts) -> String {
         let here = self.c.here();
         let e: Vec<String> = e.iter().map(|t| renamed(t, self.renames)).collect();
-        let e = merge_literals(&e);
+        let e = step_terms(&merge_literals(&e));
         let mut out = String::new();
         let mut prev_word = false;
         // Each open parenthesis: whether it opens a call's arguments (each a `u32`).
@@ -568,6 +602,15 @@ impl Scope<'_> {
                 );
                 if t == "," { ", ".into() } else { t.clone() }
             } else if t.starts_with(|c: char| c.is_ascii_digit()) || t == "true" || t == "false" {
+                t.clone()
+            } else if let Some(name) = t.strip_prefix("step.") {
+                let (_, sty, _) = (STEP.iter().find(|(n, _, _)| *n == name))
+                    .unwrap_or_else(|| panic!("{here}: a step has no `{name}`"));
+                match steps {
+                    Steps::No => panic!("{here}: `{t}` keys a launch: a step's facts choose and size one"),
+                    Steps::Bools => assert_eq!(*sty, "bool", "{here}: a condition reads `{t}`, no `bool`: the bake takes each value a condition reads"),
+                    Steps::Any => {}
+                }
                 t.clone()
             } else if call {
                 match t.as_str() {
@@ -608,14 +651,15 @@ impl Scope<'_> {
         let rhs: Vec<String> = bind.rhs.iter().map(|t| renamed(t, self.renames)).collect();
         let rhs = merge_literals(&rhs);
         match k.rust {
-            "u32" => self.expr(&rhs, "u32", facts),
+            "u32" => self.expr(&rhs, "u32", Steps::No, facts),
             "i32" => match &rhs[..] {
                 [one] if one.chars().all(|c| c.is_ascii_digit()) => one.clone(),
-                _ => format!("({}) as i32", self.expr(&rhs, "u32", facts)),
+                _ => format!("({}) as i32", self.expr(&rhs, "u32", Steps::No, facts)),
             },
             ty => match &rhs[..] {
                 [one] if one.starts_with(|c: char| c.is_ascii_digit()) || one == "true" || one == "false" => one.clone(),
                 [one] => {
+                    assert!(one != "step", "{here}: `{}` keys a launch: a step's facts choose and size one", bind.lhs);
                     facts.note(one, ty, &here);
                     format!("f.{one}")
                 }
@@ -623,6 +667,20 @@ impl Scope<'_> {
             },
         }
     }
+}
+
+/// `e` with each `step . <name>` one term, `step.<name>`.
+fn step_terms(e: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in e {
+        if out.len() >= 2 && out[out.len() - 1] == "." && out[out.len() - 2] == "step" {
+            out.truncate(out.len() - 2);
+            out.push(format!("step.{t}"));
+        } else {
+            out.push(t.clone());
+        }
+    }
+    out
 }
 
 /// `e` with each `<digits> . <digits>` one literal.
@@ -674,7 +732,7 @@ fn emit_group(shape: &str, group: &[Candidate], steps: &HashMap<String, Candidat
         let here = c.here();
         let scope = Scope { c, renames: &[] };
         let mut conds: Vec<String> = (c.requires.iter())
-            .map(|r| scope.expr(r, "bool", facts))
+            .map(|r| scope.expr(r, "bool", Steps::Bools, facts))
             .collect();
         let stages = c.stages(steps);
         for (k, renames) in &stages {
@@ -693,7 +751,7 @@ fn emit_group(shape: &str, group: &[Candidate], steps: &HashMap<String, Candidat
                 conds.push(format!("matches!(({},), {})", holes.join(", "), pats.join(" | ")));
             }
         }
-        let call = format!("{function}_{}(run, f, ins, fresh)", c.name.to_ascii_lowercase());
+        let call = format!("{function}_{}(run, step, f, ins, fresh)", c.name.to_ascii_lowercase());
         if conds.is_empty() {
             assert_eq!(i, last, "`{shape}`: `{here}` has no condition, so no candidate past it runs");
         } else if i == last {
@@ -704,14 +762,16 @@ fn emit_group(shape: &str, group: &[Candidate], steps: &HashMap<String, Candidat
     }
     let total = branches.last().is_some_and(|(conds, _)| conds.is_empty());
     let ret = if total { format!("[Out; {n_out}]") } else { format!("Option<[Out; {n_out}]>") };
+    // A choice the step's facts make runs once a step: each value a bake keys, its own on a run.
+    let stepped = group.iter().any(|c| c.requires.iter().flatten().any(|t| t == "step"));
     let value = |call: &str| if total { call.to_owned() } else { format!("Some({call})") };
     let mut chain = String::new();
     for (conds, call) in &branches {
         if conds.is_empty() {
             if chain.is_empty() {
-                chain.push_str(call);
+                chain.push_str(&value(call));
             } else {
-                let _ = write!(chain, "{{\n        {call}\n    }}");
+                let _ = write!(chain, "{{\n        {}\n    }}", value(call));
             }
         } else {
             let cond = match &conds[..] {
@@ -724,12 +784,31 @@ fn emit_group(shape: &str, group: &[Candidate], steps: &HashMap<String, Candidat
     if !total {
         chain.push_str("{\n        None\n    }");
     }
+    let chain = match (stepped, total) {
+        (false, _) => format!("let step = run.view();\n    {chain}"),
+        (true, true) => format!(
+            "let mut out = None;\n    \
+             for step in run.steps() {{\n        \
+                 out = Some({chain});\n    \
+             }}\n    \
+             out.expect(\"a run presents a step\")"
+        ),
+        (true, false) => format!(
+            "let (mut out, mut every) = (None, true);\n    \
+             for step in run.steps() {{\n        \
+                 let o = {chain};\n        \
+                 every &= o.is_some();\n        \
+                 out = o.or(out);\n    \
+             }}\n    \
+             out.filter(|_| every)"
+        ),
+    };
     let order: Vec<String> = group.iter().map(|c| format!("`{}` ({})", c.name, c.priority)).collect();
     let _ = write!(
         s,
         "\n/// `{shape}`, its {n_in} inputs bound to `ins`: the first of its kernels by priority — {order} —\n\
          /// whose conditions `f` meets, launched; each op's value where it landed, innermost first.\n\
-         pub fn {function}<M>(\n    run: &Run<'_, M>,\n    f: &{facts_ty},\n    ins: [Span; {n_in}],\n    \
+         pub fn {function}<M, S: Sink>(\n    run: &Run<'_, M, S>,\n    f: &{facts_ty},\n    ins: [Span; {n_in}],\n    \
          fresh: &mut dyn FnMut() -> Span,\n) -> {ret} {{\n    {chain}\n}}\n{bodies}",
         order = order.join(", "),
     );
@@ -799,13 +878,10 @@ fn emit_candidate(
                     fixed.push(ctor(&local(&bind.lhs)));
                 }
                 Some(cond) => {
-                    let cond = scope.expr(cond, "bool", facts);
+                    let cond = scope.expr(cond, "bool", Steps::No, facts);
                     optional.push(format!("({cond}).then(|| {})", ctor(&value)));
                 }
             }
-        }
-        for (slot, v) in &k.tape {
-            fixed.push(format!("C::uint({slot}, {v})"));
         }
         let mut buffers = Vec::new();
         for b in &k.buffers {
@@ -840,7 +916,7 @@ fn emit_candidate(
             buffers.push(format!("({}, {span}, {written})", b.index));
         }
         let three = |e: &[Vec<String>], facts: &mut Facts| {
-            let v: Vec<String> = e.iter().map(|x| scope.expr(x, "u32", facts)).collect();
+            let v: Vec<String> = e.iter().map(|x| scope.expr(x, "u32", Steps::Any, facts)).collect();
             format!("({}, {}, {})", v[0], v[1], v[2])
         };
         let grid = three(&k.grid, facts);
@@ -906,10 +982,12 @@ fn emit_candidate(
         assert!(bound.contains(name), "{here}: its claim's `{name}` is no buffer of its launches");
     }
     let fresh_param = if fresh { "fresh" } else { "_fresh" };
+    let reads_step = stages.iter().any(|(k, _)| k.grid.iter().chain(&k.threads).flatten().any(|t| t == "step"));
+    let step_param = if reads_step { "step" } else { "_step" };
     let _ = write!(
         s,
         "\n/// `{shape}` by `{name}`.\n\
-         fn {function}_{lower}<M>(\n    run: &Run<'_, M>,\n    f: &{facts_ty},\n    \
+         fn {function}_{lower}<M, S: Sink>(\n    run: &Run<'_, M, S>,\n    {step_param}: StepView,\n    f: &{facts_ty},\n    \
          ins: [Span; {n_in}],\n    {fresh_param}: &mut dyn FnMut() -> Span,\n) -> [Out; {n_out}] {{\n\
          {body}    [{outs}]\n}}\n",
         shape = c.claim().shape(),

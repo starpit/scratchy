@@ -1192,13 +1192,18 @@ fn unsigned(n: u32) -> TokenStream {
 static NAMED: std::sync::Mutex<std::collections::BTreeMap<String, PipelineKey>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// `key`'s baked kernel, as the path of its `static` in the crate-root `__metal_bake` module
-/// ([`bake_module`]).
-pub fn kernel_ref(key: &PipelineKey) -> TokenStream {
+/// The name of `key`'s baked kernel's `static` ([`bake_items`]).
+pub fn kernel_name(key: &PipelineKey) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
     key.hash(&mut hasher);
-    let name = format!("K_{:016X}", hasher.finish());
+    format!("K_{:016X}", hasher.finish())
+}
+
+/// `key`'s baked kernel, as the path of its `static` in the crate-root `__metal_bake` module
+/// ([`bake_module`]).
+pub fn kernel_ref(key: &PipelineKey) -> TokenStream {
+    let name = kernel_name(key);
     let mut named = NAMED.lock().unwrap();
     let prior = named.entry(name.clone()).or_insert_with(|| key.clone());
     assert!(prior == key, "metal bake: {prior:?} and {key:?} hash alike");
@@ -1207,10 +1212,14 @@ pub fn kernel_ref(key: &PipelineKey) -> TokenStream {
 }
 
 /// The items of the crate-root `__metal_bake` module: every kernel [`kernel_ref`] named, baked
-/// ([`aot::bake`]), as a `BakedKernel` static under its name, beside one `static` per metallib —
-/// a bake batch's, which its kernels share.
+/// ([`bake_items`]).
 pub fn bake_module() -> TokenStream {
-    let named = std::mem::take(&mut *NAMED.lock().unwrap());
+    bake_items(std::mem::take(&mut *NAMED.lock().unwrap()))
+}
+
+/// Each of `named`'s kernels baked ([`aot::bake`]), as a `BakedKernel` static under its name,
+/// beside one `static` per metallib — a bake batch's, which its kernels share.
+pub fn bake_items(named: impl IntoIterator<Item = (String, PipelineKey)>) -> TokenStream {
     let (names, keys): (Vec<String>, Vec<PipelineKey>) = named.into_iter().unzip();
     let bake = aot::bake(&keys);
     eprintln!(

@@ -30,9 +30,8 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_SPLITS, 34);
 INST_NAX_PAGED(f16, half)
 INST_NAX_PAGED(bf16, bfloat)
 
-// The paged attention's constants (`AttentionPrefillPagedConstants`): the cache's shape, and the
-// rope its unrotated keys are re-roped on read with. Slots 13 (the span-index unit) and 99 (the
-// debug mode) are the tape's key's.
+// The paged attention's constants: the cache's shape, and the rope its unrotated keys are re-roped
+// on read with.
 #define NAXP_PAGED \
     bind(NAXP_HEAD_DIM = head_dim, NAXP_NUM_Q_HEADS = nq, NAXP_NUM_KV_HEADS = nkv, \
          NAXP_SCALE = scale, NAXP_BLOCK_SIZE = page, NAXP_MAX_BLOCKS_PER_SEQ = cap, \
@@ -40,8 +39,7 @@ INST_NAX_PAGED(bf16, bfloat)
          NAXP_ROT_DIM = when(rope_on_read, rot), \
          NAXP_ROT_AT_FC = when(rope_on_read && rot_at != 0, rot_at), \
          NAXP_PAIR_OFF = when(rope_on_read, pair_off), \
-         NAXP_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step)), \
-    tape(13 = 1, 99 = 0)
+         NAXP_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step))
 
 // The tile (`NaxTile`), and the cache the attention reads, staged.
 #define NAXP_ATTENTION \
@@ -68,7 +66,7 @@ SCRATCHY_DECLARE(RopeOnceNax,
 SCRATCHY_DECLARE(NaxPagedOneSeq,
     symbol(attention_nax_paged_{act}),
     claims(attention(Q) -> O),
-    requires(nax, nax_wn == 1, seqs == 1, rope_on_read),
+    requires(nax, nax_wn == 1, step.one_seq, rope_on_read),
     priority(4),
     NAXP_ATTENTION,
     bind(k_scratch = roped, span_ids = span_ids, NAXP_ROPE_ON_READ = 1),
@@ -77,7 +75,7 @@ SCRATCHY_DECLARE(NaxPagedOneSeq,
 SCRATCHY_DECLARE(NaxPagedWideOneSeq,
     symbol(attention_nax_paged_wide_{act}),
     claims(attention(Q) -> O),
-    requires(nax, nax_wn > 1, seqs == 1, rope_on_read),
+    requires(nax, nax_wn > 1, step.one_seq, rope_on_read),
     priority(3),
     NAXP_ATTENTION,
     bind(k_scratch = roped, span_ids = span_ids, NAXP_ROPE_ON_READ = 1),
@@ -86,7 +84,7 @@ SCRATCHY_DECLARE(NaxPagedWideOneSeq,
 SCRATCHY_DECLARE(NaxPaged,
     symbol(attention_nax_paged_{act}),
     claims(attention(Q) -> O),
-    requires(nax, nax_wn == 1, !unrotated),
+    requires(nax, nax_wn == 1, !step.unrotated),
     priority(2),
     NAXP_ATTENTION,
     before(KvStage(cache = cache_k, codes = codes_k, scales = scales_k),
@@ -94,7 +92,7 @@ SCRATCHY_DECLARE(NaxPaged,
 SCRATCHY_DECLARE(NaxPagedWide,
     symbol(attention_nax_paged_wide_{act}),
     claims(attention(Q) -> O),
-    requires(nax, nax_wn > 1, !unrotated),
+    requires(nax, nax_wn > 1, !step.unrotated),
     priority(1),
     NAXP_ATTENTION,
     before(KvStage(cache = cache_k, codes = codes_k, scales = scales_k),

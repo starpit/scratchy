@@ -2703,7 +2703,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             FORWARD_TABLE.to_vec()
         }
     };
-    let genfwd = crate::forward::module(cx, &weights);
+    let genfwd = crate::forward::module(cx, &weights, &metal_cap_ladder);
     let items = quote! {
         #items
         #genfwd

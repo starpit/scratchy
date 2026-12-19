@@ -71,8 +71,12 @@ fn struct_fields(weights: &TokenStream) -> Vec<String> {
 }
 
 /// The model's `genfwd` module, when Metal runs every op its carrier calls; `weights` is the
-/// model's `Weights` struct, whose tensors its forward reads.
-pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
+/// model's `Weights` struct, whose tensors its forward reads, and `caps` its KV cap rungs.
+pub(crate) fn module(
+    cx: &ModelCx<'_>,
+    weights: &TokenStream,
+    caps: &[scratchy_target_metal::tape::ids::MaxBlocksPerSeq],
+) -> TokenStream {
     let none = quote! {
         #[cfg(scratchy_target = "metal")]
         impl ::scratchy_target_metal::run::Forward for Weights {}
@@ -144,6 +148,8 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
     let fields = struct_fields(weights);
     let mut slot = 0u32;
     let (mut decls, mut inits, mut pushes) = (Vec::new(), Vec::new(), Vec::new());
+    // Each tensor the forward reads: its field, and the member holding its bytes.
+    let mut tensors: Vec<(String, TokenStream)> = Vec::new();
     for (field, ty) in parts.weights {
         let (f, t) = (tokens(field), tokens(ty));
         decls.push(quote! { pub #f: Decl<#t> });
@@ -177,7 +183,20 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
                 (packed.clone(), before)
             }
         };
-        let held = tokens(&held);
+        let tensor = match tensors.iter().position(|(h, _)| *h == held) {
+            Some(t) => {
+                assert_eq!(
+                    tensors[t].1.to_string(),
+                    member.to_string(),
+                    "forward: `{held}`'s parts are one tensor's"
+                );
+                t
+            }
+            None => {
+                tensors.push((held.clone(), member));
+                tensors.len() - 1
+            }
+        } as u32;
         let offset = match after {
             Some(t) => {
                 let t = tokens(t);
@@ -187,7 +206,7 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
         };
         pushes.push(quote! {
             for l in 0..#n {
-                a.push(tensor_addr(w.#held(l).#member) #offset);
+                a.push(at(#tensor, l) #offset);
             }
         });
     }
@@ -196,9 +215,15 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
     let scale = attention.scale().get();
     let page = attention.base().page().get();
     // A step at each bucket's rows.
-    let steps = (cx.workloads.num_tokens_points().into_iter())
+    let buckets: Vec<u32> = (cx.workloads.num_tokens_points().into_iter())
         .filter_map(|m| u32::try_from(m).ok())
-        .map(|m| quote! { (#m, step::<Rows<#m>>) });
+        .collect();
+    let steps = buckets.iter().map(|m| quote! { (#m, step::<Rows<#m>>) });
+    let tensor_arms = tensors.iter().enumerate().map(|(t, (held, member))| {
+        let (t, held) = (t as u32, tokens(held));
+        quote! { #t => tensor_addr(w.#held(l).#member), }
+    });
+    let caps = caps.iter().map(|c| c.get());
     quote! {
         /// The model's forward on Metal: its carrier's program over `run`'s ops.
         #[cfg(scratchy_target = "metal")]
@@ -222,24 +247,52 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
             pub const WEIGHTS: Weights = Weights {
                 #(#inits,)*
             };
-            /// The address of every tensor the forward reads, in slot order.
-            pub fn addresses(w: &super::Weights) -> ::std::vec::Vec<u64> {
+            /// The address of every slot, in order: tensor `t`'s layer `l` at `at(t, l)`.
+            pub fn place(at: impl Fn(u32, u32) -> u64) -> ::std::vec::Vec<u64> {
                 let mut a = ::std::vec::Vec::new();
                 #(#pushes)*
                 a
             }
-            /// One step of a bucket of `T` rows: the forward, its logits landed at `logits`.
-            pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
-                let tr = Run::<Consts>::new(parts);
-                let out = forward::<T>(&tr, &WEIGHTS, tr.inputs());
+            /// The address of every tensor the forward reads, in slot order.
+            pub fn addresses(w: &super::Weights) -> ::std::vec::Vec<u64> {
+                place(|t, l| match t {
+                    #(#tensor_arms)*
+                    _ => unreachable!("tensor {t} is no field the forward reads"),
+                })
+            }
+            /// The KV cap rungs a step runs at.
+            pub const CAPS: &[u32] = &[#(#caps),*];
+            /// The forward at `T` rows on `tr`, its logits landed at `logits`: its dispatches,
+            /// fences and arena peak.
+            fn run<T: Dim, S: Sink>(tr: Run<'_, Consts, S>, logits: u64) -> (u32, u32, u64) {
+                let out = forward::<T, S>(&tr, &WEIGHTS, tr.inputs());
                 tr.land(out, logits);
                 tr.counts()
             }
+            /// One step of a bucket of `T` rows: the forward, its logits landed at `logits`.
+            pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
+                run::<T, _>(Run::new(parts), logits)
+            }
             /// Each bucket's rows and its step.
             pub static STEPS: &[(u32, StepFn)] = &[#(#steps),*];
+            /// Key every pipeline a step launches — at each bucket, KV cap rung and step a run
+            /// on `keys`' device presents — in `keys`.
+            pub fn bake(keys: &Keys) {
+                let weights = place(Keys::weight);
+                for &cap in CAPS {
+                    #(
+                        if Binds::serves(#buckets, keys.nax()) {
+                            run::<Rows<#buckets>, _>(
+                                Run::baking(keys, &weights, Step::baking(#buckets, cap)),
+                                Keys::LOGITS,
+                            );
+                        }
+                    )*
+                }
+            }
             /// The forward at `T` rows.
-            pub fn forward<T: Dim>(
-                tr: &Run<'_, Consts>,
+            pub fn forward<T: Dim, S: Sink>(
+                tr: &Run<'_, Consts, S>,
                 w: &Weights,
                 inputs: Inputs<T>,
             ) -> Act<T, VocabSize> {

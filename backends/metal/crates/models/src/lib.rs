@@ -54,6 +54,10 @@ mod __metal_bake {
 // off the modules it emitted.
 include!(concat!(env!("OUT_DIR"), "/metal_models.rs"));
 
+// Every model with a forward on Metal, beside its bake — listed by the build script off the
+// modules it emitted.
+include!(concat!(env!("OUT_DIR"), "/metal_forwards.rs"));
+
 #[cfg(compiled_arch = "commandr")]
 #[path = "arch/commandr.rs"]
 pub mod commandr;

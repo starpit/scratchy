@@ -8,20 +8,20 @@ use std::rc::Rc;
 
 use super::kernels::{self, Out};
 use super::{
-    Act, BlockTable, Dim, KvLayer, Lazy, LazyKind, Model, Place, Rotary, Run, Span, Tokens, W1, W2,
+    Act, BlockTable, Dim, KvLayer, Lazy, LazyKind, Model, Place, Rotary, Run, Sink, Span, Tokens, W1,
+    W2,
 };
-use crate::interpreter::metal::worker::gate_matches;
 use crate::kv_int8::Int8DecodeShape;
 use crate::op_abi::METAL_VERIFY_ROWS;
 use crate::steel_paged::NaxTile;
 use crate::tape::facts;
 use crate::tape::ids::LayerId;
 use crate::tape::kernel_constants::RopeLanes;
-use crate::tape::lowered::{RuntimeBindingKind as Rt, RuntimeGate};
+use crate::tape::lowered::RuntimeBindingKind as Rt;
 use crate::tape::lowering::rope_lanes;
 use scratchy_ir::model_facts::AttnClass;
 
-impl<M> Run<'_, M> {
+impl<M, S: Sink> Run<'_, M, S> {
     /// `p`'s value, written: what it waits on encoded. Its span.
     fn need(&self, p: &Rc<Place>) -> Span {
         self.need_all(&[p]);
@@ -104,8 +104,8 @@ impl<M> Run<'_, M> {
 }
 
 /// `table[ids]`: each row's embedding.
-pub fn embed<M: Model, T: Dim, V: Dim, D: Dim>(
-    tr: &Run<'_, M>,
+pub fn embed<M: Model, T: Dim, V: Dim, D: Dim, S: Sink>(
+    tr: &Run<'_, M, S>,
     ids: Tokens<T>,
     table: W2<V, D>,
 ) -> Act<T, D> {
@@ -127,7 +127,7 @@ pub fn embed<M: Model, T: Dim, V: Dim, D: Dim>(
 /// RMS-normalize each row of `x` by gain `w`: deferred, so a reader needing it with others encodes
 /// it in their wave — and, when `x` is a residual sum not yet taken, the sum taken in the same
 /// pass (`rmsnorm(add(_, _), _)`): stored over `x`, the normed row wherever its kernel lands it.
-pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>) -> Act<T, D> {
+pub fn rmsnorm<M: Model, T: Dim, D: Dim, S: Sink>(tr: &Run<'_, M, S>, x: Act<T, D>, w: W1<D>) -> Act<T, D> {
     let f = M::FACTS;
     let (act, gain) = (f.act_dtype().into(), f.scale_dtype().into());
     let (eps, offset) = (f.eps().get(), f.norm_offset().get());
@@ -182,8 +182,8 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
 }
 
 /// `x · w`: deferred, so its reader may fuse it.
-pub fn gemm<M: Model, T: Dim, K: Dim, N: Dim>(
-    tr: &Run<'_, M>,
+pub fn gemm<M: Model, T: Dim, K: Dim, N: Dim, S: Sink>(
+    tr: &Run<'_, M, S>,
     x: Act<T, K>,
     w: W2<K, N>,
 ) -> Act<T, N> {
@@ -207,23 +207,23 @@ pub fn gemm<M: Model, T: Dim, K: Dim, N: Dim>(
 }
 
 /// `[T, Hd · H]` as `[H · T, Hd]`: each head a row of its own, the same bytes.
-pub fn split_heads<M, T: Dim, Hd: Dim, H: Dim>(
-    _tr: &Run<'_, M>,
+pub fn split_heads<M, T: Dim, Hd: Dim, H: Dim, S: Sink>(
+    _tr: &Run<'_, M, S>,
     x: Act<T, super::Mul<Hd, H>>,
 ) -> Act<super::Mul<H, T>, Hd> {
     Act::of(x.place)
 }
 
 /// `[H · T, Hd]` as `[T, Hd · H]`: [`split_heads`]' inverse.
-pub fn merge_heads<M, T: Dim, Hd: Dim, H: Dim>(
-    _tr: &Run<'_, M>,
+pub fn merge_heads<M, T: Dim, Hd: Dim, H: Dim, S: Sink>(
+    _tr: &Run<'_, M, S>,
     x: Act<super::Mul<H, T>, Hd>,
 ) -> Act<T, super::Mul<Hd, H>> {
     Act::of(x.place)
 }
 
 /// `silu(x)`: a GEMM's, taken by the product its gated MLP forms.
-pub fn silu<M, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
+pub fn silu<M, T: Dim, D: Dim, S: Sink>(tr: &Run<'_, M, S>, x: Act<T, D>) -> Act<T, D> {
     assert!(
         tr.silu_lazy(&x.place),
         "silu reads a gate projection, fused into its gated MLP's product"
@@ -233,7 +233,7 @@ pub fn silu<M, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
 
 /// `a · b`: a gated MLP's `silu(x · gate) · (x · up)`, one kernel over the packed `[gate; up]`
 /// rows — a GEMV at one row, a 32×32-tiled GEMM at more.
-pub fn mul<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
+pub fn mul<M: Model, T: Dim, D: Dim, S: Sink>(tr: &Run<'_, M, S>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
     let (gate, up) = (tr.take_lazy(&a.place), tr.take_lazy(&b.place));
     let (
         Some(Lazy {
@@ -280,7 +280,7 @@ pub fn mul<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>
 }
 
 /// `a + b`: deferred into `b`, the residual, for the norm that reads the sum.
-pub fn add<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
+pub fn add<M, T: Dim, D: Dim, S: Sink>(tr: &Run<'_, M, S>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
     tr.defer_add(&b, a);
     b
 }
@@ -302,8 +302,8 @@ impl<T, D> super::Share for Folded<T, D> {
 }
 
 /// `rope(q), rope(k), v`, appended to layer `kv`'s cache: folded into the attention reading them.
-pub fn rope_append<M, T: Dim, Q: Dim, K: Dim, V: Dim>(
-    _tr: &Run<'_, M>,
+pub fn rope_append<M, T: Dim, Q: Dim, K: Dim, V: Dim, S: Sink>(
+    _tr: &Run<'_, M, S>,
     q: Act<T, Q>,
     k: Act<T, K>,
     v: Act<T, V>,
@@ -320,8 +320,8 @@ pub fn rope_append<M, T: Dim, Q: Dim, K: Dim, V: Dim>(
 
 /// Causal attention of `q` over layer `kv`'s cache with `k`, `v` appended — the rope and the
 /// append fused into the attention's kernels where one claims them, else run first.
-pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
-    tr: &Run<'_, M>,
+pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim, S: Sink>(
+    tr: &Run<'_, M, S>,
     q: Folded<T, super::Mul<Hd, H>>,
     k: Folded<T, super::Mul<Hd, Kv>>,
     v: Folded<T, super::Mul<Vd, Kv>>,
@@ -391,9 +391,6 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
         key_group: shape.key_group(),
         combine_groups: shape.combine_groups(),
         verify_rows: METAL_VERIFY_ROWS,
-        decode_step: s.facts.num_tokens == s.facts.num_seqs,
-        seqs: s.facts.num_seqs,
-        unrotated: s.facts.unrotated_blocks,
         nax: tr.has_nax() && tile.is_some(),
         nax_bq: tile.map_or(0, NaxTile::bq),
         nax_bk: tile.map_or(0, NaxTile::bk),
@@ -428,8 +425,8 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
 
 /// The step's sampled rows of the logits at `at` gathered to their front, in place — unless it
 /// samples every row.
-pub(super) fn gather_sampled_rows<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, at: u64) {
-    if !gate_matches(Some(RuntimeGate::UnlessEveryRowSampled), tr.step.facts) {
+pub(super) fn gather_sampled_rows<M: Model, T: Dim, D: Dim, S: Sink>(tr: &Run<'_, M, S>, at: u64) {
+    if !tr.steps().any(|s| s.gathers) {
         return;
     }
     let facts = kernels::GatherSampledRowsFacts {
@@ -447,6 +444,6 @@ pub(super) fn gather_sampled_rows<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, at:
 }
 
 /// Capture `x` for a drafter: a model with no drafter captures no layer.
-pub fn capture_hidden<M, T: Dim, D: Dim>(_tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
+pub fn capture_hidden<M, T: Dim, D: Dim, S: Sink>(_tr: &Run<'_, M, S>, x: Act<T, D>) -> Act<T, D> {
     x
 }

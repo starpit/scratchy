@@ -5,7 +5,7 @@
 //! facts, its grid the declaration's. An op hands it its inputs and facts; nothing here or in the
 //! ops names a kernel.
 
-use super::{Dispatch, Run, Span};
+use super::{Dispatch, Run, Sink, Span};
 use crate::specialized_pipeline_cache::ConstantValue as C;
 use crate::tape::ids::BucketM;
 use crate::tape::lowered::{MScaleAxis, MScaling, MetalDtype};
