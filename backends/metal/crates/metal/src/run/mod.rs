@@ -389,21 +389,6 @@ pub trait Model {
     const PAGE: u32;
 }
 
-/// One dispatch: its pipeline, grid, bindings (`(index, address)`), and what it reads and writes.
-pub struct Launch<'k> {
-    pub library: &'static str,
-    pub function: &'static str,
-    pub constants: &'k [ConstantValue],
-    pub threadgroups: (u32, u32, u32),
-    pub threads: (u32, u32, u32),
-    pub binds: &'k [(u8, u64)],
-    pub reads: &'k [Span],
-    pub writes: &'k [Span],
-    /// The grid's axis scaled to the step's live rows (and the one set to its sequences), as the
-    /// tape's command scales it.
-    pub scaling: Option<MScaling>,
-}
-
 /// A declared kernel's launch (`kernels`): its buffers each bound at its index, read, and
 /// written where the kernel writes it.
 pub struct Dispatch<'k> {
@@ -593,27 +578,11 @@ impl<'a, M> Run<'a, M> {
         p.addr.get()
     }
 
-    /// Encode declared kernel launch `d`.
+    /// Encode declared kernel launch `d`: its fence, its pipeline, its bindings, its dispatch.
     pub fn dispatch(&self, d: Dispatch<'_>) {
-        let binds: Vec<(u8, u64)> = d.buffers.iter().map(|&(i, s, _)| (i, s.start)).collect();
         let reads: Vec<Span> = d.buffers.iter().map(|b| b.1).collect();
         let writes: Vec<Span> = (d.buffers.iter()).filter(|b| b.2).map(|b| b.1).collect();
-        self.launch(Launch {
-            library: d.library,
-            function: d.function,
-            constants: d.constants,
-            threadgroups: d.threadgroups,
-            threads: d.threads,
-            binds: &binds,
-            reads: &reads,
-            writes: &writes,
-            scaling: d.scaling,
-        });
-    }
-
-    /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
-    pub fn launch(&self, l: Launch<'_>) {
-        let fence = self.hazards.borrow_mut().fence(l.reads, l.writes);
+        let fence = self.hazards.borrow_mut().fence(&reads, &writes);
         if fence != Fence::None {
             let visibility = match fence {
                 Fence::Coherent => MTL4VisibilityOptions::Device,
@@ -627,22 +596,22 @@ impl<'a, M> Run<'a, M> {
                 );
             self.fences.set(self.fences.get() + 1);
         }
-        let key = PipelineKey::new(l.library, l.function, l.constants.to_vec());
+        let key = PipelineKey::new(d.library, d.function, d.constants.to_vec());
         let pipeline = (self.cache.get_or_build(&key))
-            .unwrap_or_else(|e| panic!("{}::{}: {e}", l.library, l.function));
+            .unwrap_or_else(|e| panic!("{}::{}: {e}", d.library, d.function));
         let (tpt, cap) = (
-            l.threads.0 * l.threads.1 * l.threads.2,
+            d.threads.0 * d.threads.1 * d.threads.2,
             pipeline.maxTotalThreadsPerThreadgroup(),
         );
         assert!(
             tpt as usize <= cap,
             "{}: {tpt} threads per threadgroup past its pipeline's {cap}",
-            l.function
+            d.function
         );
         self.enc.setComputePipelineState(&pipeline);
-        for &(index, addr) in l.binds {
-            // SAFETY: `addr` is a resident buffer's device address the step binds.
-            unsafe { self.table.setAddress_atIndex(addr, index as usize) };
+        for &(index, span, _) in d.buffers {
+            // SAFETY: `span` is a resident buffer's device address the step binds.
+            unsafe { self.table.setAddress_atIndex(span.start, index as usize) };
         }
         let size = |(w, h, d): (u32, u32, u32)| MTLSize {
             width: w as usize,
@@ -650,16 +619,16 @@ impl<'a, M> Run<'a, M> {
             depth: d as usize,
         };
         let grid = crate::interpreter::metal::worker::scale_tg_for_num_tokens(
-            size(l.threadgroups),
-            l.scaling,
+            size(d.threadgroups),
+            d.scaling,
             self.step.facts,
         );
         self.enc
-            .dispatchThreadgroups_threadsPerThreadgroup(grid, size(l.threads));
+            .dispatchThreadgroups_threadsPerThreadgroup(grid, size(d.threads));
         self.dispatches.set(self.dispatches.get() + 1);
         // A write over the embedded rows leaves them there no longer.
         let embedded = Span::new(self.embedded.get(), 1);
-        if l.writes.iter().any(|w| w.overlaps(embedded)) {
+        if writes.iter().any(|w| w.overlaps(embedded)) {
             self.embedded.set(0);
         }
     }
