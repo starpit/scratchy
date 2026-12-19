@@ -165,6 +165,21 @@ pub mod steel_paged {
             self.bq
         }
 
+        /// The keys a step takes.
+        pub fn bk(self) -> u32 {
+            self.bk
+        }
+
+        /// Its warps along the Q rows.
+        pub fn wm(self) -> u32 {
+            self.wm
+        }
+
+        /// Its warps along the head dims.
+        pub fn wn(self) -> u32 {
+            self.wn
+        }
+
         /// The tile's constants (`NAXP_TILE_*`, slots 30..=33).
         pub fn constants(self) -> [crate::specialized_pipeline_cache::ConstantValue; 4] {
             use crate::specialized_pipeline_cache::ConstantValue as C;

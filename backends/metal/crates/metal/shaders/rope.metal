@@ -319,6 +319,24 @@ kernel void rope_append_bf16_specialized(
 }
 #endif
 
+// The rope of a step's queries and keys, in place, and its keys and values appended to the int8
+// store: a threadgroup a (row, query head), a thread a head dim. Past one row; at one, the int8
+// decode folds it in (`DecodeInt8Fold`).
+SCRATCHY_DECLARE(RopeAppend,
+    symbol(rope_append_{act}_specialized),
+    claims(rope_append(q_inout, k_inout, v_inout, positions) -> q_inout),
+    bind(cos_sin = rope, slot_mapping = slots, kv_cache_k = cache_k, kv_cache_v = cache_v,
+         kv_codes_k = codes_k, kv_scales_k = scales_k, kv_codes_v = codes_v, kv_scales_v = scales_v,
+         ROPE_HEAD_DIM = head_dim, ROPE_NUM_Q_HEADS = nq, ROPE_NUM_KV_HEADS = nkv, ROPE_ROT_DIM = rot,
+         ROPE_ROT_AT_FC = when(rot_at != 0, rot_at), ROPE_BLOCK_SIZE = page,
+         ROPE_BLOCKS_PER_CHUNK = blocks_per_chunk, ROPE_PAIR_OFF = pair_off,
+         ROPE_PAIR_STEP_FC = when(pair_step != 1, pair_step),
+         ROPE_ROPE_ON_READ = when(rope_on_read, 1), ROPE_KV_INT8 = 1),
+    grid(rows, nq, 1),
+    threads(head_dim, 1, 1),
+    scale(x),
+    writes(kv_cache_k, kv_cache_v))
+
 // ---------------------------------------------------------------------------
 // rope_append_normed_* — Gemma4 per-head norm prologue + RoPE + paged write
 //

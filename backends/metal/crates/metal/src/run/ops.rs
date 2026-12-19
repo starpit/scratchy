@@ -13,33 +13,15 @@ use super::{
 use crate::interpreter::metal::worker::gate_matches;
 use crate::kv_int8::Int8DecodeShape;
 use crate::op_abi::METAL_VERIFY_ROWS;
-use crate::specialized_pipeline_cache::ConstantValue as C;
 use crate::steel_paged::NaxTile;
-use crate::tape::continuation_witness::{KvAxis, KvGeometry};
-use crate::tape::ids::{self, BucketM, LayerId};
-use crate::tape::kernel_constants::{
-    AttentionPrefillPagedConstants, KvInt8Constants,
-    KvStageConstants, RopeAppendConstants,
-};
-use crate::tape::lowered::{
-    MScaleAxis, MScaling, RuntimeBindingKind as Rt, RuntimeGate, SetAxis,
-};
-use crate::tape::lowering::{
-    kv_stage_threads_per_threadgroup,
-    rope_lanes, rope_on_read_params,
-};
+use crate::tape::facts;
+use crate::tape::ids::LayerId;
+use crate::tape::kernel_constants::RopeLanes;
+use crate::tape::lowered::{RuntimeBindingKind as Rt, RuntimeGate};
+use crate::tape::lowering::rope_lanes;
 use scratchy_ir::model_facts::AttnClass;
 
 impl<M> Run<'_, M> {
-    /// A grid's `axis` scaled to the step's live rows, of its bucket's.
-    fn live(&self, axis: MScaleAxis) -> Option<MScaling> {
-        Some(MScaling {
-            axis,
-            bucket_m: BucketM(self.step.rows),
-            set_axis: None,
-        })
-    }
-
     /// `p`'s value, written: what it waits on encoded. Its span.
     fn need(&self, p: &Rc<Place>) -> Span {
         self.need_all(&[p]);
@@ -88,6 +70,12 @@ impl<M> Run<'_, M> {
             .map(|k| k.out.clone())
             .collect();
         self.need_all(&readers.iter().collect::<Vec<_>>());
+    }
+
+    /// Whether `p` holds the step's embedded rows: placed over them, nothing written there since.
+    fn is_embedded(&self, p: &Place) -> bool {
+        let addr = p.addr.get();
+        addr != 0 && addr == self.embedded.get()
     }
 
     /// `p`'s span, placed: what the op writing it binds.
@@ -145,6 +133,7 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
     let (eps, offset) = (f.eps().get(), f.norm_offset().get());
     let (rows, width) = (T::N, D::N);
     let Some(delta) = tr.take_pending(&x) else {
+        let embedded = tr.is_embedded(&x.place);
         let out = tr.act::<T, D>();
         tr.defer(Lazy {
             x: x.place,
@@ -158,6 +147,7 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
                     offset,
                     rows,
                     width,
+                    embedded,
                 },
             },
         });
@@ -167,14 +157,14 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
     tr.flush_readers(&x.place);
     tr.flush_readers(&delta.place);
     let (d, xs) = (delta.place.span(), x.place.span());
-    let facts = kernels::RmsnormAddFacts {
+    let facts = kernels::RmsnormFacts {
         act,
         gain,
         eps,
         offset,
         rows,
         width,
-        embedded: xs.start == tr.embedded.get(),
+        embedded: tr.is_embedded(&x.place),
     };
     let mut fresh = None;
     let [sum, normed] = kernels::rmsnorm_add(tr, &facts, [xs, d, Span::at(w.addr)], &mut || {
@@ -276,7 +266,7 @@ pub fn mul<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>
     );
     let x = tr.need(&x);
     let out = tr.act::<T, D>();
-    let facts = kernels::MulSiluGemmGemmFacts {
+    let facts = kernels::MulFacts {
         act: M::FACTS.act_dtype().into(),
         rows: T::N,
         n: D::N,
@@ -328,49 +318,8 @@ pub fn rope_append<M, T: Dim, Q: Dim, K: Dim, V: Dim>(
     )
 }
 
-/// What every attention kernel of a layer binds of the step: its runtime buffers.
-struct LayerBufs {
-    seq_used: Span,
-    cu_seqlens: Span,
-    table: Span,
-    cache_k: Span,
-    cache_v: Span,
-    codes_k: Span,
-    codes_v: Span,
-    scales_k: Span,
-    scales_v: Span,
-    slots: Span,
-}
-impl LayerBufs {
-    fn of<M>(tr: &Run<'_, M>, layer: LayerId) -> Self {
-        let rt = |kind| tr.runtime(kind);
-        Self {
-            seq_used: rt(Rt::SeqUsedK),
-            cu_seqlens: rt(Rt::CuSeqlensQ),
-            table: rt(Rt::BlockTable { layer }),
-            cache_k: rt(Rt::KvCacheK { layer }),
-            cache_v: rt(Rt::KvCacheV { layer }),
-            codes_k: rt(Rt::KvCodesK { layer }),
-            codes_v: rt(Rt::KvCodesV { layer }),
-            scales_k: rt(Rt::KvScalesK { layer }),
-            scales_v: rt(Rt::KvScalesV { layer }),
-            slots: rt(Rt::SlotMapping { layer }),
-        }
-    }
-}
-
-/// `v`, each `KvCap` constant the step's tape variant's rung.
-fn resolved<M>(tr: &Run<'_, M>, v: Vec<C>) -> Vec<C> {
-    v.into_iter().map(|c| c.resolve(tr.step.variant)).collect()
-}
-
-/// Causal attention of `q` over layer `kv`'s cache with `k`, `v` appended. On a step of decode
-/// rows — one row, a verify-sized bucket's, or a decode step's — the int8 store's split decode,
-/// then the combine of its splits: at one row its writer threadgroup rotates and appends the
-/// step's key and value; at more, the writer runs first. Off them, the layer's cached keys and
-/// values are staged into the dense cache and the NAX paged attention reads them: one sequence's
-/// keys roped once into the scratch, or several sequences' each through its own block-table row
-/// (re-roping their unrotated blocks in the sdpa kernel, when any has some).
+/// Causal attention of `q` over layer `kv`'s cache with `k`, `v` appended — the rope and the
+/// append fused into the attention's kernels where one claims them, else run first.
 pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
     tr: &Run<'_, M>,
     q: Folded<T, super::Mul<Hd, H>>,
@@ -381,330 +330,100 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim>(
 ) -> Act<T, super::Mul<Vd, H>> {
     tr.need_all(&[&q.act.place, &k.act.place, &v.act.place]);
     let (qs, ks, vs) = (q.act.place.span(), k.act.place.span(), v.act.place.span());
-    let layer = LayerId(kv.0);
-    let b = LayerBufs::of(tr, layer);
-    let (hd, nq, nkv) = (Hd::N, H::N, Kv::N);
     let positions = Span::new(q.positions.addr, T::N as u64 * 4);
-    let rope = tr.rope();
-    let out = tr.act::<T, super::Mul<Vd, H>>();
+    let layer = LayerId(kv.0);
+    let rt = |kind| tr.runtime(kind);
     let f = M::FACTS;
     let class = (f.attention().expect("an attention model's")).class(AttnClass::Full);
-    if T::N > 1 {
-        let constants = resolved(
-            tr,
-            RopeAppendConstants {
-                head_dim: ids::HeadDim(hd),
-                num_q_heads: ids::NumQHeads(nq),
-                num_kv_heads: ids::NumKvHeads(nkv),
-                rot: class.rot(),
-                block_size: ids::BlockSize(M::PAGE),
-                blocks_per_chunk: ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                pairing: rope_lanes(&f, &class, true).expect("the full class's rope lanes"),
-                rope_on_read: matches!(crate::tape::facts::rope_on_read(&f), Ok(true)).then_some(1),
-                int8: Some(KvInt8Constants),
-                query_only: false,
-            }
-            .into(),
-        );
-        tr.launch(super::Launch {
-            library: "rope",
-            function: "rope_append_bf16_specialized",
-            constants: &constants,
-            threadgroups: (T::N, nq, 1),
-            threads: (hd, 1, 1),
-            binds: &[
-                (0, qs.start),
-                (1, ks.start),
-                (2, vs.start),
-                (3, rope),
-                (4, positions.start),
-                (5, b.slots.start),
-                (6, b.cache_k.start),
-                (7, b.cache_v.start),
-                (16, b.codes_k.start),
-                (17, b.scales_k.start),
-                (18, b.codes_v.start),
-                (19, b.scales_v.start),
-            ],
-            reads: &[qs, ks, vs, positions, b.slots],
-            writes: &[
-                qs, ks, b.cache_k, b.cache_v, b.codes_k, b.scales_k, b.codes_v, b.scales_v,
-            ],
-            scaling: tr.live(MScaleAxis::X),
-        });
-    }
-    let s = tr.step.facts;
-    if T::N <= METAL_VERIFY_ROWS || s.num_tokens == s.num_seqs {
-        decode::<M, T, Hd, H, Kv>(tr, (qs, ks, vs), &b, positions, &out);
-        return out;
-    }
-    prefill::<M, T, Hd, H, Kv>(tr, qs, &b, &out);
-    out
-}
-
-/// The int8 store's split decode of query `qs` into `out`, then the combine of its splits; at one
-/// row, its writer threadgroup rotating `ks` and appending it and `vs` at `positions`.
-fn decode<M: Model, T: Dim, Hd: Dim, H: Dim, Kv: Dim>(
-    tr: &Run<'_, M>,
-    (qs, ks, vs): (Span, Span, Span),
-    b: &LayerBufs,
-    positions: Span,
-    out: &Act<T, impl Dim>,
-) {
-    let (hd, nq, nkv) = (Hd::N, H::N, Kv::N);
-    let cap = tr.step.variant.cap.get();
-    let shape = Int8DecodeShape::of(hd, nq / nkv, cap * M::PAGE);
-    let mut base = vec![
-        C::uint(0, hd),
-        C::uint(1, nq),
-        C::uint(2, nkv),
-        C::float(3, M::SCALE),
-        C::uint(4, M::PAGE),
-        C::uint(5, cap),
-        C::uint(6, 0),
-        C::int(7, 0),
-        C::uint(8, hd),
-        C::uint(9, hd / 2),
-        C::uint(10, 1),
-        C::uint(12, 1),
-        C::uint(13, 1),
-        C::uint(18, shape.splits()),
-        C::uint(25, shape.combine_groups()),
-    ];
-    // Past one row, each row its own query under its sequence's keys up to its own.
-    if T::N > 1 {
-        base.push(C::uint(22, 1));
-    }
-    let mut constants = base.clone();
-    constants.extend([C::uint(16, shape.heads()), C::uint(24, shape.key_group())]);
-    let partials = tr.partials();
-    let rope = tr.rope();
-    let mut binds = vec![
-        (1, qs.start),
-        (2, b.seq_used.start),
-        (3, b.table.start),
-        (4, b.cache_k.start),
-        (5, b.cache_v.start),
-        (6, rope),
-        (7, b.codes_k.start),
-        (8, b.codes_v.start),
-        (9, b.scales_k.start),
-        (10, b.scales_v.start),
-        (13, b.slots.start),
-        (16, partials.start),
-    ];
-    let mut reads = vec![
-        qs, b.seq_used, b.table, b.slots, b.codes_k, b.codes_v, b.scales_k, b.scales_v,
-    ];
-    let mut writes = vec![partials];
-    // One row: its writer folded in, a threadgroup past the splits.
-    let writer = u32::from(T::N == 1);
-    if T::N == 1 {
-        constants.extend([C::uint(19, hd), C::uint(20, hd / 2)]);
-        binds.extend([(17, ks.start), (18, vs.start), (19, positions.start), (21, rope)]);
-        reads.extend([ks, vs, positions]);
-        writes.extend([
-            b.cache_k, b.cache_v, b.codes_k, b.codes_v, b.scales_k, b.scales_v,
-        ]);
-    } else {
-        binds.push((23, b.cu_seqlens.start));
-        reads.extend([b.cu_seqlens, b.cache_k, b.cache_v]);
-    }
-    tr.launch(super::Launch {
-        library: "attention",
-        function: "attention_decode_gqa_int8_bf16_specialized",
-        constants: &constants,
-        threadgroups: (T::N, nq / shape.heads(), shape.splits() + writer),
-        threads: (hd, 1, 1),
-        binds: &binds,
-        reads: &reads,
-        writes: &writes,
-        scaling: tr.live(MScaleAxis::X),
-    });
-    let o = tr.write(&out.place);
-    tr.launch(super::Launch {
-        library: "attention",
-        function: "attention_via_cache_v2_combine_bf16_specialized",
-        constants: &base,
-        threadgroups: (T::N, nq, 1),
-        threads: (32 * shape.combine_groups(), 1, 1),
-        binds: &[(0, o.start), (16, partials.start)],
-        reads: &[partials],
-        writes: &[o],
-        scaling: tr.live(MScaleAxis::X),
-    });
-}
-
-/// The NAX paged prefill attention of query `qs` into `out` over the layer's cache, its int8 keys
-/// and values staged first into the dense cache.
-fn prefill<M: Model, T: Dim, Hd: Dim, H: Dim, Kv: Dim>(
-    tr: &Run<'_, M>,
-    qs: Span,
-    b: &LayerBufs,
-    out: &Act<T, impl Dim>,
-) {
+    let (rot, rope_on_read) = (class.rot(), matches!(facts::rope_on_read(&f), Ok(true)));
+    let (pair_off, pair_step) = match rope_lanes(&f, &class, true).expect("the full class's rope lanes") {
+        RopeLanes::Halves(off) => (off.get(), 1),
+        RopeLanes::Adjacent => (1, 2),
+    };
     let (hd, nq, nkv, page) = (Hd::N, H::N, Kv::N, M::PAGE);
     let s = tr.step;
-    let blocks = match s.live_blocks {
-        0 => None,
-        n => Some(n),
+    let cap = s.variant.cap.get();
+    let shape = Int8DecodeShape::of(hd, nq / nkv, cap * page);
+    let tile = NaxTile::of(hd, page);
+    let live = |or: u32| match s.live_blocks {
+        0 => or,
+        n => n,
     };
-    let stage = resolved(
-        tr,
-        KvStageConstants {
-            head_dim: ids::HeadDim(hd),
-            num_kv_heads: ids::NumKvHeads(nkv),
-            block_size: ids::BlockSize(page),
-            blocks_per_chunk: ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-            window: ids::AttnWindow(0),
-        }
-        .into(),
-    );
-    for (cache, codes, scales) in [
-        (b.cache_k, b.codes_k, b.scales_k),
-        (b.cache_v, b.codes_v, b.scales_v),
-    ] {
-        tr.launch(super::Launch {
-            library: "attention",
-            function: "kv_stage_bf16",
-            constants: &stage,
-            threadgroups: (blocks.unwrap_or(s.max_blocks), nkv, s.facts.num_seqs.max(1)),
-            threads: (kv_stage_threads_per_threadgroup(page), 1, 1),
-            binds: &[
-                (0, cache.start),
-                (1, b.table.start),
-                (2, b.seq_used.start),
-                (3, b.cu_seqlens.start),
-                (4, b.slots.start),
-                (5, codes.start),
-                (6, scales.start),
-            ],
-            reads: &[b.table, b.seq_used, b.cu_seqlens, b.slots, codes, scales],
-            writes: &[cache],
-            scaling: None,
-        });
+    let rope = kernels::RopeAppendFacts {
+        act: f.act_dtype().into(),
+        rows: T::N,
+        head_dim: hd,
+        nq,
+        nkv,
+        page,
+        blocks_per_chunk: crate::BLOCKS_PER_CHUNK,
+        rot: rot.width().get(),
+        rot_at: rot.start().get(),
+        pair_off,
+        pair_step,
+        rope_on_read,
+        rope: Span::at(tr.rope()),
+        slots: rt(Rt::SlotMapping { layer }),
+        cache_k: rt(Rt::KvCacheK { layer }),
+        cache_v: rt(Rt::KvCacheV { layer }),
+        codes_k: rt(Rt::KvCodesK { layer }),
+        codes_v: rt(Rt::KvCodesV { layer }),
+        scales_k: rt(Rt::KvScalesK { layer }),
+        scales_v: rt(Rt::KvScalesV { layer }),
+    };
+    let facts = kernels::AttentionFacts {
+        act: rope.act,
+        rows: rope.rows,
+        head_dim: hd,
+        nq,
+        nkv,
+        scale: M::SCALE,
+        page,
+        cap,
+        blocks_per_chunk: rope.blocks_per_chunk,
+        rot: rope.rot,
+        rot_at: rope.rot_at,
+        pair_off,
+        pair_step,
+        rope_on_read,
+        splits: shape.splits(),
+        decode_heads: shape.heads(),
+        key_group: shape.key_group(),
+        combine_groups: shape.combine_groups(),
+        verify_rows: METAL_VERIFY_ROWS,
+        decode_step: s.facts.num_tokens == s.facts.num_seqs,
+        seqs: s.facts.num_seqs,
+        unrotated: s.facts.unrotated_blocks,
+        nax: tr.has_nax() && tile.is_some(),
+        nax_bq: tile.map_or(0, NaxTile::bq),
+        nax_bk: tile.map_or(0, NaxTile::bk),
+        nax_wm: tile.map_or(0, NaxTile::wm),
+        nax_wn: tile.map_or(0, NaxTile::wn),
+        stage_blocks: live(s.max_blocks),
+        rope_blocks: live(T::N.div_ceil(page)),
+        rope: rope.rope,
+        seq_used: rt(Rt::SeqUsedK),
+        cu_seqlens: rt(Rt::CuSeqlensQ),
+        table: rt(Rt::BlockTable { layer }),
+        slots: rope.slots,
+        cache_k: rope.cache_k,
+        cache_v: rope.cache_v,
+        codes_k: rope.codes_k,
+        codes_v: rope.codes_v,
+        scales_k: rope.scales_k,
+        scales_v: rope.scales_v,
+        partials: tr.partials(),
+        roped: tr.roped_k(),
+        span_ids: rt(Rt::SpanIds),
+    };
+    let out = tr.act::<T, super::Mul<Vd, H>>();
+    let mut fresh = || tr.write(&out.place);
+    let ins = [qs, ks, vs, positions];
+    if kernels::attention_rope_append(tr, &facts, ins, &mut fresh).is_none() {
+        kernels::rope_append(tr, &rope, ins, &mut || unreachable!("the rope lands over the query"));
+        kernels::attention(tr, &facts, [qs], &mut fresh);
     }
-    let f = M::FACTS;
-    let read = rope_on_read_params(&f, true).expect("the full class's rope on read");
-    let constants = AttentionPrefillPagedConstants {
-        geom: KvGeometry::resolve(KvAxis::FullSeqUsed),
-        head_dim: ids::HeadDim(hd),
-        num_q_heads: ids::NumQHeads(nq),
-        num_kv_heads: ids::NumKvHeads(nkv),
-        attn_scale: ids::AttnScale(M::SCALE),
-        block_size: ids::BlockSize(page),
-        blocks_per_chunk: ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-        window: ids::AttnWindow(0),
-        debug_mode: Some(ids::AttnDebugMode(0)),
-        rot: read.map(|(rot, _)| rot),
-        pairing: read.map(|(_, pairing)| pairing),
-        rope_on_read: read.map(|_| 1),
-        k_scratch: None,
-        self_only: None,
-        sinks: None,
-        dense: None,
-    };
-    let nax = NaxTile::of(hd, page).expect("a NAX paged attention tile for the class");
-    let with_tile = |c: AttentionPrefillPagedConstants| {
-        let mut v: Vec<C> = c.into();
-        v.extend(nax.constants());
-        resolved(tr, v)
-    };
-    let span_ids = tr.runtime(Rt::SpanIds);
-    let rope = tr.rope();
-    let o = tr.write(&out.place);
-    let mut binds = vec![
-        (0, o.start),
-        (1, qs.start),
-        (2, b.cu_seqlens.start),
-        (3, b.seq_used.start),
-        (4, b.table.start),
-        (5, b.cache_k.start),
-        (6, b.cache_v.start),
-    ];
-    let mut reads = vec![qs, b.cu_seqlens, b.seq_used, b.table, b.cache_k, b.cache_v];
-    let nax_grid = (T::N.div_ceil(nax.bq()), nq, 1);
-    let nax_scaling = Some(MScaling {
-        axis: MScaleAxis::X,
-        bucket_m: BucketM(tr.step.rows),
-        set_axis: Some(SetAxis::Seqs(MScaleAxis::Z)),
-    });
-    if s.facts.num_seqs == 1 {
-        // One sequence: its keys roped once into the scratch, which the attention reads.
-        let roped = tr.roped_k();
-        let rot_half = read.map_or(0, |(rot, _)| rot.width().get() / 2).max(1);
-        tr.launch(super::Launch {
-            library: "attention_steel_nax_paged",
-            function: NaxTile::rope_once_symbol("bf16"),
-            constants: &resolved(tr, constants.into()),
-            threadgroups: (
-                (nkv * page * rot_half).div_ceil(64),
-                blocks.unwrap_or(T::N.div_ceil(page)),
-                1,
-            ),
-            threads: (64, 1, 1),
-            binds: &[
-                (0, roped.start),
-                (1, b.table.start),
-                (2, b.cache_k.start),
-                (3, b.seq_used.start),
-                (4, rope),
-            ],
-            reads: &[b.table, b.cache_k, b.seq_used],
-            writes: &[roped],
-            scaling: None,
-        });
-        binds.extend([(7, roped.start), (8, span_ids.start)]);
-        reads.extend([roped, span_ids]);
-        tr.launch(super::Launch {
-            library: "attention_steel_nax_paged",
-            function: nax.symbol("bf16"),
-            constants: &with_tile(constants),
-            threadgroups: nax_grid,
-            threads: (nax.threads(), 1, 1),
-            binds: &binds,
-            reads: &reads,
-            writes: &[o],
-            scaling: nax_scaling,
-        });
-    } else if !s.facts.unrotated_blocks {
-        // Several sequences, every key rotated as written: each through its own block-table row.
-        let plain = AttentionPrefillPagedConstants {
-            rope_on_read: None,
-            ..constants
-        };
-        tr.launch(super::Launch {
-            library: "attention_steel_nax_paged",
-            function: nax.symbol("bf16"),
-            constants: &with_tile(plain),
-            threadgroups: nax_grid,
-            threads: (nax.threads(), 1, 1),
-            binds: &binds,
-            reads: &reads,
-            writes: &[o],
-            scaling: nax_scaling,
-        });
-    } else {
-        // Several sequences, some with unrotated (span) blocks: re-roped as the kernel reads them.
-        use crate::tape::kernel_identity::{AttentionSdpaPagedBf16 as Sdpa, MetalKernel as _};
-        let reroping = AttentionPrefillPagedConstants {
-            debug_mode: None,
-            ..constants
-        };
-        binds.extend([(7, rope), (8, span_ids.start)]);
-        reads.push(span_ids);
-        tr.launch(super::Launch {
-            library: Sdpa::LIBRARY,
-            function: Sdpa::FUNCTION,
-            constants: &resolved(tr, reroping.into()),
-            threadgroups: (nq, T::N, 1),
-            threads: (1024, 1, 1),
-            binds: &binds,
-            reads: &reads,
-            writes: &[o],
-            scaling: tr.live(MScaleAxis::Y),
-        });
-    }
+    out
 }
 
 /// The step's sampled rows of the logits at `at` gathered to their front, in place — unless it

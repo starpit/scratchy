@@ -477,6 +477,20 @@ kernel void kv_stage(
 SCRATCHY_KERNEL(kv_stage_f16, kv_stage<half>)
 SCRATCHY_KERNEL(kv_stage_bf16, kv_stage<bfloat>)
 
+// A step of the prefill attentions: one int8 store's (K's or V's) cached blocks, every live
+// sequence's, decoded into the dense cache they read. Its threadgroup a simdgroup a page row, at
+// most 32 (`MAX_SIMDGROUPS_PER_THREADGROUP`).
+SCRATCHY_DECLARE(KvStage,
+    symbol(kv_stage_{act}),
+    bind(cache = cache, codes = codes, scales = scales, block_table = table, seq_used_k = seq_used,
+         cu_seqlens_q = cu_seqlens, slot_mapping = slots,
+         ATTN_HEAD_DIM = head_dim, ATTN_NUM_KV_HEADS = nkv, ATTN_BLOCK_SIZE = page,
+         ATTN_MAX_BLOCKS_PER_SEQ = cap, ATTN_BLOCKS_PER_CHUNK = blocks_per_chunk, ATTN_WINDOW = 0,
+         ATTN_KV_INT8 = 1),
+    grid(stage_blocks, nkv, max(seqs, 1)),
+    threads(32 * min(page, 32), 1, 1),
+    writes(cache))
+
 // Merge a decode threadgroup's 32 simdgroup partials — each simdgroup's per-head running max,
 // sum of exponentials and output accumulator — and write the heads' output rows. Run by the one-pass
 // kernel on its own simdgroups' partials and by the combine pass on the split threadgroups' stored
@@ -996,6 +1010,31 @@ attention_via_cache_v2_combine(
 SCRATCHY_KERNEL(attention_via_cache_v2_combine_f16_specialized, attention_via_cache_v2_combine<half>)
 SCRATCHY_KERNEL(attention_via_cache_v2_combine_bf16_specialized, attention_via_cache_v2_combine<bfloat>)
 
+// The int8 decode's and its combine's constants (`DecodeCache`, `push_int8_split`): the cache's
+// shape, and — keys stored unrotated — the rope it re-ropes them on read with, each lane's pairs
+// co-resident where they are the halves across the head (`pair_lanes`).
+#define ATTN_INT8_DECODE \
+    bind(ATTN_HEAD_DIM = head_dim, ATTN_NUM_Q_HEADS = nq, ATTN_NUM_KV_HEADS = nkv, \
+         ATTN_SCALE_FC = scale, ATTN_BLOCK_SIZE = page, ATTN_MAX_BLOCKS_PER_SEQ = cap, \
+         ATTN_BLOCKS_PER_CHUNK = 0, ATTN_WINDOW = 0, \
+         ATTN_ROT_DIM = when(rope_on_read, rot), \
+         ATTN_ROT_AT_FC = when(rope_on_read && rot_at != 0, rot_at), \
+         ATTN_PAIR_OFF = when(rope_on_read, pair_off), \
+         ATTN_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step), \
+         ATTN_ROPE_ON_READ = when(rope_on_read, 1), \
+         ATTN_PAIR_CORESIDENT = when(rope_on_read && rot_at == 0 && pair_step == 1 \
+             && pair_off == head_dim / 2 && multiple_of(head_dim / 32, 2), 1), \
+         ATTN_KV_INT8 = 1, ATTN_SPLITS_FC = splits, ATTN_COMBINE_GROUPS_FC = combine_groups)
+
+// A step after the int8 decode: its splits' partials merged into the output rows.
+SCRATCHY_DECLARE(Combine,
+    symbol(attention_via_cache_v2_combine_{act}_specialized),
+    ATTN_INT8_DECODE,
+    bind(attn_partials = partials, ATTN_ROW_QUERIES = when(rows > 1, 1)),
+    grid(rows, nq, 1),
+    threads(32 * combine_groups, 1, 1),
+    scale(x))
+
 // attention_decode_gqa_int8_{f16,bf16}_specialized — the int8 decode attention of a KV head's
 // whole query-head group together (`GA = ATTN_NUM_Q_HEADS / ATTN_NUM_KV_HEADS` heads, at most the
 // matrix units' 8 rows — a smaller group zero-pads them): each key's codes are read once for the
@@ -1483,6 +1522,42 @@ template <typename T>
 
 SCRATCHY_KERNEL(attention_decode_gqa_int8_f16_specialized, attention_decode_gqa_int8<half>)
 SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa_int8<bfloat>)
+
+// The int8 split decode, then the combine of its splits. At one row its writer threadgroup, a
+// threadgroup past the splits, rotates the row's key and appends it and its value: the rope and
+// the append fused in. Past one row — a verify-sized bucket's, or a decode step's — each row its own
+// query under its sequence's keys up to its own, the rope and the append run first.
+SCRATCHY_DECLARE(DecodeInt8Fold,
+    symbol(attention_decode_gqa_int8_{act}_specialized),
+    claims(attention(rope_append(q, fold_k, fold_v, positions)) -> output),
+    requires(rows == 1),
+    ATTN_INT8_DECODE,
+    bind(seq_used_k = seq_used, block_table = table, k_cache = cache_k, v_cache = cache_v,
+         cos_sin = rope, kv_codes_k = codes_k, kv_codes_v = codes_v, kv_scales_k = scales_k,
+         kv_scales_v = scales_v, slot_mapping = slots, attn_partials = partials, fold_cos_sin = rope,
+         ATTN_DECODE_HEADS_FC = decode_heads, ATTN_DECODE_SG = key_group,
+         ATTN_FOLD_ROT_DIM = rot, ATTN_FOLD_ROT_AT_FC = when(rot_at != 0, rot_at),
+         ATTN_FOLD_PAIR_OFF = pair_off, ATTN_FOLD_PAIR_STEP_FC = when(pair_step != 1, pair_step)),
+    grid(rows, nq / decode_heads, splits + 1),
+    threads(head_dim, 1, 1),
+    scale(x),
+    writes(k_cache, v_cache),
+    after(Combine))
+SCRATCHY_DECLARE(DecodeInt8,
+    symbol(attention_decode_gqa_int8_{act}_specialized),
+    claims(attention(q) -> output),
+    requires(rows <= verify_rows || decode_step),
+    priority(5),
+    ATTN_INT8_DECODE,
+    bind(seq_used_k = seq_used, block_table = table, k_cache = cache_k, v_cache = cache_v,
+         cos_sin = rope, kv_codes_k = codes_k, kv_codes_v = codes_v, kv_scales_k = scales_k,
+         kv_scales_v = scales_v, slot_mapping = slots, attn_partials = partials,
+         cu_seqlens_q = cu_seqlens, ATTN_DECODE_HEADS_FC = decode_heads, ATTN_DECODE_SG = key_group,
+         ATTN_ROW_QUERIES = 1),
+    grid(rows, nq / decode_heads, splits),
+    threads(head_dim, 1, 1),
+    scale(x),
+    after(Combine))
 
 // ─────────────────────────────────────────────────────────────────────
 // attention_prefill_sdpa_v2_paged — paged-cache variant of the prefill
@@ -2023,6 +2098,30 @@ SCRATCHY_KERNEL(attention_decode_gqa_int8_bf16_specialized, attention_decode_gqa
     }
 }
 #endif
+
+// The paged prefill attention of any sequences: a threadgroup a (query head, query row), each row
+// reading its sequence's keys through its own block-table row, re-roping its unrotated (span)
+// blocks as it reads them — every prefill's last resort, its cache staged first. Slot 13 is the
+// tape's span-index unit (`AttentionPrefillPagedConstants`).
+SCRATCHY_DECLARE(SdpaPaged,
+    symbol(attention_prefill_sdpa_v2_paged_{act}_specialized),
+    claims(attention(q) -> output),
+    bind(cu_seqlens_q = cu_seqlens, seq_used_k = seq_used, block_table = table, k_cache = cache_k,
+         v_cache = cache_v, cos_sin = rope, span_ids = span_ids,
+         ATTN_HEAD_DIM = head_dim, ATTN_NUM_Q_HEADS = nq, ATTN_NUM_KV_HEADS = nkv,
+         ATTN_SCALE_FC = scale, ATTN_BLOCK_SIZE = page, ATTN_MAX_BLOCKS_PER_SEQ = cap,
+         ATTN_BLOCKS_PER_CHUNK = blocks_per_chunk, ATTN_WINDOW = 0,
+         ATTN_ROT_DIM = when(rope_on_read, rot),
+         ATTN_ROT_AT_FC = when(rope_on_read && rot_at != 0, rot_at),
+         ATTN_PAIR_OFF = when(rope_on_read, pair_off),
+         ATTN_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step),
+         ATTN_ROPE_ON_READ = when(rope_on_read, 1)),
+    tape(13 = 1),
+    grid(nq, rows, 1),
+    threads(1024, 1, 1),
+    scale(y),
+    before(KvStage(cache = cache_k, codes = codes_k, scales = scales_k),
+           KvStage(cache = cache_v, codes = codes_v, scales = scales_v)))
 
 // ── rope-once kernel (spans rope-on-read, gqa_shared global prefill) ─────────
 //

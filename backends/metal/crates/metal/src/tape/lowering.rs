@@ -2794,7 +2794,7 @@ pub(crate) fn rope_lanes(
 /// sliding one) re-ropes its span blocks' keys with, as their writer rotated them
 /// ([`rope_lanes`]); the kernels' slots 8, 17, 9 and 15. `None` when the model's keys are rotated
 /// at write (or it has no rope), which is byte-identical to non-spans.
-pub(crate) fn rope_on_read_params(
+fn rope_on_read_params(
     p: &ModelFacts,
     is_global: bool,
 ) -> Result<Option<(scratchy_ir::model_facts::RotWindow, RopeLanes)>, LoweringError> {
