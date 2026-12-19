@@ -203,6 +203,42 @@ pub mod steel_paged {
     /// (`attention_steel_paged`): its widest instantiation. A wider head takes the wide kernel.
     pub const STEEL_WARP_O_HEAD_DIMS: u32 = 256;
 
+    /// The classic simdgroup (pre-NAX) paged attention's tile at a head dim
+    /// (`attention_steel_paged.metal`): four warps along a 32-row Q block, one along the head
+    /// dims, a step the K-tile [`STEEL_PAGED_KEYS`] gives the head dim.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SteelTile {
+        bk: u32,
+    }
+
+    impl SteelTile {
+        /// The tile at `head_dim`; `None` where [`STEEL_PAGED_HEAD_DIMS`] has no row for it.
+        pub(crate) fn of(head_dim: u32) -> Option<Self> {
+            let row = STEEL_PAGED_HEAD_DIMS.iter().position(|&d| d == head_dim)?;
+            Some(Self { bk: STEEL_PAGED_KEYS[row] })
+        }
+
+        /// The Q rows a threadgroup takes: its grid's x tile.
+        pub(crate) fn bq(self) -> u32 {
+            32
+        }
+
+        /// The keys a step takes.
+        pub(crate) fn bk(self) -> u32 {
+            self.bk
+        }
+
+        /// Its warps along the Q rows.
+        pub(crate) fn wm(self) -> u32 {
+            4
+        }
+
+        /// Its warps along the head dims.
+        pub(crate) fn wn(self) -> u32 {
+            1
+        }
+    }
+
     /// The simdgroup (pre-NAX) wide paged attention's tile at a head dim and page
     /// (`attention_steel_wide_paged.metal`): two 16-row Q blocks a threadgroup, the head dims in
     /// slices of [`STEEL_WIDE_WARP_HEAD_DIMS`] a warp, a step one page group (at most 32 keys) a

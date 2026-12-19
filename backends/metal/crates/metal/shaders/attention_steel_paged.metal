@@ -43,3 +43,54 @@
 
 INST_STEEL_PAGED_TILED(f16, half)
 INST_STEEL_PAGED_TILED(bf16, bfloat)
+
+// The paged attention's constants: the cache's shape, and the rope its unrotated keys are re-roped
+// on read with.
+#define STEEL_PAGED \
+    bind(ATTN_PAGED_HEAD_DIM = head_dim, ATTN_PAGED_NUM_Q_HEADS = nq, ATTN_PAGED_NUM_KV_HEADS = nkv, \
+         ATTN_PAGED_SCALE = scale, ATTN_PAGED_BLOCK_SIZE = page, ATTN_PAGED_MAX_BLOCKS_PER_SEQ = cap, \
+         ATTN_PAGED_BLOCKS_PER_CHUNK = blocks_per_chunk, ATTN_PAGED_WINDOW = 0, \
+         ATTN_PAGED_ROT_DIM = when(rope_on_read, rot), \
+         ATTN_PAGED_ROT_AT_FC = when(rope_on_read && rot_at != 0, rot_at), \
+         ATTN_PAGED_PAIR_OFF = when(rope_on_read, pair_off), \
+         ATTN_PAGED_PAIR_STEP_FC = when(rope_on_read && pair_step != 1, pair_step))
+
+// The tile (`SteelTile`), and the cache the attention reads, staged.
+#define STEEL_ATTENTION \
+    STEEL_PAGED, \
+    bind(STEEL_TILE_BQ = steel_bq, STEEL_TILE_BK = steel_bk, STEEL_TILE_WM = steel_wm, STEEL_TILE_WN = steel_wn, \
+         cu_seqlens_q = cu_seqlens, seq_used_k = seq_used, block_table = table, k_cache = cache_k, \
+         v_cache = cache_v), \
+    grid(div_ceil(rows, steel_bq), nq, 1), \
+    threads(STEEL_TILE_WM * STEEL_TILE_WN * 32, 1, 1), \
+    scale(x, seqs(z))
+
+// A step before the one-sequence attention: its sequence's keys roped once into the scratch.
+SCRATCHY_DECLARE(RopeOnceSteel,
+    symbol(rope_once_steel_{act}),
+    STEEL_PAGED,
+    bind(k_scratch = roped, block_table = table, k_cache = cache_k, seq_used_k = seq_used,
+         cos_sin = rope, ATTN_PAGED_ROPE_ON_READ = 1),
+    grid(div_ceil(nkv * page * max(rot / 2, 1), 64), rope_blocks, 1),
+    threads(64, 1, 1))
+
+// The prefill attention on the simdgroup MMA, where the matrix unit's does not run: one
+// sequence's over its keys roped once; several sequences', every key rotated as written, each
+// through its own block-table row.
+SCRATCHY_DECLARE(SteelPagedOneSeq,
+    symbol(attention_steel_paged_{act}),
+    claims(attention(Q) -> O),
+    requires(!nax, steel_bq > 0, rows >= steel_bq, step.one_seq, rope_on_read),
+    priority(2),
+    STEEL_ATTENTION,
+    bind(k_scratch = roped, span_ids = span_ids, ATTN_PAGED_ROPE_ON_READ = 1),
+    before(KvStage(cache = cache_k, codes = codes_k, scales = scales_k),
+           KvStage(cache = cache_v, codes = codes_v, scales = scales_v), RopeOnceSteel))
+SCRATCHY_DECLARE(SteelPaged,
+    symbol(attention_steel_paged_{act}),
+    claims(attention(Q) -> O),
+    requires(!nax, steel_bq > 0, rows >= steel_bq, !step.unrotated),
+    priority(1),
+    STEEL_ATTENTION,
+    before(KvStage(cache = cache_k, codes = codes_k, scales = scales_k),
+           KvStage(cache = cache_v, codes = codes_v, scales = scales_v)))

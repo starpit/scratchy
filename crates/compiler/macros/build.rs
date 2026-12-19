@@ -102,17 +102,18 @@ fn forward_row(arch: &str, p: &typed_emit::Parts) -> String {
                 typed_emit::ShapeKey::Nested(id, n) => format!("Shaped::Nested({}, {n})", id.0),
             };
             format!(
-                "FlowValue {{ op: {:?}, call: {}, operands: &[{operands}], shape: {shape}, at: {}, last: {}, result: {} }}, ",
-                v.op, v.call, v.at, v.last, v.result
+                "FlowValue {{ op: {:?}, call: {}, operands: &[{operands}], shape: {shape}, at: {}, last: {}, lands: Landing::{:?} }}, ",
+                v.op, v.call, v.at, v.last, v.lands
             )
         })
         .collect();
     format!(
-        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?}, flow: &[{flow}] }},\n",
+        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?}, head: {:?}, flow: &[{flow}] }},\n",
         pairs(&mut p.weights.iter().map(|(a, b)| (a, b))),
         pairs(&mut p.aliases.iter()),
         p.body,
         p.result,
+        p.head,
     )
 }
 

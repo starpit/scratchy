@@ -20,6 +20,9 @@ pub struct ArchForward {
     pub body: &'static str,
     /// The value the body ends on, an expression after it: the forward's result.
     pub result: Option<&'static str>,
+    /// The forward's head over its final hidden states, before [`ArchForward::result`]: the
+    /// statements after the one binding them, that local bound to `tr.hidden()` first.
+    pub head: Option<&'static str>,
     /// Every value its ops compute, in the order the body computes them: what a target places.
     pub flow: &'static [FlowValue],
 }
@@ -38,9 +41,11 @@ pub struct FlowValue {
     /// From when it lives (its call, or the start of the loop carrying it) to its last read.
     pub(crate) at: u32,
     pub(crate) last: u32,
-    /// Whether it is the body's result, landed outside the values a target places.
-    pub(crate) result: bool,
+    /// Where it lands: among the values a target places, or outside them.
+    pub(crate) lands: Landing,
 }
+
+pub use scratchy_forward_compiler_frontend::typed_emit::Landing;
 
 /// Where the trace keys a value's shape: local `l`'s, or statement `l`'s `n`th nested value's.
 #[derive(Clone, Copy, Debug)]

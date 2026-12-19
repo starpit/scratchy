@@ -112,7 +112,7 @@ pub(crate) fn module(
     // The ops' kernels: bf16 activations, the int8 KV store.
     let covered = cx.facts.act_dtype() == scratchy_tensors::ActDtype::Bf16
         && scratchy_target_metal::MetalKvCodec::of(cx.facts.kv_codec()).is_int8();
-    if !covered || calls.clone().any(|c| OPS.iter().all(|(o, _)| *o != c)) || parts.result.is_none() {
+    if !covered || calls.clone().any(|c| OPS.iter().all(|(o, _)| *o != c)) || parts.result.is_none() || parts.head.is_none() {
         return none;
     }
     // Every bound the model states, and every derived dim its rules reach.
@@ -146,6 +146,10 @@ pub(crate) fn module(
         }
         None => quote! { None },
     });
+    let hidden = match placed.hidden {
+        Some(c) => quote! { Some(#c) },
+        None => quote! { None },
+    };
     let aliased: Vec<&str> = parts.aliases.iter().map(|(n, _)| *n).collect();
     let dims: TokenStream = (bounds.iter())
         .filter(|(name, _)| !aliased.contains(&name.as_str()))
@@ -248,6 +252,7 @@ pub(crate) fn module(
     }
     let body = tokens(parts.body);
     let result = tokens(parts.result.unwrap_or_default());
+    let head = tokens(parts.head.unwrap_or_default());
     let scale = attention.scale().get();
     let page = attention.base().page().get();
     // A step at each bucket's rows.
@@ -255,7 +260,7 @@ pub(crate) fn module(
         .filter_map(|m| u32::try_from(m).ok())
         .collect();
     let steps = (buckets.iter())
-        .map(|m| quote! { (#m, step::<Rows<#m>>, <Arena<Consts, Rows<#m>> as Bytes>::BYTES) });
+        .map(|m| quote! { (#m, Plays { step: step::<Rows<#m>>, head: head_step::<Rows<#m>> }, <Arena<Consts, Rows<#m>> as Bytes>::BYTES) });
     let tensor_arms = tensors.iter().enumerate().map(|(t, (held, member))| {
         let (t, held) = (t as u32, tokens(held));
         quote! { #t => tensor_addr(w.#held(l).#member), }
@@ -278,6 +283,7 @@ pub(crate) fn module(
                 const PAGE: u32 = #page;
                 const SLOTS: &'static [u64] = &[#(#slots),*];
                 const CALLS: &'static [Option<u32>] = &[#(#slot_of),*];
+                const HIDDEN: Option<u32> = #hidden;
             }
             /// The weights the forward reads, each at its slots in [`addresses`]'.
             pub struct Weights {
@@ -309,24 +315,39 @@ pub(crate) fn module(
                 tr.land(out, logits);
                 tr.counts()
             }
+            /// The forward's head at `T` rows on `tr`, over the final hidden states the step
+            /// holds, its logits landed at `logits`: its dispatches and fences.
+            fn run_head<T: Dim, S: Sink>(tr: Run<'_, Consts, S>, logits: u64) -> (u32, u32) {
+                let rows = tr.rows();
+                let out = head::<T, S>(&rows, &WEIGHTS);
+                tr.land(out, logits);
+                tr.counts()
+            }
             /// One step of a bucket of `T` rows: the forward, its logits landed at `logits`.
             pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32) {
                 run::<T, _>(Run::new(parts), logits)
             }
-            /// Each bucket's rows, its step, and the bytes of the arena its step computes in.
-            pub static STEPS: &[(u32, StepFn, u64)] = &[#(#steps),*];
+            /// One step of a bucket of `T` rows over final hidden states its caller hands in: the
+            /// forward's head, its logits landed at `logits`.
+            pub fn head_step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32) {
+                run_head::<T, _>(Run::new(parts), logits)
+            }
+            /// Each bucket's rows, its plays, and the bytes of the arena its step computes in.
+            pub static STEPS: &[(u32, Plays, u64)] = &[#(#steps),*];
             /// Key every pipeline a step launches — at each bucket, KV cap rung and step a run
             /// on `keys`' device presents — in `keys`.
             pub fn bake(keys: &Keys) {
                 let weights = place(Keys::weight);
                 for &cap in CAPS {
                     #(
-                        if Binds::serves(#buckets, keys.nax()) {
-                            run::<Rows<#buckets>, _>(
-                                Run::baking(keys, &weights, Step::baking(#buckets, cap)),
-                                Keys::LOGITS,
-                            );
-                        }
+                        run::<Rows<#buckets>, _>(
+                            Run::baking(keys, &weights, Step::baking(#buckets, cap)),
+                            Keys::LOGITS,
+                        );
+                        run_head::<Rows<#buckets>, _>(
+                            Run::baking(keys, &weights, Step::baking(#buckets, cap)),
+                            Keys::LOGITS,
+                        );
                     )*
                 }
             }
@@ -337,6 +358,14 @@ pub(crate) fn module(
                 inputs: Inputs<T>,
             ) -> Act<T, VocabSize, Gemm<impl Form>> {
                 #body
+                #result
+            }
+            /// The forward's head at `T` rows, over the final hidden states the step holds.
+            pub fn head<T: Dim, S: Sink>(
+                tr: &OnRows<'_, '_, Consts, S, T>,
+                w: &Weights,
+            ) -> Act<T, VocabSize, Gemm<impl Form>> {
+                #head
                 #result
             }
         }

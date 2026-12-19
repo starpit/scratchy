@@ -838,6 +838,13 @@ impl OpKind {
     }
 }
 
+/// The DSL role a model's untied logits read, the one weight `tie_word_embeddings` ties to the
+/// embedding table. Stated once here; every consumer naming the head — the loader plan
+/// (`FieldLoad::LinearTiedToEmbedding`), the quant resolver's tied-head arm and its
+/// never-quantized conventions, the terminal walk (`codegen::head_weight`), the typed forward's
+/// head (`typed_emit::Parts::head`) — names this role, never its own copy of the string.
+pub const LM_HEAD_ROLE: &str = "lm_head";
+
 /// A classified DSL program.
 #[derive(Clone, Debug, Default)]
 pub struct Program {

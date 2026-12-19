@@ -406,11 +406,10 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
 /// signaled after each commit.
 /// A model's forward on Metal, bound: its binds, the bytes of each worker's arena it runs in — its
 /// largest bucket's colored arena's, which its values (placed as they are written, given back as
-/// they die) never pass — and whether the device's GPU has the NAX matrix unit.
+/// they die) never pass.
 struct GenFwd {
     binds: crate::run::Binds,
     arena_bytes: usize,
-    nax: bool,
 }
 
 struct Mtl4Pool {
@@ -945,8 +944,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             Some(sparse_plan),
         )
         .map_err(PoolBuildError::Worker)?;
-        let nax = crate::device::known_profile(&pool.device)
-            .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
         // The largest bucket's arena: what its step's forward computes its values in.
         pool.genfwd = binds.map(|binds| GenFwd {
             arena_bytes: (binds.steps.iter())
@@ -955,7 +952,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 .max()
                 .unwrap_or(0) as usize,
             binds,
-            nax,
         });
         // The workers `new` spawned: each its arena.
         for w in pool.inner.lock().unwrap().available.iter_mut() {
@@ -1208,14 +1204,17 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
         >| {
-            // A step reading the outputs alone, of a model with a forward on Metal at its bucket,
-            // runs it; every other step plays its tape.
-            let genfwd = (self.genfwd.as_ref().zip(pooled.genfwd.as_ref()))
-                .filter(|_| reads == ForwardReads::Outputs)
-                .and_then(|(g, arena)| {
-                    let step = g.binds.step(bucket.row().bucket_m, g.nax)?;
-                    Some((step, g, arena))
-                });
+            // A step reading the outputs, or the head's over hidden states it is handed, of a model
+            // with a forward on Metal runs it; every other step plays its tape.
+            let genfwd = (self.genfwd.as_ref().zip(pooled.genfwd.as_ref())).and_then(|(g, arena)| {
+                let plays = g.binds.plays(bucket.row().bucket_m)?;
+                let step = match reads {
+                    ForwardReads::Outputs => plays.step,
+                    ForwardReads::LmHead => plays.head,
+                    _ => return None,
+                };
+                Some((step, g, arena))
+            });
             match genfwd {
                 Some((step, g, arena)) => {
                     worker.reach(bucket.picked()).map_err(ForwardError::Worker)?;
@@ -1269,6 +1268,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             .newArgumentTableWithDescriptor_error(&desc)
             .expect("an argument table");
         let logits = worker.arena[bucket.row().terminal_slot as usize].gpuAddress();
+        let hidden = &worker.arena[bucket.row().backbone_slot as usize];
+        let hidden = crate::run::Span::new(hidden.gpuAddress(), hidden.length() as u64);
         use crate::tape::lowered::ScratchKind;
         let scratch = |kind| worker.scratch_span(kind).unwrap_or((0, 0));
         let parts = crate::run::RunParts {
@@ -1289,6 +1290,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             partials: scratch(ScratchKind::Moe),
             roped_k: scratch(ScratchKind::RopedK),
             arena: (arena.gpuAddress(), arena.length() as u64),
+            hidden,
         };
         let (dispatches, fences) = step(parts, logits);
         let (rows, tokens) = (bucket.row().bucket_m, facts.num_tokens);

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::kv_int8::Int8DecodeShape;
 use crate::op_abi::METAL_VERIFY_ROWS;
-use crate::steel_paged::NaxTile;
+use crate::steel_paged::{NaxTile, SteelTile};
 use crate::tape::facts;
 use crate::tape::ids::LayerId;
 use crate::tape::kernel_constants::RopeLanes;
@@ -58,6 +58,7 @@ fn norm_facts<M: Model, T: Dim, D: Dim>() -> kernels::RmsnormFacts {
         rows: T::N,
         width: D::N,
         embedded: false,
+        apart: false,
     }
 }
 
@@ -121,6 +122,7 @@ impl NormOf for Sum {
         };
         let facts = kernels::RmsnormFacts {
             embedded: tr.is_embedded(node.x),
+            apart: tr.is_hidden(),
             ..norm_facts::<M, T, D>()
         };
         let out = tr.fresh::<T, D>();
@@ -294,6 +296,7 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim, S: Sink, F
     let cap = s.variant.cap.get();
     let shape = Int8DecodeShape::of(hd, nq / nkv, cap * page);
     let tile = NaxTile::of(hd, page);
+    let steel = SteelTile::of(hd);
     let live = |or: u32| match s.live_blocks {
         0 => or,
         n => n,
@@ -345,6 +348,10 @@ pub fn attention<M: Model, T: Dim, Hd: Dim, Vd: Dim, H: Dim, Kv: Dim, S: Sink, F
         nax_bk: tile.map_or(0, NaxTile::bk),
         nax_wm: tile.map_or(0, NaxTile::wm),
         nax_wn: tile.map_or(0, NaxTile::wn),
+        steel_bq: steel.map_or(0, SteelTile::bq),
+        steel_bk: steel.map_or(0, SteelTile::bk),
+        steel_wm: steel.map_or(0, SteelTile::wm),
+        steel_wn: steel.map_or(0, SteelTile::wn),
         stage_blocks: live(s.max_blocks),
         rope_blocks: live(T::N.div_ceil(page)),
         rope: rope.rope,

@@ -260,7 +260,12 @@ impl<'a, M, S, R> std::ops::Deref for OnRows<'_, 'a, M, S, R> {
         self.run
     }
 }
-impl<'r, 'a, M, S, R> OnRows<'r, 'a, M, S, R> {
+impl<'r, 'a, M, S, R: Dim> OnRows<'r, 'a, M, S, R> {
+    /// The final hidden states the step holds ([`RunParts::hidden`]): the head's input.
+    pub fn hidden<D: Dim>(&self) -> Act<R, D> {
+        Act::of(Stored(Span::new(self.run.hidden.start, Act::<R, D>::BYTES)))
+    }
+
     /// The run an op computing the body's value `V` runs on ([`At`]).
     pub fn at<const V: u32>(&self) -> At<'r, 'a, M, S, R, V> {
         At {
@@ -283,9 +288,12 @@ impl<'a, M, S, R, const V: u32> std::ops::Deref for At<'_, 'a, M, S, R, V> {
     }
 }
 impl<M: Model, S: Sink, R: Dim, const V: u32> At<'_, '_, M, S, R, V> {
-    /// Value `V` as `T × D`, in its slot, where it has one (the forward's result has none): a
-    /// build error where it outgrows the slot.
+    /// Value `V` as `T × D`, in its slot, where it has one (the forward's result has none) — the
+    /// final hidden states where the step holds them: a build error where it outgrows the slot.
     fn slot<T: Dim, D: Dim>(&self) -> Option<Span> {
+        if self.is_hidden() {
+            return Some(Span::new(self.run.hidden.start, Act::<T, D>::BYTES));
+        }
         let at = const {
             match M::CALLS[V as usize] {
                 Some(slot) => {
@@ -299,9 +307,17 @@ impl<M: Model, S: Sink, R: Dim, const V: u32> At<'_, '_, M, S, R, V> {
         at.map(|at| Span::new(self.run.arena.start + at, Act::<T, D>::BYTES))
     }
 
+    /// Whether value `V` is the forward's final hidden states ([`Model::HIDDEN`]).
+    const fn is_hidden(&self) -> bool {
+        matches!(M::HIDDEN, Some(h) if h == V)
+    }
+
     /// Value `V` as `T × D`, in its slot — a build error where it has none.
     fn fresh<T: Dim, D: Dim>(&self) -> Span {
-        const { assert!(M::CALLS[V as usize].is_some(), "the value an op computes has a slot") };
+        const {
+            let hidden = matches!(M::HIDDEN, Some(h) if h == V);
+            assert!(M::CALLS[V as usize].is_some() || hidden, "the value an op computes has a slot");
+        };
         self.slot::<T, D>().expect("a value with a slot")
     }
 }
@@ -536,6 +552,9 @@ pub trait Model {
     const SLOTS: &'static [u64];
     /// Each call of its body's slot, where the value it computes takes bytes of its own.
     const CALLS: &'static [Option<u32>];
+    /// The call computing its final hidden states, the head's input: they land where the step
+    /// holds them ([`RunParts::hidden`]), in no slot.
+    const HIDDEN: Option<u32>;
 }
 
 /// A declared kernel's launch (`kernels`): its buffers each bound at its index, read, and
@@ -653,11 +672,6 @@ impl Keys {
         self.keys.into_inner().1
     }
 
-    /// Whether its device has the NAX matrix unit.
-    pub fn nax(&self) -> bool {
-        self.nax
-    }
-
     /// Where a bake lays tensor `t`'s layer `l`: apart from every other, so a weight packed with
     /// another lies after it as it does when loaded.
     pub fn weight(t: u32, l: u32) -> u64 {
@@ -666,6 +680,9 @@ impl Keys {
 
     /// Where a bake lands the logits.
     pub const LOGITS: u64 = 1 << 41;
+
+    /// Where a bake holds the final hidden states.
+    pub const HIDDEN: u64 = 1 << 42;
 }
 
 /// A model's bake: every pipeline its forward launches, keyed in the [`Keys`] given.
@@ -720,6 +737,8 @@ pub struct RunParts<'a> {
     pub roped_k: (u64, u64),
     /// The arena: its address and bytes. Each value lies at its slot's offset in it.
     pub arena: (u64, u64),
+    /// Where the step holds its final hidden states: the forward writes them, its head reads them.
+    pub hidden: Span,
 }
 
 /// A forward's run of model `M`: what its ops encode, onto `S`.
@@ -733,6 +752,7 @@ pub struct Run<'a, M, S = Encode<'a>> {
     partials: Span,
     roped_k: Span,
     arena: Span,
+    hidden: Span,
     hazards: RefCell<Hazards>,
     dispatches: Cell<u32>,
     fences: Cell<u32>,
@@ -753,6 +773,7 @@ impl<'a, M> Run<'a, M> {
             partials,
             roped_k,
             arena,
+            hidden,
         } = p;
         enc.setArgumentTable(Some(table));
         let nax = crate::device::known_profile(cache.device())
@@ -764,7 +785,7 @@ impl<'a, M> Run<'a, M> {
             rt,
             nax,
         };
-        Self::of(sink, weights, rope, step, partials, roped_k, arena)
+        Self::of(sink, weights, rope, step, (partials, roped_k), arena, hidden)
     }
 }
 
@@ -773,7 +794,7 @@ impl<'a, M> Run<'a, M, &'a Keys> {
     /// keyed in `keys`.
     pub fn baking(keys: &'a Keys, weights: &'a [u64], step: Step) -> Self {
         let scratch = (BAKE_RUNTIME, 1);
-        Self::of(keys, weights, BAKE_RUNTIME, step, scratch, scratch, (BAKE_ARENA, 1))
+        Self::of(keys, weights, BAKE_RUNTIME, step, (scratch, scratch), (BAKE_ARENA, 1), Span::new(Keys::HIDDEN, 1))
     }
 }
 
@@ -783,9 +804,9 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         weights: &'a [u64],
         rope: u64,
         step: Step,
-        partials: (u64, u64),
-        roped_k: (u64, u64),
+        (partials, roped_k): ((u64, u64), (u64, u64)),
         arena: (u64, u64),
+        hidden: Span,
     ) -> Self {
         Self {
             sink,
@@ -795,6 +816,7 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
             partials: Span::new(partials.0, partials.1),
             roped_k: Span::new(roped_k.0, roped_k.1),
             arena: Span::new(arena.0, arena.1),
+            hidden,
             hazards: RefCell::default(),
             dispatches: Cell::new(0),
             fences: Cell::new(0),
@@ -948,29 +970,27 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
 /// address given; its dispatches and fences.
 pub type StepFn = fn(RunParts<'_>, u64) -> (u32, u32);
 
+/// What a bucket's step plays: the whole forward, or its head over final hidden states the caller
+/// hands in ([`RunParts::hidden`]) — a prompt's rows, scored for `prompt_logprobs`.
+#[derive(Clone, Copy)]
+pub struct Plays {
+    pub step: StepFn,
+    pub head: StepFn,
+}
+
 /// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
-/// step at each bucket's rows.
+/// plays at each bucket's rows.
 pub struct Binds {
     pub addrs: Vec<u64>,
     pub rope: u64,
-    /// Each bucket's rows, its step, and the bytes of the arena its step takes ([`Arena`]).
-    pub steps: &'static [(u32, StepFn, u64)],
+    /// Each bucket's rows, its plays, and the bytes of the arena its step takes ([`Arena`]).
+    pub steps: &'static [(u32, Plays, u64)],
 }
 
 impl Binds {
-    /// Whether the forward runs a bucket of `rows` rows on a device whose GPU has the NAX matrix
-    /// unit when `nax`: past a verify-sized bucket, the prefill attention is NAX's.
-    pub fn serves(rows: u32, nax: bool) -> bool {
-        nax || rows <= crate::op_abi::METAL_VERIFY_ROWS
-    }
-
-    /// The step of a bucket of `rows` rows, on a device whose GPU has the NAX matrix unit when
-    /// `nax` ([`Binds::serves`]).
-    pub fn step(&self, rows: u32, nax: bool) -> Option<StepFn> {
-        (self.steps.iter())
-            .find(|(m, ..)| *m == rows)
-            .filter(|_| Self::serves(rows, nax))
-            .map(|(_, f, _)| *f)
+    /// The plays of a bucket of `rows` rows.
+    pub fn plays(&self, rows: u32) -> Option<Plays> {
+        (self.steps.iter()).find(|(m, ..)| *m == rows).map(|(_, p, _)| *p)
     }
 }
 

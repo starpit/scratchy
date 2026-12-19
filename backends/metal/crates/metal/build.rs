@@ -430,6 +430,13 @@ fn write_steel_paged_kernels_rs(out_dir: &std::path::Path) {
         s.push_str(&bd.to_string());
     }
     s.push_str("];\n\n");
+    s.push_str(
+        "/// The K-tile (BK) the kernel runs at each head dim of [`STEEL_PAGED_HEAD_DIMS`].\n\
+         pub const STEEL_PAGED_KEYS: &[u32] = &[",
+    );
+    let keys: Vec<String> = STEEL_PAGED_HEAD_DIMS.iter().map(|&(_bd, bk)| bk.to_string()).collect();
+    s.push_str(&keys.join(", "));
+    s.push_str("];\n\n");
 
     s.push_str(
         "/// MSL symbol for `attention_steel_paged_<dtype>_bq32_bk<bk>_bd<head_dim>_wm4_wn1_bs16`.\n\

@@ -10,7 +10,7 @@
 //! operand a lazy op reads lives until the op runs. A value a loop carries is held over the whole
 //! loop ([`FlowValue::at`] says so).
 
-use crate::forward_parts::{FlowValue, Shaped};
+use crate::forward_parts::{FlowValue, Landing, Shaped};
 
 /// Where a target's op leaves its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,9 @@ pub struct Placed {
     pub slots: Vec<u64>,
     /// Each call's result's slot, where its result is stored in bytes of its own (by call).
     pub calls: Vec<Option<usize>>,
+    /// The call whose result is the forward's final hidden states ([`Landing::Hidden`]): it lands
+    /// where the step lands them, in no slot.
+    pub hidden: Option<u32>,
 }
 
 /// Place `flow`'s values: `width` is a value's elements per row by where its shape is keyed
@@ -137,7 +140,7 @@ pub fn place(
     }
     // The values stored in bytes of their own, by when they are computed.
     let mut own: Vec<(usize, u64)> = (flow.iter().enumerate())
-        .filter(|&(i, v)| !v.result && stored[i])
+        .filter(|&(i, v)| v.lands == Landing::Placed && stored[i])
         .filter(|(_, v)| {
             matches!(
                 lands(v.op),
@@ -153,6 +156,7 @@ pub fn place(
     let mut placed = Placed {
         slots: Vec::new(),
         calls: vec![None; calls],
+        hidden: None,
     };
     for (v, w) in own {
         let (start, end) = span[v];
@@ -174,5 +178,6 @@ pub fn place(
         placed.calls[flow[v].call as usize] = Some(slot);
     }
     placed.slots = slots.into_iter().map(|(w, _)| w).collect();
+    placed.hidden = (flow.iter()).find(|v| v.lands == Landing::Hidden).map(|v| v.call);
     placed
 }

@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::bundles::Bundle;
-use crate::classified::{BoolPred, Expr, LocalId, OpKind, Program, Stmt};
+use crate::classified::{BoolPred, Expr, LM_HEAD_ROLE, LocalId, OpKind, Program, Stmt};
 use crate::dim::{DERIVED_DIMS, DerivedRule, Dim, canonical_add, canonical_mul};
 use crate::hf_config::ParamExpr;
 use crate::weights_manifest::WeightsManifest;
@@ -183,6 +183,10 @@ pub struct Parts {
     /// The value the program ends on, its last statement's (`logits`): the forward's result,
     /// an expression after the body.
     pub result: Option<String>,
+    /// The forward's head: the statements after the one binding its final hidden states (the
+    /// value the head weight's GEMM reads, [`Landing::Hidden`]), that local first bound to
+    /// `tr.hidden()` — what runs before [`Parts::result`] over hidden states the caller hands in.
+    pub head: Option<String>,
     /// Every value an op computes, in the order the body computes them ([`Value`]).
     pub flow: Vec<Value>,
 }
@@ -215,8 +219,21 @@ pub struct Value {
     /// When it is last read (when computed, if never). A read in a loop its call is outside of
     /// lasts to that loop's end, and a value a loop carries is held over the whole loop.
     pub last: Call,
-    /// Whether it is the body's result, which a target lands outside the values it places.
-    pub result: bool,
+    /// Where it lands: among the values a target places, or outside them.
+    pub lands: Landing,
+}
+
+/// Where a value lands: among the values a target places, or outside them, as one of the
+/// forward's outputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Landing {
+    /// Among the values a target places.
+    #[default]
+    Placed,
+    /// The body's result: where the forward lands its logits.
+    Result,
+    /// Its final hidden states, the head's input ([`Parts::head`]): where the forward lands them.
+    Hidden,
 }
 
 /// Where the trace keys a value's shape.
@@ -262,7 +279,7 @@ impl Flow {
                 shape: *shape,
                 at,
                 last: at,
-                result: false,
+                lands: Landing::Placed,
             });
             self.depths.borrow_mut().push(depth);
         }
@@ -441,12 +458,23 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
             weights.push((field, ty));
         }
     }
-    cx.stmts(lead, 2)?;
+    // The head's input: the statement binding it, the head the ones after.
+    let split = head_input(c.program, statements);
+    let backbone = split.map_or(lead.len(), |(s, _)| s + 1);
+    cx.stmts(&lead[..backbone], 2)?;
+    let mark = cx.out.len();
+    cx.stmts(&lead[backbone..], 2)?;
+    let head = split.map(|(_, hidden)| {
+        if let Some(v) = cx.flow.local(hidden) {
+            cx.flow.values.borrow_mut()[v].lands = Landing::Hidden;
+        }
+        format!("        let {} = tr.hidden();\n{}", cx.binder(hidden), &cx.out[mark..])
+    });
     let result = match last {
         Some((target, value)) => {
             let text = format!("tr.bind({}, {})", target.0, cx.top(value, &[target])?);
             if let Some(v) = cx.flow.produced.get() {
-                cx.flow.values.borrow_mut()[v].result = true;
+                cx.flow.values.borrow_mut()[v].lands = Landing::Result;
             }
             Some(text)
         }
@@ -466,6 +494,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
             .map(|id| c.program.locals.name(id).to_string())
             .collect(),
         result,
+        head: head.filter(|_| last.is_some()),
         flow: cx.flow.values.into_inner(),
     })
 }
@@ -614,6 +643,37 @@ fn weight_type(
 
 /// A weight's field in `Weights`: its dotted path, `_`-joined, in snake case (a checkpoint's
 /// `attn.Wo` is `attn_wo`). [`emit`] refuses two weights that spell one field.
+/// The head's input among the program's top-level `statements`: the local the head weight's GEMM
+/// reads ([`LM_HEAD_ROLE`]), and the statement binding it last before that GEMM. `None` for a
+/// program that reads no head weight (an encoder).
+fn head_input(program: &Program, statements: &[Stmt]) -> Option<(usize, LocalId)> {
+    fn reads(program: &Program, e: &Expr) -> Option<LocalId> {
+        match e {
+            Expr::Call { op, args } => {
+                let head = match (op, args.as_slice()) {
+                    (OpKind::Gemm, [Expr::Local(x), Expr::Weight { id, index: None }, ..])
+                        if program.weights.path(*id).join(".") == LM_HEAD_ROLE =>
+                    {
+                        Some(*x)
+                    }
+                    _ => None,
+                };
+                head.or_else(|| args.iter().find_map(|a| reads(program, a)))
+            }
+            Expr::Mul { lhs, rhs } => reads(program, lhs).or_else(|| reads(program, rhs)),
+            _ => None,
+        }
+    }
+    let (at, hidden) = (statements.iter().enumerate()).find_map(|(i, s)| match s {
+        Stmt::Assign { value, .. } => reads(program, value).map(|x| (i, x)),
+        _ => None,
+    })?;
+    let bound = statements[..at].iter().rposition(
+        |s| matches!(s, Stmt::Assign { target, .. } if *target == hidden),
+    )?;
+    Some((bound, hidden))
+}
+
 fn field_name<S: AsRef<str>>(path: &[S]) -> String {
     let parts: Vec<&str> = path.iter().map(AsRef::as_ref).collect();
     parts.join("_").to_ascii_lowercase()
