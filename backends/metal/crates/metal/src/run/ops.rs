@@ -18,14 +18,14 @@ use crate::steel_paged::NaxTile;
 use crate::tape::continuation_witness::{KvAxis, KvGeometry};
 use crate::tape::ids::{self, BucketM, LayerId};
 use crate::tape::kernel_constants::{
-    AttentionPrefillPagedConstants, FusedGateUpSiluMulPrefillConstants, KvInt8Constants,
-    KvStageConstants, RopeAppendConstants, SampleRowsConstants,
+    AttentionPrefillPagedConstants, KvInt8Constants,
+    KvStageConstants, RopeAppendConstants,
 };
 use crate::tape::lowered::{
     MScaleAxis, MScaling, RuntimeBindingKind as Rt, RuntimeGate, SetAxis,
 };
 use crate::tape::lowering::{
-    MLP_DECODE_BLOCK_M, MLP_STEEL_THREADS, MLP_STEEL_TILE, kv_stage_threads_per_threadgroup,
+    kv_stage_threads_per_threadgroup,
     rope_lanes, rope_on_read_params,
 };
 use scratchy_ir::model_facts::AttnClass;
@@ -116,24 +116,22 @@ impl<M> Run<'_, M> {
 }
 
 /// `table[ids]`: each row's embedding.
-pub fn embed<M, T: Dim, V: Dim, D: Dim>(
+pub fn embed<M: Model, T: Dim, V: Dim, D: Dim>(
     tr: &Run<'_, M>,
     ids: Tokens<T>,
     table: W2<V, D>,
 ) -> Act<T, D> {
     let out = tr.act::<T, D>();
-    let o = tr.write(&out.place);
-    tr.launch(super::Launch {
-        library: "embed",
-        function: "embed_bf16_specialized",
-        constants: &[C::uint(0, T::N), C::uint(1, D::N)],
-        threadgroups: (T::N.div_ceil(256), 1, 1),
-        threads: (256, 1, 1),
-        binds: &[(0, o.start), (1, table.addr), (2, ids.addr)],
-        reads: &[Span::new(ids.addr, T::N as u64 * 4)],
-        writes: &[o],
-        scaling: tr.live(MScaleAxis::X),
-    });
+    let facts = kernels::EmbedFacts {
+        act: M::FACTS.act_dtype().into(),
+        rows: T::N,
+        width: D::N,
+    };
+    let ids = Span::new(ids.addr, T::N as u64 * 4);
+    let [o] = kernels::embed(tr, &facts, [ids, Span::at(table.addr)], &mut || tr.write(&out.place));
+    let Out::Fresh(o) = o else {
+        unreachable!("an embedding lands in a fresh value")
+    };
     tr.embedded.set(o.start);
     out
 }
@@ -245,7 +243,7 @@ pub fn silu<M, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>) -> Act<T, D> {
 
 /// `a · b`: a gated MLP's `silu(x · gate) · (x · up)`, one kernel over the packed `[gate; up]`
 /// rows — a GEMV at one row, a 32×32-tiled GEMM at more.
-pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
+pub fn mul<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Act<T, D> {
     let (gate, up) = (tr.take_lazy(&a.place), tr.take_lazy(&b.place));
     let (
         Some(Lazy {
@@ -255,7 +253,6 @@ pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Ac
                     w: gate_w,
                     facts: dims,
                     silu: true,
-                    ..
                 },
             ..
         }),
@@ -273,56 +270,22 @@ pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Ac
     else {
         panic!("a gated MLP's product reads its gate GEMM through `silu` and its up GEMM");
     };
-    let packed = gate_w + dims.n as u64 * dims.k as u64 * 2;
     assert!(
-        Rc::ptr_eq(&x, &up_x) && up_w == packed,
-        "a gated MLP's gate and up read one row through `[gate; up]` packed weights"
+        Rc::ptr_eq(&x, &up_x),
+        "a gated MLP's gate and up read one row"
     );
     let x = tr.need(&x);
     let out = tr.act::<T, D>();
-    let o = tr.write(&out.place);
-    let binds = [(0, o.start), (1, x.start), (2, gate_w)];
-    if T::N == 1 {
-        tr.launch(super::Launch {
-            library: "fused_gate_up_silu_mul",
-            function: "fused_gate_up_silu_mul_decode_bf16_specialized",
-            constants: &[
-                C::uint(3, T::N),
-                C::uint(4, D::N),
-                C::uint(5, dims.k),
-                C::boolean(9, false),
-            ],
-            threadgroups: (D::N.div_ceil(MLP_DECODE_BLOCK_M), 1, 1),
-            threads: (256, 1, 1),
-            binds: &binds,
-            reads: &[x],
-            writes: &[o],
-            scaling: None,
-        });
-        return out;
-    }
-    let constants: Vec<C> = FusedGateUpSiluMulPrefillConstants {
-        bucket_m: BucketM(T::N),
-        intermediate_size: ids::IntermediateSize(D::N),
-        q_size: ids::QSize(dims.k),
-        is_gelu: false,
-    }
-    .into();
-    tr.launch(super::Launch {
-        library: "fused_gate_up_silu_mul",
-        function: "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
-        constants: &constants,
-        threadgroups: (
-            D::N.div_ceil(MLP_STEEL_TILE),
-            T::N.div_ceil(MLP_STEEL_TILE),
-            1,
-        ),
-        threads: (MLP_STEEL_THREADS, 1, 1),
-        binds: &binds,
-        reads: &[x],
-        writes: &[o],
-        scaling: tr.live(MScaleAxis::Y),
-    });
+    let facts = kernels::MulSiluGemmGemmFacts {
+        act: M::FACTS.act_dtype().into(),
+        rows: T::N,
+        n: D::N,
+        k: dims.k,
+        packed: up_w == gate_w + dims.n as u64 * dims.k as u64 * 2,
+    };
+    let ins = [x, Span::at(gate_w), Span::at(up_w)];
+    kernels::mul_silu_gemm_gemm(tr, &facts, ins, &mut || tr.write(&out.place))
+        .expect("a gated MLP's kernels read its `[gate; up]` packed weights");
     out
 }
 
@@ -746,29 +709,21 @@ fn prefill<M: Model, T: Dim, Hd: Dim, H: Dim, Kv: Dim>(
 
 /// The step's sampled rows of the logits at `at` gathered to their front, in place — unless it
 /// samples every row.
-pub(super) fn gather_sampled_rows<M, T: Dim, D: Dim>(tr: &Run<'_, M>, at: u64) {
+pub(super) fn gather_sampled_rows<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, at: u64) {
     if !gate_matches(Some(RuntimeGate::UnlessEveryRowSampled), tr.step.facts) {
         return;
     }
-    let constants: Vec<C> = SampleRowsConstants {
-        row_stride: ids::RowStride(D::N),
-    }
-    .into();
+    let facts = kernels::GatherSampledRowsFacts {
+        act: M::FACTS.act_dtype().into(),
+        width: D::N,
+    };
     let logits = Span::new(at, Act::<T, D>::BYTES);
     let (rows, count) = (
         tr.runtime(Rt::SampleIndices),
         tr.runtime(Rt::NumSampleRowsU32),
     );
-    tr.launch(super::Launch {
-        library: "sample_rows",
-        function: "gather_sampled_rows_bf16_specialized",
-        constants: &constants,
-        threadgroups: (D::N.div_ceil(256), 1, 1),
-        threads: (256, 1, 1),
-        binds: &[(0, at), (1, rows.start), (2, count.start)],
-        reads: &[logits, rows, count],
-        writes: &[logits],
-        scaling: None,
+    kernels::gather_sampled_rows(tr, &facts, [logits, rows, count], &mut || {
+        unreachable!("the gather lands over the logits")
     });
 }
 

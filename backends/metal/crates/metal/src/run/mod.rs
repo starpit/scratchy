@@ -593,7 +593,6 @@ impl<'a, M> Run<'a, M> {
         p.addr.get()
     }
 
-    /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
     /// Encode declared kernel launch `d`.
     pub fn dispatch(&self, d: Dispatch<'_>) {
         let binds: Vec<(u8, u64)> = d.buffers.iter().map(|&(i, s, _)| (i, s.start)).collect();
@@ -612,6 +611,7 @@ impl<'a, M> Run<'a, M> {
         });
     }
 
+    /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
     pub fn launch(&self, l: Launch<'_>) {
         let fence = self.hazards.borrow_mut().fence(l.reads, l.writes);
         if fence != Fence::None {

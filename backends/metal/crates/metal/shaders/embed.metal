@@ -39,3 +39,12 @@ template <typename T>
 
 SCRATCHY_KERNEL(embed_f16_specialized, embed_specialized<half>)
 SCRATCHY_KERNEL(embed_bf16_specialized, embed_specialized<bfloat>)
+
+// `embed(ids, table)`: each row's embedding, a thread an element of 256 a threadgroup.
+SCRATCHY_DECLARE(Embed,
+    symbol(embed_{act}_specialized),
+    claims(embed(indices, table) -> out),
+    bind(EMBED_M = rows, EMBED_HIDDEN_SIZE = width),
+    grid(div_ceil(rows, 256), 1, 1),
+    threads(256, 1, 1),
+    scale(x))

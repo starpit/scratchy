@@ -7194,16 +7194,16 @@ const THREADS_PER_GROUP: u32 = 256;
 /// (`fused_gate_up_silu_mul_gemm_steel_*_specialized`). 4 simdgroups
 /// per threadgroup × WM*WN = 2*2 placement → 32×32 output tile.
 /// Matches `STEEL_BM`/`STEEL_BN` in `shaders/fused_gate_up_silu_mul.metal`.
-pub(crate) const MLP_STEEL_TILE: u32 = 32;
+const MLP_STEEL_TILE: u32 = 32;
 
 /// Threads per threadgroup for the steel matrix variant.
 /// `WM * WN * 32 = 2 * 2 * 32 = 128`.
-pub(crate) const MLP_STEEL_THREADS: u32 = 128;
+const MLP_STEEL_THREADS: u32 = 128;
 
 /// Output rows per threadgroup for the M=1 decode variant
 /// (`fused_gate_up_silu_mul_decode_*_specialized`). Matches the
 /// MLX gemv port's `blockM = BM*SM*TM = 4`.
-pub(crate) const MLP_DECODE_BLOCK_M: u32 = 4;
+const MLP_DECODE_BLOCK_M: u32 = 4;
 
 /// A DFlash2 drafter kernel's symbol at the activation dtype.
 fn draft_pick(dtype: DequantDtype, f16: &'static str, bf16: &'static str) -> &'static str {

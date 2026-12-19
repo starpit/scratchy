@@ -829,3 +829,25 @@ kernel void fused_gate_up_silu_mul_gemm_steel_bf16_specialized(
 }
 #endif
 
+// A gated MLP's `silu(x · gate) · (x · up)` over the packed `[gate; up]` rows (`weight`; the up
+// half read through it): one row a GEMV, four outputs a threadgroup of 256 threads; more rows
+// 32×32 tiles of 128 threads.
+SCRATCHY_DECLARE(FusedGateUpSiluMulDecode,
+    symbol(fused_gate_up_silu_mul_decode_{act}_specialized),
+    claims(mul(silu(gemm(input, weight)), gemm(input, _)) -> output),
+    requires(rows == 1, packed),
+    priority(1),
+    bind(FUSED_MLP_DECODE_M = rows, FUSED_MLP_DECODE_N = n, FUSED_MLP_DECODE_K = k,
+         FUSED_MLP_DECODE_IS_GELU = false),
+    grid(div_ceil(n, 4), 1, 1),
+    threads(256, 1, 1))
+SCRATCHY_DECLARE(FusedGateUpSiluMulSteel,
+    symbol(fused_gate_up_silu_mul_gemm_steel_{act}_specialized),
+    claims(mul(silu(gemm(input, weight)), gemm(input, _)) -> output),
+    requires(packed),
+    priority(0),
+    bind(FUSED_MLP_STEEL_M = rows, FUSED_MLP_STEEL_N = n, FUSED_MLP_STEEL_K = k,
+         FUSED_MLP_STEEL_IS_GELU = false),
+    grid(div_ceil(n, 32), div_ceil(rows, 32), 1),
+    threads(128, 1, 1),
+    scale(y))

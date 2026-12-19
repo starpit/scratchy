@@ -68,5 +68,13 @@ template <typename T_act>
 
 SCRATCHY_KERNEL(gather_sampled_rows_f16_specialized, gather_sampled_rows<half>)
 SCRATCHY_KERNEL(gather_sampled_rows_bf16_specialized, gather_sampled_rows<bfloat>)
+
+// The step's sampled rows of the logits gathered to their front, in place.
+SCRATCHY_DECLARE(GatherSampledRows,
+    symbol(gather_sampled_rows_{act}_specialized),
+    claims(gather_sampled_rows(rows, sampled, num_sampled_buf) -> rows),
+    bind(GATHER_ROW_STRIDE = width),
+    grid(div_ceil(width, 256), 1, 1),
+    threads(256, 1, 1))
 SCRATCHY_KERNEL(put_sampled_rows_back_f16_specialized, put_sampled_rows_back<half>)
 SCRATCHY_KERNEL(put_sampled_rows_back_bf16_specialized, put_sampled_rows_back<bfloat>)

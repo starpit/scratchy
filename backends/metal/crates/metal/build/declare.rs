@@ -23,7 +23,10 @@
 //! - `claims`: the ops it runs, as the op's pattern over its own buffers: each leaf a buffer the
 //!   op's inputs bind, positionally; `op(…) -> b` the buffer that op's value lands in — over the
 //!   leaf `b` where `b` is one, else a fresh value; `-> b = a` lands in buffer `b`, bound over leaf
-//!   `a`. Every kernel claiming one pattern (its buffer names aside) is a candidate for it.
+//!   `a`; an inner op with no `->` is one a fused kernel never stores. A buffer named twice is
+//!   one input, bound once; a leaf `_` is an input the kernel reads through another (a packed
+//!   weight's second half), bound to nothing. Every kernel claiming one pattern (its buffer names
+//!   aside) is a candidate for it.
 //! - `requires`: conditions on the op's facts; `priority` orders the candidates of one pattern —
 //!   the first, highest, whose conditions hold runs. An instantiation the facts name that the
 //!   shader lacks fails its conditions too. One pattern's candidates never share a priority, and a
@@ -81,7 +84,8 @@ pub fn write_kernels_rs(out_dir: &Path, shader_dir: &Path, baked: &[PathBuf]) {
     std::fs::write(out_dir.join("kernels_generated.rs"), s).expect("write kernels_generated.rs");
 }
 
-/// A claimed pattern: a buffer, or an op over patterns landing in a buffer.
+/// A claimed pattern: a buffer, or an op over patterns — landing in a buffer, or (an inner op a
+/// fused kernel never stores) nowhere. A buffer named twice is one input, bound once.
 #[derive(Clone, Debug)]
 enum Pattern {
     Leaf(String),
@@ -90,7 +94,7 @@ enum Pattern {
         args: Vec<Pattern>,
         /// The buffer its value lands in, and the leaf that buffer is bound over (itself, where
         /// it is a leaf; `None` for a fresh value).
-        out: (String, Option<String>),
+        out: Option<(String, Option<String>)>,
     },
 }
 
@@ -109,40 +113,46 @@ impl Pattern {
                 other => panic!("{here}: `{other:?}` in a claim"),
             }
         }
-        assert!(
-            t.front().is_some_and(|a| a == "-") && t.get(1).is_some_and(|a| a == ">"),
-            "{here}: claimed op `{name}` names the buffer its value lands in (`-> b`)"
-        );
-        t.drain(..2);
-        let buffer = t.pop_front().unwrap_or_else(|| panic!("{here}: `->` names a buffer"));
-        let over = if t.front().is_some_and(|a| a == "=") {
-            t.pop_front();
-            Some(t.pop_front().unwrap_or_else(|| panic!("{here}: `= leaf`")))
-        } else {
-            None
-        };
-        Self::Op {
-            op: name,
-            args,
-            out: (buffer, over),
-        }
+        let lands = t.front().is_some_and(|a| a == "-") && t.get(1).is_some_and(|a| a == ">");
+        let out = lands.then(|| {
+            t.drain(..2);
+            let buffer = t.pop_front().unwrap_or_else(|| panic!("{here}: `->` names a buffer"));
+            let over = t.front().is_some_and(|a| a == "=").then(|| {
+                t.pop_front();
+                t.pop_front().unwrap_or_else(|| panic!("{here}: `= leaf`"))
+            });
+            (buffer, over)
+        });
+        Self::Op { op: name, args, out }
     }
 
-    /// The pattern with its buffers erased: what its candidates share.
+    /// The pattern with its buffers named by first appearance (`a`, `b`, …): what its candidates
+    /// share.
     fn shape(&self) -> String {
+        self.shape_with(&mut Vec::new())
+    }
+
+    fn shape_with(&self, seen: &mut Vec<String>) -> String {
         match self {
-            Self::Leaf(_) => "_".into(),
+            Self::Leaf(l) => {
+                let i = seen.iter().position(|x| x == l && l != "_").unwrap_or_else(|| {
+                    seen.push(l.clone());
+                    seen.len() - 1
+                });
+                char::from(b'a' + i as u8).to_string()
+            }
             Self::Op { op, args, .. } => {
-                let args: Vec<String> = args.iter().map(Self::shape).collect();
+                let args: Vec<String> = args.iter().map(|a| a.shape_with(seen)).collect();
                 format!("{op}({})", args.join(", "))
             }
         }
     }
 
-    /// Its leaves, in order.
+    /// Its leaves, each once, in order of first appearance.
     fn leaves(&self, out: &mut Vec<String>) {
         match self {
-            Self::Leaf(l) => out.push(l.clone()),
+            Self::Leaf(l) if l == "_" || !out.contains(l) => out.push(l.clone()),
+            Self::Leaf(_) => {}
             Self::Op { args, .. } => args.iter().for_each(|a| a.leaves(out)),
         }
     }
@@ -151,7 +161,7 @@ impl Pattern {
     fn outs(&self, out: &mut Vec<(String, Option<String>)>) {
         if let Self::Op { args, out: o, .. } = self {
             args.iter().for_each(|a| a.outs(out));
-            out.push(o.clone());
+            out.extend(o.clone());
         }
     }
 
@@ -242,7 +252,10 @@ impl Candidate {
             let mut t: VecDeque<String> = c.concat().into();
             let p = Pattern::parse(&mut t, &here);
             assert!(t.is_empty(), "{here}: `{t:?}` past its claim");
-            assert!(matches!(p, Pattern::Op { .. }), "{here}: it claims an op");
+            assert!(
+                matches!(p, Pattern::Op { out: Some(_), .. }),
+                "{here}: it claims an op, landing in a buffer (`-> b`)"
+            );
             p
         };
         let requires = take("requires").unwrap_or_default();
@@ -309,7 +322,8 @@ impl Candidate {
         claim.leaves(&mut leaves);
         let mut outs = Vec::new();
         claim.outs(&mut outs);
-        for b in leaves.iter().chain(outs.iter().map(|o| &o.0)).chain(&writes) {
+        let named = leaves.iter().filter(|l| *l != "_");
+        for b in named.chain(outs.iter().map(|o| &o.0)).chain(&writes) {
             assert!(has(b), "{here}: `{b}` is no buffer of its signature");
         }
         for (_, over) in &outs {
@@ -484,7 +498,7 @@ fn emit_group(shape: &str, group: &[Candidate], s: &mut String) {
         let here = c.here();
         let scope = Scope { c };
         let mut conds: Vec<String> = (c.requires.iter())
-            .map(|r| format!("({})", scope.expr(r, "bool", &mut facts)))
+            .map(|r| scope.expr(r, "bool", &mut facts))
             .collect();
         for h in &c.holes {
             facts.note(h, "Elem", &here);
@@ -524,7 +538,11 @@ fn emit_group(shape: &str, group: &[Candidate], s: &mut String) {
                 let _ = write!(chain, "{{\n        {call}\n    }}");
             }
         } else {
-            let _ = write!(chain, "if {} {{\n        {}\n    }} else ", conds.join(" && "), value(call));
+            let cond = match &conds[..] {
+                [one] => one.clone(),
+                _ => conds.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" && "),
+            };
+            let _ = write!(chain, "if {cond} {{\n        {}\n    }} else ", value(call));
         }
     }
     if !total {
@@ -554,7 +572,7 @@ fn emit_candidate(c: &Candidate, function: &str, facts: &mut Facts, s: &mut Stri
     c.claim.outs(&mut outs);
     let mut body = String::new();
     let mut spans: HashMap<String, String> = HashMap::new();
-    for (i, l) in leaves.iter().enumerate() {
+    for (i, l) in leaves.iter().enumerate().filter(|(_, l)| *l != "_") {
         spans.insert(l.clone(), format!("ins[{i}]"));
     }
     let mut out_values = Vec::new();
