@@ -90,35 +90,118 @@ pub trait ConfigScalar {
 /// The bytes of a bf16 activation's element.
 const ACT_BYTES: u64 = 2;
 
-/// An activation: `T` rows of `D` bf16 features, in its [`Place`].
-pub struct Act<T, D> {
-    place: Rc<Place>,
-    _shape: PhantomData<(T, D)>,
+/// An activation: `T` rows of `D` bf16 features, in form `F`: stored ([`Stored`]), a kernel not
+/// yet run ([`Gemm`], [`Norm`]) whose reader may fuse it ([`Silu`]), or a residual sum ([`Sum`]).
+/// Which kernel an op runs is chosen by its operands' forms, at monomorphization.
+pub struct Act<T, D, F = Stored> {
+    form: F,
+    _shape: PhantomData<fn() -> (T, D)>,
 }
-impl<T, D> Clone for Act<T, D> {
-    fn clone(&self) -> Self {
-        Self::of(self.place.clone())
-    }
-}
-impl<T, D> Act<T, D> {
-    fn of(place: Rc<Place>) -> Self {
+impl<T, D, F> Act<T, D, F> {
+    fn of(form: F) -> Self {
         Self {
-            place,
+            form,
             _shape: PhantomData,
         }
+    }
+    /// The same value at another shape of the same bytes.
+    fn regroup<T2, D2>(self) -> Act<T2, D2, F> {
+        Act::of(self.form)
     }
 }
 impl<T: Dim, D: Dim> Act<T, D> {
     /// Its bytes.
     pub const BYTES: u64 = T::N as u64 * D::N as u64 * ACT_BYTES;
-    /// The value at `addr`, held elsewhere.
-    pub fn at(addr: u64) -> Self {
-        Self::of(Rc::new(Place {
-            addr: Cell::new(addr),
-            bytes: Self::BYTES,
-            arena: None,
-        }))
+}
+
+/// A value stored in its place.
+pub struct Stored(Rc<Place>);
+
+/// What a value is when stored: the kernels it waits on encoded in waves, each its own level of
+/// the chain (1, the first to run, reads only stored values), so a reader of several values
+/// encodes each level of all of them before the next.
+pub trait Form {
+    /// The kernels it waits on, one per level: 0 for a stored value.
+    const DEPTH: u32;
+    /// Encode its kernel at `level` of its chain, every level below encoded.
+    fn wave<M, S: Sink>(&mut self, tr: &Run<'_, M, S>, level: Level);
+    /// Where its value lies, every level encoded.
+    fn place(&self) -> &Rc<Place>;
+}
+/// A level of a value's chain: 1, its first kernel, reads only stored values.
+#[derive(Clone, Copy)]
+pub struct Level(u32);
+impl Level {
+    /// Each level up to `depth`, the first first.
+    fn up_to(depth: u32) -> impl Iterator<Item = Self> {
+        (1..=depth).map(Self)
     }
+}
+
+impl Form for Stored {
+    const DEPTH: u32 = 0;
+    fn wave<M, S: Sink>(&mut self, _tr: &Run<'_, M, S>, _level: Level) {}
+    fn place(&self) -> &Rc<Place> {
+        &self.0
+    }
+}
+
+/// `x · w`, not yet run: its reader may fuse it ([`Silu`]).
+pub struct Gemm<X> {
+    x: X,
+    w: u64,
+    facts: kernels::GemmFacts,
+    out: Rc<Place>,
+}
+impl<X: Form> Form for Gemm<X> {
+    const DEPTH: u32 = X::DEPTH + 1;
+    fn wave<M, S: Sink>(&mut self, tr: &Run<'_, M, S>, level: Level) {
+        if level.0 < Self::DEPTH {
+            return self.x.wave(tr, level);
+        }
+        let ins = [self.x.place().span(), Span::at(self.w)];
+        kernels::gemm(tr, &self.facts, ins, &mut || tr.write(&self.out));
+    }
+    fn place(&self) -> &Rc<Place> {
+        &self.out
+    }
+}
+
+/// Each row of `x` RMS-normalized by gain `w`, not yet run: it waits with its input's kernel, so
+/// a reader of several such values encodes their norms together.
+pub struct Norm<X> {
+    x: X,
+    w: u64,
+    facts: kernels::RmsnormFacts,
+    out: Rc<Place>,
+}
+impl<X: Form> Form for Norm<X> {
+    const DEPTH: u32 = X::DEPTH + 1;
+    fn wave<M, S: Sink>(&mut self, tr: &Run<'_, M, S>, level: Level) {
+        if level.0 < Self::DEPTH {
+            return self.x.wave(tr, level);
+        }
+        let x = self.x.place();
+        let facts = kernels::RmsnormFacts {
+            embedded: tr.is_embedded(x),
+            ..self.facts
+        };
+        kernels::rmsnorm(tr, &facts, [x.span(), Span::at(self.w)], &mut || tr.write(&self.out));
+    }
+    fn place(&self) -> &Rc<Place> {
+        &self.out
+    }
+}
+
+/// `silu` of GEMM `g`: only the product of a gated MLP reads it, as its fused kernel.
+pub struct Silu<X>(Gemm<X>);
+
+/// A residual sum `x + delta`, the addend still apart until a norm reading the sum takes it (its
+/// fused add-norm writes the sum over `x`). Every read of the value shares one node.
+pub struct Sum(Rc<SumNode>);
+struct SumNode {
+    x: Rc<Place>,
+    delta: Cell<Option<Rc<Place>>>,
 }
 
 /// A use of a value the body reads again: the value itself, held once more.
@@ -132,7 +215,12 @@ impl<X: Copy> Share for X {
 }
 impl<T, D> Share for Act<T, D> {
     fn share(&self) -> Self {
-        self.clone()
+        Act::of(Stored(self.form.0.clone()))
+    }
+}
+impl<T, D> Share for Act<T, D, Sum> {
+    fn share(&self) -> Self {
+        Act::of(Sum(self.form.0.clone()))
     }
 }
 
@@ -624,35 +712,9 @@ pub struct Run<'a, M, S = Encode<'a>> {
     roped_k: Span,
     arena: Rc<RefCell<Arena>>,
     hazards: RefCell<Hazards>,
-    /// Each value a pending sum lands in, and the value it adds there: `add` defers to the norm
-    /// that reads it (its fused add-norm writes the sum in place).
-    pending: RefCell<Vec<(Rc<Place>, Rc<Place>)>>,
-    /// The kernels not yet encoded, in the order they were deferred: each encoded when a reader
-    /// needs its value — or fused, by the reader that can (a gated MLP's product).
-    lazy: RefCell<Vec<Lazy>>,
     dispatches: Cell<u32>,
     fences: Cell<u32>,
     _model: PhantomData<fn() -> M>,
-}
-
-/// A kernel not yet encoded: the value it reads, the value it writes (placed when it is), and
-/// what it is.
-pub struct Lazy {
-    x: Rc<Place>,
-    out: Rc<Place>,
-    kind: LazyKind,
-}
-/// What a deferred kernel is, its model's facts already read.
-enum LazyKind {
-    /// `x · w`.
-    Gemm {
-        w: u64,
-        facts: kernels::GemmFacts,
-        /// Whether its reader takes `silu` of it.
-        silu: bool,
-    },
-    /// Each row of `x` RMS-normalized by gain `w`.
-    Norm { w: u64, facts: kernels::RmsnormFacts },
 }
 
 impl<'a, M> Run<'a, M> {
@@ -712,8 +774,6 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
             roped_k: Span::new(roped_k.0, roped_k.1),
             arena: Rc::new(RefCell::new(Arena::new(arena.0, arena.1))),
             hazards: RefCell::default(),
-            pending: RefCell::default(),
-            lazy: RefCell::default(),
             dispatches: Cell::new(0),
             fences: Cell::new(0),
             embedded: Cell::new(0),
@@ -751,31 +811,6 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         self.roped_k
     }
 
-    /// Defer a kernel.
-    fn defer(&self, k: Lazy) {
-        self.lazy.borrow_mut().push(k);
-    }
-
-    /// The deferred kernel writing `out`, taken.
-    fn take_lazy(&self, out: &Rc<Place>) -> Option<Lazy> {
-        let mut l = self.lazy.borrow_mut();
-        let i = l.iter().position(|k| Rc::ptr_eq(&k.out, out))?;
-        Some(l.remove(i))
-    }
-
-    /// Mark the deferred GEMM writing `out` as read through `silu`; whether one was.
-    fn silu_lazy(&self, out: &Rc<Place>) -> bool {
-        let mut l = self.lazy.borrow_mut();
-        let gemm = l.iter_mut().find(|k| Rc::ptr_eq(&k.out, out));
-        match gemm.map(|k| &mut k.kind) {
-            Some(LazyKind::Gemm { silu, .. }) if !*silu => {
-                *silu = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// The rotary tables' address.
     pub fn rope(&self) -> u64 {
         self.rope
@@ -787,13 +822,33 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         (self.dispatches.get(), self.fences.get(), peak)
     }
 
-    /// A fresh activation, placed in the arena by the op that writes it.
-    pub fn act<T: Dim, D: Dim>(&self) -> Act<T, D> {
-        Act::of(Rc::new(Place {
+    /// A fresh place for a `T × D` activation, in the arena once the op writing it places it.
+    fn fresh<T: Dim, D: Dim>(&self) -> Rc<Place> {
+        Rc::new(Place {
             addr: Cell::new(0),
             bytes: Act::<T, D>::BYTES.next_multiple_of(256),
             arena: Some(self.arena.clone()),
-        }))
+        })
+    }
+
+    /// Value `f` stored: every level of its chain encoded. Its span.
+    fn ready<F: Form>(&self, f: &mut F) -> Span {
+        for level in Level::up_to(F::DEPTH) {
+            f.wave(self, level);
+        }
+        f.place().span()
+    }
+
+    /// `p`'s span, placed: what the op writing it binds.
+    fn write(&self, p: &Place) -> Span {
+        self.place(p);
+        p.span()
+    }
+
+    /// Whether `p` holds the step's embedded rows: placed over them, nothing written there since.
+    fn is_embedded(&self, p: &Place) -> bool {
+        let addr = p.addr.get();
+        addr != 0 && addr == self.embedded.get()
     }
 
     /// `p`'s address, placing it if it is not yet: what the op writing it binds.
@@ -819,20 +874,6 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         if writes.iter().any(|w| w.overlaps(embedded)) {
             self.embedded.set(0);
         }
-    }
-
-    /// The pending addend of the sum landing in `x`, taken.
-    fn take_pending<T, D>(&self, x: &Act<T, D>) -> Option<Act<T, D>> {
-        let mut p = self.pending.borrow_mut();
-        let i = p.iter().position(|(at, _)| Rc::ptr_eq(at, &x.place))?;
-        Some(Act::of(p.swap_remove(i).1))
-    }
-
-    /// `addend` is to be added to `x`, by whichever op reads it first.
-    fn defer_add<T, D>(&self, x: &Act<T, D>, addend: Act<T, D>) {
-        self.pending
-            .borrow_mut()
-            .push((x.place.clone(), addend.place));
     }
 
     // ── What the emitted body calls on its run. ──
@@ -950,13 +991,16 @@ impl<M: Model, S: Sink> Run<'_, M, S> {
         }
     }
 
-    /// Land the forward's result `out` at `at`: its deferred GEMM writes there, the step's
-    /// sampled rows then gathered to the front.
-    pub fn land<T: Dim, D: Dim>(&self, out: Act<T, D>, at: u64) {
-        let mut k = (self.take_lazy(&out.place))
-            .expect("a forward's result is its lm_head GEMM, not yet encoded");
-        k.out = Act::<T, D>::at(at).place;
-        self.encode(k);
+    /// Land the forward's result `out`, its lm_head GEMM, at `at`: the GEMM writes there, the
+    /// step's sampled rows then gathered to the front.
+    pub fn land<T: Dim, D: Dim, X: Form>(&self, out: Act<T, D, Gemm<X>>, at: u64) {
+        let mut g = out.form;
+        g.out = Rc::new(Place {
+            addr: Cell::new(at),
+            bytes: Act::<T, D>::BYTES,
+            arena: None,
+        });
+        self.ready(&mut g);
         ops::gather_sampled_rows::<M, T, D, S>(self, at);
     }
 }

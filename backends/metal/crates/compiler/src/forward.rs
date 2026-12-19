@@ -295,7 +295,7 @@ pub(crate) fn module(
                 tr: &Run<'_, Consts, S>,
                 w: &Weights,
                 inputs: Inputs<T>,
-            ) -> Act<T, VocabSize> {
+            ) -> Act<T, VocabSize, Gemm<impl Form>> {
                 #body
                 #result
             }

@@ -196,8 +196,9 @@ macro_rules! phantom_copy {
     )*};
 }
 
-/// An activation: `T` rows of `D` features each.
-pub struct Act<T, D>(PhantomData<(T, D)>);
+/// An activation: `T` rows of `D` features each. `F` is the form a target's value takes (the
+/// body annotates a regrouping's shape alone, `Act<_, _, _>`); a shape's is `()`.
+pub struct Act<T, D, F = ()>(PhantomData<(T, D, F)>);
 /// One index per row: `[T]` (token ids, positions).
 pub struct Tokens<T>(PhantomData<T>);
 /// A rank-1 weight `[D]`.

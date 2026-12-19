@@ -9,6 +9,9 @@
 //! shape every binding's type states.
 //!
 //! - A weight is a field of the carrier's `Weights`, typed by its `weights.json` declaration.
+//! - A local's last read in the scope that binds it moves it (`l<id>`); every other read shares it
+//!   (`l<id>.share()`) — so a value read once may be a kernel its reader fuses, and rustc rejects a
+//!   read after the move ([`Moves`]).
 //! - A loop's carried variable is `mut`, reassigned from its last binding at the body's end: the
 //!   body's carry is the loop's own type. The body runs once (`Trace::loop_once`).
 //! - An `if` runs both arms; each merge is `Trace::merge(then, else)`, whose one type parameter is
@@ -19,7 +22,8 @@
 //! This module is compiled twice from this one file: into the crate, and into the crate's build
 //! script (`build.rs`), which runs it over every carrier before the crate compiles.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::bundles::Bundle;
@@ -258,6 +262,8 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
         bounds: BTreeSet::new(),
         sets: BTreeSet::new(),
         layered: BTreeSet::new(),
+        moves: HashSet::new(),
+        read_at: Cell::new(0),
         out: String::new(),
     };
     cx.scan(&c.program.statements);
@@ -273,6 +279,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
         }
         _ => (&statements[..], None),
     };
+    cx.moves = Moves::of(lead, last.map(|(_, value)| value));
     let mut weights = Vec::new();
     for id in c.program.weights.ids() {
         let path = c.program.weights.path(id);
@@ -504,7 +511,147 @@ struct Cx<'a, 'c> {
     sets: BTreeSet<String>,
     /// Every weight field the program reads at a layer (`input_layernorm[layer]`).
     layered: BTreeSet<String>,
+    /// The reads that move their local, by their place in the body's reads ([`Moves`]).
+    moves: HashSet<usize>,
+    /// The next read's place in the body's reads.
+    read_at: Cell<usize>,
     out: String,
+}
+
+/// Which reads of a local move it, each read numbered in the order the body names locals.
+///
+/// Every binding of a local is an instance, bound in a scope (the body, a loop's body, an `if`'s
+/// arm). An instance's last read moves it when it is in the instance's own scope and nothing the
+/// emitter writes reads the instance after it: a loop reads its carried variable's pre-loop value
+/// in its first iteration and its carry's last binding at the body's end, and an `if`'s arm passes
+/// on its finals. A carried variable is bound afresh in the loop's body (it is reassigned at the
+/// body's end), so its last read there moves it.
+#[derive(Default)]
+struct Moves {
+    scopes: Vec<u32>,
+    next_scope: u32,
+    /// Each local's current instance.
+    current: HashMap<LocalId, usize>,
+    instances: Vec<Instance>,
+    reads: usize,
+}
+
+/// A binding of a local: its scope, whether code the emitter writes reads it after the body
+/// does, and its reads — each its place in the body's reads and its scope.
+struct Instance {
+    scope: u32,
+    held: bool,
+    reads: Vec<(usize, u32)>,
+}
+
+impl Moves {
+    /// The moving reads of `stmts`, then of `last`, the result's value.
+    fn of(stmts: &[Stmt], last: Option<&Expr>) -> HashSet<usize> {
+        let mut m = Self {
+            scopes: vec![0],
+            next_scope: 1,
+            ..Self::default()
+        };
+        m.stmts(stmts);
+        if let Some(e) = last {
+            m.expr(e);
+        }
+        (m.instances.iter())
+            .filter(|i| !i.held)
+            .filter_map(|i| i.reads.last().filter(|(_, s)| *s == i.scope))
+            .map(|(at, _)| *at)
+            .collect()
+    }
+
+    fn scope(&self) -> u32 {
+        *self.scopes.last().expect("the body's scope")
+    }
+
+    fn bind(&mut self, id: LocalId) {
+        self.current.insert(id, self.instances.len());
+        self.instances.push(Instance {
+            scope: self.scope(),
+            held: false,
+            reads: Vec::new(),
+        });
+    }
+
+    /// `id`'s current instance is read by code the emitter writes, after every read of the body's.
+    fn hold(&mut self, id: LocalId) {
+        if let Some(&i) = self.current.get(&id) {
+            self.instances[i].held = true;
+        }
+    }
+
+    fn enter(&mut self) {
+        self.scopes.push(self.next_scope);
+        self.next_scope += 1;
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, value } => {
+                    self.expr(value);
+                    self.bind(*target);
+                }
+                Stmt::AssignTuple { targets, value } => {
+                    self.expr(value);
+                    targets.iter().for_each(|t| self.bind(*t));
+                }
+                Stmt::For {
+                    body, loop_carry, ..
+                } => {
+                    loop_carry.iter().for_each(|(outer, _)| self.hold(*outer));
+                    self.enter();
+                    loop_carry.iter().for_each(|(outer, _)| self.bind(*outer));
+                    self.stmts(body);
+                    loop_carry.iter().for_each(|(_, top)| self.hold(*top));
+                    self.scopes.pop();
+                    for (outer, top) in loop_carry {
+                        self.bind(*outer);
+                        self.hold(*outer);
+                        self.bind(*top);
+                    }
+                }
+                Stmt::If {
+                    then_body,
+                    else_body,
+                    merge_carry,
+                    ..
+                } => {
+                    self.enter();
+                    self.stmts(then_body);
+                    merge_carry.iter().for_each(|(_, t, _)| self.hold(*t));
+                    self.scopes.pop();
+                    self.enter();
+                    self.stmts(else_body);
+                    merge_carry.iter().for_each(|(_, _, e)| self.hold(*e));
+                    self.scopes.pop();
+                    merge_carry.iter().for_each(|(m, ..)| self.bind(*m));
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Local(id) => {
+                let at = self.reads;
+                self.reads += 1;
+                let scope = self.scope();
+                if let Some(&i) = self.current.get(id) {
+                    self.instances[i].reads.push((at, scope));
+                }
+            }
+            Expr::Call { args, .. } => args.iter().for_each(|a| self.expr(a)),
+            Expr::Mul { lhs, rhs } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Cx<'_, '_> {
@@ -631,10 +778,10 @@ impl Cx<'_, '_> {
             } if self.c.program.dim_casts.contains_key(target) => {
                 let ty = dim_type(&self.c.program.dim_casts[target], &mut self.bounds)?;
                 let text = format!(
-                    "let {}: Act<T, {ty}> = tr.bind({}, ops::as_dim(tr, l{}));{}",
+                    "let {}: Act<T, {ty}, _> = tr.bind({}, ops::as_dim(tr, {}));{}",
                     self.binder(*target),
                     target.0,
-                    source.0,
+                    self.read(*source),
                     self.origin(*target)
                 );
                 self.line(depth, &text);
@@ -779,23 +926,23 @@ impl Cx<'_, '_> {
                 let heads: Vec<Dim> = prefix.iter().filter(|d| **d != rows).cloned().collect();
                 let heads = dim_type(&canonical_mul(heads), &mut bounds)?;
                 let hd = dim_type(hd, &mut bounds)?;
-                ("split_heads", format!("Act<Mul<{heads}, T>, {hd}>"))
+                ("split_heads", format!("Act<Mul<{heads}, T>, {hd}, _>"))
             }
             // [rows / M, X]: M consecutive rows become one.
             [Dim::Div(n, m), x] if **n == rows => {
                 let m = dim_type(m, &mut bounds)?;
                 let x = dim_type(x, &mut bounds)?;
-                ("group_rows", format!("Act<Div<T, {m}>, {x}>"))
+                ("group_rows", format!("Act<Div<T, {m}>, {x}, _>"))
             }
             // [rows, Hd · H..]: merge back.
             [r, product @ Dim::Mul(_)] if *r == rows => (
                 "merge_heads",
-                format!("Act<T, {}>", dim_type(product, &mut bounds)?),
+                format!("Act<T, {}, _>", dim_type(product, &mut bounds)?),
             ),
             // [rows, E]: grouped rows back to one per row (`group_rows`' inverse).
             [r, e] if *r == rows => (
                 "ungroup_rows",
-                format!("Act<T, {}>", dim_type(e, &mut bounds)?),
+                format!("Act<T, {}, _>", dim_type(e, &mut bounds)?),
             ),
             _ => return Err(refuse()),
         };
@@ -924,10 +1071,19 @@ impl Cx<'_, '_> {
         }
     }
 
+    /// A read of local `id`: moved at its last ([`Moves`]), else shared — the local still its own.
+    fn read(&self, id: LocalId) -> String {
+        let at = self.read_at.get();
+        self.read_at.set(at + 1);
+        match self.moves.contains(&at) {
+            true => format!("l{}", id.0),
+            false => format!("l{}.share()", id.0),
+        }
+    }
+
     fn value(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
         Ok(match e {
-            // A read of a local: its value shared, the local still its own.
-            Expr::Local(id) => format!("l{}.share()", id.0),
+            Expr::Local(id) => self.read(*id),
             Expr::Extern { kind, index } => match index {
                 Some(layer) => format!("tr.indexed(inputs.{}, l{})", kind.name(), layer.0),
                 None => format!("inputs.{}", kind.name()),
