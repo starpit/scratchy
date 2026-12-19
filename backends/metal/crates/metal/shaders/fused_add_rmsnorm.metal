@@ -96,6 +96,17 @@ INST_FUSED_ARN(bf16, bfloat, f16,  half)
 INST_FUSED_ARN(bf16, bfloat, bf16, bfloat)
 INST_FUSED_ARN(f16,  half,   bf16, bfloat)
 
+// `rmsnorm(residual + delta, w)`: the sum stored over the residual, the normed row over the delta.
+SCRATCHY_DECLARE(FusedAddRmsnorm,
+    symbol(fused_add_rmsnorm_{act}_s_{gain}_specialized),
+    claims(rmsnorm(add(residual, delta) -> residual, weight) -> delta),
+    priority(0),
+    bind(FUSED_ARN_M = rows, FUSED_ARN_HIDDEN_SIZE = width, FUSED_ARN_EPS = eps,
+         FUSED_ARN_WEIGHT_OFFSET = offset, FUSED_ARN_THREADS = clamp(next_pow2(width), 32, 1024)),
+    grid(rows, 1, 1),
+    threads(FUSED_ARN_THREADS, 1, 1),
+    scale(x))
+
 /// `fused_add_rmsnorm_specialized_impl`, and the W4A8 pre-pass over the normed row it writes into
 /// `delta` (`affine_w4a8_quant`) in the same threadgroup: the row, rounded through `T_act`, is kept
 /// in threadgroup memory and quantized from there into the scratch (`norm_w4a8_quant.h`) — the

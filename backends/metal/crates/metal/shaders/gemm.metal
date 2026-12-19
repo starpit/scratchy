@@ -614,6 +614,35 @@ template <typename T, typename G>
 INST_GEMV(f16, half)
 INST_GEMV(bf16, bfloat)
 
+// A dense GEMM's kernels (`gemm(x, w)`), by priority: up to a verify-sized bucket's rows
+// (`GEMV_MAX_ROWS`) of at least `GEMV_ROWS` outputs, this GEMV, a threadgroup of 256 threads per
+// four outputs of every row, its grid's height the rows' chunks of eight; then the NAX body
+// (`quantized_qmm_nax.metal`); from `GEMM_BLOCKED_ROWS` rows the blocked body; else the 8×8 tile.
+SCRATCHY_DECLARE(Gemv,
+    symbol(gemv_{act}_specialized),
+    claims(gemm(input, weight) -> output),
+    requires(rows <= 8, n >= 4),
+    priority(3),
+    bind(GEMM_M = rows, GEMM_N = n, GEMM_K = k),
+    grid(div_ceil(n, 4), div_ceil(rows, 8), 1),
+    threads(256, 1, 1),
+    scale(y))
+SCRATCHY_DECLARE(GemmBlocked,
+    symbol(gemm_{act}_blocked),
+    claims(gemm(input, weight) -> output),
+    requires(rows >= 256),
+    priority(1),
+    bind(GEMM_M = rows, GEMM_N = n, GEMM_K = k),
+    grid(div_ceil(n, 32), div_ceil(rows, 32), 1),
+    threads(128, 1, 1))
+SCRATCHY_DECLARE(GemmTile,
+    symbol(gemm_{act}_specialized),
+    claims(gemm(input, weight) -> output),
+    priority(0),
+    bind(GEMM_M = rows, GEMM_N = n, GEMM_K = k),
+    grid(div_ceil(n, 8), div_ceil(rows, 8), 1),
+    threads(32, 1, 1))
+
 #define INST_GEMV_NORMED(act_tag, T, gain_tag, G) \
   SCRATCHY_KERNEL(gemv_normed_##act_tag##_s_##gain_tag, gemv_specialized<T, G>)
 

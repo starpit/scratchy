@@ -8,6 +8,7 @@
 //! one argument table it rewrites per dispatch (MTL4 snapshots a table's addresses at each
 //! dispatch), the model's weight addresses, its arena and the step's runtime buffers.
 
+pub mod kernels;
 pub mod ops;
 
 use std::cell::{Cell, RefCell};
@@ -327,6 +328,10 @@ impl Span {
             end: addr + bytes,
         }
     }
+    /// A buffer at `addr` no dispatch writes (a weight, a table): bound, never a hazard.
+    pub fn at(addr: u64) -> Self {
+        Self::new(addr, 0)
+    }
     fn overlaps(self, o: Span) -> bool {
         self.start < o.end && o.start < self.end
     }
@@ -399,6 +404,18 @@ pub struct Launch<'k> {
     pub scaling: Option<MScaling>,
 }
 
+/// A declared kernel's launch (`kernels`): its buffers each bound at its index, read, and
+/// written where the kernel writes it.
+pub struct Dispatch<'k> {
+    pub library: &'static str,
+    pub function: &'static str,
+    pub constants: &'k [ConstantValue],
+    pub threadgroups: (u32, u32, u32),
+    pub threads: (u32, u32, u32),
+    pub buffers: &'k [(u8, Span, bool)],
+    pub scaling: Option<MScaling>,
+}
+
 /// What a run is made of: the step's encoder and argument table, the pipelines, the model's weight
 /// addresses and rotary tables, the step and its buffers, and the arena (its address and bytes).
 pub struct RunParts<'a> {
@@ -455,20 +472,12 @@ enum LazyKind {
     /// `x · w`.
     Gemm {
         w: u64,
-        dims: crate::tape::lowered::GemmDims,
-        dtype: crate::tape::lowered::MetalDtype,
+        facts: kernels::GemmFacts,
         /// Whether its reader takes `silu` of it.
         silu: bool,
     },
-    /// Each of `rows` rows of `x`, `width` wide, RMS-normalized by gain `w`.
-    Norm {
-        w: u64,
-        rows: u32,
-        width: u32,
-        function: &'static str,
-        eps: f32,
-        offset: f32,
-    },
+    /// Each row of `x` RMS-normalized by gain `w`.
+    Norm { w: u64, facts: kernels::RmsnormFacts },
 }
 
 impl<'a, M> Run<'a, M> {
@@ -585,6 +594,24 @@ impl<'a, M> Run<'a, M> {
     }
 
     /// Encode `l`: its fence, its pipeline, its bindings, its dispatch.
+    /// Encode declared kernel launch `d`.
+    pub fn dispatch(&self, d: Dispatch<'_>) {
+        let binds: Vec<(u8, u64)> = d.buffers.iter().map(|&(i, s, _)| (i, s.start)).collect();
+        let reads: Vec<Span> = d.buffers.iter().map(|b| b.1).collect();
+        let writes: Vec<Span> = (d.buffers.iter()).filter(|b| b.2).map(|b| b.1).collect();
+        self.launch(Launch {
+            library: d.library,
+            function: d.function,
+            constants: d.constants,
+            threadgroups: d.threadgroups,
+            threads: d.threads,
+            binds: &binds,
+            reads: &reads,
+            writes: &writes,
+            scaling: d.scaling,
+        });
+    }
+
     pub fn launch(&self, l: Launch<'_>) {
         let fence = self.hazards.borrow_mut().fence(l.reads, l.writes);
         if fence != Fence::None {

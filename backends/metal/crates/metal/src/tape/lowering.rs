@@ -8070,7 +8070,7 @@ fn elem_size_bytes(dtype: DequantDtype) -> u32 {
 /// Mirrors P10b's in-register cast pattern: RMSNorm gains stay in their on-disk
 /// dtype on the device, the kernel reads them through a `T_scale`
 /// pointer and casts to `T_act` in registers.
-pub(crate) fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
+fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
     use ScaleDtype as S;
     match (p.act_dtype(), scale_dtype) {
         (MetalDtype::F16, S::F16) => "rmsnorm_f16_s_f16_specialized",
@@ -8084,10 +8084,7 @@ pub(crate) fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype
 /// Symbol naming: `fused_add_rmsnorm_<T_act>_s_<T_scale>_specialized`,
 /// matching the `INST_FUSED_ARN` instantiations in
 /// `shaders/fused_add_rmsnorm.metal`.
-pub(crate) fn fused_add_rmsnorm_kernel_static_name(
-    p: &ModelFacts,
-    scale_dtype: ScaleDtype,
-) -> &'static str {
+fn fused_add_rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
     use ScaleDtype as S;
     match (p.act_dtype(), scale_dtype) {
         (MetalDtype::F16, S::F16) => "fused_add_rmsnorm_f16_s_f16_specialized",
@@ -8118,10 +8115,7 @@ fn normed_gemv_kernel_static_name(
     }
 }
 
-pub(crate) fn row_program_kernel_static_name(
-    p: &ModelFacts,
-    scale_dtype: ScaleDtype,
-) -> &'static str {
+fn row_program_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'static str {
     use ScaleDtype as S;
     match (p.act_dtype(), scale_dtype) {
         (MetalDtype::F16, S::F16) => "row_program_f16_s_f16",

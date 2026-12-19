@@ -1130,6 +1130,18 @@ METAL_FUNC void gemm_t_nax_impl(
 // Gemm dispatch binds it like the simdgroup bodies. Picked from the rows the
 // device calls for (`gemm_body`): the MoE routers and every dense bf16 linear
 // above the measured crossover.
+// The NAX body of a dense GEMM (`gemm(x, w)`; `gemm.metal` has its other kernels): on a GPU with
+// the matrix unit, from the ladder's smallest prefill bucket (`NAX_GEMM_MIN_M`), a contraction of
+// whole 64-wide steps, and past the blocked body's rows only at the columns its `n/64 × m/64` grid
+// occupies the GPU at (`NAX_GEMM_WIDE_N`). MLX's 3D threadgroup.
+SCRATCHY_DECLARE(GemmNax,
+    symbol(gemm_nax_{act}_dense),
+    claims(gemm(x, w) -> y),
+    requires(nax, rows >= 64, multiple_of(k, 64), rows < 256 || n >= 256),
+    priority(2),
+    bind(QMM_K = k, QMM_N = n, QMM_M = rows),
+    grid(div_ceil(n, 64), div_ceil(rows, 64), 1),
+    threads(32, 2, 2))
 #if SCRATCHY_COMPILES(gemm_nax_bf16_dense)
 [[kernel, max_total_threads_per_threadgroup(128)]] void gemm_nax_bf16_dense(
     device bfloat*       y   [[buffer(0)]],   // C [M, N] = x @ w^T

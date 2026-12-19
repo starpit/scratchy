@@ -140,3 +140,24 @@ INST_ROW_PROGRAM(f16, half, f16, half)
 INST_ROW_PROGRAM(bf16, bfloat, f16, half)
 INST_ROW_PROGRAM(bf16, bfloat, bf16, bfloat)
 INST_ROW_PROGRAM(f16, half, bf16, bfloat)
+
+// `rmsnorm(residual + delta, w)` as a row program — r2 = in0 + in1, r3 = norm(r2) · (gain 0 +
+// offset); the sum to out0, over the residual, the normed row to out1, fresh — within a matvec
+// band's rows (`QMV_MATVEC_BAND_ROWS`, where the band ends), never over the embedded rows (main's
+// fold reads only a layer's own values). Words: load in0, load in1, add, norm, store the sum,
+// store the normed row.
+SCRATCHY_DECLARE(RowProgram,
+    symbol(row_program_{act}_s_{gain}),
+    claims(rmsnorm(add(in1, in0) -> out0 = in1, g0) -> out1),
+    requires(rows <= 5, !embedded),
+    priority(1),
+    bind(RP_WIDTH = width, RP_THREADS = clamp(next_pow2(width), 32, 1024), RP_LEN = 6,
+         RP_WORD_0 = 0, RP_F_0 = 0.0, RP_G_0 = 0.0,
+         RP_WORD_1 = 0x110, RP_F_1 = 0.0, RP_G_1 = 0.0,
+         RP_WORD_2 = 0x1021, RP_F_2 = 0.0, RP_G_2 = 0.0,
+         RP_WORD_3 = 0x232, RP_F_3 = eps, RP_G_3 = offset,
+         RP_WORD_4 = 0x205, RP_F_4 = 0.0, RP_G_4 = 0.0,
+         RP_WORD_5 = 0x315, RP_F_5 = 0.0, RP_G_5 = 0.0),
+    grid(rows, 1, 1),
+    threads(RP_THREADS, 1, 1),
+    scale(x))

@@ -35,6 +35,12 @@
   constant constexpr type name = SCRATCHY_CAT(SCRATCHY_PICK_, SCRATCHY_SECOND(             \
       SCRATCHY_SET_##slot, 0, ~))(SCRATCHY_CONSTANT_##slot, type())
 
+// A kernel's declaration: the ops it claims, what it requires of them, its priority among the
+// kernels claiming them, its constants and buffers bound from the op's facts, its grid. Read by the
+// build (`build/declare.rs`, which states its grammar), which generates each claimed pattern's
+// choice of kernel and its launch; compiled to nothing.
+#define SCRATCHY_DECLARE(...)
+
 // `1` in the compile the bake made for kernel `sym`, else `0` — usable in `#if`.
 #define SCRATCHY_COMPILES(sym) SCRATCHY_SECOND(SCRATCHY_KERNEL_##sym, 0, ~)
 

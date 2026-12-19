@@ -36,6 +36,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The kernels' declarations, translated into the ops' generated kernel choice.
+#[path = "build/declare.rs"]
+mod declare;
+
 /// The int8 KV codec's numbers (`scratchy_layers::kv_int8`), which [`write_kv_int8_codec_h`] writes
 /// into the kernels' source.
 #[path = "../../../../crates/layers/src/kv_int8/numbers.rs"]
@@ -272,6 +276,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=tests");
     println!("cargo:rerun-if-changed=../../../../crates/layers/src/kv_int8/numbers.rs");
@@ -299,6 +304,7 @@ fn main() {
     entries.sort();
     let (baked, entries): (Vec<_>, Vec<_>) = entries.into_iter().partition(|p| is_baked(p));
     write_baked_shaders_rs(&out_dir, &shader_dir, &baked);
+    declare::write_kernels_rs(&out_dir, &shader_dir, &baked);
     // A baked library has no metallib of its own: drop one an earlier build left.
     for shader in &baked {
         let _ = std::fs::remove_file(

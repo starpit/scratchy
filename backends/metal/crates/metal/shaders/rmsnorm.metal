@@ -84,6 +84,17 @@ INST_RMSNORM(bf16, bfloat, f16, half)
 INST_RMSNORM(bf16, bfloat, bf16, bfloat)
 INST_RMSNORM(f16,  half,   bf16, bfloat)
 
+// `rmsnorm(x, w)`: a threadgroup a row, its threads the row's width to the next power of two,
+// 32 to 1024.
+SCRATCHY_DECLARE(Rmsnorm,
+    symbol(rmsnorm_{act}_s_{gain}_specialized),
+    claims(rmsnorm(input, weight) -> output),
+    bind(RMSNORM_M = rows, RMSNORM_HIDDEN_SIZE = width, RMSNORM_EPS = eps,
+         RMSNORM_WEIGHT_OFFSET = offset, RMSNORM_THREADS = clamp(next_pow2(width), 32, 1024)),
+    grid(rows, 1, 1),
+    threads(RMSNORM_THREADS, 1, 1),
+    scale(x))
+
 // Unit-gain RMSNorm — no learnable scale (gain ≡ 1, no weight buffer).
 // Faithful port of mlx `RMSNormNoScale` (Gemma4 `v_norm`: V is
 // rms-normalized per head before the cache write, with NO weights on

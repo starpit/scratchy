@@ -6,11 +6,11 @@
 
 use std::rc::Rc;
 
+use super::kernels::{self, Out};
 use super::{
     Act, BlockTable, Dim, KvLayer, Lazy, LazyKind, Model, Place, Rotary, Run, Span, Tokens, W1, W2,
 };
-use crate::interpreter::metal::pipelines::{gemm_body, gemm_pipeline};
-use crate::interpreter::metal::worker::{gate_matches, pipeline_is_gemv};
+use crate::interpreter::metal::worker::gate_matches;
 use crate::kv_int8::Int8DecodeShape;
 use crate::op_abi::METAL_VERIFY_ROWS;
 use crate::specialized_pipeline_cache::ConstantValue as C;
@@ -22,38 +22,13 @@ use crate::tape::kernel_constants::{
     KvStageConstants, RopeAppendConstants, SampleRowsConstants,
 };
 use crate::tape::lowered::{
-    GemmDims, MScaleAxis, MScaling, RuntimeBindingKind as Rt, RuntimeGate, SetAxis,
+    MScaleAxis, MScaling, RuntimeBindingKind as Rt, RuntimeGate, SetAxis,
 };
 use crate::tape::lowering::{
-    MLP_DECODE_BLOCK_M, MLP_STEEL_THREADS, MLP_STEEL_TILE, fused_add_rmsnorm_kernel_static_name,
-    kv_stage_threads_per_threadgroup, rmsnorm_kernel_static_name, rope_lanes, rope_on_read_params,
-    row_program_kernel_static_name,
+    MLP_DECODE_BLOCK_M, MLP_STEEL_THREADS, MLP_STEEL_TILE, kv_stage_threads_per_threadgroup,
+    rope_lanes, rope_on_read_params,
 };
-use crate::tape::quantized::QMV_MATVEC_BAND_ROWS;
 use scratchy_ir::model_facts::AttnClass;
-
-/// A norm's threads: the row's width to the next power of two, 32 to 1024.
-const fn norm_threads(width: u32) -> u32 {
-    let p = width.next_power_of_two();
-    if p < 32 {
-        32
-    } else if p > 1024 {
-        1024
-    } else {
-        p
-    }
-}
-
-/// A norm's constants: rows, width, epsilon, gain offset, threads.
-fn norm_constants(rows: u32, width: u32, eps: f32, offset: f32) -> [C; 5] {
-    [
-        C::uint(0, rows),
-        C::uint(1, width),
-        C::float(2, eps),
-        C::float(3, offset),
-        C::uint(4, norm_threads(width)),
-    ]
-}
 
 impl<M> Run<'_, M> {
     /// A grid's `axis` scaled to the step's live rows, of its bucket's.
@@ -124,53 +99,18 @@ impl<M> Run<'_, M> {
     /// Encode deferred kernel `k`, its input written.
     pub(super) fn encode(&self, k: Lazy) {
         let x = self.need(&k.x);
-        let out = self.write(&k.out);
+        let mut fresh = || self.write(&k.out);
         match k.kind {
-            LazyKind::Gemm {
-                w,
-                dims,
-                dtype,
-                silu,
-            } => {
+            LazyKind::Gemm { w, facts, silu } => {
                 assert!(
                     !silu,
                     "a GEMM read through `silu` is a gated MLP's, fused by its product"
                 );
-                let body = gemm_body(dims.m, dims.n, dims.k, self.has_nax());
-                let (key, shape) = gemm_pipeline(dtype, dims, body)
-                    .unwrap_or_else(|e| panic!("gemm pipeline: {e}"));
-                // A GEMV's chunks of rows are its grid's height: scaled to the step's live rows.
-                let gemv = shape.threadgroups.1 > 1 && pipeline_is_gemv(&shape, dims);
-                self.launch(super::Launch {
-                    library: key.library_name,
-                    function: key.kernel_name,
-                    constants: &key.constants,
-                    threadgroups: shape.threadgroups,
-                    threads: shape.threads_per_threadgroup,
-                    binds: &[(0, out.start), (1, x.start), (2, w)],
-                    reads: &[x],
-                    writes: &[out],
-                    scaling: self.live(MScaleAxis::Y).filter(|_| gemv),
-                });
+                kernels::gemm(self, &facts, [x, Span::at(w)], &mut fresh);
             }
-            LazyKind::Norm {
-                w,
-                rows,
-                width,
-                function,
-                eps,
-                offset,
-            } => self.launch(super::Launch {
-                library: "rmsnorm",
-                function,
-                constants: &norm_constants(rows, width, eps, offset),
-                threadgroups: (rows, 1, 1),
-                threads: (norm_threads(width), 1, 1),
-                binds: &[(0, out.start), (1, x.start), (2, w)],
-                reads: &[x],
-                writes: &[out],
-                scaling: self.live(MScaleAxis::X),
-            }),
+            LazyKind::Norm { w, facts } => {
+                kernels::rmsnorm(self, &facts, [x, Span::at(w)], &mut fresh);
+            }
         }
     }
 }
@@ -200,13 +140,12 @@ pub fn embed<M, T: Dim, V: Dim, D: Dim>(
 
 /// RMS-normalize each row of `x` by gain `w`: deferred, so a reader needing it with others encodes
 /// it in their wave — and, when `x` is a residual sum not yet taken, the sum taken in the same
-/// pass: stored in place, the normed row beside it. A sum onto the embedded rows, or of a bucket
-/// past the matvec band's rows, runs as its own fused add-norm, the normed row over the addend: a
-/// row program never reads the embedded rows (main's fold: `tape_folding`'s `row_programs`), and
-/// ends only a matvec band's rows (`canonical`'s `matvec_ends`).
+/// pass (`rmsnorm(add(_, _), _)`): stored over `x`, the normed row wherever its kernel lands it.
 pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>) -> Act<T, D> {
     let f = M::FACTS;
+    let (act, gain) = (f.act_dtype().into(), f.scale_dtype().into());
     let (eps, offset) = (f.eps().get(), f.norm_offset().get());
+    let (rows, width) = (T::N, D::N);
     let Some(delta) = tr.take_pending(&x) else {
         let out = tr.act::<T, D>();
         tr.defer(Lazy {
@@ -214,83 +153,44 @@ pub fn rmsnorm<M: Model, T: Dim, D: Dim>(tr: &Run<'_, M>, x: Act<T, D>, w: W1<D>
             out: out.place.clone(),
             kind: LazyKind::Norm {
                 w: w.addr,
-                rows: T::N,
-                width: D::N,
-                function: rmsnorm_kernel_static_name(&f, f.scale_dtype()),
-                eps,
-                offset,
+                facts: kernels::RmsnormFacts {
+                    act,
+                    gain,
+                    eps,
+                    offset,
+                    rows,
+                    width,
+                },
             },
         });
         return out;
     };
     tr.need_all(&[&delta.place, &x.place]);
     tr.flush_readers(&x.place);
+    tr.flush_readers(&delta.place);
     let (d, xs) = (delta.place.span(), x.place.span());
-    if T::N > QMV_MATVEC_BAND_ROWS || xs.start == tr.embedded.get() {
-        tr.flush_readers(&delta.place);
-        tr.launch(super::Launch {
-            library: "fused_add_rmsnorm",
-            function: fused_add_rmsnorm_kernel_static_name(&f, f.scale_dtype()),
-            constants: &norm_constants(T::N, D::N, eps, offset),
-            threadgroups: (T::N, 1, 1),
-            threads: (norm_threads(D::N), 1, 1),
-            binds: &[(0, xs.start), (1, d.start), (2, w.addr)],
-            reads: &[xs, d],
-            writes: &[xs, d],
-            scaling: tr.live(MScaleAxis::X),
-        });
-        return delta;
-    }
-    let out = tr.act::<T, D>();
-    let o = tr.write(&out.place);
-    // The row program: r2 = in0 + in1, r3 = norm(r2) · (gain 0 + offset); the sum to out0, the
-    // normed row to out1.
-    const LOAD_0: u32 = 0;
-    const LOAD_1: u32 = 0x110;
-    const ADD: u32 = 0x1021;
-    const NORM: u32 = 0x232;
-    const STORE_SUM: u32 = 0x205;
-    const STORE_NORMED: u32 = 0x315;
-    tr.launch(super::Launch {
-        library: "row_program",
-        function: row_program_kernel_static_name(&f, f.scale_dtype()),
-        constants: &[
-            C::uint(0, D::N),
-            C::uint(1, norm_threads(D::N)),
-            C::uint(2, 6),
-            C::uint(3, LOAD_0),
-            C::float(4, 0.0),
-            C::float(5, 0.0),
-            C::uint(6, LOAD_1),
-            C::float(7, 0.0),
-            C::float(8, 0.0),
-            C::uint(9, ADD),
-            C::float(10, 0.0),
-            C::float(11, 0.0),
-            C::uint(12, NORM),
-            C::float(13, eps),
-            C::float(14, offset),
-            C::uint(15, STORE_SUM),
-            C::float(16, 0.0),
-            C::float(17, 0.0),
-            C::uint(18, STORE_NORMED),
-            C::float(19, 0.0),
-            C::float(20, 0.0),
-        ],
-        threadgroups: (T::N, 1, 1),
-        threads: (norm_threads(D::N), 1, 1),
-        binds: &[
-            (0, d.start),
-            (1, xs.start),
-            (4, xs.start),
-            (5, o.start),
-            (7, w.addr),
-        ],
-        reads: &[d, xs],
-        writes: &[xs, o],
-        scaling: tr.live(MScaleAxis::X),
+    let facts = kernels::RmsnormAddFacts {
+        act,
+        gain,
+        eps,
+        offset,
+        rows,
+        width,
+        embedded: xs.start == tr.embedded.get(),
+    };
+    let mut fresh = None;
+    let [sum, normed] = kernels::rmsnorm_add(tr, &facts, [xs, d, Span::at(w.addr)], &mut || {
+        let out = tr.act::<T, D>();
+        let o = tr.write(&out.place);
+        fresh = Some(out);
+        o
     });
-    out
+    assert_eq!(sum, Out::Over(0), "the sum lands over the residual it adds into");
+    match normed {
+        Out::Over(1) => delta,
+        Out::Fresh(_) => fresh.expect("a fresh value placed"),
+        o => panic!("a normed row landing at {o:?}"),
+    }
 }
 
 /// `x · w`: deferred, so its reader may fuse it.
@@ -305,12 +205,13 @@ pub fn gemm<M: Model, T: Dim, K: Dim, N: Dim>(
         out: out.place.clone(),
         kind: LazyKind::Gemm {
             w: w.addr,
-            dims: GemmDims {
-                m: T::N,
+            facts: kernels::GemmFacts {
+                act: M::FACTS.act_dtype().into(),
+                rows: T::N,
                 n: N::N,
                 k: K::N,
+                nax: tr.has_nax(),
             },
-            dtype: M::FACTS.act_dtype(),
             silu: false,
         },
     });
@@ -352,7 +253,7 @@ pub fn mul<M, T: Dim, D: Dim>(tr: &Run<'_, M>, a: Act<T, D>, b: Act<T, D>) -> Ac
             kind:
                 LazyKind::Gemm {
                     w: gate_w,
-                    dims,
+                    facts: dims,
                     silu: true,
                     ..
                 },
