@@ -48,17 +48,27 @@ def rmsnorm_fwd(x, w, out, T: tl.constexpr, D: tl.constexpr, rms_norm_eps: tl.co
     INV_D = 1.0 / D
 ```
 
+On Metal this is built (branch `feat/generated-forward`): beside each instantiation, a `SCRATCHY_DECLARE` that `baked.h` compiles to nothing.
+
 ```metal
-SCRATCHY_KERNEL(rmsnorm, gain = scale)
-SCRATCHY_CONSTANT(uint, T, 0)
-SCRATCHY_CONSTANT(uint, D, 1)
-SCRATCHY_CONSTANT(float, rms_norm_eps, 2)
-SCRATCHY_GRID(T, 1, 1)
+SCRATCHY_DECLARE(RowProgram,
+    symbol(row_program_{act}_s_{gain}),
+    claims(rmsnorm(add(in1, in0) -> out0 = in1, g0) -> out1),
+    requires(rows <= 5, !embedded),
+    priority(1),
+    bind(RP_WIDTH = width, RP_THREADS = clamp(next_pow2(width), 32, 1024), RP_F_3 = eps, …),
+    grid(rows, 1, 1), threads(RP_THREADS, 1, 1), scale(x))
 ```
 
-What the macro generates from them:
-- one typed Rust kernel item per kernel;
-- each op's `impl Ops` body, which is the splice: a `const` choice among the kernels declared for that op, constants bound by name. A fused kernel is spliced by the op impl that receives the lazy value it fuses.
+- **`claims`** is the op pattern the kernel runs, over its own buffer names: `op(args) -> b` where the value lands (`= leaf`: in place), an inner op with no `->` one a fused kernel never stores. Every kernel claiming one pattern is a candidate for it.
+- **Choosing among kernels is generated, never written.** Candidates of a pattern are ordered by `priority`; the first whose `requires` hold runs. A fused claim (A∘B) is its own pattern, tried before its parts: when none of its candidates hold, the op runs A, then B. Two candidates at one priority, or a one-op pattern whose last candidate has a condition (an op with no kernel), are build errors. Conditions on constants fold under monomorphization; step facts (rows live, sequences) stay branches.
+- **`bind`** names each constant and each non-claimed buffer from the op's facts; `when(c, e)` binds an optional constant only where `c` holds. **`before(Step, …)` / `after(Step, …)`** compose launches (the int8 decode then its combine; the cache staged before the NAX attention), each step a declaration that claims nothing, `Step(a = b)` renaming its names.
+
+What the translation generates from them (today a build script, `build/declare.rs`, that reads the shaders' preprocessed tokens; the same translator moves into the macro when the bake does):
+- per claimed pattern, one function choosing among its candidates and launching the chosen one, and per outermost op one facts struct — the op's whole interface to its kernels;
+- each candidate's launch: its symbol per element, its constants by name, its buffers by name (read, and written where its signature or `writes` says), its grid.
+
+**Bake keys.** A baked library holds exactly the pipeline keys the tape names, so until the bake is built from the declarations, a declaration restates slots the tape's key carries that its kernel never reads (`tape(13 = 1, 99 = 0)` on the NAX attention). Those clauses go when the bake reads the declarations.
 
 A call that no kernel accepts is a rustc error at the forward's generated line, through an unimplemented trait whose `on_unimplemented` names the op and its types. That is the totality Spyre's registry holds by E0004 today, without the registry.
 
@@ -122,5 +132,7 @@ After the text proof holds, in order:
 - the same models with a dense bf16 KV cache (`--kv-cache-dtype`) and under an MLX affine 4-bit preset — the codec and storage types select the kernels;
 - **Spyre: granite-3.1-8b-instruct, fp8-dynamic-per-channel, tp/4**, its Triton kernels declared, built with `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4` on a card host. Gate: the baked bundles byte-identical to the sha256 pins in `backends/spyre/crates/models/tests/bake_artifacts/`, then `spyre chat --temperature 0` tokens identical to main;
 - a non-chat forward on Metal against PyTorch (`wan_step` or umT5), for the world-model requirements above.
+
+**State (12-19, `feat/generated-forward` @7e8c02ce6a, off main 798d647292):** all three models run decode, prefill and batched steps on the generated forward; every kernel it launches is declared and chosen by generated code (`ops.rs` names no kernel). Gates held at each step: launch logs identical line for line to the hand-written launches (kernel, constants, grid, threads, bindings, fence kind) on all three models; a four-request serve run reaches the same distinct launches; smollm2 400-token decode identical to main at main's ITL (2.55 ms p50) and TTFT. Next: the bake built from the declarations, then the tape's deletion.
 
 Nothing is deleted until the proof holds. After it does, each arch moves to the generated forward, and the old pipeline goes when its last caller does.
