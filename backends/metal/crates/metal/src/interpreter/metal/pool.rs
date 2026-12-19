@@ -36,10 +36,11 @@ use super::lowered::PlayedTape;
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
-    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, GuestArena, HostArena, Hosting, MetalWorker,
-    Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
+    ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, ForwardBytes, GenFwd, GuestArena, HostArena,
+    Hosting, MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
+use crate::run::StepRow;
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
@@ -296,8 +297,6 @@ pub struct PooledWorker<W: CanonicalParams> {
     staging: [Staging; 2],
     /// The slot the next checkout takes.
     next_staging: usize,
-    /// The arena its model's forward on Metal runs in ([`GenFwd`]), where it has one.
-    genfwd: Option<crate::residency::Pinned>,
 }
 
 /// One of a [`PooledWorker`]'s staging slots: its buffer, and those a larger one replaced, kept
@@ -395,8 +394,8 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
     hosting: HostArena,
-    /// The model's forward on Metal, where it has one: its binds and the arena its values take.
-    genfwd: Option<GenFwd>,
+    /// The model's forward on Metal, where it has one: each worker holds its buffers.
+    forward: Option<Arc<GenFwd>>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
 }
@@ -404,14 +403,6 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
 /// Pool-owned MTL4 surface. The command buffer is re-created per forward
 /// (cheap — Metal pools internally). The shared event is monotonically
 /// signaled after each commit.
-/// A model's forward on Metal, bound: its binds, the bytes of each worker's arena it runs in — its
-/// largest bucket's colored arena's, which its values (placed as they are written, given back as
-/// they die) never pass.
-struct GenFwd {
-    binds: crate::run::Binds,
-    arena_bytes: usize,
-}
-
 struct Mtl4Pool {
     queue: crate::interpreter::metal::__re::Mtl4Queue,
     /// Command allocators, each with the staging a deferred forward's input writes ride in, taken
@@ -503,6 +494,9 @@ pub struct MetalRungs {
     /// request runs, of the rows it is handed.
     pub door:
         fn(&[&'static MetalBucketSpec], u32) -> Result<&'static MetalBucketSpec, ForwardError>,
+    /// Its forward's step at each bucket's rows, where Metal runs its forward
+    /// ([`crate::run::Forward::STEPS`], checked by [`Self::steps_covering`]).
+    pub forward: Option<&'static [StepRow]>,
 }
 
 /// The rung a pool runs on: its KV cap, which is the row width of every step's block tables, and
@@ -514,6 +508,9 @@ pub struct PickedRung<'a> {
     pub tapes: Vec<(&'a MetalBucketSpec, &'a ClassedTape)>,
     /// The model's arena ranks, which it shares an arena with another model's by.
     pub ranks: ArenaRanks,
+    /// Each kept bucket's forward step, in bucket order, where Metal runs the model's forward: its
+    /// workers then hold the forward's buffers ([`ForwardBytes`]) and none of the tapes' slots.
+    pub forward: Option<Vec<StepRow>>,
 }
 
 impl PickedRung<'_> {
@@ -547,6 +544,10 @@ impl PickedRung<'_> {
     /// logits for at most `sampled` rows a step — is elementwise-maxed over whatever slots each
     /// spec defines.
     pub fn arena_layout(&self, sampled: Option<DecodeRows>) -> ArenaLayout {
+        // A forward's workers hold none of the tapes' slots.
+        if self.forward.is_some() {
+            return ArenaLayout::new();
+        }
         let num_slots = (self.tapes.iter())
             .map(|(s, _)| s.num_arena_slots as usize)
             .max()
@@ -565,9 +566,48 @@ impl PickedRung<'_> {
     /// Each picked bucket's arena slots' bytes ([`MetalBucketSpec::slot_bytes`]), in bucket order:
     /// its logits for at most `sampled` rows a step.
     pub fn bucket_arena(&self, sampled: Option<DecodeRows>) -> Vec<Vec<u64>> {
-        (self.tapes.iter())
-            .map(|(spec, rung)| spec.slot_bytes(&rung.tape, sampled))
-            .collect()
+        let layout = |(spec, rung): &(&MetalBucketSpec, &ClassedTape)| match self.forward {
+            Some(_) => Vec::new(),
+            None => spec.slot_bytes(&rung.tape, sampled),
+        };
+        self.tapes.iter().map(layout).collect()
+    }
+
+    /// What each kept bucket's forward needs of a worker, in bucket order, where Metal runs the
+    /// model's forward, when no step samples more than `sampled` rows (`None`: every row): its
+    /// arena and hidden rows, and the logits a step writes, as many rows as a tape's terminal slot
+    /// holds ([`MetalBucketSpec::slot_bytes`]).
+    pub(crate) fn bucket_forward(&self, sampled: Option<DecodeRows>) -> Option<Vec<ForwardBytes>> {
+        let steps = self.forward.as_ref()?;
+        let bucket = |(step, (spec, rung)): (&StepRow, &(&MetalBucketSpec, &ClassedTape))| {
+            let rows = rung.tape.logits_slot_rows(spec.logits_held(sampled));
+            ForwardBytes {
+                arena: step.arena,
+                logits: spec.logits_row_bytes * u64::from(rows),
+                hidden: step.hidden,
+            }
+        };
+        Some(steps.iter().zip(self.tapes.iter()).map(bucket).collect())
+    }
+
+    /// What each worker holds for the model's forward ([`Self::bucket_forward`]): each buffer its
+    /// largest bucket's.
+    pub(crate) fn forward_bytes(&self, sampled: Option<DecodeRows>) -> Option<ForwardBytes> {
+        let buckets = self.bucket_forward(sampled)?;
+        let most = |f: fn(&ForwardBytes) -> u64| buckets.iter().map(f).max().unwrap_or(0);
+        Some(ForwardBytes {
+            arena: most(|b| b.arena),
+            logits: most(|b| b.logits),
+            hidden: most(|b| b.hidden),
+        })
+    }
+
+    /// The bytes of each buffer a worker holds its activations in, its logits for at most
+    /// `sampled` rows a step: its arena's slots, and its forward's ([`Self::forward_bytes`]).
+    pub fn activations(&self, sampled: Option<DecodeRows>) -> ArenaLayout {
+        let forward = self.forward_bytes(sampled).into_iter();
+        let forward = forward.flat_map(|f| [f.arena, f.logits, f.hidden]);
+        self.arena_layout(sampled).into_iter().chain(forward).collect()
     }
 
     /// The slots the host reads by pointer, which stay allocated in full and shared: each kept
@@ -575,7 +615,7 @@ impl PickedRung<'_> {
     /// ([`TerminalReads`]). A guest's ([`ArenaShare::In`]): none — the slots it takes are its
     /// host's, which may be sparse.
     pub fn host_slots(&self, share: &ArenaShare, terminal: TerminalReads) -> Vec<u32> {
-        if share.role() == ArenaRole::Guest {
+        if share.role() == ArenaRole::Guest || self.forward.is_some() {
             return Vec::new();
         }
         (self.tapes.iter())
@@ -641,6 +681,7 @@ pub fn pick_rung(
         buckets: bucket_specs,
         ranks,
         door: _,
+        forward,
     } = *rungs;
     // The bucket rows whose band this device lowers — one per bucket, the other band's row
     // dropped here — kept to those the memory budget affords, at least the smallest.
@@ -685,11 +726,15 @@ pub fn pick_rung(
         buckets = tapes.len(),
         "baked tape rung"
     );
+    // Every bucket has its step, checked as the model's rungs compiled.
+    let step = |steps: &[StepRow], m: u32| *steps.iter().find(|s| s.rows == m).expect("a step");
+    let forward = forward.map(|steps| tapes.iter().map(|(s, _)| step(steps, s.bucket_m)).collect());
     Ok(PickedRung {
         gen_class,
         cap,
         tapes,
         ranks,
+        forward,
     })
 }
 
@@ -728,6 +773,27 @@ pub fn host_guest<W: CanonicalParams>(
 }
 
 impl MetalRungs {
+    /// A model's forward steps, `steps`, checked to hold a step at every one of its `buckets`'
+    /// rows as the static holding them compiles: a model missing one fails its build.
+    pub const fn steps_covering(
+        steps: Option<&'static [StepRow]>,
+        buckets: &[MetalBucketSpec],
+    ) -> Option<&'static [StepRow]> {
+        if let Some(s) = steps {
+            let mut b = 0;
+            while b < buckets.len() {
+                let (mut i, mut found) = (0, false);
+                while i < s.len() {
+                    found |= s[i].rows == buckets[b].bucket_m;
+                    i += 1;
+                }
+                assert!(found, "MetalRungs: a bucket its forward has no step at");
+                b += 1;
+            }
+        }
+        steps
+    }
+
     /// The rungs `ScratchyWeights::metal_rungs` hands out (typed there as `Any`: the trait cannot
     /// name this crate).
     pub fn of(
@@ -790,6 +856,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         share: ArenaShare,
         ranks: ArenaRanks,
         sparse_plan: Option<SparsePlan>,
+        // The model's forward on Metal, where it has one: each worker holds its buffers.
+        forward: Option<GenFwd>,
     ) -> Result<Self, WorkerError> {
         assert!(max_workers >= 1, "max_workers must be >= 1");
         let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
@@ -832,7 +900,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: HostArena::default(),
             role: share.role(),
-            genfwd: None,
+            forward: forward.map(Arc::new),
         };
         let first = pool.spawn_worker(&share, &ranks)?;
         pool.hosting = HostArena {
@@ -897,9 +965,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let arena_layout = rung.arena_layout(decode_rows);
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
+        let bucket_forward = rung.bucket_forward(decode_rows).unwrap_or_default();
         let ranks = rung.ranks;
         let sources = weights.bind_sources(rope);
-        let binds = weights.binds(rope);
+        // The model's forward on Metal, where it has one: its steps (the rung's) and its binds are
+        // its one emission's.
+        let forward = rung.forward_bytes(decode_rows).map(|bytes| GenFwd {
+            binds: weights.binds(rope).expect("a model with forward steps binds its forward"),
+            plays: (rung.forward.iter().flatten()).map(|s| s.plays).collect(),
+            bytes,
+        });
         let picked = rung.tapes;
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
@@ -917,7 +992,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             .collect();
         // A model with a forward on Metal builds its pipelines from the kernels the binary's build
         // baked for every forward it runs.
-        if binds.is_some() {
+        if forward.is_some() {
             for k in inventory::iter::<crate::run::ForwardKernels> {
                 cache.register_baked(k.0);
             }
@@ -926,9 +1001,11 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let sparse_plan = SparsePlan {
             bucket_arena,
             host_slots,
+            bucket_forward,
+            host_logits: terminal == TerminalReads::Host,
         };
 
-        let mut pool = Self::new(
+        Self::new(
             device,
             sources,
             allocator,
@@ -942,22 +1019,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             share,
             ranks,
             Some(sparse_plan),
+            forward,
         )
-        .map_err(PoolBuildError::Worker)?;
-        // The largest bucket's arena: what its step's forward computes its values in.
-        pool.genfwd = binds.map(|binds| GenFwd {
-            arena_bytes: (binds.steps.iter())
-                .filter(|(m, ..)| picked.iter().any(|(spec, _)| spec.bucket_m == *m))
-                .map(|(.., bytes)| *bytes)
-                .max()
-                .unwrap_or(0) as usize,
-            binds,
-        });
-        // The workers `new` spawned: each its arena.
-        for w in pool.inner.lock().unwrap().available.iter_mut() {
-            w.genfwd = pool.genfwd_arena();
-        }
-        Ok(pool)
+        .map_err(PoolBuildError::Worker)
     }
 
     pub fn max_workers(&self) -> usize {
@@ -1204,27 +1268,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
         >| {
-            // A step reading the outputs, or the head's over hidden states it is handed, of a model
-            // with a forward on Metal runs it; every other step plays its tape.
-            let genfwd = (self.genfwd.as_ref().zip(pooled.genfwd.as_ref())).and_then(|(g, arena)| {
-                let plays = g.binds.plays(bucket.row().bucket_m)?;
-                let step = match reads {
-                    ForwardReads::Outputs => plays.step,
-                    ForwardReads::LmHead => plays.head,
-                    _ => return None,
-                };
-                Some((step, g, arena))
-            });
-            match genfwd {
-                Some((step, g, arena)) => {
-                    worker.reach(bucket.picked()).map_err(ForwardError::Worker)?;
-                    let facts = worker.step_facts(bucket.tokens().get(), num_seqs, sampled_rows);
-                    self.encode_genfwd((step, g, arena), worker, runtime, (bucket, facts), enc)
-                }
-                None => worker
-                    .run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc)
-                    .map_err(ForwardError::Worker)?,
-            }
+            self.encode_step(worker, runtime, bucket, (num_seqs, sampled_rows, reads), enc)?;
             // Caller-supplied encoder-tail hook (e.g. argmax dispatch)
             // runs on the SAME MTL4 compute encoder as the forward —
             // forward + tail share one CB, one commit, one host wait.
@@ -1249,11 +1293,36 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         Ok(())
     }
 
-    /// Encode a step's forward on Metal, `step` (its bucket's), onto `enc`: its logits landed in
-    /// the bucket's terminal slot, where the pool reads them.
-    fn encode_genfwd(
+    /// Encode one forward of `bucket` on `worker` onto `enc`, as `reads` asks: its model's forward
+    /// on Metal where its worker holds one ([`crate::run::Plays::of`]), else its tape's play.
+    pub fn encode_step(
         &self,
-        (step, g, arena): (crate::run::StepFn, &GenFwd, &crate::residency::Pinned),
+        worker: &MetalWorker<W>,
+        runtime: &RuntimeBindings,
+        bucket: &W::Bucket,
+        (num_seqs, sampled_rows, reads): (u32, crate::tape::ids::SampledRowCount, ForwardReads),
+        enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
+    ) -> Result<(), ForwardError>
+    where
+        W: BakedBuckets,
+    {
+        let Some(forward) = worker.forward() else {
+            return (worker.run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc))
+                .map_err(ForwardError::Worker);
+        };
+        if let Some(step) = forward.run.plays[bucket.picked().index()].of(reads) {
+            worker.reach(bucket.picked()).map_err(ForwardError::Worker)?;
+            let facts = worker.step_facts(bucket.tokens().get(), num_seqs, sampled_rows);
+            self.encode_forward((step, forward), worker, runtime, (bucket, facts), enc);
+        }
+        Ok(())
+    }
+
+    /// Encode a step's forward on Metal, `step` (its bucket's), onto `enc`, in its worker's
+    /// buffers ([`super::worker::ForwardArena`]): its logits landed in the one the host reads.
+    fn encode_forward(
+        &self,
+        (step, f): (crate::run::StepFn, &super::worker::ForwardArena),
         worker: &MetalWorker<W>,
         runtime: &RuntimeBindings,
         (bucket, facts): (&W::Bucket, crate::run::StepFacts),
@@ -1267,17 +1336,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let table = (self.device)
             .newArgumentTableWithDescriptor_error(&desc)
             .expect("an argument table");
-        let logits = worker.arena[bucket.row().terminal_slot as usize].gpuAddress();
-        let hidden = &worker.arena[bucket.row().backbone_slot as usize];
-        let hidden = crate::run::Span::new(hidden.gpuAddress(), hidden.length() as u64);
+        let span = |b: &Buffer| crate::run::Span::new(b.gpuAddress(), b.length() as u64);
+        let (logits, hidden) = (f.logits.buffer().gpuAddress(), span(f.hidden.buffer()));
         use crate::tape::lowered::ScratchKind;
         let scratch = |kind| worker.scratch_span(kind).unwrap_or((0, 0));
         let parts = crate::run::RunParts {
             enc,
             table: &table,
             cache: self.pipelines.cache(),
-            weights: &g.binds.addrs,
-            rope: g.binds.rope,
+            weights: &f.run.binds.addrs,
+            rope: f.run.binds.rope,
             step: crate::run::Step {
                 rows: bucket.row().bucket_m,
                 facts,
@@ -1289,12 +1357,12 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             rt: runtime,
             partials: scratch(ScratchKind::Moe),
             roped_k: scratch(ScratchKind::RopedK),
-            arena: (arena.gpuAddress(), arena.length() as u64),
+            arena: (f.values.buffer().gpuAddress(), f.values.buffer().length() as u64),
             hidden,
         };
         let (dispatches, fences) = step(parts, logits);
         let (rows, tokens) = (bucket.row().bucket_m, facts.num_tokens);
-        tracing::trace!(rows, tokens, dispatches, fences, "genfwd step");
+        tracing::trace!(rows, tokens, dispatches, fences, "forward step");
     }
 
     /// ONE command buffer on the pool's MTL4 queue, returned once the GPU is done with it
@@ -1578,7 +1646,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         // slot (kept allocated in full and shared, as the host reads it by pointer), before any of
         // its commands is encoded.
         if let Some(rows) = inputs.backbone_rows {
-            let slot = &guard.worker.arena[bucket.row().backbone_slot as usize];
+            let slot = guard.worker.hidden(bucket.row());
             let at = crate::sparse_arena::host_ptr(slot);
             if at.is_null() || slot.length() < rows.len() {
                 return Err(ForwardError::BackboneRowsUnwritable {
@@ -1600,9 +1668,10 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         // (`mtl4_steps == None`) only if a kernel exceeds the 31-entry
         // argument-table bind cap.
         assert!(
-            guard.worker.bucket_bakings[bucket.picked().index()]
-                .mtl4_steps
-                .is_some(),
+            guard.worker.forward().is_some()
+                || guard.worker.bucket_bakings[bucket.picked().index()]
+                    .mtl4_steps
+                    .is_some(),
             "bucket of {} rows is not MTL4-eligible (a kernel exceeds the 31-binding \
              argument-table cap)",
             bucket.row().bucket_m,
@@ -1777,26 +1846,14 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             share,
             ranks,
             self.sparse_plan.as_ref(),
+            self.forward.as_ref(),
         )?;
         Ok(PooledWorker {
             worker,
             runtime,
             staging: Default::default(),
             next_staging: 0,
-            genfwd: self.genfwd_arena(),
         })
-    }
-
-    /// A worker's arena for the model's forward on Metal, resident with the pool's.
-    fn genfwd_arena(&self) -> Option<crate::residency::Pinned> {
-        let g = self.genfwd.as_ref()?;
-        let arena = (self.device)
-            .newBufferWithLength_options(
-                g.arena_bytes,
-                objc2_metal::MTLResourceOptions::StorageModePrivate,
-            )
-            .expect("the forward's arena");
-        Some(self.allocator.residency().pin(arena))
     }
 
     /// What the first worker shares with the pool's guest ([`HostArena`]), out of the pool or not:
@@ -1974,15 +2031,8 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             at,
             &writes.ops,
         );
-        (pooled.worker)
-            .run_bucket_mtl4(
-                &bucket,
-                num_seqs(inputs),
-                inputs.sampled_row_count(),
-                inputs.reads,
-                enc,
-            )
-            .map_err(ForwardError::Worker)?;
+        let step = (num_seqs(inputs), inputs.sampled_row_count(), inputs.reads);
+        pool.encode_step(&pooled.worker, &pooled.runtime, &bucket, step, enc)?;
         if std::env::var_os("SCRATCHY_METAL_TRACE").is_some() {
             let dispatches = pooled.worker.count_dispatches(&bucket);
             eprintln!(
@@ -2823,6 +2873,7 @@ mod tests {
             ArenaShare::Own,
             ArenaRanks::NONE,
             None,
+            None,
         )
         .expect("pool builds");
         Some(pool)
@@ -3080,6 +3131,7 @@ mod tests {
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
+            None,
             None,
         )
         .expect("pool builds");
@@ -3987,6 +4039,7 @@ mod tests {
             buckets: Box::leak(specs.to_vec().into_boxed_slice()),
             ranks,
             door: super::super::bucket::bucket_row::<TestBucket>,
+            forward: None,
         }))
     }
 

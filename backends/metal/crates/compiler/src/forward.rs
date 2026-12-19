@@ -147,7 +147,7 @@ pub(crate) fn module(
         None => quote! { None },
     });
     let hidden = match placed.hidden {
-        Some(c) => quote! { Some(#c) },
+        Some((call, width)) => quote! { Some((#call, #width)) },
         None => quote! { None },
     };
     let aliased: Vec<&str> = parts.aliases.iter().map(|(n, _)| *n).collect();
@@ -260,7 +260,14 @@ pub(crate) fn module(
         .filter_map(|m| u32::try_from(m).ok())
         .collect();
     let steps = (buckets.iter())
-        .map(|m| quote! { (#m, Plays { step: step::<Rows<#m>>, head: head_step::<Rows<#m>> }, <Arena<Consts, Rows<#m>> as Bytes>::BYTES) });
+        .map(|m| {
+            quote! {
+                StepRow::of::<Consts, Rows<#m>>(Plays {
+                    step: step::<Rows<#m>>,
+                    head: head_step::<Rows<#m>>,
+                })
+            }
+        });
     let tensor_arms = tensors.iter().enumerate().map(|(t, (held, member))| {
         let (t, held) = (t as u32, tokens(held));
         quote! { #t => tensor_addr(w.#held(l).#member), }
@@ -283,7 +290,7 @@ pub(crate) fn module(
                 const PAGE: u32 = #page;
                 const SLOTS: &'static [u64] = &[#(#slots),*];
                 const CALLS: &'static [Option<u32>] = &[#(#slot_of),*];
-                const HIDDEN: Option<u32> = #hidden;
+                const HIDDEN: Option<(u32, u64)> = #hidden;
             }
             /// The weights the forward reads, each at its slots in [`addresses`]'.
             pub struct Weights {
@@ -332,8 +339,8 @@ pub(crate) fn module(
             pub fn head_step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32) {
                 run_head::<T, _>(Run::new(parts), logits)
             }
-            /// Each bucket's rows, its plays, and the bytes of the arena its step computes in.
-            pub static STEPS: &[(u32, Plays, u64)] = &[#(#steps),*];
+            /// Each bucket's step: its rows, its plays, and the bytes of its arena and hidden rows.
+            pub const STEPS: &[StepRow] = &[#(#steps),*];
             /// Key every pipeline a step launches — at each bucket, KV cap rung and step a run
             /// on `keys`' device presents — in `keys`.
             pub fn bake(keys: &Keys) {
@@ -372,11 +379,13 @@ pub(crate) fn module(
 
         #[cfg(scratchy_target = "metal")]
         impl ::scratchy_target_metal::run::Forward for Weights {
+            const STEPS: Option<&'static [::scratchy_target_metal::run::StepRow]> =
+                Some(genfwd::STEPS);
+
             fn binds(&self, rope: &RopeTables) -> Option<::scratchy_target_metal::run::Binds> {
                 Some(::scratchy_target_metal::run::Binds {
                     addrs: genfwd::addresses(self),
                     rope: ::scratchy_target_metal::run::tensor_addr(rope.rotary.cos_sin_cache),
-                    steps: genfwd::STEPS,
                 })
             }
         }

@@ -40,9 +40,9 @@ pub struct Placed {
     pub slots: Vec<u64>,
     /// Each call's result's slot, where its result is stored in bytes of its own (by call).
     pub calls: Vec<Option<usize>>,
-    /// The call whose result is the forward's final hidden states ([`Landing::Hidden`]): it lands
-    /// where the step lands them, in no slot.
-    pub hidden: Option<u32>,
+    /// The call whose result is the forward's final hidden states ([`Landing::Hidden`]), and their
+    /// elements per row: they land where the step lands them, in no slot.
+    pub hidden: Option<(u32, u64)>,
 }
 
 /// Place `flow`'s values: `width` is a value's elements per row by where its shape is keyed
@@ -178,6 +178,8 @@ pub fn place(
         placed.calls[flow[v].call as usize] = Some(slot);
     }
     placed.slots = slots.into_iter().map(|(w, _)| w).collect();
-    placed.hidden = (flow.iter()).find(|v| v.lands == Landing::Hidden).map(|v| v.call);
+    placed.hidden = (flow.iter())
+        .find(|v| v.lands == Landing::Hidden)
+        .and_then(|v| Some((v.call, width(v.shape)?)));
     placed
 }

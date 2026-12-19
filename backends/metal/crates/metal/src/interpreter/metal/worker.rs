@@ -67,11 +67,16 @@ impl Activation {
 /// and the slots the host reads by pointer, which stay allocated in full and shared — every
 /// bucket's backbone hidden states (a forward's `hidden_out` rows; an encoder's output, which is
 /// its terminal slot too) and, where the pool's owner reads its logits on the host, every terminal
-/// slot ([`TerminalReads`]). A guest's host reads none ([`ArenaShare::In`]).
+/// slot ([`TerminalReads`]). A guest's host reads none ([`ArenaShare::In`]). A forward's worker
+/// ([`ForwardArena`]) maps its arena and its logits the same way, each bucket's bytes of them in
+/// bucket order, its logits allocated in full and shared where the pool's owner reads them; its
+/// hidden states, which the host reads, always are.
 #[derive(Clone, Default)]
 pub struct SparsePlan {
     pub bucket_arena: Vec<Vec<u64>>,
     pub host_slots: Vec<u32>,
+    pub(crate) bucket_forward: Vec<ForwardBytes>,
+    pub(crate) host_logits: bool,
 }
 
 /// Who reads a pool's logits (each bucket's terminal slot): only the GPU's argmax and sampler, or
@@ -81,6 +86,34 @@ pub enum TerminalReads {
     #[default]
     Gpu,
     Host,
+}
+
+/// What a worker holds for its model's forward on Metal ([`crate::run::Forward`]), each its largest
+/// bucket's: the bytes of the arena its values are placed in, of the logits a step writes, and of
+/// its final hidden states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ForwardBytes {
+    pub(crate) arena: u64,
+    pub(crate) logits: u64,
+    pub(crate) hidden: u64,
+}
+
+/// A model's forward on Metal, bound: its binds, each kept bucket's plays in bucket order, and what
+/// each worker holds for it.
+pub struct GenFwd {
+    pub(crate) binds: crate::run::Binds,
+    pub(crate) plays: Vec<crate::run::Plays>,
+    pub(crate) bytes: ForwardBytes,
+}
+
+/// A worker's buffers for its model's forward ([`GenFwd`]), in place of a tape's slots: the arena
+/// its values are placed in, the logits a step lands, and its final hidden states, which the host
+/// reads ([`SparsePlan`]).
+pub struct ForwardArena {
+    pub(crate) run: Arc<GenFwd>,
+    pub(crate) values: Activation,
+    pub(crate) logits: Activation,
+    pub(crate) hidden: Activation,
 }
 
 /// An arena slot: the buffer a tape's colour lives in, an index into a worker's `arena`.
@@ -578,7 +611,10 @@ impl std::error::Error for WorkerError {}
 /// borrows the model meta + runtime bindings + pipeline cache via
 /// references threaded through `new`.
 pub struct MetalWorker<W: CanonicalParams> {
+    /// Its tapes' slots, and those it hosts for a guest: a forward's worker holds only the latter.
     pub arena: Vec<Buffer>,
+    /// Its model's forward's buffers, where Metal runs it: its worker then bakes no tape.
+    forward: Option<ForwardArena>,
     /// The arena slots as allocated, to share with a guest ([`Self::hosted`]).
     arena_activation: Vec<Activation>,
     /// The slot each rank of its guest takes, as a host ([`Hosting::slots`]); none otherwise.
@@ -704,6 +740,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             &ArenaShare::Own,
             &ArenaRanks::NONE,
             None,
+            None,
         )
     }
 
@@ -731,6 +768,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
         share: &ArenaShare,
         ranks: &ArenaRanks,
         plan: Option<&SparsePlan>,
+        // Its model's forward, where Metal runs it: the worker holds its buffers, and none of the
+        // tapes' slots.
+        forward: Option<&Arc<GenFwd>>,
     ) -> Result<Self, WorkerError> {
         // Arena slot count comes from the lowered tape (post-FUF
         // coloring). The shared arena is sized to the MAX colored slot
@@ -739,7 +779,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // a tape may legitimately use FEWER slots than the arena holds.
         // Only a tape needing MORE slots than the arena provides is a
         // genuine lowering/arena mismatch.
-        if let Some(max_tape) = bucket_tapes.iter().map(|t| t.num_arena_slots).max()
+        if forward.is_none()
+            && let Some(max_tape) = bucket_tapes.iter().map(|t| t.num_arena_slots).max()
             && (max_tape as usize) > arena_layout.len()
         {
             return Err(WorkerError::ArenaShapeMismatch {
@@ -823,6 +864,34 @@ impl<W: CanonicalParams> MetalWorker<W> {
             .map(|a| a.buffer().clone())
             .collect();
         arena.iter().for_each(&mut pin);
+        // A forward's buffers: its arena on the GPU alone, its logits shared where the host reads
+        // them, its hidden states always; each the host does not read sparse where the pool plans
+        // it.
+        let forward = match forward {
+            Some(run) => {
+                let ForwardBytes {
+                    arena,
+                    logits,
+                    hidden,
+                } = run.bytes;
+                let (shared, private) = (
+                    MTLResourceOptions::StorageModeShared,
+                    MTLResourceOptions::StorageModePrivate,
+                );
+                let host_logits = plan.is_none_or(|p| p.host_logits);
+                let held = ForwardArena {
+                    run: run.clone(),
+                    values: make(arena, private, plan.is_some(), "forward arena")?,
+                    logits: make(logits, shared, !host_logits, "forward logits")?,
+                    hidden: make(hidden, shared, false, "forward hidden states")?,
+                };
+                [&held.values, &held.logits, &held.hidden]
+                    .into_iter()
+                    .for_each(|a| pin(a.buffer()));
+                Some(held)
+            }
+            None => None,
+        };
 
         // A Private scratch buffer (the host never reads scratch back) per scratch the tapes bind
         // (`LoweredMetalTape::scratch_bytes`, one a `ScratchKind`), sized to the max across bucket
@@ -888,11 +957,23 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     bucket_tapes.iter().map(bytes).collect()
                 };
                 let arena_sparse = arena_activation.iter().enumerate();
+                // A forward's arena and logits: each bucket's bytes of them.
+                let forward_needs = |f: fn(&ForwardBytes) -> u64| -> Vec<usize> {
+                    plan.bucket_forward.iter().map(|b| f(b) as usize).collect()
+                };
+                let forward_sparse = forward.iter().flat_map(|f| {
+                    let values = (&f.values, forward_needs(|b| b.arena));
+                    [values, (&f.logits, forward_needs(|b| b.logits))]
+                });
                 let per_buffer: Vec<(Arc<SparseBuffer>, Vec<usize>)> = (arena_sparse)
                     .filter_map(|(slot, a)| match a {
                         Activation::Sparse(s) => Some((s.clone(), arena_needs(slot))),
                         Activation::Full(_) => None,
                     })
+                    .chain(forward_sparse.filter_map(|(a, needs)| match a {
+                        Activation::Sparse(s) => Some((s.clone(), needs)),
+                        Activation::Full(_) => None,
+                    }))
                     .chain(scratch.iter().filter_map(|(kind, a)| match a {
                         Some(Activation::Sparse(s)) => Some((s.clone(), scratch_needs(kind))),
                         _ => None,
@@ -1080,8 +1161,13 @@ impl<W: CanonicalParams> MetalWorker<W> {
             r.commit();
         }
 
-        let mut bucket_bakings = Vec::with_capacity(bucket_tapes.len());
-        for (bucket_idx, tape) in bucket_tapes.iter().enumerate() {
+        // A forward's worker plays no tape.
+        let baked = match forward {
+            Some(_) => &[][..],
+            None => bucket_tapes,
+        };
+        let mut bucket_bakings = Vec::with_capacity(baked.len());
+        for (bucket_idx, tape) in baked.iter().enumerate() {
             let baking = bake_bucket::<W>(
                 bucket_idx,
                 tape,
@@ -1106,6 +1192,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
 
         Ok(Self {
             arena,
+            forward,
             arena_activation,
             hosting,
             _pins: pins,
@@ -1125,6 +1212,29 @@ impl<W: CanonicalParams> MetalWorker<W> {
             },
             _marker: std::marker::PhantomData,
         })
+    }
+
+    /// Its model's forward's buffers, where Metal runs it.
+    pub(crate) fn forward(&self) -> Option<&ForwardArena> {
+        self.forward.as_ref()
+    }
+
+    /// Where a forward of the bucket `row` leaves its logits: its model's forward's buffer, or the
+    /// row's terminal slot.
+    pub fn logits(&self, row: &super::pool::MetalBucketSpec) -> &Buffer {
+        match &self.forward {
+            Some(f) => f.logits.buffer(),
+            None => &self.arena[row.terminal_slot as usize],
+        }
+    }
+
+    /// Where a forward of the bucket `row` leaves its final hidden states: its model's forward's
+    /// buffer, or the row's backbone slot.
+    pub fn hidden(&self, row: &super::pool::MetalBucketSpec) -> &Buffer {
+        match &self.forward {
+            Some(f) => f.hidden.buffer(),
+            None => &self.arena[row.backbone_slot as usize],
+        }
     }
 
     /// Count total dispatches across all MTL4 steps in this bucket.
@@ -2730,6 +2840,7 @@ mod tests {
                 None,
                 share,
                 ranks,
+                None,
                 None,
             )
         };

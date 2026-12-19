@@ -1322,8 +1322,9 @@ impl MetalWorker {
         dev: &scratchy_target_metal::GpuDevice,
     ) -> ExecutorResult<Vec<(u32, u64)>> {
         type Model<'m> = &'m dyn scratchy_target_metal::MetalWeights;
-        let layout = |m: Model<'_>, bucket_m: u32, rows| {
-            ExecutorResult::Ok(Self::metal_pick(m, dev, Some(bucket_m), 1)?.arena_layout(rows))
+        let arena = |m: Model<'_>, bucket_m: u32, rows| {
+            let rung = Self::metal_pick(m, dev, Some(bucket_m), 1)?;
+            ExecutorResult::Ok(rung.activations(rows).iter().sum::<u64>())
         };
         let buckets = |m: Model<'_>| -> ExecutorResult<Vec<u32>> {
             let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
@@ -1338,7 +1339,7 @@ impl MetalWorker {
         };
         (buckets(target)?.into_iter())
             .map(|bucket_m| {
-                let own = layout(target, bucket_m, rows)?;
+                let own = arena(target, bucket_m, rows)?;
                 let draft = match draft {
                     Some(head) if head.reads_target_hidden() => {
                         let pick = |m: Model<'_>| Self::metal_pick(m, dev, Some(bucket_m), 1);
@@ -1348,13 +1349,13 @@ impl MetalWorker {
                     Some(draft) => {
                         let holds = (draft_buckets.iter()).find(|&&m| m >= bucket_m);
                         match holds.or(draft_buckets.last()) {
-                            Some(&m) => layout(draft, m, None)?.iter().sum(),
+                            Some(&m) => arena(draft, m, None)?,
                             None => 0,
                         }
                     }
                     None => 0,
                 };
-                Ok((bucket_m, own.iter().sum::<u64>() + draft))
+                Ok((bucket_m, own + draft))
             })
             .collect()
     }

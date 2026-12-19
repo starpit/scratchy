@@ -309,13 +309,13 @@ impl<M: Model, S: Sink, R: Dim, const V: u32> At<'_, '_, M, S, R, V> {
 
     /// Whether value `V` is the forward's final hidden states ([`Model::HIDDEN`]).
     const fn is_hidden(&self) -> bool {
-        matches!(M::HIDDEN, Some(h) if h == V)
+        matches!(M::HIDDEN, Some((call, _)) if call == V)
     }
 
     /// Value `V` as `T × D`, in its slot — a build error where it has none.
     fn fresh<T: Dim, D: Dim>(&self) -> Span {
         const {
-            let hidden = matches!(M::HIDDEN, Some(h) if h == V);
+            let hidden = matches!(M::HIDDEN, Some((call, _)) if call == V);
             assert!(M::CALLS[V as usize].is_some() || hidden, "the value an op computes has a slot");
         };
         self.slot::<T, D>().expect("a value with a slot")
@@ -552,9 +552,18 @@ pub trait Model {
     const SLOTS: &'static [u64];
     /// Each call of its body's slot, where the value it computes takes bytes of its own.
     const CALLS: &'static [Option<u32>];
-    /// The call computing its final hidden states, the head's input: they land where the step
-    /// holds them ([`RunParts::hidden`]), in no slot.
-    const HIDDEN: Option<u32>;
+    /// Its final hidden states, the head's input — the call computing them, and their elements
+    /// per row: they land where the step holds them ([`RunParts::hidden`]), in no slot.
+    const HIDDEN: Option<(u32, u64)>;
+}
+
+/// Model `M`'s final hidden states at a step of `R` rows: their bytes.
+pub struct HiddenRows<M, R>(PhantomData<(M, R)>);
+impl<M: Model, R: Dim> Bytes for HiddenRows<M, R> {
+    const BYTES: u64 = match M::HIDDEN {
+        Some((_, width)) => R::N as u64 * width * ACT_BYTES,
+        None => 0,
+    };
 }
 
 /// A declared kernel's launch (`kernels`): its buffers each bound at its index, read, and
@@ -978,25 +987,55 @@ pub struct Plays {
     pub head: StepFn,
 }
 
-/// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
-/// plays at each bucket's rows.
-pub struct Binds {
-    pub addrs: Vec<u64>,
-    pub rope: u64,
-    /// Each bucket's rows, its plays, and the bytes of the arena its step takes ([`Arena`]).
-    pub steps: &'static [(u32, Plays, u64)],
-}
-
-impl Binds {
-    /// The plays of a bucket of `rows` rows.
-    pub fn plays(&self, rows: u32) -> Option<Plays> {
-        (self.steps.iter()).find(|(m, ..)| *m == rows).map(|(_, p, _)| *p)
+impl Plays {
+    /// What a forward asked for `reads` plays: the whole forward for its outputs, and for its
+    /// cache writes or its result alone, both of which it writes (a tape prunes its play to what
+    /// is read, a forward does not); its head for the logits of hidden rows it is handed; nothing
+    /// for a drafter's rings rebuilt, which a forward holds none of.
+    pub fn of(self, reads: crate::interpreter::metal::ForwardReads) -> Option<StepFn> {
+        use crate::interpreter::metal::ForwardReads as R;
+        match reads {
+            R::Outputs | R::CacheWrites | R::Result => Some(self.step),
+            R::LmHead => Some(self.head),
+            R::Rebuild => None,
+        }
     }
 }
 
+/// A bucket's forward: its rows, its plays, and what a worker holds for it — the bytes of the
+/// arena its values are placed in ([`Arena`]) and of its hidden rows ([`Model::HIDDEN`]).
+#[derive(Clone, Copy)]
+pub struct StepRow {
+    pub(crate) rows: u32,
+    pub(crate) plays: Plays,
+    pub(crate) arena: u64,
+    pub(crate) hidden: u64,
+}
+
+impl StepRow {
+    /// Model `M`'s step at `R` rows, `plays` its.
+    pub const fn of<M: Model, R: Dim>(plays: Plays) -> Self {
+        Self {
+            rows: R::N,
+            plays,
+            arena: <Arena<M, R> as Bytes>::BYTES,
+            hidden: <HiddenRows<M, R> as Bytes>::BYTES,
+        }
+    }
+}
+
+/// A model's forward on Metal, bound at load: its tensors' addresses and its rotary tables'.
+pub struct Binds {
+    pub addrs: Vec<u64>,
+    pub rope: u64,
+}
+
 /// A model whose forward Metal runs: implemented by every model's emission, its
-/// [`Forward::binds`] `Some` where its carrier's ops are all [`ops`]'.
+/// [`Forward::STEPS`] and [`Forward::binds`] `Some` where its carrier's ops are all [`ops`]'.
 pub trait Forward: crate::interpreter::metal::BindSources {
+    /// Its step at each bucket's rows.
+    const STEPS: Option<&'static [StepRow]> = None;
+
     /// The forward's binds, its rotary tables `rope`'s.
     fn binds(&self, rope: &Self::RopeTables) -> Option<Binds> {
         let _ = rope;

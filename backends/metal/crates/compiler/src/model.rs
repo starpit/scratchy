@@ -1627,6 +1627,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 // ranked once, and no bucket's final hidden states among the hosting ranks.
                 ranks: __arena::RANKED.ranks(METAL_BUCKETS),
                 door: ::scratchy_target_metal::interpreter::metal::bucket_row::<__buckets::Bucket>,
+                // Checked as this static compiles: a step at every bucket's rows.
+                forward: ::scratchy_target_metal::interpreter::metal::MetalRungs::steps_covering(
+                    <Weights as ::scratchy_target_metal::run::Forward>::STEPS,
+                    METAL_BUCKETS,
+                ),
             };
 
         /// Largest `num_tokens` tape_index across [`METAL_BUCKETS`]. The
@@ -2420,8 +2425,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     > {
                         let spec = ::scratchy_target_metal::interpreter::metal::Buckets::row(bucket);
                         let outputs = ::scratchy_target_metal::model::FollowupOutputs {
-                            logits: &worker.arena[spec.terminal_slot as usize],
-                            hidden: &worker.arena[spec.backbone_slot as usize],
+                            logits: worker.logits(spec),
+                            hidden: worker.hidden(spec),
                             // A DFlash2 head's target's captured rows.
                             captured: #captured_rows,
                             rows: rows as u32,
@@ -2442,7 +2447,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                         if let Some(h) = ctx.hidden_out {
                             let row_bytes =
                                 <Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS.hidden().get() * 2;
-                            let hidden = worker.arena[spec.backbone_slot as usize].contents();
+                            let hidden = worker.hidden(spec).contents();
                             let mut out = h.out.borrow_mut();
                             out.clear();
                             for &row in h.rows {
@@ -2457,7 +2462,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 });
                             }
                         }
-                        let buf = worker.arena[spec.terminal_slot as usize].clone();
+                        let buf = worker.logits(spec).clone();
                         let vocab = METAL_VOCAB_SIZE as usize;
                         let shape = [rows, vocab];
                         let bytes = rows * vocab * 2; // bf16/f16 — both 2 bytes
@@ -2536,7 +2541,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     dyn ::scratchy_target_metal::model::MTLBuffer,
                 > {
                     let row = ::scratchy_target_metal::interpreter::metal::Buckets::row(self.0.bucket());
-                    &self.0.worker().arena[row.backbone_slot as usize]
+                    self.0.worker().hidden(row)
                 }
 
                 fn logits(
@@ -2545,7 +2550,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     dyn ::scratchy_target_metal::model::MTLBuffer,
                 > {
                     let row = ::scratchy_target_metal::interpreter::metal::Buckets::row(self.0.bucket());
-                    &self.0.worker().arena[row.terminal_slot as usize]
+                    self.0.worker().logits(row)
                 }
 
                 fn draft_selection(
@@ -2604,25 +2609,22 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let bucket = pool
                     .bucket_for(inputs)
                     .map_err(|e| format!("MetalWorkerPool::bucket_for: {e}"))?;
-                let terminal_slot =
-                    ::scratchy_target_metal::interpreter::metal::Buckets::row(&bucket).terminal_slot
-                        as usize;
                 let vocab = METAL_VOCAB_SIZE as u32;
 
                 pool.with_chain_encoder(
                     inputs,
                     |worker, runtime, enc| {
                         // Concrete adapter that satisfies the non-generic
-                        // `ChainStepHandle` trait. Holds the worker
-                        // borrow + the bucket; calls
-                        // `worker.run_bucket_mtl4` to encode one iter onto
-                        // the encoder.
+                        // `ChainStepHandle` trait. Holds the pool, the worker
+                        // borrow + the bucket; calls `pool.encode_step` to
+                        // encode one iter onto the encoder.
                         struct Adapter<'a, W: ::scratchy_forward_compiler::CanonicalParams
                             + ::scratchy_target_metal::interpreter::metal::BakedBuckets>
                         {
+                            pool: &'a ::scratchy_target_metal::interpreter::metal::MetalWorkerPool<W>,
                             worker: &'a ::scratchy_target_metal::interpreter::metal::MetalWorker<W>,
+                            runtime: &'a ::scratchy_target_metal::interpreter::metal::RuntimeBindings,
                             bucket: W::Bucket,
-                            terminal_slot: usize,
                             vocab: u32,
                         }
                         impl<W: ::scratchy_forward_compiler::CanonicalParams
@@ -2637,15 +2639,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 num_seqs: u32,
                                 sampled_rows: ::scratchy_target_metal::model::SampledRowCount,
                             ) -> ::core::result::Result<(), ::std::string::String> {
-                                self.worker
-                                    .run_bucket_mtl4(
+                                let reads = ::scratchy_target_metal::interpreter::metal::ForwardReads::Outputs;
+                                self.pool
+                                    .encode_step(
+                                        self.worker,
+                                        self.runtime,
                                         &self.bucket,
-                                        num_seqs,
-                                        sampled_rows,
-                                        ::scratchy_target_metal::interpreter::metal::ForwardReads::Outputs,
+                                        (num_seqs, sampled_rows, reads),
                                         encoder,
                                     )
-                                    .map_err(|e| format!("run_bucket_mtl4: {e:?}"))
+                                    .map_err(|e| format!("encode_step: {e}"))
                             }
 
                             fn logits_buf(
@@ -2653,15 +2656,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             ) -> &::scratchy_target_metal::model::ProtocolObject<
                                 dyn ::scratchy_target_metal::model::MTLBuffer,
                             > {
-                                &self.worker.arena[self.terminal_slot]
+                                let row = ::scratchy_target_metal::interpreter::metal::Buckets::row(&self.bucket);
+                                self.worker.logits(row)
                             }
 
                             fn vocab(&self) -> u32 { self.vocab }
                         }
                         let adapter = Adapter {
+                            pool,
                             worker,
+                            runtime,
                             bucket,
-                            terminal_slot,
                             vocab,
                         };
                         // Erase the metal-typed `&RuntimeBindings` behind the
