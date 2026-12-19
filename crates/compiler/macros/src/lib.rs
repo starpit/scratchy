@@ -59,6 +59,7 @@ mod tp_lowering;
 #[cfg(any(test, feature = "test-support"))]
 mod typed_bodies;
 pub mod forward_parts;
+pub mod place;
 mod typed_shapes;
 #[cfg(test)]
 mod typed_shapes_tests;

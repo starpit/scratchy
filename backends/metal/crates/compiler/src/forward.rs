@@ -11,24 +11,38 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::quote;
 use scratchy_forward_compiler_frontend::dim::DERIVED_DIMS;
 use scratchy_forward_compiler_frontend::typed_emit::marker;
-use scratchy_forward_compiler_macro::forward_parts;
+use scratchy_forward_compiler_frontend::classified::LocalId;
+use scratchy_forward_compiler_macro::forward_parts::{self, Shaped};
+use scratchy_forward_compiler_macro::place::{Lands, place};
+use scratchy_forward_compiler_macro::shape::eval_closed_dim;
 use scratchy_forward_compiler_macro::target::ModelCx;
 
-/// The ops [`scratchy_target_metal::run::ops`] runs: a carrier whose body calls only these has a
-/// forward on Metal.
-const OPS: &[&str] = &[
-    "embed",
-    "rmsnorm",
-    "gemm",
-    "silu",
-    "mul",
-    "add",
-    "rope_append",
-    "attention",
-    "capture_hidden",
-    "split_heads",
-    "merge_heads",
+/// The ops [`scratchy_target_metal::run::ops`] runs, each with where it leaves its result: a
+/// carrier whose body calls only these has a forward on Metal.
+const OPS: &[(&str, Lands)] = &[
+    ("embed", Lands::Fresh),
+    // Its norm of a residual sum may land over the sum's addend; of a GEMM, waits with it.
+    ("rmsnorm", Lands::Keeps(0)),
+    // Run when its reader runs it, reading its input then.
+    ("gemm", Lands::Lazy(0)),
+    ("silu", Lands::View(0)),
+    // A gated MLP: its `silu(gate)` and `up` GEMMs run in its own kernel.
+    ("mul", Lands::Fuses),
+    ("add", Lands::Sum { delta: 0, onto: 1 }),
+    ("rope_append", Lands::Views),
+    ("attention", Lands::Fresh),
+    ("capture_hidden", Lands::View(0)),
+    ("split_heads", Lands::View(0)),
+    ("merge_heads", Lands::View(0)),
 ];
+
+/// Where Metal's op `op` leaves its result.
+fn lands(op: &str) -> Lands {
+    match OPS.iter().find(|(o, _)| *o == op) {
+        Some((_, l)) => *l,
+        None => panic!("forward: `{op}` is no op Metal runs"),
+    }
+}
 
 fn tokens(s: &str) -> TokenStream {
     TokenStream::from_str(s).unwrap_or_else(|e| panic!("forward: `{s}`: {e}"))
@@ -98,7 +112,7 @@ pub(crate) fn module(
     // The ops' kernels: bf16 activations, the int8 KV store.
     let covered = cx.facts.act_dtype() == scratchy_tensors::ActDtype::Bf16
         && scratchy_target_metal::MetalKvCodec::of(cx.facts.kv_codec()).is_int8();
-    if !covered || calls.clone().any(|c| !OPS.contains(&c)) || parts.result.is_none() {
+    if !covered || calls.clone().any(|c| OPS.iter().all(|(o, _)| *o != c)) || parts.result.is_none() {
         return none;
     }
     // Every bound the model states, and every derived dim its rules reach.
@@ -110,6 +124,28 @@ pub(crate) fn module(
             bounds.insert(d.name.to_string(), v);
         }
     }
+    // Each value's slot: its elements per row, at one row.
+    let row = {
+        let mut b = bounds.clone();
+        b.insert("num_tokens".to_string(), 1);
+        b
+    };
+    let width = |s: Shaped| {
+        let dims = match s {
+            Shaped::Local(id) => cx.inferred.locals.get(&LocalId(id)),
+            Shaped::Nested(id, n) => cx.inferred.nested.get(&(LocalId(id), n)),
+        }?;
+        dims.iter().try_fold(1u64, |a, d| Some(a * eval_closed_dim(d, &row)?))
+    };
+    let placed = place(parts.flow, width, lands);
+    let slots = placed.slots.iter();
+    let slot_of = placed.calls.iter().map(|c| match c {
+        Some(s) => {
+            let s = *s as u32;
+            quote! { Some(#s) }
+        }
+        None => quote! { None },
+    });
     let aliased: Vec<&str> = parts.aliases.iter().map(|(n, _)| *n).collect();
     let dims: TokenStream = (bounds.iter())
         .filter(|(name, _)| !aliased.contains(&name.as_str()))
@@ -218,7 +254,8 @@ pub(crate) fn module(
     let buckets: Vec<u32> = (cx.workloads.num_tokens_points().into_iter())
         .filter_map(|m| u32::try_from(m).ok())
         .collect();
-    let steps = buckets.iter().map(|m| quote! { (#m, step::<Rows<#m>>) });
+    let steps = (buckets.iter())
+        .map(|m| quote! { (#m, step::<Rows<#m>>, <Arena<Consts, Rows<#m>> as Bytes>::BYTES) });
     let tensor_arms = tensors.iter().enumerate().map(|(t, (held, member))| {
         let (t, held) = (t as u32, tokens(held));
         quote! { #t => tensor_addr(w.#held(l).#member), }
@@ -239,6 +276,8 @@ pub(crate) fn module(
                     <super::Weights as ::scratchy_forward_compiler::CanonicalParams>::FACTS;
                 const SCALE: f32 = #scale;
                 const PAGE: u32 = #page;
+                const SLOTS: &'static [u64] = &[#(#slots),*];
+                const CALLS: &'static [Option<u32>] = &[#(#slot_of),*];
             }
             /// The weights the forward reads, each at its slots in [`addresses`]'.
             pub struct Weights {
@@ -262,19 +301,20 @@ pub(crate) fn module(
             }
             /// The KV cap rungs a step runs at.
             pub const CAPS: &[u32] = &[#(#caps),*];
-            /// The forward at `T` rows on `tr`, its logits landed at `logits`: its dispatches,
-            /// fences and arena peak.
-            fn run<T: Dim, S: Sink>(tr: Run<'_, Consts, S>, logits: u64) -> (u32, u32, u64) {
-                let out = forward::<T, S>(&tr, &WEIGHTS, tr.inputs());
+            /// The forward at `T` rows on `tr`, its logits landed at `logits`: its dispatches and
+            /// fences.
+            fn run<T: Dim, S: Sink>(tr: Run<'_, Consts, S>, logits: u64) -> (u32, u32) {
+                let rows = tr.rows();
+                let out = forward::<T, S>(&rows, &WEIGHTS, tr.inputs());
                 tr.land(out, logits);
                 tr.counts()
             }
             /// One step of a bucket of `T` rows: the forward, its logits landed at `logits`.
-            pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
+            pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32) {
                 run::<T, _>(Run::new(parts), logits)
             }
-            /// Each bucket's rows and its step.
-            pub static STEPS: &[(u32, StepFn)] = &[#(#steps),*];
+            /// Each bucket's rows, its step, and the bytes of the arena its step computes in.
+            pub static STEPS: &[(u32, StepFn, u64)] = &[#(#steps),*];
             /// Key every pipeline a step launches — at each bucket, KV cap rung and step a run
             /// on `keys`' device presents — in `keys`.
             pub fn bake(keys: &Keys) {
@@ -292,7 +332,7 @@ pub(crate) fn module(
             }
             /// The forward at `T` rows.
             pub fn forward<T: Dim, S: Sink>(
-                tr: &Run<'_, Consts, S>,
+                tr: &OnRows<'_, '_, Consts, S, T>,
                 w: &Weights,
                 inputs: Inputs<T>,
             ) -> Act<T, VocabSize, Gemm<impl Form>> {

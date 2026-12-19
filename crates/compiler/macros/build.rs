@@ -92,8 +92,23 @@ fn forward_row(arch: &str, p: &typed_emit::Parts) -> String {
     };
     let sets: String = p.sets.iter().map(|s| format!("{s:?}, ")).collect();
     let layered: String = p.layered.iter().map(|s| format!("{s:?}, ")).collect();
+    let flow: String = (p.flow.iter())
+        .map(|v| {
+            let operands: String = (v.operands.iter())
+                .map(|o| format!("{o:?}, "))
+                .collect();
+            let shape = match v.shape {
+                typed_emit::ShapeKey::Local(id) => format!("Shaped::Local({})", id.0),
+                typed_emit::ShapeKey::Nested(id, n) => format!("Shaped::Nested({}, {n})", id.0),
+            };
+            format!(
+                "FlowValue {{ op: {:?}, call: {}, operands: &[{operands}], shape: {shape}, at: {}, last: {}, result: {} }}, ",
+                v.op, v.call, v.at, v.last, v.result
+            )
+        })
+        .collect();
     format!(
-        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?} }},\n",
+        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?}, flow: &[{flow}] }},\n",
         pairs(&mut p.weights.iter().map(|(a, b)| (a, b))),
         pairs(&mut p.aliases.iter()),
         p.body,

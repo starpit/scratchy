@@ -363,6 +363,11 @@ impl Trace {
         Scalar
     }
 
+    /// The run an op computing value `V` runs on: the trace, which places no value.
+    pub fn at<const V: u32>(&self) -> &Self {
+        self
+    }
+
     /// Record `value`'s shape as local `id`'s, and pass it on.
     pub fn bind<A: Traced>(&self, id: u32, value: A) -> A {
         self.shapes

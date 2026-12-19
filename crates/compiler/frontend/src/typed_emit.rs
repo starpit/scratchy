@@ -9,6 +9,9 @@
 //! shape every binding's type states.
 //!
 //! - A weight is a field of the carrier's `Weights`, typed by its `weights.json` declaration.
+//! - Every op computing a value is handed the place its value takes: `ops::<op>(tr.at::<V>(), …)`,
+//!   `V` the call's number, by which a target places it. The body's dataflow ([`Value`]) is what a
+//!   target places by: the shape check's `at` is `tr` itself.
 //! - A local's last read in the scope that binds it moves it (`l<id>`); every other read shares it
 //!   (`l<id>.share()`) — so a value read once may be a kernel its reader fuses, and rustc rejects a
 //!   read after the move ([`Moves`]).
@@ -22,7 +25,7 @@
 //! This module is compiled twice from this one file: into the crate, and into the crate's build
 //! script (`build.rs`), which runs it over every carrier before the crate compiles.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -180,6 +183,130 @@ pub struct Parts {
     /// The value the program ends on, its last statement's (`logits`): the forward's result,
     /// an expression after the body.
     pub result: Option<String>,
+    /// Every value an op computes, in the order the body computes them ([`Value`]).
+    pub flow: Vec<Value>,
+}
+
+/// A call the body makes: the body's calls are numbered in the order it computes them, so a
+/// call's number is also when it computes (`tr.at::<call>()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Call(u32);
+
+impl std::fmt::Display for Call {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A value the body computes, as a target places it: one result of a call, the call's results in
+/// order (a tuple's elements).
+#[derive(Clone, Debug)]
+pub struct Value {
+    /// Its op (`ops::<op>`).
+    pub op: String,
+    /// The call it is a result of.
+    pub call: Call,
+    /// The value each operand reads, where an operand is one.
+    pub operands: Vec<Option<usize>>,
+    /// Its shape in the trace: a local's, or a statement's nested value's.
+    pub shape: ShapeKey,
+    /// From when it lives: its call, or the start of the loop that carries it.
+    pub at: Call,
+    /// When it is last read (when computed, if never). A read in a loop its call is outside of
+    /// lasts to that loop's end, and a value a loop carries is held over the whole loop.
+    pub last: Call,
+    /// Whether it is the body's result, which a target lands outside the values it places.
+    pub result: bool,
+}
+
+/// Where the trace keys a value's shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShapeKey {
+    Local(LocalId),
+    Nested(LocalId, u32),
+}
+
+/// The body's dataflow as it is emitted ([`Value`]).
+#[derive(Default)]
+struct Flow {
+    values: RefCell<Vec<Value>>,
+    /// Each value's loop depth.
+    depths: RefCell<Vec<usize>>,
+    /// Each local's value.
+    bound: RefCell<HashMap<LocalId, usize>>,
+    /// The next call.
+    calls: Cell<Call>,
+    /// The loops the emit is in: each its start, and the values read in it whose call is outside.
+    loops: RefCell<Vec<(Call, Vec<usize>)>>,
+    /// The value the last operand emitted reads, where it reads one.
+    produced: Cell<Option<usize>>,
+}
+
+impl Flow {
+    /// A call of `op` reading `operands`, whose results' shapes are `shapes`: its number.
+    fn call(&self, op: &str, operands: Vec<Option<usize>>, shapes: &[ShapeKey]) -> Call {
+        let call = self.calls.get();
+        let at = call;
+        self.calls.set(Call(call.0 + 1));
+        let depth = self.loops.borrow().len();
+        for &v in operands.iter().flatten() {
+            self.read(v, at, depth);
+        }
+        let mut values = self.values.borrow_mut();
+        self.produced.set(Some(values.len()));
+        for shape in shapes {
+            values.push(Value {
+                op: op.to_string(),
+                call,
+                operands: operands.clone(),
+                shape: *shape,
+                at,
+                last: at,
+                result: false,
+            });
+            self.depths.borrow_mut().push(depth);
+        }
+        call
+    }
+
+    fn read(&self, v: usize, at: Call, depth: usize) {
+        let mut values = self.values.borrow_mut();
+        values[v].last = values[v].last.max(at);
+        let d = self.depths.borrow()[v];
+        if depth > d {
+            self.loops.borrow_mut()[d].1.push(v);
+        }
+    }
+
+    /// The value local `id` holds, read now.
+    fn local(&self, id: LocalId) -> Option<usize> {
+        self.bound.borrow().get(&id).copied()
+    }
+
+    fn bind(&self, id: LocalId, v: Option<usize>) {
+        if let Some(v) = v {
+            self.bound.borrow_mut().insert(id, v);
+        }
+    }
+
+    fn enter(&self) {
+        self.loops.borrow_mut().push((self.calls.get(), Vec::new()));
+    }
+
+    /// The loop ends: every value read in it from outside lasts to its end, and each value it
+    /// carries (`carried`, each local's last binding in it) is held over all of it.
+    fn exit(&self, carried: &[LocalId]) {
+        let (start, outside) = self.loops.borrow_mut().pop().expect("a loop entered");
+        let end = Call(self.calls.get().0.saturating_sub(1)).max(start);
+        let mut values = self.values.borrow_mut();
+        for v in outside {
+            values[v].last = values[v].last.max(end);
+        }
+        for v in carried.iter().filter_map(|t| self.bound.borrow().get(t).copied()) {
+            values[v].at = values[v].at.min(start);
+            values[v].last = values[v].last.max(end);
+        }
+    }
 }
 
 /// The carrier's module: its `Weights`, typed from its manifest, and `forward`, its program over
@@ -264,6 +391,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
         layered: BTreeSet::new(),
         moves: HashSet::new(),
         read_at: Cell::new(0),
+        flow: Flow::default(),
         out: String::new(),
     };
     cx.scan(&c.program.statements);
@@ -315,7 +443,13 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
     }
     cx.stmts(lead, 2)?;
     let result = match last {
-        Some((target, value)) => Some(format!("tr.bind({}, {})", target.0, cx.top(value, target)?)),
+        Some((target, value)) => {
+            let text = format!("tr.bind({}, {})", target.0, cx.top(value, &[target])?);
+            if let Some(v) = cx.flow.produced.get() {
+                cx.flow.values.borrow_mut()[v].result = true;
+            }
+            Some(text)
+        }
         None => None,
     };
     named.append(&mut cx.bounds);
@@ -332,6 +466,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
             .map(|id| c.program.locals.name(id).to_string())
             .collect(),
         result,
+        flow: cx.flow.values.into_inner(),
     })
 }
 
@@ -515,6 +650,7 @@ struct Cx<'a, 'c> {
     moves: HashSet<usize>,
     /// The next read's place in the body's reads.
     read_at: Cell<usize>,
+    flow: Flow,
     out: String,
 }
 
@@ -777,17 +913,21 @@ impl Cx<'_, '_> {
                 value: Expr::Local(source),
             } if self.c.program.dim_casts.contains_key(target) => {
                 let ty = dim_type(&self.c.program.dim_casts[target], &mut self.bounds)?;
+                let source_text = self.read(*source);
+                let operand = self.flow.local(*source);
+                let call = self.flow.call("as_dim", vec![operand], &[ShapeKey::Local(*target)]);
+                self.flow.bind(*target, self.flow.produced.get());
                 let text = format!(
-                    "let {}: Act<T, {ty}, _> = tr.bind({}, ops::as_dim(tr, {}));{}",
+                    "let {}: Act<T, {ty}, _> = tr.bind({}, ops::as_dim(tr.at::<{call}>(), {source_text}));{}",
                     self.binder(*target),
                     target.0,
-                    self.read(*source),
                     self.origin(*target)
                 );
                 self.line(depth, &text);
             }
             Stmt::Assign { target, value } => {
-                let e = self.top(value, *target)?;
+                let e = self.top(value, &[*target])?;
+                self.flow.bind(*target, self.flow.produced.get());
                 let text = format!(
                     "let {} = tr.bind({}, {e});{}",
                     self.binder(*target),
@@ -805,7 +945,12 @@ impl Cx<'_, '_> {
             }
             Stmt::AssignTuple { targets, value } => {
                 let first = targets.first().ok_or("an empty tuple assignment")?;
-                let e = self.top(value, *first)?;
+                let e = self.top(value, targets)?;
+                if let Some(v) = self.flow.produced.get() {
+                    for (i, t) in targets.iter().enumerate() {
+                        self.flow.bind(*t, Some(v + i));
+                    }
+                }
                 let binders: Vec<String> = targets.iter().map(|t| self.binder(*t)).collect();
                 let ids: Vec<String> = targets.iter().map(|t| t.0.to_string()).collect();
                 let text = format!(
@@ -842,7 +987,10 @@ impl Cx<'_, '_> {
                     depth,
                     &format!("for {binder} in tr.range::<{end}>({start}) {{"),
                 );
+                self.flow.enter();
                 self.stmts(body, depth + 1)?;
+                let tops: Vec<LocalId> = loop_carry.iter().map(|(_, top)| *top).collect();
+                self.flow.exit(&tops);
                 for (outer, top) in loop_carry {
                     self.line(depth + 1, &format!("l{} = l{};", outer.0, top.0));
                 }
@@ -883,7 +1031,10 @@ impl Cx<'_, '_> {
                 self.line(depth + 2, &finals(|m| m.2));
                 self.line(depth + 1, "},");
                 self.line(depth, ");");
-                for (m, ..) in merge_carry {
+                for (m, then_final, else_final) in merge_carry {
+                    let arms = vec![self.flow.local(*then_final), self.flow.local(*else_final)];
+                    self.flow.call("merge", arms, &[ShapeKey::Local(*m)]);
+                    self.flow.bind(*m, self.flow.produced.get());
                     let text = format!(
                         "let {} = tr.bind({}, m{});{}",
                         self.binder(*m),
@@ -947,11 +1098,14 @@ impl Cx<'_, '_> {
             _ => return Err(refuse()),
         };
         self.bounds = bounds;
+        let source = self.expr(source, &mut Nest::of(target))?;
+        let operand = self.flow.produced.take();
+        let call = self.flow.call(op, vec![operand], &[ShapeKey::Local(target)]);
+        self.flow.bind(target, self.flow.produced.get());
         Ok(format!(
-            "let {}: {ty} = tr.bind({}, ops::{op}(tr, {}));{}",
+            "let {}: {ty} = tr.bind({}, ops::{op}(tr.at::<{call}>(), {source}));{}",
             self.binder(target),
             target.0,
-            self.expr(source, &mut Nest::of(target))?,
             self.origin(target)
         ))
     }
@@ -986,25 +1140,50 @@ impl Cx<'_, '_> {
         );
         self.bounds = bounds;
         let (ta, tb, ts) = types;
+        let source = self.expr(source, &mut Nest::of(*a))?;
+        let operand = self.flow.produced.take();
+        let shapes = [ShapeKey::Local(*a), ShapeKey::Local(*b)];
+        let call = self.flow.call("split", vec![operand], &shapes);
+        let v = self.flow.produced.get();
+        self.flow.bind(*a, v);
+        self.flow.bind(*b, v.map(|v| v + 1));
         Ok(format!(
-            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}, {order}>(tr, {}));{}",
+            "let ({}, {}) = tr.bind_tuple([{}, {}], ops::split::<_, {ta}, {tb}, {ts}, {order}>(tr.at::<{call}>(), {source}));{}",
             self.binder(*a),
             self.binder(*b),
             a.0,
             b.0,
-            self.expr(source, &mut Nest::of(*a))?,
             self.origin(*a)
         ))
     }
 
-    /// A statement's value, binding local `target` (a tuple's first): its operands each go through
-    /// [`Self::expr`], so the trace records every nested value under `target`.
-    fn top(&self, e: &Expr, target: LocalId) -> Result<String, String> {
+    /// A statement's value, binding locals `targets` (a tuple's, or one): its operands each go
+    /// through [`Self::expr`], so the trace records every nested value under the first. The value
+    /// it computes is [`Flow::produced`].
+    fn top(&self, e: &Expr, targets: &[LocalId]) -> Result<String, String> {
+        let target = *targets.first().ok_or("a statement binds a local")?;
         let mut nest = Nest::of(target);
+        self.flow.produced.set(None);
         match e {
-            Expr::Call { .. } | Expr::Mul { .. } => self.value(e, &mut nest),
+            Expr::Call { .. } | Expr::Mul { .. } => self.value(e, &mut nest, Some(targets)),
             _ => self.expr(e, &mut nest),
         }
+    }
+
+    /// The call of `op` over `operands` as a value of the statement `nest` records: the statement's
+    /// own (its `targets`), or its next nested one. Its number.
+    fn record(
+        &self,
+        op: &str,
+        operands: Vec<Option<usize>>,
+        nest: &Nest,
+        targets: Option<&[LocalId]>,
+    ) -> Call {
+        let shapes: Vec<ShapeKey> = match targets {
+            Some(ts) => ts.iter().map(|t| ShapeKey::Local(*t)).collect(),
+            None => vec![ShapeKey::Nested(nest.target, nest.next)],
+        };
+        self.flow.call(op, operands, &shapes)
     }
 
     /// `e`, an operand inside a statement: a call or product is recorded as the statement's next
@@ -1012,12 +1191,12 @@ impl Cx<'_, '_> {
     fn expr(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
         match e {
             Expr::Call { .. } | Expr::Mul { .. } => {
-                let value = self.value(e, nest)?;
+                let value = self.value(e, nest, None)?;
                 let n = nest.next;
                 nest.next += 1;
                 Ok(format!("tr.nested({}, {n}, {value})", nest.target.0))
             }
-            _ => self.value(e, nest),
+            _ => self.value(e, nest, None),
         }
     }
 
@@ -1081,17 +1260,29 @@ impl Cx<'_, '_> {
         }
     }
 
-    fn value(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
-        Ok(match e {
-            Expr::Local(id) => self.read(*id),
-            Expr::Extern { kind, index } => match index {
-                Some(layer) => format!("tr.indexed(inputs.{}, l{})", kind.name(), layer.0),
-                None => format!("inputs.{}", kind.name()),
-            },
+    /// `e`'s text: a call's or product's the statement's own value when `targets` are its locals.
+    fn value(
+        &self,
+        e: &Expr,
+        nest: &mut Nest,
+        targets: Option<&[LocalId]>,
+    ) -> Result<String, String> {
+        self.flow.produced.set(None);
+        let (name, args): (&str, Vec<&Expr>) = match e {
+            Expr::Local(id) => {
+                self.flow.produced.set(self.flow.local(*id));
+                return Ok(self.read(*id));
+            }
+            Expr::Extern { kind, index } => {
+                return Ok(match index {
+                    Some(layer) => format!("tr.indexed(inputs.{}, l{})", kind.name(), layer.0),
+                    None => format!("inputs.{}", kind.name()),
+                });
+            }
             Expr::Weight { id, index } => {
                 let path = self.c.program.weights.path(*id);
                 let field = field_name(path);
-                match self.bundles.get(&path.join(".")) {
+                return Ok(match self.bundles.get(&path.join(".")) {
                     // A bundle is its kind's constructor over its roles: its signature relates
                     // them. It is no weight of the program's (its roles are the checkpoint's).
                     Some(bundle) => {
@@ -1115,7 +1306,7 @@ impl Cx<'_, '_> {
                         };
                         format!("tr.weight({}, {layer}, w.{field})", id.0)
                     }
-                }
+                });
             }
             // A sum with a scalar operand offsets the tensor (Gemma's `(1 + w)` norm weight).
             Expr::Call { op, args }
@@ -1124,49 +1315,43 @@ impl Cx<'_, '_> {
                     && (is_scalar(a) || is_scalar(b)) =>
             {
                 let (x, s) = if is_scalar(b) { (a, b) } else { (b, a) };
-                format!(
-                    "ops::offset(tr, {}, {})",
-                    self.expr(x, nest)?,
-                    self.expr(s, nest)?
-                )
+                ("offset", vec![x, s])
             }
             Expr::Call { op, args } => {
-                let args = (args.iter())
-                    .map(|a| self.expr(a, nest))
-                    .collect::<Result<Vec<_>, _>>()?;
                 let name = (ARITY_FORMS.iter())
                     .find(|(o, arity, _)| o == op && *arity == args.len())
                     .map_or(op.as_str(), |(_, _, name)| name);
-                format!("ops::{name}(tr, {})", args.join(", "))
+                (name, args.iter().collect())
             }
             // A product with a scalar operand scales the tensor; two tensors multiply elementwise.
             Expr::Mul { lhs, rhs } => match (is_scalar(lhs), is_scalar(rhs)) {
-                (false, true) => format!(
-                    "ops::scale(tr, {}, {})",
-                    self.expr(lhs, nest)?,
-                    self.expr(rhs, nest)?
-                ),
-                (true, false) => format!(
-                    "ops::scale(tr, {}, {})",
-                    self.expr(rhs, nest)?,
-                    self.expr(lhs, nest)?
-                ),
-                _ => format!(
-                    "ops::mul(tr, {}, {})",
-                    self.expr(lhs, nest)?,
-                    self.expr(rhs, nest)?
-                ),
+                (false, true) => ("scale", vec![&**lhs, &**rhs]),
+                (true, false) => ("scale", vec![&**rhs, &**lhs]),
+                _ => ("mul", vec![&**lhs, &**rhs]),
             },
-            Expr::ScalarLit(f) => format!("tr.scalar(ScalarArg::Lit({f:?}))"),
-            Expr::SqrtBound { name, bf16 } => format!(
-                "tr.scalar(ScalarArg::SqrtBound {{ name: {:?}, bf16: {bf16} }})",
-                name.to_string()
-            ),
-            Expr::ConfigScalar { name, recip } => format!(
-                "tr.scalar(ScalarArg::Config {{ name: {:?}, recip: {recip} }})",
-                name.to_string()
-            ),
-        })
+            Expr::ScalarLit(f) => return Ok(format!("tr.scalar(ScalarArg::Lit({f:?}))")),
+            Expr::SqrtBound { name, bf16 } => {
+                return Ok(format!(
+                    "tr.scalar(ScalarArg::SqrtBound {{ name: {:?}, bf16: {bf16} }})",
+                    name.to_string()
+                ));
+            }
+            Expr::ConfigScalar { name, recip } => {
+                return Ok(format!(
+                    "tr.scalar(ScalarArg::Config {{ name: {:?}, recip: {recip} }})",
+                    name.to_string()
+                ));
+            }
+        };
+        // `ops::<name>` over its operands (each read's value, where it reads one, left in
+        // `produced`), handed the place of the value it computes.
+        let (mut texts, mut operands) = (Vec::new(), Vec::new());
+        for a in args {
+            texts.push(self.expr(a, nest)?);
+            operands.push(self.flow.produced.take());
+        }
+        let call = self.record(name, operands, nest, targets);
+        Ok(format!("ops::{name}(tr.at::<{call}>(), {})", texts.join(", ")))
     }
 }
 

@@ -20,6 +20,33 @@ pub struct ArchForward {
     pub body: &'static str,
     /// The value the body ends on, an expression after it: the forward's result.
     pub result: Option<&'static str>,
+    /// Every value its ops compute, in the order the body computes them: what a target places.
+    pub flow: &'static [FlowValue],
+}
+
+/// A value the body computes (`typed_emit::Value`): one result of call `call` (`tr.at::<call>()`),
+/// a call's results in order. What a target reads of it is [`crate::place`]'s.
+pub struct FlowValue {
+    /// Its op.
+    pub(crate) op: &'static str,
+    /// Its call, numbered in the order the body computes: also when it computes.
+    pub(crate) call: u32,
+    /// The value (its place in the flow) each operand reads, where it reads one.
+    pub(crate) operands: &'static [Option<usize>],
+    /// Where the shape check's trace keys its shape.
+    pub(crate) shape: Shaped,
+    /// From when it lives (its call, or the start of the loop carrying it) to its last read.
+    pub(crate) at: u32,
+    pub(crate) last: u32,
+    /// Whether it is the body's result, landed outside the values a target places.
+    pub(crate) result: bool,
+}
+
+/// Where the trace keys a value's shape: local `l`'s, or statement `l`'s `n`th nested value's.
+#[derive(Clone, Copy, Debug)]
+pub enum Shaped {
+    Local(u32),
+    Nested(u32, u32),
 }
 
 include!(concat!(env!("OUT_DIR"), "/forward_parts.rs"));

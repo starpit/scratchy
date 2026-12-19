@@ -945,20 +945,16 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             Some(sparse_plan),
         )
         .map_err(PoolBuildError::Worker)?;
-        // The largest bucket's colored arena: what its step's tape takes.
-        let largest = (picked.iter())
-            .map(|(spec, _)| {
-                spec.arena_bytes
-                    .iter()
-                    .map(|b| b.next_multiple_of(256))
-                    .sum()
-            })
-            .max();
         let nax = crate::device::known_profile(&pool.device)
             .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
-        pool.genfwd = binds.zip(largest).map(|(binds, bytes): (_, u64)| GenFwd {
+        // The largest bucket's arena: what its step's forward computes its values in.
+        pool.genfwd = binds.map(|binds| GenFwd {
+            arena_bytes: (binds.steps.iter())
+                .filter(|(m, ..)| picked.iter().any(|(spec, _)| spec.bucket_m == *m))
+                .map(|(.., bytes)| *bytes)
+                .max()
+                .unwrap_or(0) as usize,
             binds,
-            arena_bytes: bytes as usize,
             nax,
         });
         // The workers `new` spawned: each its arena.
@@ -1294,9 +1290,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             roped_k: scratch(ScratchKind::RopedK),
             arena: (arena.gpuAddress(), arena.length() as u64),
         };
-        let (dispatches, fences, peak) = step(parts, logits);
+        let (dispatches, fences) = step(parts, logits);
         let (rows, tokens) = (bucket.row().bucket_m, facts.num_tokens);
-        tracing::trace!(rows, tokens, dispatches, fences, peak, "genfwd step");
+        tracing::trace!(rows, tokens, dispatches, fences, "genfwd step");
     }
 
     /// ONE command buffer on the pool's MTL4 queue, returned once the GPU is done with it

@@ -114,8 +114,8 @@ impl<T: Dim, D: Dim> Act<T, D> {
     pub const BYTES: u64 = T::N as u64 * D::N as u64 * ACT_BYTES;
 }
 
-/// A value stored in its place.
-pub struct Stored(Rc<Place>);
+/// A value stored at its span.
+pub struct Stored(Span);
 
 /// What a value is when stored: the kernels it waits on encoded in waves, each its own level of
 /// the chain (1, the first to run, reads only stored values), so a reader of several values
@@ -125,8 +125,8 @@ pub trait Form {
     const DEPTH: u32;
     /// Encode its kernel at `level` of its chain, every level below encoded.
     fn wave<M, S: Sink>(&mut self, tr: &Run<'_, M, S>, level: Level);
-    /// Where its value lies, every level encoded.
-    fn place(&self) -> &Rc<Place>;
+    /// Where its value lies.
+    fn span(&self) -> Span;
 }
 /// A level of a value's chain: 1, its first kernel, reads only stored values.
 #[derive(Clone, Copy)]
@@ -141,17 +141,23 @@ impl Level {
 impl Form for Stored {
     const DEPTH: u32 = 0;
     fn wave<M, S: Sink>(&mut self, _tr: &Run<'_, M, S>, _level: Level) {}
-    fn place(&self) -> &Rc<Place> {
-        &self.0
+    fn span(&self) -> Span {
+        self.0
     }
 }
 
-/// `x · w`, not yet run: its reader may fuse it ([`Silu`]).
+/// `x · w`, not yet run: its reader may fuse it ([`Silu`]). It lands in its slot, or — the
+/// forward's result, which has none — where the forward lands it ([`Run::land`]).
 pub struct Gemm<X> {
     x: X,
     w: u64,
     facts: kernels::GemmFacts,
-    out: Rc<Place>,
+    out: Option<Span>,
+}
+impl<X: Form> Gemm<X> {
+    fn out(&self) -> Span {
+        self.out.expect("a GEMM's value lands in its slot or where the forward lands it")
+    }
 }
 impl<X: Form> Form for Gemm<X> {
     const DEPTH: u32 = X::DEPTH + 1;
@@ -159,11 +165,11 @@ impl<X: Form> Form for Gemm<X> {
         if level.0 < Self::DEPTH {
             return self.x.wave(tr, level);
         }
-        let ins = [self.x.place().span(), Span::at(self.w)];
-        kernels::gemm(tr, &self.facts, ins, &mut || tr.write(&self.out));
+        let (ins, out) = ([self.x.span(), Span::at(self.w)], self.out());
+        kernels::gemm(tr, &self.facts, ins, &mut || out);
     }
-    fn place(&self) -> &Rc<Place> {
-        &self.out
+    fn span(&self) -> Span {
+        self.out()
     }
 }
 
@@ -173,7 +179,7 @@ pub struct Norm<X> {
     x: X,
     w: u64,
     facts: kernels::RmsnormFacts,
-    out: Rc<Place>,
+    out: Span,
 }
 impl<X: Form> Form for Norm<X> {
     const DEPTH: u32 = X::DEPTH + 1;
@@ -181,15 +187,16 @@ impl<X: Form> Form for Norm<X> {
         if level.0 < Self::DEPTH {
             return self.x.wave(tr, level);
         }
-        let x = self.x.place();
+        let x = self.x.span();
         let facts = kernels::RmsnormFacts {
             embedded: tr.is_embedded(x),
             ..self.facts
         };
-        kernels::rmsnorm(tr, &facts, [x.span(), Span::at(self.w)], &mut || tr.write(&self.out));
+        let out = self.out;
+        kernels::rmsnorm(tr, &facts, [x, Span::at(self.w)], &mut || out);
     }
-    fn place(&self) -> &Rc<Place> {
-        &self.out
+    fn span(&self) -> Span {
+        self.out
     }
 }
 
@@ -200,8 +207,8 @@ pub struct Silu<X>(Gemm<X>);
 /// fused add-norm writes the sum over `x`). Every read of the value shares one node.
 pub struct Sum(Rc<SumNode>);
 struct SumNode {
-    x: Rc<Place>,
-    delta: Cell<Option<Rc<Place>>>,
+    x: Span,
+    delta: Cell<Option<Span>>,
 }
 
 /// A use of a value the body reads again: the value itself, held once more.
@@ -215,7 +222,7 @@ impl<X: Copy> Share for X {
 }
 impl<T, D> Share for Act<T, D> {
     fn share(&self) -> Self {
-        Act::of(Stored(self.form.0.clone()))
+        Act::of(Stored(self.form.0))
     }
 }
 impl<T, D> Share for Act<T, D, Sum> {
@@ -224,71 +231,81 @@ impl<T, D> Share for Act<T, D, Sum> {
     }
 }
 
-/// Where a value lies: fixed (a buffer the run does not own), or the arena's — taken when the
-/// value is first written, given back when its last holder drops it.
-pub struct Place {
-    addr: Cell<u64>,
-    bytes: u64,
-    arena: Option<Rc<RefCell<Arena>>>,
+/// The offset of slot `slot` of `slots` (each its widest value's elements per row) at `rows`
+/// rows: the bytes of every slot below it, each 256-aligned.
+const fn below(slots: &[u64], slot: usize, rows: u32) -> u64 {
+    let (mut i, mut at) = (0, 0);
+    while i < slot {
+        at += (rows as u64 * slots[i] * ACT_BYTES).next_multiple_of(256);
+        i += 1;
+    }
+    at
 }
-impl Place {
-    /// Its bytes, as a span the hazards read: placed.
-    fn span(&self) -> Span {
-        let addr = self.addr.get();
-        assert!(addr != 0, "a value is placed by the op writing it");
-        Span::new(addr, self.bytes)
+
+/// Model `M`'s arena at a step of `R` rows: its bytes, every slot's.
+pub struct Arena<M, R>(PhantomData<(M, R)>);
+impl<M: Model, R: Dim> Bytes for Arena<M, R> {
+    const BYTES: u64 = below(M::SLOTS, M::SLOTS.len(), R::N);
+}
+
+/// A run as a step of `R` rows: a forward's body runs on it, and hands each op the value it
+/// computes ([`At`]).
+pub struct OnRows<'r, 'a, M, S, R> {
+    run: &'r Run<'a, M, S>,
+    _rows: PhantomData<R>,
+}
+impl<'a, M, S, R> std::ops::Deref for OnRows<'_, 'a, M, S, R> {
+    type Target = Run<'a, M, S>;
+    fn deref(&self) -> &Self::Target {
+        self.run
     }
 }
-impl Drop for Place {
-    fn drop(&mut self) {
-        if let Some(arena) = &self.arena
-            && self.addr.get() != 0
-        {
-            arena.borrow_mut().give(self.addr.get(), self.bytes);
+impl<'r, 'a, M, S, R> OnRows<'r, 'a, M, S, R> {
+    /// The run an op computing the body's value `V` runs on ([`At`]).
+    pub fn at<const V: u32>(&self) -> At<'r, 'a, M, S, R, V> {
+        At {
+            run: self.run,
+            _rows: PhantomData,
         }
     }
 }
 
-/// The arena's free bytes, first fit: each free range `[start, end)` of offsets, in order.
-pub struct Arena {
-    base: u64,
-    free: Vec<(u64, u64)>,
-    peak: u64,
+/// The run an op computing the body's value `V` (its call's number) of a step of `R` rows runs
+/// on, which knows where that value lies: its slot's offset in the arena, a constant of `R`.
+pub struct At<'r, 'a, M, S, R, const V: u32> {
+    run: &'r Run<'a, M, S>,
+    _rows: PhantomData<R>,
 }
-impl Arena {
-    fn new(base: u64, bytes: u64) -> Self {
-        Self {
-            base,
-            free: vec![(0, bytes)],
-            peak: 0,
-        }
-    }
-    /// `bytes`, 256-aligned: the lowest free range they fit.
-    fn take(&mut self, bytes: u64) -> u64 {
-        let i = (self.free.iter())
-            .position(|&(s, e)| e - s >= bytes)
-            .expect("the arena holds the forward's live values");
-        let (s, e) = self.free[i];
-        match e - s == bytes {
-            true => _ = self.free.remove(i),
-            false => self.free[i].0 = s + bytes,
-        }
-        self.peak = self.peak.max(s + bytes);
-        self.base + s
-    }
-    /// `bytes` at `at` free again, merged with the ranges they meet.
-    fn give(&mut self, at: u64, bytes: u64) {
-        let (s, e) = (at - self.base, at - self.base + bytes);
-        let i = self.free.partition_point(|&(fs, _)| fs < s);
-        self.free.insert(i, (s, e));
-        if i + 1 < self.free.len() && self.free[i + 1].0 == e {
-            self.free[i].1 = self.free.remove(i + 1).1;
-        }
-        if i > 0 && self.free[i - 1].1 == s {
-            self.free[i - 1].1 = self.free.remove(i).1;
-        }
+impl<'a, M, S, R, const V: u32> std::ops::Deref for At<'_, 'a, M, S, R, V> {
+    type Target = Run<'a, M, S>;
+    fn deref(&self) -> &Self::Target {
+        self.run
     }
 }
+impl<M: Model, S: Sink, R: Dim, const V: u32> At<'_, '_, M, S, R, V> {
+    /// Value `V` as `T × D`, in its slot, where it has one (the forward's result has none): a
+    /// build error where it outgrows the slot.
+    fn slot<T: Dim, D: Dim>(&self) -> Option<Span> {
+        let at = const {
+            match M::CALLS[V as usize] {
+                Some(slot) => {
+                    let width = M::SLOTS[slot as usize] * R::N as u64 * ACT_BYTES;
+                    assert!(Act::<T, D>::BYTES <= width, "a value outgrows its slot");
+                    Some(below(M::SLOTS, slot as usize, R::N))
+                }
+                None => None,
+            }
+        };
+        at.map(|at| Span::new(self.run.arena.start + at, Act::<T, D>::BYTES))
+    }
+
+    /// Value `V` as `T × D`, in its slot — a build error where it has none.
+    fn fresh<T: Dim, D: Dim>(&self) -> Span {
+        const { assert!(M::CALLS[V as usize].is_some(), "the value an op computes has a slot") };
+        self.slot::<T, D>().expect("a value with a slot")
+    }
+}
+
 /// One index per row, `[T]` u32s (token ids, positions), at `addr`.
 pub struct Tokens<T> {
     addr: u64,
@@ -515,6 +532,10 @@ pub trait Model {
     const SCALE: f32;
     /// A KV page's tokens.
     const PAGE: u32;
+    /// Each arena slot's elements per row: the widest value it holds.
+    const SLOTS: &'static [u64];
+    /// Each call of its body's slot, where the value it computes takes bytes of its own.
+    const CALLS: &'static [Option<u32>];
 }
 
 /// A declared kernel's launch (`kernels`): its buffers each bound at its index, read, and
@@ -697,6 +718,7 @@ pub struct RunParts<'a> {
     pub partials: (u64, u64),
     /// The rope-once pre-roped K scratch: its address and bytes.
     pub roped_k: (u64, u64),
+    /// The arena: its address and bytes. Each value lies at its slot's offset in it.
     pub arena: (u64, u64),
 }
 
@@ -710,7 +732,7 @@ pub struct Run<'a, M, S = Encode<'a>> {
     pub step: Step,
     partials: Span,
     roped_k: Span,
-    arena: Rc<RefCell<Arena>>,
+    arena: Span,
     hazards: RefCell<Hazards>,
     dispatches: Cell<u32>,
     fences: Cell<u32>,
@@ -751,7 +773,7 @@ impl<'a, M> Run<'a, M, &'a Keys> {
     /// keyed in `keys`.
     pub fn baking(keys: &'a Keys, weights: &'a [u64], step: Step) -> Self {
         let scratch = (BAKE_RUNTIME, 1);
-        Self::of(keys, weights, BAKE_RUNTIME, step, scratch, scratch, (BAKE_ARENA, BAKE_ARENA))
+        Self::of(keys, weights, BAKE_RUNTIME, step, scratch, scratch, (BAKE_ARENA, 1))
     }
 }
 
@@ -772,7 +794,7 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
             step,
             partials: Span::new(partials.0, partials.1),
             roped_k: Span::new(roped_k.0, roped_k.1),
-            arena: Rc::new(RefCell::new(Arena::new(arena.0, arena.1))),
+            arena: Span::new(arena.0, arena.1),
             hazards: RefCell::default(),
             dispatches: Cell::new(0),
             fences: Cell::new(0),
@@ -816,19 +838,17 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         self.rope
     }
 
-    /// The dispatches and fences encoded, and the arena's peak bytes.
-    pub fn counts(&self) -> (u32, u32, u64) {
-        let peak = self.arena.borrow().peak;
-        (self.dispatches.get(), self.fences.get(), peak)
+    /// The dispatches and fences encoded.
+    pub fn counts(&self) -> (u32, u32) {
+        (self.dispatches.get(), self.fences.get())
     }
 
-    /// A fresh place for a `T × D` activation, in the arena once the op writing it places it.
-    fn fresh<T: Dim, D: Dim>(&self) -> Rc<Place> {
-        Rc::new(Place {
-            addr: Cell::new(0),
-            bytes: Act::<T, D>::BYTES.next_multiple_of(256),
-            arena: Some(self.arena.clone()),
-        })
+    /// The run as a step of `R` rows: what a forward's body runs on ([`OnRows`]).
+    pub fn rows<R>(&self) -> OnRows<'_, 'a, M, S, R> {
+        OnRows {
+            run: self,
+            _rows: PhantomData,
+        }
     }
 
     /// Value `f` stored: every level of its chain encoded. Its span.
@@ -836,27 +856,12 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
         for level in Level::up_to(F::DEPTH) {
             f.wave(self, level);
         }
-        f.place().span()
+        f.span()
     }
 
-    /// `p`'s span, placed: what the op writing it binds.
-    fn write(&self, p: &Place) -> Span {
-        self.place(p);
-        p.span()
-    }
-
-    /// Whether `p` holds the step's embedded rows: placed over them, nothing written there since.
-    fn is_embedded(&self, p: &Place) -> bool {
-        let addr = p.addr.get();
-        addr != 0 && addr == self.embedded.get()
-    }
-
-    /// `p`'s address, placing it if it is not yet: what the op writing it binds.
-    fn place(&self, p: &Place) -> u64 {
-        if p.addr.get() == 0 {
-            p.addr.set(self.arena.borrow_mut().take(p.bytes));
-        }
-        p.addr.get()
+    /// Whether `p` holds the step's embedded rows: nothing written there since.
+    fn is_embedded(&self, p: Span) -> bool {
+        p.start == self.embedded.get()
     }
 
     /// Launch declared kernel `d`: its fence, then it.
@@ -940,16 +945,16 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
 }
 
 /// Encode one step of a bucket's rows: the forward over `RunParts`, its logits landed at the
-/// address given; its dispatches, fences and arena peak.
-pub type StepFn = fn(RunParts<'_>, u64) -> (u32, u32, u64);
+/// address given; its dispatches and fences.
+pub type StepFn = fn(RunParts<'_>, u64) -> (u32, u32);
 
 /// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
 /// step at each bucket's rows.
 pub struct Binds {
     pub addrs: Vec<u64>,
     pub rope: u64,
-    /// Each bucket's rows and its step.
-    pub steps: &'static [(u32, StepFn)],
+    /// Each bucket's rows, its step, and the bytes of the arena its step takes ([`Arena`]).
+    pub steps: &'static [(u32, StepFn, u64)],
 }
 
 impl Binds {
@@ -963,9 +968,9 @@ impl Binds {
     /// `nax` ([`Binds::serves`]).
     pub fn step(&self, rows: u32, nax: bool) -> Option<StepFn> {
         (self.steps.iter())
-            .find(|(m, _)| *m == rows)
+            .find(|(m, ..)| *m == rows)
             .filter(|_| Self::serves(rows, nax))
-            .map(|(_, f)| *f)
+            .map(|(_, f, _)| *f)
     }
 }
 
@@ -995,11 +1000,7 @@ impl<M: Model, S: Sink> Run<'_, M, S> {
     /// step's sampled rows then gathered to the front.
     pub fn land<T: Dim, D: Dim, X: Form>(&self, out: Act<T, D, Gemm<X>>, at: u64) {
         let mut g = out.form;
-        g.out = Rc::new(Place {
-            addr: Cell::new(at),
-            bytes: Act::<T, D>::BYTES,
-            arena: None,
-        });
+        g.out = Some(Span::new(at, Act::<T, D>::BYTES));
         self.ready(&mut g);
         ops::gather_sampled_rows::<M, T, D, S>(self, at);
     }
