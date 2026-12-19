@@ -1498,9 +1498,7 @@ impl MetalWorker {
         let weight_bytes = |m: &dyn scratchy_target_metal::MetalWeights| {
             let rungs = scratchy_target_metal::interpreter::metal::MetalRungs::of(m.metal_rungs())
                 .map_err(|e| init(&format!("its buckets: {e}")))?;
-            (rungs.bucket_row(rows))
-                .map(|b| b.weight_bytes)
-                .map_err(|e| init(&format!("{rows} verify rows: {e}")))
+            (rungs.weight_bytes(rows)).map_err(|e| init(&format!("{rows} verify rows: {e}")))
         };
         let cost = scratchy_target_metal::dflash2::VerifyLine::of(
             weight_bytes(target)?,

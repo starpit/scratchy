@@ -12,6 +12,8 @@ pub struct ArchForward {
     pub weights: &'static [(&'static str, &'static str)],
     /// Each weight field the program reads at a layer: one tensor per layer.
     pub layered: &'static [&'static str],
+    /// Each weight field a GEMM reads: the weights a forward reads whole.
+    pub gemms: &'static [&'static str],
     /// Each derived dim it names, and its type.
     pub aliases: &'static [(&'static str, &'static str)],
     /// Each config layer set a predicate names.

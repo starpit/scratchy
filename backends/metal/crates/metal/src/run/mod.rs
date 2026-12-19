@@ -13,7 +13,7 @@ pub mod kernels;
 pub mod ops;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -28,7 +28,8 @@ use objc2_metal::MTLBuffer as _;
 use crate::interpreter::metal::runtime::RuntimeBindings;
 pub use crate::interpreter::metal::worker::StepFacts;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
-use crate::tape::lowered::{Fence, MScaling};
+use crate::tape::ids::{BucketM, DecodeRows, MaxBlocksPerSeq};
+use crate::tape::lowered::{DecodePartials, Fence, MScaling, PerScratch, ScratchKind, SplitSteps};
 use crate::tape::lowered::RuntimeBindingKind;
 pub use kernels::StepView;
 pub use scratchy_ir::model_facts::ModelFacts;
@@ -589,6 +590,114 @@ pub trait Sink {
     /// The steps a kernel is chosen for: on a step's encoder, `view`, its own; on a bake, each one
     /// a key is baked for.
     fn steps(&self, view: StepView) -> impl Iterator<Item = StepView>;
+    /// What a launch at `step`, chosen for `view`, needs of a scratch buffer, as its kernel
+    /// declares it: a bake records it; a step's encoder binds the buffer its bake sized.
+    fn scratch(&self, need: ScratchNeed, step: &Step, view: StepView);
+}
+
+/// What a launch needs of a scratch buffer, as its kernel's declaration states it: its bytes
+/// (`scratch(Kind = bytes)`), or its bytes for each row its step brings (`scratch_rows`).
+#[derive(Clone, Copy, Debug)]
+pub enum ScratchNeed {
+    Total(ScratchKind, u32),
+    Rows(ScratchKind, u32),
+}
+
+/// What a forward's launches at one bucket and KV cap rung need of a scratch buffer: the most
+/// any needs in all, and the most for each row a step brings, on the steps those launch on
+/// ([`DecodePartials`]: a launch at a step other than a decode one sizes it for every row).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScratchUse {
+    total: u32,
+    rows: DecodePartials,
+}
+
+impl ScratchUse {
+    /// As a bake recorded it (`scr`'s build renders it, [`StepScratch::rust`]).
+    pub const fn baked(total: u32, rows: DecodePartials) -> Self {
+        Self { total, rows }
+    }
+
+    /// Its bytes at a bucket of `bucket_m` rows whose decode steps bring at most `decode_rows`
+    /// (`None`: every row).
+    pub fn bytes(self, bucket_m: u32, decode_rows: Option<DecodeRows>) -> u64 {
+        u64::from(self.total.max(self.rows.bytes(bucket_m, decode_rows)))
+    }
+
+    fn with(self, need: ScratchNeed, view: StepView) -> Self {
+        match need {
+            ScratchNeed::Total(_, bytes) => Self {
+                total: self.total.max(bytes),
+                ..self
+            },
+            ScratchNeed::Rows(_, row_bytes) => Self {
+                rows: self.rows.max(DecodePartials {
+                    row_bytes,
+                    steps: match view.decode {
+                        true => SplitSteps::Decode,
+                        false => SplitSteps::Every,
+                    },
+                }),
+                ..self
+            },
+        }
+    }
+}
+
+/// What a forward's launches at a bucket of `rows` rows and KV cap rung `cap` need of each
+/// scratch buffer, as its bake recorded it ([`Keys::scratch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepScratch {
+    rows: BucketM,
+    cap: MaxBlocksPerSeq,
+    needs: PerScratch<ScratchUse>,
+}
+
+impl StepScratch {
+    /// As a bake recorded it.
+    pub const fn baked(rows: BucketM, cap: MaxBlocksPerSeq, needs: PerScratch<ScratchUse>) -> Self {
+        Self { rows, cap, needs }
+    }
+
+    /// It, as the Rust that builds it: what `scr`'s build writes of its bake.
+    pub fn rust(&self) -> String {
+        let need = |u: &ScratchUse| {
+            format!(
+                "::scratchy_target_metal::run::ScratchUse::baked({}, \
+                 ::scratchy_target_metal::tape::lowered::DecodePartials {{ row_bytes: {}, \
+                 steps: ::scratchy_target_metal::tape::lowered::SplitSteps::{:?} }})",
+                u.total, u.rows.row_bytes, u.rows.steps
+            )
+        };
+        let needs: Vec<String> = self.needs.iter().map(|(_, u)| need(u)).collect();
+        format!(
+            "::scratchy_target_metal::run::StepScratch::baked(\
+             ::scratchy_target_metal::tape::ids::BucketM({}), \
+             ::scratchy_target_metal::tape::ids::MaxBlocksPerSeq({}), \
+             ::scratchy_target_metal::tape::lowered::PerScratch::of([{}]))",
+            self.rows.0,
+            self.cap.get(),
+            needs.join(", ")
+        )
+    }
+
+    /// Whether it is a bucket of `rows` rows at KV cap rung `cap`.
+    pub(crate) fn at(&self, rows: u32, cap: MaxBlocksPerSeq) -> bool {
+        self.rows.0 == rows && self.cap == cap
+    }
+
+    /// Each scratch buffer's bytes, at most `decode_rows` rows a decode step brings (`None`:
+    /// every row).
+    pub(crate) fn bytes(&self, decode_rows: Option<DecodeRows>) -> PerScratch<u64> {
+        self.needs.map(|u| u.bytes(self.rows.0, decode_rows))
+    }
+}
+
+/// A model's forward's scratch at each bucket and KV cap rung, its bake's ([`StepScratch`]): the
+/// model's by its forward's name ([`ForwardRungs::model`]).
+pub struct ModelScratch {
+    pub model: &'static str,
+    pub steps: &'static [StepScratch],
 }
 
 /// A step's MTL4 compute encoder, the argument table it rewrites per dispatch (MTL4 snapshots a
@@ -658,12 +767,16 @@ impl Sink for Encode<'_> {
     fn steps(&self, view: StepView) -> impl Iterator<Item = StepView> {
         std::iter::once(view)
     }
+
+    fn scratch(&self, _: ScratchNeed, _: &Step, _: StepView) {}
 }
 
 /// A bake's keys: every pipeline the forwards it runs launch, each once, in the order first
-/// launched — on a device with the NAX matrix unit or without.
+/// launched — on a device with the NAX matrix unit or without — and what they need of each scratch
+/// buffer at each bucket and KV cap rung.
 pub struct Keys {
     keys: RefCell<(HashSet<PipelineKey>, Vec<PipelineKey>)>,
+    scratch: RefCell<BTreeMap<(u32, u32), PerScratch<ScratchUse>>>,
     nax: bool,
 }
 
@@ -672,6 +785,7 @@ impl Keys {
     pub fn new(nax: bool) -> Self {
         Self {
             keys: RefCell::default(),
+            scratch: RefCell::default(),
             nax,
         }
     }
@@ -679,6 +793,29 @@ impl Keys {
     /// The keys, in the order first launched.
     pub fn into_keys(self) -> Vec<PipelineKey> {
         self.keys.into_inner().1
+    }
+
+    /// What the launches needed of each scratch buffer at each bucket and KV cap rung, by bucket
+    /// and rung.
+    pub fn scratch(&self) -> Vec<StepScratch> {
+        let at = |(&(rows, cap), &needs): (&(u32, u32), &PerScratch<ScratchUse>)| StepScratch {
+            rows: BucketM(rows),
+            cap: MaxBlocksPerSeq(cap),
+            needs,
+        };
+        self.scratch.borrow().iter().map(at).collect()
+    }
+
+    /// `self`'s and `other`'s needs together: each the larger.
+    pub fn merge_scratch(&self, other: &Keys) {
+        let mut mine = self.scratch.borrow_mut();
+        for (&at, theirs) in other.scratch.borrow().iter() {
+            let need = mine.entry(at).or_default();
+            *need = PerScratch::from_fn(|kind| ScratchUse {
+                total: need[kind].total.max(theirs[kind].total),
+                rows: need[kind].rows.max(theirs[kind].rows),
+            });
+        }
     }
 
     /// Where a bake lays tensor `t`'s layer `l`: apart from every other, so a weight packed with
@@ -697,11 +834,22 @@ impl Keys {
 /// A model's bake: every pipeline its forward launches, keyed in the [`Keys`] given.
 pub type Bake = fn(&Keys);
 
-/// Every kernel the forwards a binary runs launch, baked by its build (`scr`'s build script runs
-/// each selected model's [`Bake`] and compiles the keys): submitted once by the binary, registered
-/// by every pool of a model with a forward on Metal.
-pub struct ForwardKernels(pub &'static [crate::tape::lowered::BakedKernel]);
-inventory::collect!(ForwardKernels);
+/// What a binary's build bakes of the forwards it runs (`scr`'s build script runs each selected
+/// model's [`Bake`]): every kernel they launch, compiled, which every pool of a model with a
+/// forward on Metal registers; and each model's scratch, which its pool sizes its workers' by.
+/// Submitted once, by the binary.
+pub struct ForwardBake {
+    pub kernels: &'static [crate::tape::lowered::BakedKernel],
+    pub scratch: &'static [ModelScratch],
+}
+inventory::collect!(ForwardBake);
+
+/// The model's forward's scratch, as the binary's bake recorded it ([`ForwardBake`]): `None` in a
+/// binary whose build baked no forward named `model`.
+pub fn baked_scratch(model: &str) -> Option<&'static [StepScratch]> {
+    let mut models = inventory::iter::<ForwardBake>.into_iter().flat_map(|b| b.scratch.iter());
+    models.find(|m| m.model == model).map(|m| m.steps)
+}
 
 /// Where a bake's run lays what it binds — nothing runs there, every value apart: the arena (its
 /// base, and its bytes), and every runtime buffer and scratch.
@@ -727,6 +875,19 @@ impl Sink for &Keys {
 
     fn steps(&self, view: StepView) -> impl Iterator<Item = StepView> {
         view.every()
+    }
+
+    fn scratch(&self, need: ScratchNeed, step: &Step, view: StepView) {
+        let kind = match need {
+            ScratchNeed::Total(kind, _) | ScratchNeed::Rows(kind, _) => kind,
+        };
+        let mut scratch = self.scratch.borrow_mut();
+        let at = scratch.entry((step.rows, step.variant.cap.get())).or_default();
+        let needs = *at;
+        *at = PerScratch::from_fn(|k| match k == kind {
+            true => needs[k].with(need, view),
+            false => needs[k],
+        });
     }
 }
 
@@ -852,6 +1013,11 @@ impl<'a, M, S: Sink> Run<'a, M, S> {
     /// The steps a kernel is chosen for ([`Sink::steps`]).
     pub fn steps(&self) -> impl Iterator<Item = StepView> {
         self.sink.steps(self.view())
+    }
+
+    /// What a launch chosen for `view` needs of a scratch buffer ([`Sink::scratch`]).
+    pub fn scratch(&self, need: ScratchNeed, view: StepView) {
+        self.sink.scratch(need, &self.step, view);
     }
 
     /// The split attention's partials.
@@ -1030,11 +1196,22 @@ pub struct Binds {
     pub rope: u64,
 }
 
+/// What a pool reads of a model's forward on Metal: its name (what its bake is registered by,
+/// [`baked_scratch`]), its step at each bucket's rows, the KV cap rungs a step runs at, and the
+/// weight bytes a step reads.
+#[derive(Clone, Copy)]
+pub struct ForwardRungs {
+    pub model: &'static str,
+    pub steps: &'static [StepRow],
+    pub caps: &'static [MaxBlocksPerSeq],
+    pub weights: crate::tape::step::WeightBytes,
+}
+
 /// A model whose forward Metal runs: implemented by every model's emission, its
-/// [`Forward::STEPS`] and [`Forward::binds`] `Some` where its carrier's ops are all [`ops`]'.
+/// [`Forward::RUNGS`] and [`Forward::binds`] `Some` where its carrier's ops are all [`ops`]'.
 pub trait Forward: crate::interpreter::metal::BindSources {
-    /// Its step at each bucket's rows.
-    const STEPS: Option<&'static [StepRow]> = None;
+    /// Its forward's rungs.
+    const RUNGS: Option<ForwardRungs> = None;
 
     /// The forward's binds, its rotary tables `rope`'s.
     fn binds(&self, rope: &Self::RopeTables) -> Option<Binds> {

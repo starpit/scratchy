@@ -40,6 +40,9 @@
 //! - `bind(NAME = when(condition, expression))`: an optional constant, bound only where the
 //!   condition holds. `bind` may repeat; a clause may be an object-like macro naming clauses (one
 //!   constant set several kernels of a shader share).
+//! - `scratch(Kind = bytes)`, `scratch_rows(Kind = bytes)` (optional): what it needs of the scratch
+//!   buffer of a kind (`ScratchKind`), in all or for each row its step brings — reported at each
+//!   launch to its run's sink, which a bake records and a pool sizes its workers' scratch by.
 //! - `before(Step, …)`, `after(Step, …)`: the launches a candidate runs around its own, each a
 //!   declaration that claims nothing (a step), `Step(a = b, …)` its name `a` read as `b`. A
 //!   claim's buffers bind by name in every launch; any other is the op's fact.
@@ -314,6 +317,9 @@ struct Candidate {
     threads: Vec<Vec<String>>,
     scale: Option<(String, Option<String>)>,
     writes: Vec<String>,
+    /// What it needs of each scratch buffer it declares: per row its step brings, the kind, the
+    /// bytes.
+    scratch: Vec<(bool, String, Vec<String>)>,
     buffers: Vec<Buffer>,
     /// Each constant it binds: its declaration.
     constants: Vec<(String, Constant)>,
@@ -404,6 +410,22 @@ impl Candidate {
             other => panic!("{here}: `scale(x)` or `scale(x, seqs(z))`: {other:?}"),
         });
         let writes: Vec<String> = take("writes").unwrap_or_default().iter().map(|w| w.concat()).collect();
+        let needs = |v: Option<Vec<Vec<String>>>, rows: bool| -> Vec<(bool, String, Vec<String>)> {
+            (v.unwrap_or_default().into_iter())
+                .map(|n| match &n[..] {
+                    [kind, eq, bytes @ ..] if eq == "=" && !bytes.is_empty() => {
+                        assert!(
+                            ["SplitK", "Moe", "RopedK"].contains(&kind.as_str()),
+                            "{here}: `{kind}` is no `ScratchKind`"
+                        );
+                        (rows, kind.clone(), bytes.to_vec())
+                    }
+                    other => panic!("{here}: `scratch(Kind = bytes)`: {other:?}"),
+                })
+                .collect()
+        };
+        let mut scratch = needs(take("scratch"), false);
+        scratch.extend(needs(take("scratch_rows"), true));
         let uses = |v: Option<Vec<Vec<String>>>| -> Vec<Use> {
             (v.unwrap_or_default().into_iter())
                 .map(|u| {
@@ -510,6 +532,7 @@ impl Candidate {
             threads,
             scale,
             writes,
+            scratch,
             buffers,
             constants,
             before,
@@ -960,6 +983,11 @@ fn emit_candidate(
             );
             "&constants".to_owned()
         };
+        for (rows, kind, bytes) in &k.scratch {
+            let need = if *rows { "Rows" } else { "Total" };
+            let bytes = scope.expr(bytes, "u32", Steps::No, facts);
+            let _ = writeln!(block, "        run.scratch(ScratchNeed::{need}(ScratchKind::{kind}, {bytes}), step);");
+        }
         let _ = write!(
             body,
             "    // `{library}.metal`'s `{symbol_pattern}`.\n    {{\n\
@@ -982,7 +1010,9 @@ fn emit_candidate(
         assert!(bound.contains(name), "{here}: its claim's `{name}` is no buffer of its launches");
     }
     let fresh_param = if fresh { "fresh" } else { "_fresh" };
-    let reads_step = stages.iter().any(|(k, _)| k.grid.iter().chain(&k.threads).flatten().any(|t| t == "step"));
+    let reads_step = stages.iter().any(|(k, _)| {
+        !k.scratch.is_empty() || k.grid.iter().chain(&k.threads).flatten().any(|t| t == "step")
+    });
     let step_param = if reads_step { "step" } else { "_step" };
     let _ = write!(
         s,

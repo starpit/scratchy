@@ -172,6 +172,8 @@ pub struct Parts {
     pub weights: Vec<(String, String)>,
     /// Each weight field the program reads at a layer: it holds one tensor per layer.
     pub layered: BTreeSet<String>,
+    /// Each weight field a GEMM reads: the weights a forward reads whole.
+    pub gemms: BTreeSet<String>,
     /// Each derived dim the program names, and its type (`KvDim` → `Mul<HeadDim, NumKeyValueHeads>`).
     pub aliases: BTreeMap<String, String>,
     /// Each config layer set a predicate names (`draft_capture_layers`).
@@ -406,6 +408,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
         bounds: BTreeSet::new(),
         sets: BTreeSet::new(),
         layered: BTreeSet::new(),
+        gemms: BTreeSet::new(),
         moves: HashSet::new(),
         read_at: Cell::new(0),
         flow: Flow::default(),
@@ -487,6 +490,7 @@ pub fn parts(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Part
     Ok(Parts {
         weights,
         layered: cx.layered,
+        gemms: cx.gemms,
         aliases,
         sets: cx.sets.into_iter().collect(),
         body: cx.out,
@@ -706,6 +710,8 @@ struct Cx<'a, 'c> {
     sets: BTreeSet<String>,
     /// Every weight field the program reads at a layer (`input_layernorm[layer]`).
     layered: BTreeSet<String>,
+    /// Every weight field a GEMM reads (`gemm(x, self_attn.q_proj[layer])`).
+    gemms: BTreeSet<String>,
     /// The reads that move their local, by their place in the body's reads ([`Moves`]).
     moves: HashSet<usize>,
     /// The next read's place in the body's reads.
@@ -898,7 +904,16 @@ impl Cx<'_, '_> {
                 self.reads.insert(*id);
                 self.named.insert(*id);
             }
-            Expr::Call { args, .. } => args.iter().for_each(|a| self.scan_expr(a)),
+            Expr::Call { op, args } => {
+                if *op == OpKind::Gemm {
+                    for a in args {
+                        if let Expr::Weight { id, .. } = a {
+                            (self.gemms).insert(field_name(self.c.program.weights.path(*id)));
+                        }
+                    }
+                }
+                args.iter().for_each(|a| self.scan_expr(a))
+            }
             Expr::Weight {
                 id: weight,
                 index: Some(id),

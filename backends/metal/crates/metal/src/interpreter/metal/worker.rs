@@ -98,12 +98,33 @@ pub struct ForwardBytes {
     pub(crate) hidden: u64,
 }
 
-/// A model's forward on Metal, bound: its binds, each kept bucket's plays in bucket order, and what
-/// each worker holds for it.
+/// A model's forward on Metal, bound: its binds, each kept bucket's plays and scratch in bucket
+/// order, and what each worker holds for it.
 pub struct GenFwd {
     pub(crate) binds: crate::run::Binds,
     pub(crate) plays: Vec<crate::run::Plays>,
+    pub(crate) scratch: Vec<crate::run::StepScratch>,
     pub(crate) bytes: ForwardBytes,
+}
+
+/// What a pool's workers play at each of its buckets, in bucket order: the tapes its device's
+/// class baked, or its model's forward on Metal.
+pub enum Played {
+    Tapes(Arc<[PlayedTape]>),
+    Forward(Arc<GenFwd>),
+}
+
+impl Played {
+    /// Each bucket's scratch bytes by kind, the decode split's partials for at most `decode_rows`
+    /// rows a decode step brings (`None`: every row).
+    fn scratch(&self, decode_rows: Option<crate::tape::ids::DecodeRows>) -> Vec<PerScratch<u64>> {
+        match self {
+            Self::Tapes(tapes) => (tapes.iter())
+                .map(|t| t.scratch_bytes(decode_rows).map(u64::from))
+                .collect(),
+            Self::Forward(run) => run.scratch.iter().map(|s| s.bytes(decode_rows)).collect(),
+        }
+    }
 }
 
 /// A worker's buffers for its model's forward ([`GenFwd`]), in place of a tape's slots: the arena
@@ -731,7 +752,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         Self::new_with_residency(
             device,
             arena_layout,
-            bucket_tapes,
+            &Played::Tapes(bucket_tapes.into()),
             pipelines,
             sources,
             runtime,
@@ -739,7 +760,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
             None,
             &ArenaShare::Own,
             &ArenaRanks::NONE,
-            None,
             None,
         )
     }
@@ -757,7 +777,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
     pub fn new_with_residency(
         device: Arc<Device>,
         arena_layout: &ArenaLayout,
-        bucket_tapes: &[PlayedTape],
+        // What it plays at each bucket: tapes, which it bakes into its slots, or its model's
+        // forward, whose buffers it holds in place of any tape's slots.
+        played: &Played,
         pipelines: &SpecializedPipelines,
         sources: &SourceTable,
         runtime: &RuntimeBindings,
@@ -768,9 +790,6 @@ impl<W: CanonicalParams> MetalWorker<W> {
         share: &ArenaShare,
         ranks: &ArenaRanks,
         plan: Option<&SparsePlan>,
-        // Its model's forward, where Metal runs it: the worker holds its buffers, and none of the
-        // tapes' slots.
-        forward: Option<&Arc<GenFwd>>,
     ) -> Result<Self, WorkerError> {
         // Arena slot count comes from the lowered tape (post-FUF
         // coloring). The shared arena is sized to the MAX colored slot
@@ -779,7 +798,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // a tape may legitimately use FEWER slots than the arena holds.
         // Only a tape needing MORE slots than the arena provides is a
         // genuine lowering/arena mismatch.
-        if forward.is_none()
+        if let Played::Tapes(bucket_tapes) = played
             && let Some(max_tape) = bucket_tapes.iter().map(|t| t.num_arena_slots).max()
             && (max_tape as usize) > arena_layout.len()
         {
@@ -867,8 +886,8 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // A forward's buffers: its arena on the GPU alone, its logits shared where the host reads
         // them, its hidden states always; each the host does not read sparse where the pool plans
         // it.
-        let forward = match forward {
-            Some(run) => {
+        let forward = match played {
+            Played::Forward(run) => {
                 let ForwardBytes {
                     arena,
                     logits,
@@ -890,7 +909,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     .for_each(|a| pin(a.buffer()));
                 Some(held)
             }
-            None => None,
+            Played::Tapes(_) => None,
         };
 
         // A Private scratch buffer (the host never reads scratch back) per scratch the tapes bind
@@ -907,11 +926,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
         //   scratch, is the persistent artifact).
         // - hd512-unfused attention (q_head/Kdense/Vdense_T/scores/out_head packed at baked
         //   offsets): one buffer, overwritten per layer.
+        let bucket_scratch = played.scratch(decode_rows);
         let own: PerScratch<u64> = PerScratch::from_fn(|kind| {
-            let max = (bucket_tapes.iter())
-                .map(|t| t.scratch_bytes(decode_rows)[kind])
-                .max();
-            max.map_or(0, u64::from)
+            bucket_scratch.iter().map(|s| s[kind]).max().unwrap_or(0)
         });
         // A host's scratch of each kind holds its guest's too; a guest's is its host's.
         let sizes = match share {
@@ -945,16 +962,15 @@ impl<W: CanonicalParams> MetalWorker<W> {
             (Some(plan), Some(residency)) => {
                 assert_eq!(
                     plan.bucket_arena.len(),
-                    bucket_tapes.len(),
-                    "SparsePlan: one arena table per bucket tape"
+                    bucket_scratch.len(),
+                    "SparsePlan: one arena table per bucket"
                 );
                 let arena_needs = |slot: usize| -> Vec<usize> {
                     let bytes = |t: &Vec<u64>| t.get(slot).copied().unwrap_or(0) as usize;
                     plan.bucket_arena.iter().map(bytes).collect()
                 };
                 let scratch_needs = |kind: ScratchKind| -> Vec<usize> {
-                    let bytes = |t: &PlayedTape| t.scratch_bytes(decode_rows)[kind] as usize;
-                    bucket_tapes.iter().map(bytes).collect()
+                    bucket_scratch.iter().map(|s| s[kind] as usize).collect()
                 };
                 let arena_sparse = arena_activation.iter().enumerate();
                 // A forward's arena and logits: each bucket's bytes of them.
@@ -979,7 +995,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
                         _ => None,
                     }))
                     .collect();
-                let buckets = (0..bucket_tapes.len())
+                let buckets = (0..bucket_scratch.len())
                     .map(|b| {
                         let needs = per_buffer.iter().map(|(_, n)| n[b]).collect();
                         (needs, std::sync::atomic::AtomicBool::new(false))
@@ -1162,9 +1178,9 @@ impl<W: CanonicalParams> MetalWorker<W> {
         }
 
         // A forward's worker plays no tape.
-        let baked = match forward {
-            Some(_) => &[][..],
-            None => bucket_tapes,
+        let baked = match played {
+            Played::Tapes(tapes) => &tapes[..],
+            Played::Forward(_) => &[][..],
         };
         let mut bucket_bakings = Vec::with_capacity(baked.len());
         for (bucket_idx, tape) in baked.iter().enumerate() {
@@ -2832,7 +2848,7 @@ mod tests {
             MetalWorker::<TestWeights>::new_with_residency(
                 device.clone(),
                 layout,
-                &played,
+                &Played::Tapes(played.into()),
                 &pipelines,
                 &sources,
                 &runtime,
@@ -2840,7 +2856,6 @@ mod tests {
                 None,
                 share,
                 ranks,
-                None,
                 None,
             )
         };

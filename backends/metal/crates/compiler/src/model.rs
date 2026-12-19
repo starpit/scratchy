@@ -1629,7 +1629,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 door: ::scratchy_target_metal::interpreter::metal::bucket_row::<__buckets::Bucket>,
                 // Checked as this static compiles: a step at every bucket's rows.
                 forward: ::scratchy_target_metal::interpreter::metal::MetalRungs::steps_covering(
-                    <Weights as ::scratchy_target_metal::run::Forward>::STEPS,
+                    <Weights as ::scratchy_target_metal::run::Forward>::RUNGS,
                     METAL_BUCKETS,
                 ),
             };

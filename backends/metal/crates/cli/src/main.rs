@@ -18,12 +18,15 @@ extern crate scratchy_target_metal_worker as _;
 // the build depends on it, so cargo::unused_dependencies flags it unless the binary names it.
 extern crate spec as _;
 
-// Every kernel the models' forwards on Metal launch, baked by the build script, for the worker's
-// pools.
+// Every kernel the models' forwards on Metal launch, baked by the build script, and each model's
+// scratch, for the worker's pools.
 mod bake {
     include!(concat!(env!("OUT_DIR"), "/bake.rs"));
 }
-inventory::submit!(scratchy_target_metal::run::ForwardKernels(bake::KERNELS));
+inventory::submit!(scratchy_target_metal::run::ForwardBake {
+    kernels: bake::KERNELS,
+    scratch: bake::SCRATCH,
+});
 
 use clap::Parser;
 use scratchy_cli::args::Cli;

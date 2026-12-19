@@ -92,6 +92,7 @@ fn forward_row(arch: &str, p: &typed_emit::Parts) -> String {
     };
     let sets: String = p.sets.iter().map(|s| format!("{s:?}, ")).collect();
     let layered: String = p.layered.iter().map(|s| format!("{s:?}, ")).collect();
+    let gemms: String = p.gemms.iter().map(|s| format!("{s:?}, ")).collect();
     let flow: String = (p.flow.iter())
         .map(|v| {
             let operands: String = (v.operands.iter())
@@ -108,7 +109,7 @@ fn forward_row(arch: &str, p: &typed_emit::Parts) -> String {
         })
         .collect();
     format!(
-        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?}, head: {:?}, flow: &[{flow}] }},\n",
+        "    ArchForward {{ arch: {arch:?}, weights: &[{}], layered: &[{layered}], gemms: &[{gemms}], aliases: &[{}], sets: &[{sets}], body: {:?}, result: {:?}, head: {:?}, flow: &[{flow}] }},\n",
         pairs(&mut p.weights.iter().map(|(a, b)| (a, b))),
         pairs(&mut p.aliases.iter()),
         p.body,

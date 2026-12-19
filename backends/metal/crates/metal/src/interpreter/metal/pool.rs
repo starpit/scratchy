@@ -37,10 +37,10 @@ use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, ForwardBytes, GenFwd, GuestArena, HostArena,
-    Hosting, MetalWorker, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
+    Hosting, MetalWorker, Played, Slot, SourceTable, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
-use crate::run::StepRow;
+use crate::run::{ForwardRungs, StepRow, StepScratch};
 use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
@@ -199,6 +199,9 @@ pub enum PoolBuildError {
     /// A guest of another pool's arena was asked to keep its logits for the host, which reads
     /// none of a guest's slots: they may be its host's sparse buffers.
     GuestReadsLogits,
+    /// The binary's build baked no forward of the model named: its bake did not run the model
+    /// ([`crate::run::ForwardBake`]).
+    Unbaked(&'static str),
 }
 
 impl std::fmt::Display for PoolBuildError {
@@ -224,6 +227,10 @@ impl std::fmt::Display for PoolBuildError {
             ),
             Self::Worker(e) => write!(f, "MetalWorkerPool::for_buckets: {e}"),
             Self::NoBuckets => write!(f, "MetalWorkerPool::for_buckets: bucket_specs is empty"),
+            Self::Unbaked(model) => write!(
+                f,
+                "MetalWorkerPool::for_buckets: the binary's build baked no forward `{model}`"
+            ),
             Self::GuestReadsLogits => f.write_str(
                 "MetalWorkerPool::for_buckets: a guest of another pool's arena cannot keep its \
                  logits for the host",
@@ -360,8 +367,9 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     /// the first `forward()`.
     allocator: Arc<MetalAllocator>,
     pipelines: Arc<SpecializedPipelines>,
-    bucket_tapes: Arc<[PlayedTape]>,
-    /// Each tape's bucket row, index for index: the slots a forward's outputs are read from
+    /// What its workers play at each bucket: tapes, or its model's forward on Metal.
+    played: Played,
+    /// Each bucket's row, in bucket order: the slots a tape's outputs are read from
     /// ([`Self::bucket_spec`]).
     bucket_specs: Arc<[&'static MetalBucketSpec]>,
     /// The KV cap rung the tapes are baked for: the row stride each step's block tables are laid
@@ -394,8 +402,6 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
     cv: Condvar,
     /// What the first worker shares with the pool's guest ([`Self::hosted`]).
     hosting: HostArena,
-    /// The model's forward on Metal, where it has one: each worker holds its buffers.
-    forward: Option<Arc<GenFwd>>,
     /// What the pool is to the arena it runs in ([`Self::role`]).
     role: ArenaRole,
 }
@@ -494,23 +500,32 @@ pub struct MetalRungs {
     /// request runs, of the rows it is handed.
     pub door:
         fn(&[&'static MetalBucketSpec], u32) -> Result<&'static MetalBucketSpec, ForwardError>,
-    /// Its forward's step at each bucket's rows, where Metal runs its forward
-    /// ([`crate::run::Forward::STEPS`], checked by [`Self::steps_covering`]).
-    pub forward: Option<&'static [StepRow]>,
+    /// Its forward's rungs, where Metal runs its forward ([`crate::run::Forward::RUNGS`], its
+    /// steps checked by [`Self::steps_covering`]): its pools pick their KV cap rung from its caps,
+    /// and play no tape.
+    pub forward: Option<ForwardRungs>,
 }
 
-/// The rung a pool runs on: its KV cap, which is the row width of every step's block tables, and
-/// the tape each kept bucket runs.
+/// The rung a pool runs on: its KV cap, which is the row width of every step's block tables, its
+/// kept buckets, and what each runs.
 pub struct PickedRung<'a> {
-    /// The class of the device the pool runs on, whose tapes it picked.
+    /// The class of the device the pool runs on.
     pub gen_class: crate::tape::lowered::GenClass,
     pub cap: MaxBlocksPerSeq,
-    pub tapes: Vec<(&'a MetalBucketSpec, &'a ClassedTape)>,
+    /// Each kept bucket's row, in bucket order.
+    pub buckets: Vec<&'a MetalBucketSpec>,
+    pub runs: Runs<'a>,
     /// The model's arena ranks, which it shares an arena with another model's by.
     pub ranks: ArenaRanks,
-    /// Each kept bucket's forward step, in bucket order, where Metal runs the model's forward: its
-    /// workers then hold the forward's buffers ([`ForwardBytes`]) and none of the tapes' slots.
-    pub forward: Option<Vec<StepRow>>,
+}
+
+/// What each kept bucket of a picked rung runs, in bucket order: the tape the device's class
+/// baked at the rung's cap, or — where Metal runs the model's forward — its step and what its
+/// launches need of each scratch buffer at the cap; its workers then hold the forward's buffers
+/// ([`ForwardBytes`]) and none of a tape's slots.
+pub enum Runs<'a> {
+    Tapes(Vec<&'a ClassedTape>),
+    Forward(Vec<(StepRow, StepScratch)>),
 }
 
 impl PickedRung<'_> {
@@ -521,14 +536,25 @@ impl PickedRung<'_> {
 }
 
 impl PickedRung<'_> {
-    /// The bytes of each scratch buffer a worker allocates for these tapes: the largest any tape
-    /// needs of its kind, the decode split's partials for at most `decode_rows` rows.
-    pub fn scratch_sizes(&self, decode_rows: Option<DecodeRows>) -> PerScratch<u64> {
-        let tapes = || (self.tapes.iter()).map(|(_, rung)| rung.tape.scratch_bytes(decode_rows));
-        PerScratch::from_fn(|kind| tapes().map(|s| u64::from(s[kind])).max().unwrap_or(0))
+    /// Each kept bucket's scratch bytes by kind, in bucket order, the decode split's partials for
+    /// at most `decode_rows` rows: its tape's, or what its forward's launches need.
+    fn bucket_scratch(&self, decode_rows: Option<DecodeRows>) -> Vec<PerScratch<u64>> {
+        match &self.runs {
+            Runs::Tapes(tapes) => (tapes.iter())
+                .map(|rung| rung.tape.scratch_bytes(decode_rows).map(u64::from))
+                .collect(),
+            Runs::Forward(steps) => steps.iter().map(|(_, s)| s.bytes(decode_rows)).collect(),
+        }
     }
 
-    /// The bytes of the scratch buffers a worker allocates for these tapes.
+    /// The bytes of each scratch buffer a worker allocates for these buckets: the largest any
+    /// needs of its kind ([`Self::bucket_scratch`]).
+    pub fn scratch_sizes(&self, decode_rows: Option<DecodeRows>) -> PerScratch<u64> {
+        let buckets = self.bucket_scratch(decode_rows);
+        PerScratch::from_fn(|kind| buckets.iter().map(|s| s[kind]).max().unwrap_or(0))
+    }
+
+    /// The bytes of the scratch buffers a worker allocates for these buckets.
     pub fn scratch_bytes(&self, decode_rows: Option<DecodeRows>) -> u64 {
         self.scratch_sizes(decode_rows).iter().map(|(_, b)| b).sum()
     }
@@ -542,14 +568,13 @@ impl PickedRung<'_> {
     /// num_arena_slots`, so an arena sized to the max serves every bucket; smaller buckets simply
     /// leave the tail slots resident and idle. Each bucket's [`MetalBucketSpec::slot_bytes`] — its
     /// logits for at most `sampled` rows a step — is elementwise-maxed over whatever slots each
-    /// spec defines.
+    /// spec defines. A forward's workers hold no tape's slots.
     pub fn arena_layout(&self, sampled: Option<DecodeRows>) -> ArenaLayout {
-        // A forward's workers hold none of the tapes' slots.
-        if self.forward.is_some() {
+        if let Runs::Forward(_) = self.runs {
             return ArenaLayout::new();
         }
-        let num_slots = (self.tapes.iter())
-            .map(|(s, _)| s.num_arena_slots as usize)
+        let num_slots = (self.buckets.iter())
+            .map(|s| s.num_arena_slots as usize)
             .max()
             .unwrap_or(0);
         let mut arena_layout: ArenaLayout = vec![0u64; num_slots];
@@ -564,36 +589,35 @@ impl PickedRung<'_> {
     }
 
     /// Each picked bucket's arena slots' bytes ([`MetalBucketSpec::slot_bytes`]), in bucket order:
-    /// its logits for at most `sampled` rows a step.
+    /// its logits for at most `sampled` rows a step. A forward's bucket holds none.
     pub fn bucket_arena(&self, sampled: Option<DecodeRows>) -> Vec<Vec<u64>> {
-        let layout = |(spec, rung): &(&MetalBucketSpec, &ClassedTape)| match self.forward {
-            Some(_) => Vec::new(),
-            None => spec.slot_bytes(&rung.tape, sampled),
-        };
-        self.tapes.iter().map(layout).collect()
+        match &self.runs {
+            Runs::Tapes(tapes) => (self.buckets.iter().zip(tapes))
+                .map(|(spec, rung)| spec.slot_bytes(&rung.tape, sampled))
+                .collect(),
+            Runs::Forward(_) => vec![Vec::new(); self.buckets.len()],
+        }
     }
 
     /// What each kept bucket's forward needs of a worker, in bucket order, where Metal runs the
-    /// model's forward, when no step samples more than `sampled` rows (`None`: every row): its
-    /// arena and hidden rows, and the logits a step writes, as many rows as a tape's terminal slot
-    /// holds ([`MetalBucketSpec::slot_bytes`]).
-    pub(crate) fn bucket_forward(&self, sampled: Option<DecodeRows>) -> Option<Vec<ForwardBytes>> {
-        let steps = self.forward.as_ref()?;
-        let bucket = |(step, (spec, rung)): (&StepRow, &(&MetalBucketSpec, &ClassedTape))| {
-            let rows = rung.tape.logits_slot_rows(spec.logits_held(sampled));
-            ForwardBytes {
-                arena: step.arena,
-                logits: spec.logits_row_bytes * u64::from(rows),
-                hidden: step.hidden,
-            }
+    /// model's forward: its arena and hidden rows, and its logits — every row of the bucket, which
+    /// its head writes.
+    pub(crate) fn bucket_forward(&self) -> Option<Vec<ForwardBytes>> {
+        let Runs::Forward(steps) = &self.runs else {
+            return None;
         };
-        Some(steps.iter().zip(self.tapes.iter()).map(bucket).collect())
+        let bucket = |(spec, (step, _)): (&&MetalBucketSpec, &(StepRow, StepScratch))| ForwardBytes {
+            arena: step.arena,
+            logits: spec.logits_row_bytes * u64::from(spec.bucket_m),
+            hidden: step.hidden,
+        };
+        Some(self.buckets.iter().zip(steps).map(bucket).collect())
     }
 
     /// What each worker holds for the model's forward ([`Self::bucket_forward`]): each buffer its
     /// largest bucket's.
-    pub(crate) fn forward_bytes(&self, sampled: Option<DecodeRows>) -> Option<ForwardBytes> {
-        let buckets = self.bucket_forward(sampled)?;
+    pub(crate) fn forward_bytes(&self) -> Option<ForwardBytes> {
+        let buckets = self.bucket_forward()?;
         let most = |f: fn(&ForwardBytes) -> u64| buckets.iter().map(f).max().unwrap_or(0);
         Some(ForwardBytes {
             arena: most(|b| b.arena),
@@ -605,7 +629,7 @@ impl PickedRung<'_> {
     /// The bytes of each buffer a worker holds its activations in, its logits for at most
     /// `sampled` rows a step: its arena's slots, and its forward's ([`Self::forward_bytes`]).
     pub fn activations(&self, sampled: Option<DecodeRows>) -> ArenaLayout {
-        let forward = self.forward_bytes(sampled).into_iter();
+        let forward = self.forward_bytes().into_iter();
         let forward = forward.flat_map(|f| [f.arena, f.logits, f.hidden]);
         self.arena_layout(sampled).into_iter().chain(forward).collect()
     }
@@ -613,13 +637,13 @@ impl PickedRung<'_> {
     /// The slots the host reads by pointer, which stay allocated in full and shared: each kept
     /// bucket's final hidden states, and its logits where the host reads those
     /// ([`TerminalReads`]). A guest's ([`ArenaShare::In`]): none — the slots it takes are its
-    /// host's, which may be sparse.
+    /// host's, which may be sparse. A forward's: none — it holds no tape's slots.
     pub fn host_slots(&self, share: &ArenaShare, terminal: TerminalReads) -> Vec<u32> {
-        if share.role() == ArenaRole::Guest || self.forward.is_some() {
+        if share.role() == ArenaRole::Guest || matches!(self.runs, Runs::Forward(_)) {
             return Vec::new();
         }
-        (self.tapes.iter())
-            .flat_map(|(spec, _)| {
+        (self.buckets.iter())
+            .flat_map(|spec| {
                 let logits = (terminal == TerminalReads::Host).then_some(spec.terminal_slot);
                 [Some(spec.backbone_slot), logits]
             })
@@ -704,11 +728,46 @@ pub fn pick_rung(
         buckets.push(smallest);
     }
     let need = MaxBlocksPerSeq(u32::try_from(block_cap).unwrap_or(u32::MAX));
-    let serves = |t: &&ClassedTape| t.gen_class == gen_class && t.addressing == addressing;
     let no_rung = |s: &MetalBucketSpec| PoolBuildError::NoRung {
         bucket_m: s.bucket_m,
         need,
     };
+    // A model with a forward on Metal: its caps, the same at every bucket; each kept bucket's step
+    // and what its launches need of each scratch buffer at the cap, as the binary's bake recorded
+    // it. One forward serves every device class and addressing.
+    if let Some(forward) = forward {
+        let cap = (forward.caps.iter().copied().filter(|&c| c >= need).min())
+            .ok_or_else(|| no_rung(buckets[0]))?;
+        let baked = crate::run::baked_scratch(forward.model)
+            .ok_or(PoolBuildError::Unbaked(forward.model))?;
+        // Every bucket has its step, checked as the model's rungs compiled; a bucket and cap whose
+        // launches need no scratch has no record.
+        let step = |m: u32| *forward.steps.iter().find(|s| s.rows == m).expect("a step");
+        let scratch = |m: u32| {
+            let none = StepScratch::baked(
+                crate::tape::ids::BucketM(m),
+                cap,
+                PerScratch::default(),
+            );
+            *baked.iter().find(|s| s.at(m, cap)).unwrap_or(&none)
+        };
+        let runs = buckets.iter().map(|s| (step(s.bucket_m), scratch(s.bucket_m)));
+        tracing::info!(
+            target: "scratchy-target-metal",
+            gen_class = ?gen_class,
+            kv_cap_rung = cap.get(),
+            buckets = buckets.len(),
+            "forward rung"
+        );
+        return Ok(PickedRung {
+            gen_class,
+            cap,
+            runs: Runs::Forward(runs.collect()),
+            buckets,
+            ranks,
+        });
+    }
+    let serves = |t: &&ClassedTape| t.gen_class == gen_class && t.addressing == addressing;
     // A bucket that baked no tape for the device is a canonical the front end refused.
     if let Some(s) = buckets.iter().find(|s| !s.tapes.iter().any(|t| serves(&t))) {
         return Err(no_rung(s));
@@ -716,9 +775,9 @@ pub fn pick_rung(
     let caps = buckets.iter().flat_map(|s| s.tapes.iter().filter(serves));
     let cap =
         (caps.map(|t| t.cap).filter(|&c| c >= need).min()).ok_or_else(|| no_rung(buckets[0]))?;
-    let tapes: Vec<_> = (buckets.iter())
+    let (buckets, tapes): (Vec<_>, Vec<_>) = (buckets.iter())
         .filter_map(|s| Some((*s, s.tapes.iter().filter(serves).find(|t| t.cap == cap)?)))
-        .collect();
+        .unzip();
     tracing::info!(
         target: "scratchy-target-metal",
         gen_class = ?gen_class,
@@ -726,15 +785,12 @@ pub fn pick_rung(
         buckets = tapes.len(),
         "baked tape rung"
     );
-    // Every bucket has its step, checked as the model's rungs compiled.
-    let step = |steps: &[StepRow], m: u32| *steps.iter().find(|s| s.rows == m).expect("a step");
-    let forward = forward.map(|steps| tapes.iter().map(|(s, _)| step(steps, s.bucket_m)).collect());
     Ok(PickedRung {
         gen_class,
         cap,
-        tapes,
+        buckets,
+        runs: Runs::Tapes(tapes),
         ranks,
-        forward,
     })
 }
 
@@ -773,13 +829,13 @@ pub fn host_guest<W: CanonicalParams>(
 }
 
 impl MetalRungs {
-    /// A model's forward steps, `steps`, checked to hold a step at every one of its `buckets`'
+    /// A model's forward's rungs, `forward`, checked to hold a step at every one of its `buckets`'
     /// rows as the static holding them compiles: a model missing one fails its build.
     pub const fn steps_covering(
-        steps: Option<&'static [StepRow]>,
+        forward: Option<ForwardRungs>,
         buckets: &[MetalBucketSpec],
-    ) -> Option<&'static [StepRow]> {
-        if let Some(s) = steps {
+    ) -> Option<ForwardRungs> {
+        if let Some(ForwardRungs { steps: s, .. }) = forward {
             let mut b = 0;
             while b < buckets.len() {
                 let (mut i, mut found) = (0, false);
@@ -791,7 +847,7 @@ impl MetalRungs {
                 b += 1;
             }
         }
-        steps
+        forward
     }
 
     /// The rungs `ScratchyWeights::metal_rungs` hands out (typed there as `Any`: the trait cannot
@@ -807,6 +863,18 @@ impl MetalRungs {
     pub fn bucket_row(&self, num_tokens: u32) -> Result<&'static MetalBucketSpec, ForwardError> {
         let rows: Vec<&'static MetalBucketSpec> = self.buckets.iter().collect();
         (self.door)(&rows, num_tokens)
+    }
+
+    /// The weight bytes a forward of `num_tokens` rows reads: its forward's, where Metal runs it,
+    /// else its bucket row's tape's.
+    pub fn weight_bytes(
+        &self,
+        num_tokens: u32,
+    ) -> Result<crate::tape::step::WeightBytes, ForwardError> {
+        match self.forward {
+            Some(forward) => Ok(forward.weights),
+            None => self.bucket_row(num_tokens).map(|b| b.weight_bytes),
+        }
     }
 
     /// [`pick_rung`] over this model's buckets.
@@ -845,9 +913,11 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         sources: SourceTable,
         allocator: Arc<MetalAllocator>,
         pipelines: Arc<SpecializedPipelines>,
-        // Each bucket's row and the tape it runs, in bucket order: a forward's output slots are
-        // read off the row of the tape it ran ([`Self::bucket_spec`]).
-        buckets: &[(&'static MetalBucketSpec, PlayedTape)],
+        // Each bucket's row, in bucket order: a tape's output slots are read off the row of the
+        // bucket it ran ([`Self::bucket_spec`]).
+        buckets: &[&'static MetalBucketSpec],
+        // What its workers play at each bucket, in the same order.
+        played: Played,
         block_table_stride: MaxBlocksPerSeq,
         arena_layout: ArenaLayout,
         runtime_factory: RuntimeFactory,
@@ -856,13 +926,9 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         share: ArenaShare,
         ranks: ArenaRanks,
         sparse_plan: Option<SparsePlan>,
-        // The model's forward on Metal, where it has one: each worker holds its buffers.
-        forward: Option<GenFwd>,
     ) -> Result<Self, WorkerError> {
         assert!(max_workers >= 1, "max_workers must be >= 1");
-        let bucket_tapes: Arc<[PlayedTape]> = buckets.iter().map(|&(_, tape)| tape).collect();
-        let bucket_specs: Arc<[&'static MetalBucketSpec]> =
-            buckets.iter().map(|&(spec, _)| spec).collect();
+        let bucket_specs: Arc<[&'static MetalBucketSpec]> = buckets.into();
 
         // The shared `MetalResidencySet` lives on the allocator now —
         // arena buffers are pinned automatically as `push_arena_locked`
@@ -882,7 +948,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             device,
             allocator,
             pipelines,
-            bucket_tapes,
+            played,
             bucket_specs,
             block_table_stride,
             sources,
@@ -900,7 +966,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             cv: Condvar::new(),
             hosting: HostArena::default(),
             role: share.role(),
-            forward: forward.map(Arc::new),
         };
         let first = pool.spawn_worker(&share, &ranks)?;
         pool.hosting = HostArena {
@@ -965,38 +1030,39 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let arena_layout = rung.arena_layout(decode_rows);
         let bucket_arena = rung.bucket_arena(decode_rows);
         let host_slots = rung.host_slots(&share, terminal);
-        let bucket_forward = rung.bucket_forward(decode_rows).unwrap_or_default();
+        let bucket_forward = rung.bucket_forward().unwrap_or_default();
         let ranks = rung.ranks;
         let sources = weights.bind_sources(rope);
-        // The model's forward on Metal, where it has one: its steps (the rung's) and its binds are
-        // its one emission's.
-        let forward = rung.forward_bytes(decode_rows).map(|bytes| GenFwd {
-            binds: weights.binds(rope).expect("a model with forward steps binds its forward"),
-            plays: (rung.forward.iter().flatten()).map(|s| s.plays).collect(),
-            bytes,
-        });
-        let picked = rung.tapes;
+        let bytes = rung.forward_bytes();
 
         let cache = SpecializedPipelineCache::new((*device).clone(), &[])
             .map_err(|e| PoolBuildError::PipelineCacheBuild(format!("{e:?}")))?;
-        let mut tables: Vec<&[crate::tape::lowered::BakedKernel]> = Vec::new();
-        for (spec, _) in &picked {
-            if !tables.iter().any(|t| std::ptr::eq(*t, spec.kernels)) {
-                tables.push(spec.kernels);
-                cache.register_baked(spec.kernels);
+        let played = match rung.runs {
+            Runs::Tapes(tapes) => {
+                let mut tables: Vec<&[crate::tape::lowered::BakedKernel]> = Vec::new();
+                for spec in &rung.buckets {
+                    if !tables.iter().any(|t| std::ptr::eq(*t, spec.kernels)) {
+                        tables.push(spec.kernels);
+                        cache.register_baked(spec.kernels);
+                    }
+                }
+                Played::Tapes(tapes.iter().map(|t| t.tape).collect())
             }
-        }
-        let buckets: Vec<_> = picked
-            .iter()
-            .map(|&(spec, rung)| (spec, rung.tape))
-            .collect();
-        // A model with a forward on Metal builds its pipelines from the kernels the binary's build
-        // baked for every forward it runs.
-        if forward.is_some() {
-            for k in inventory::iter::<crate::run::ForwardKernels> {
-                cache.register_baked(k.0);
+            // The model's forward on Metal: its steps (the rung's) and its binds are its one
+            // emission's; its pipelines are built from the kernels the binary's build baked for
+            // every forward it runs.
+            Runs::Forward(steps) => {
+                for bake in inventory::iter::<crate::run::ForwardBake> {
+                    cache.register_baked(bake.kernels);
+                }
+                Played::Forward(Arc::new(GenFwd {
+                    binds: weights.binds(rope).expect("a model with forward steps binds its forward"),
+                    plays: steps.iter().map(|(s, _)| s.plays).collect(),
+                    scratch: steps.iter().map(|&(_, s)| s).collect(),
+                    bytes: bytes.unwrap_or_default(),
+                }))
             }
-        }
+        };
         let pipelines = Arc::new(SpecializedPipelines::new(Arc::new(cache), variant));
         let sparse_plan = SparsePlan {
             bucket_arena,
@@ -1010,7 +1076,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             sources,
             allocator,
             pipelines,
-            &buckets,
+            &rung.buckets,
+            played,
             variant.cap,
             arena_layout,
             runtime_factory,
@@ -1019,7 +1086,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             share,
             ranks,
             Some(sparse_plan),
-            forward,
         )
         .map_err(PoolBuildError::Worker)
     }
@@ -1150,8 +1216,12 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 reads: inputs.reads,
             });
         }
+        // A forward's logits hold every row of its bucket.
+        let Played::Tapes(tapes) = &self.played else {
+            return Ok(bucket);
+        };
         let sampled = inputs.sampled_row_count();
-        let tape = &self.bucket_tapes[bucket.picked().index()];
+        let tape = &tapes[bucket.picked().index()];
         match tape.logits_overflow(spec.logits_held(self.decode_rows), sampled) {
             Some(overflow) => Err(ForwardError::TooManySampledRows { sampled, overflow }),
             None => Ok(bucket),
@@ -1837,7 +1907,7 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let worker = MetalWorker::<W>::new_with_residency(
             self.device.clone(),
             &self.arena_layout,
-            &self.bucket_tapes,
+            &self.played,
             &self.pipelines,
             &self.sources,
             &runtime,
@@ -1846,7 +1916,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             share,
             ranks,
             self.sparse_plan.as_ref(),
-            self.forward.as_ref(),
         )?;
         Ok(PooledWorker {
             worker,
@@ -2865,6 +2934,7 @@ mod tests {
             allocator,
             pipelines,
             &test_buckets(&tapes, |_| true),
+            Played::Tapes(tapes.clone()),
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
@@ -2872,7 +2942,6 @@ mod tests {
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
-            None,
             None,
         )
         .expect("pool builds");
@@ -3124,6 +3193,7 @@ mod tests {
             allocator,
             pipelines,
             &test_buckets(&tapes, plays_result),
+            Played::Tapes(tapes.clone()),
             MaxBlocksPerSeq(128),
             arena_layout,
             runtime_factory,
@@ -3131,7 +3201,6 @@ mod tests {
             None,
             ArenaShare::Own,
             ArenaRanks::NONE,
-            None,
             None,
         )
         .expect("pool builds");
@@ -3978,14 +4047,14 @@ mod tests {
     fn test_buckets(
         tapes: &[PlayedTape],
         plays_result: impl Fn(u32) -> bool,
-    ) -> Vec<(&'static MetalBucketSpec, PlayedTape)> {
+    ) -> Vec<&'static MetalBucketSpec> {
         (tapes.iter())
             .map(|&tape| {
                 let spec = MetalBucketSpec {
                     num_arena_slots: tape.num_arena_slots,
                     ..*test_spec(tape.bucket_m, plays_result(tape.bucket_m))
                 };
-                (&*Box::leak(Box::new(spec)), tape)
+                &*Box::leak(Box::new(spec))
             })
             .collect()
     }

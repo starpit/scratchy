@@ -57,6 +57,7 @@ SCRATCHY_DECLARE(RopeOnceNax,
     NAXP_PAGED,
     bind(k_scratch = roped, block_table = table, k_cache = cache_k, seq_used_k = seq_used,
          cos_sin = rope, NAXP_ROPE_ON_READ = 1),
+    scratch(RopedK = max(cap, div_ceil(rows, page)) * nkv * page * head_dim * 2),
     grid(div_ceil(nkv * page * max(rot / 2, 1), 64), rope_blocks, 1),
     threads(64, 1, 1))
 

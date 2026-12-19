@@ -2530,6 +2530,11 @@ impl ScratchKind {
 pub struct PerScratch<T>([T; 3]);
 
 impl<T> PerScratch<T> {
+    /// Each kind's, in [`ScratchKind::ALL`]'s order.
+    pub const fn of(each: [T; 3]) -> Self {
+        Self(each)
+    }
+
     pub fn from_fn(mut f: impl FnMut(ScratchKind) -> T) -> Self {
         Self(ScratchKind::ALL.map(&mut f))
     }

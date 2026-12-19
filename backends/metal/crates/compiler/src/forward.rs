@@ -190,6 +190,8 @@ pub(crate) fn module(
     let (mut decls, mut inits, mut pushes) = (Vec::new(), Vec::new(), Vec::new());
     // Each tensor the forward reads: its field, and the member holding its bytes.
     let mut tensors: Vec<(String, TokenStream)> = Vec::new();
+    // Each weight a GEMM reads, once a layer: its bytes.
+    let mut gemm_bytes: Vec<TokenStream> = Vec::new();
     for (field, ty) in parts.weights {
         let (f, t) = (tokens(field), tokens(ty));
         decls.push(quote! { pub #f: Decl<#t> });
@@ -199,6 +201,12 @@ pub(crate) fn module(
         } else {
             1
         };
+        if parts.gemms.contains(field) {
+            gemm_bytes.push(match u64::from(n) {
+                1 => quote! { <#t as Bytes>::BYTES },
+                n => quote! { <#t as Bytes>::BYTES * #n },
+            });
+        }
         slot += n;
         let member = tokens(if ty.starts_with("W1") {
             "weight"
@@ -250,6 +258,10 @@ pub(crate) fn module(
             }
         });
     }
+    let gemm_sum = match gemm_bytes.is_empty() {
+        true => quote! { 0 },
+        false => quote! { #(#gemm_bytes)+* },
+    };
     let body = tokens(parts.body);
     let result = tokens(parts.result.unwrap_or_default());
     let head = tokens(parts.head.unwrap_or_default());
@@ -312,8 +324,17 @@ pub(crate) fn module(
                     _ => unreachable!("tensor {t} is no field the forward reads"),
                 })
             }
+            /// The forward's name: what its bake is registered by.
+            pub const MODEL: &str = module_path!();
+            /// The weight bytes a step reads: each weight a GEMM reads, once a layer.
+            pub const WEIGHT_BYTES: ::scratchy_target_metal::tape::step::WeightBytes =
+                ::scratchy_target_metal::tape::step::WeightBytes {
+                    fixed: #gemm_sum,
+                    per_row: 0,
+                };
             /// The KV cap rungs a step runs at.
-            pub const CAPS: &[u32] = &[#(#caps),*];
+            pub const CAPS: &[::scratchy_target_metal::tape::ids::MaxBlocksPerSeq] =
+                &[#(::scratchy_target_metal::tape::ids::MaxBlocksPerSeq(#caps)),*];
             /// The forward at `T` rows on `tr`, its logits landed at `logits`: its dispatches and
             /// fences.
             fn run<T: Dim, S: Sink>(tr: Run<'_, Consts, S>, logits: u64) -> (u32, u32) {
@@ -348,11 +369,11 @@ pub(crate) fn module(
                 for &cap in CAPS {
                     #(
                         run::<Rows<#buckets>, _>(
-                            Run::baking(keys, &weights, Step::baking(#buckets, cap)),
+                            Run::baking(keys, &weights, Step::baking(#buckets, cap.get())),
                             Keys::LOGITS,
                         );
                         run_head::<Rows<#buckets>, _>(
-                            Run::baking(keys, &weights, Step::baking(#buckets, cap)),
+                            Run::baking(keys, &weights, Step::baking(#buckets, cap.get())),
                             Keys::LOGITS,
                         );
                     )*
@@ -379,8 +400,13 @@ pub(crate) fn module(
 
         #[cfg(scratchy_target = "metal")]
         impl ::scratchy_target_metal::run::Forward for Weights {
-            const STEPS: Option<&'static [::scratchy_target_metal::run::StepRow]> =
-                Some(genfwd::STEPS);
+            const RUNGS: Option<::scratchy_target_metal::run::ForwardRungs> =
+                Some(::scratchy_target_metal::run::ForwardRungs {
+                    model: genfwd::MODEL,
+                    steps: genfwd::STEPS,
+                    caps: genfwd::CAPS,
+                    weights: genfwd::WEIGHT_BYTES,
+                });
 
             fn binds(&self, rope: &RopeTables) -> Option<::scratchy_target_metal::run::Binds> {
                 Some(::scratchy_target_metal::run::Binds {

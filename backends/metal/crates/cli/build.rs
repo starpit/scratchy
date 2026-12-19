@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `scr`'s build: every kernel its models' forwards on Metal launch, baked. Each selected model's
 //! forward ([`METAL_FORWARDS`]) runs here, on the host, at every bucket, KV cap rung and step its
-//! runs present, on a device with the NAX matrix unit and one without, each launch keyed — then
-//! every baked library's keys compiled ([`bake_items`]), as `$OUT_DIR/bake.rs`'s statics and its
-//! `KERNELS` table, which `main.rs` submits ([`ForwardKernels`]).
+//! runs present, on a device with the NAX matrix unit and one without, each launch keyed and what
+//! it needs of each scratch buffer recorded — then every baked library's keys compiled
+//! ([`bake_items`]), as `$OUT_DIR/bake.rs`'s statics and its `KERNELS` table, beside each model's
+//! scratch (`SCRATCH`), which `main.rs` submits ([`ForwardBake`]).
 //!
-//! [`ForwardKernels`]: scratchy_target_metal::run::ForwardKernels
+//! [`ForwardBake`]: scratchy_target_metal::run::ForwardBake
 
 // THE MODEL SCOPE, on the host: the build-dependency aliases `--features model/…`, `quant/…`,
 // `spec/…` select through, so the forwards this script runs are the scope the binary's are.
@@ -22,12 +23,21 @@ use scratchy_target_metal_models::METAL_FORWARDS;
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let mut keys = Vec::new();
-    for (_, bake) in METAL_FORWARDS {
-        for nax in [false, true] {
+    let mut scratch = String::new();
+    for (model, bake) in METAL_FORWARDS {
+        let [plain, nax] = [false, true].map(|nax| {
             let k = Keys::new(nax);
             bake(&k);
-            keys.extend(k.into_keys());
-        }
+            k
+        });
+        plain.merge_scratch(&nax);
+        let steps: Vec<String> = plain.scratch().iter().map(|s| s.rust()).collect();
+        scratch.push_str(&format!(
+            "::scratchy_target_metal::run::ModelScratch {{ model: {model:?}, steps: &[{}] }},\n",
+            steps.join(",\n")
+        ));
+        keys.extend(plain.into_keys());
+        keys.extend(nax.into_keys());
     }
     keys.retain(|k| baked_library(k.library_name).is_some());
     let mut seen = std::collections::HashSet::new();
@@ -41,6 +51,10 @@ fn main() {
     let items = bake_items(named);
     let mut rendered = String::with_capacity(1 << 20);
     scratchy_forward_compiler_macro::render_tokens(quote::quote! { #items #table }, &mut rendered);
+    rendered.push_str(&format!(
+        "\n/// Each model's forward's scratch at each bucket and KV cap rung, as its bake recorded it.\n\
+         pub static SCRATCH: &[::scratchy_target_metal::run::ModelScratch] = &[\n{scratch}];\n"
+    ));
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(out.join("bake.rs"), rendered).expect("write bake.rs");
 }

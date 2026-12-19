@@ -56,14 +56,15 @@ fn write_metal_models(out_dir: &Path, models: &[String]) {
     write_if_changed(&out_dir.join("metal_models.rs"), &rendered);
 }
 
-/// Write `$OUT_DIR/metal_forwards.rs`: `METAL_FORWARDS`, every model with a forward on Metal
-/// (`<arch>::<model>`, sorted) beside its bake (`genfwd::bake`). `src/lib.rs` includes it.
+/// Write `$OUT_DIR/metal_forwards.rs`: `METAL_FORWARDS`, every model with a forward on Metal (its
+/// forward's name, `genfwd::MODEL`; sorted by `<arch>::<model>`) beside its bake (`genfwd::bake`).
+/// `src/lib.rs` includes it.
 fn write_metal_forwards(out_dir: &Path, forwards: &[&str]) {
     let rows: String = (forwards.iter())
-        .map(|m| format!("    ({m:?}, crate::{m}::genfwd::bake),\n"))
+        .map(|m| format!("    (crate::{m}::genfwd::MODEL, crate::{m}::genfwd::bake),\n"))
         .collect();
     let rendered = format!(
-        "/// Every model with a forward on Metal (`<arch>::<model>`), beside its bake: read off the\n\
+        "/// Every model with a forward on Metal (its forward's name), beside its bake: read off the\n\
          /// emitted modules by the build script, sorted.\n\
          pub static METAL_FORWARDS: &[(&str, ::scratchy_target_metal::run::Bake)] = &[\n{rows}];\n"
     );
