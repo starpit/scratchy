@@ -1174,11 +1174,42 @@ impl<W: CanonicalParams> MetalWorker<W> {
     /// wait. Returns an error if MTL4 was not baked for this bucket
     /// (e.g. a kernel exceeds the 31-binding argument-table cap).
     /// The token count it plays is the bucket's proof's: at most its rows.
-    /// The op scratch (a split attention's partials): its address and bytes.
-    pub fn op_scratch(&self) -> Option<(u64, u64)> {
+    /// Scratch `kind` (the op scratch: a split attention's partials; the rope-once pre-roped K):
+    /// its address and bytes.
+    pub fn scratch_span(&self, kind: ScratchKind) -> Option<(u64, u64)> {
         use objc2_metal::MTLBuffer as _;
-        let b = self.scratch[ScratchKind::Moe].as_ref()?.buffer();
+        let b = self.scratch[kind].as_ref()?.buffer();
         Some((b.gpuAddress(), b.length() as u64))
+    }
+
+    /// What the bucket `picked` binds of the sparse activations, mapped (and its heap committed to
+    /// the residency set): before its command buffer is.
+    pub fn reach(&self, picked: &Picked) -> Result<(), WorkerError> {
+        match &self.sparse {
+            Some(sparse) => sparse.reach(picked.index()),
+            None => Ok(()),
+        }
+    }
+
+    /// What a step of `num_tokens` rows over `num_seqs` sequences, sampling `sampled_rows`, is,
+    /// as its runtime gates ask: with what the pool set of its sequences.
+    pub fn step_facts(
+        &self,
+        num_tokens: u32,
+        num_seqs: u32,
+        sampled_rows: crate::tape::ids::SampledRowCount,
+    ) -> StepFacts {
+        use std::sync::atomic::Ordering::Relaxed;
+        StepFacts {
+            num_tokens,
+            num_seqs,
+            sampled_rows,
+            unrotated_blocks: self.unrotated_blocks.load(Relaxed),
+            gdn_plain: self.gdn_plain.load(Relaxed),
+            gdn_plain_rows: self.gdn_plain_rows.load(Relaxed),
+            draft_cycle: self.draft_cycle.load(Relaxed),
+            lane_rows: self.lane_rows.load(Relaxed),
+        }
     }
 
     pub fn run_bucket_mtl4(
@@ -1237,11 +1268,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         use ::objc2_metal::{
             MTL4CommandEncoder, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
         };
-        // What this bucket binds of the sparse activations is mapped (and its heap committed to the
-        // residency set) before its command buffer is.
-        if let Some(sparse) = &self.sparse {
-            sparse.reach(bucket)?;
-        }
+        self.reach(picked)?;
         let baking = &self.bucket_bakings[bucket];
         let mtl4_steps =
             baking
@@ -1271,18 +1298,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         } else {
             Vec::new()
         };
-        let facts = StepFacts {
-            num_tokens,
-            num_seqs,
-            sampled_rows,
-            unrotated_blocks: self
-                .unrotated_blocks
-                .load(std::sync::atomic::Ordering::Relaxed),
-            gdn_plain: self.gdn_plain.load(std::sync::atomic::Ordering::Relaxed),
-            gdn_plain_rows: (self.gdn_plain_rows).load(std::sync::atomic::Ordering::Relaxed),
-            draft_cycle: (self.draft_cycle).load(std::sync::atomic::Ordering::Relaxed),
-            lane_rows: (self.lane_rows).load(std::sync::atomic::Ordering::Relaxed),
-        };
+        let facts = self.step_facts(num_tokens, num_seqs, sampled_rows);
         // A skipped dispatch's fence, owed to the next one played.
         let mut carried = Fence::None;
         for step in mtl4_steps {
@@ -1932,7 +1948,7 @@ pub struct StepFacts {
 /// baked value (guards against `num_tokens > bucket_m`, which the
 /// bucket picker already rules out but defense-in-depth). Its
 /// `set_axis`, if any, is then SET to the live count it names.
-fn scale_tg_for_num_tokens(
+pub(crate) fn scale_tg_for_num_tokens(
     mut tg: MTLSize,
     scaling: Option<super::lowered::MScaling>,
     step: StepFacts,
@@ -1969,7 +1985,7 @@ fn scale_tg_for_num_tokens(
 
 /// Whether a dense GEMM of `dims` played at `shape` is the chunked GEMV (`gemm_pipeline`): its
 /// threadgroups of 256 threads, its grid's height its chunks of rows.
-fn pipeline_is_gemv(shape: &super::lowered::DispatchShape, dims: super::lowered::GemmDims) -> bool {
+pub(crate) fn pipeline_is_gemv(shape: &super::lowered::DispatchShape, dims: super::lowered::GemmDims) -> bool {
     dims.m <= super::pipelines::GEMV_MAX_ROWS && shape.threads_per_threadgroup == (256, 1, 1)
 }
 

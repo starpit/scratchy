@@ -195,6 +195,10 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
     let result = tokens(parts.result.unwrap_or_default());
     let scale = attention.scale().get();
     let page = attention.base().page().get();
+    // A step at each bucket's rows.
+    let steps = (cx.workloads.num_tokens_points().into_iter())
+        .filter_map(|m| u32::try_from(m).ok())
+        .map(|m| quote! { (#m, step::<Rows<#m>>) });
     quote! {
         /// The model's forward on Metal: its carrier's program over `run`'s ops.
         #[cfg(scratchy_target = "metal")]
@@ -224,13 +228,15 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
                 #(#pushes)*
                 a
             }
-            /// One decode step: the forward at one row, its logits landed at `logits`.
-            pub fn decode(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
+            /// One step of a bucket of `T` rows: the forward, its logits landed at `logits`.
+            pub fn step<T: Dim>(parts: RunParts<'_>, logits: u64) -> (u32, u32, u64) {
                 let tr = Run::<Consts>::new(parts);
-                let out = forward::<Rows<1>>(&tr, &WEIGHTS, tr.inputs());
+                let out = forward::<T>(&tr, &WEIGHTS, tr.inputs());
                 tr.land(out, logits);
                 tr.counts()
             }
+            /// Each bucket's rows and its step.
+            pub static STEPS: &[(u32, StepFn)] = &[#(#steps),*];
             /// The forward at `T` rows.
             pub fn forward<T: Dim>(
                 tr: &Run<'_, Consts>,
@@ -248,7 +254,7 @@ pub(crate) fn module(cx: &ModelCx<'_>, weights: &TokenStream) -> TokenStream {
                 Some(::scratchy_target_metal::run::Binds {
                     addrs: genfwd::addresses(self),
                     rope: ::scratchy_target_metal::run::tensor_addr(rope.rotary.cos_sin_cache),
-                    decode: genfwd::decode,
+                    steps: genfwd::STEPS,
                 })
             }
         }

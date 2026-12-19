@@ -404,12 +404,13 @@ pub struct MetalWorkerPool<W: CanonicalParams> {
 /// Pool-owned MTL4 surface. The command buffer is re-created per forward
 /// (cheap — Metal pools internally). The shared event is monotonically
 /// signaled after each commit.
-/// A model's forward on Metal, bound: its binds, and the bytes of each worker's arena it runs in —
-/// its one-row bucket's colored arena's, which its values (placed as they are written, given back
-/// as they die) never pass.
+/// A model's forward on Metal, bound: its binds, the bytes of each worker's arena it runs in — its
+/// largest bucket's colored arena's, which its values (placed as they are written, given back as
+/// they die) never pass — and whether the device's GPU has the NAX matrix unit.
 struct GenFwd {
     binds: crate::run::Binds,
     arena_bytes: usize,
+    nax: bool,
 }
 
 struct Mtl4Pool {
@@ -937,9 +938,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             Some(sparse_plan),
         )
         .map_err(PoolBuildError::Worker)?;
-        // The one-row bucket's colored arena: what a decode step's tape takes.
-        let one_row = (picked.iter())
-            .filter(|(spec, _)| spec.bucket_m == 1)
+        // The largest bucket's colored arena: what its step's tape takes.
+        let largest = (picked.iter())
             .map(|(spec, _)| {
                 spec.arena_bytes
                     .iter()
@@ -947,9 +947,12 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                     .sum()
             })
             .max();
-        pool.genfwd = binds.zip(one_row).map(|(binds, bytes): (_, u64)| GenFwd {
+        let nax = crate::device::known_profile(&pool.device)
+            .is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+        pool.genfwd = binds.zip(largest).map(|(binds, bytes): (_, u64)| GenFwd {
             binds,
             arena_bytes: bytes as usize,
+            nax,
         });
         // The workers `new` spawned: each its arena.
         for w in pool.inner.lock().unwrap().available.iter_mut() {
@@ -1202,12 +1205,20 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
         >| {
-            // A one-row decode step of a model with a forward on Metal runs it; every other
-            // step plays its tape.
-            match (self.genfwd.as_ref().zip(pooled.genfwd.as_ref())).filter(|_| {
-                bucket.row().bucket_m == 1 && num_seqs == 1 && reads == ForwardReads::Outputs
-            }) {
-                Some((g, arena)) => self.encode_genfwd(g, arena, worker, runtime, bucket, enc),
+            // A step reading the outputs alone, of a model with a forward on Metal at its bucket,
+            // runs it; every other step plays its tape.
+            let genfwd = (self.genfwd.as_ref().zip(pooled.genfwd.as_ref()))
+                .filter(|_| reads == ForwardReads::Outputs)
+                .and_then(|(g, arena)| {
+                    let step = g.binds.step(bucket.row().bucket_m, g.nax)?;
+                    Some((step, g, arena))
+                });
+            match genfwd {
+                Some((step, g, arena)) => {
+                    worker.reach(bucket.picked()).map_err(ForwardError::Worker)?;
+                    let facts = worker.step_facts(bucket.tokens().get(), num_seqs, sampled_rows);
+                    self.encode_genfwd((step, g, arena), worker, runtime, (bucket, facts), enc)
+                }
                 None => worker
                     .run_bucket_mtl4(bucket, num_seqs, sampled_rows, reads, enc)
                     .map_err(ForwardError::Worker)?,
@@ -1236,15 +1247,14 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         Ok(())
     }
 
-    /// Encode a decode step's forward on Metal onto `enc`: its logits landed in the bucket's
-    /// terminal slot, where the pool reads them.
+    /// Encode a step's forward on Metal, `step` (its bucket's), onto `enc`: its logits landed in
+    /// the bucket's terminal slot, where the pool reads them.
     fn encode_genfwd(
         &self,
-        g: &GenFwd,
-        arena: &crate::residency::Pinned,
+        (step, g, arena): (crate::run::StepFn, &GenFwd, &crate::residency::Pinned),
         worker: &MetalWorker<W>,
         runtime: &RuntimeBindings,
-        bucket: &W::Bucket,
+        (bucket, facts): (&W::Bucket, crate::run::StepFacts),
         enc: &::objc2::runtime::ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
     ) where
         W: BakedBuckets,
@@ -1256,7 +1266,8 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             .newArgumentTableWithDescriptor_error(&desc)
             .expect("an argument table");
         let logits = worker.arena[bucket.row().terminal_slot as usize].gpuAddress();
-        let partials = worker.op_scratch().unwrap_or((0, 0));
+        use crate::tape::lowered::ScratchKind;
+        let scratch = |kind| worker.scratch_span(kind).unwrap_or((0, 0));
         let parts = crate::run::RunParts {
             enc,
             table: &table,
@@ -1264,16 +1275,21 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
             weights: &g.binds.addrs,
             rope: g.binds.rope,
             step: crate::run::Step {
-                num_tokens: 1,
-                num_seqs: 1,
-                kv_cap: self.pipelines.variant().cap.get(),
+                rows: bucket.row().bucket_m,
+                facts,
+                variant: self.pipelines.variant(),
+                live_blocks: (worker.kv_stage_max_blocks)
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                max_blocks: <W as ::scratchy_forward_compiler::CanonicalParams>::MAX_BLOCKS_PER_SEQ,
             },
             rt: runtime,
-            partials,
+            partials: scratch(ScratchKind::Moe),
+            roped_k: scratch(ScratchKind::RopedK),
             arena: (arena.gpuAddress(), arena.length() as u64),
         };
-        let (dispatches, fences, peak) = (g.binds.decode)(parts, logits);
-        tracing::trace!(dispatches, fences, peak, "genfwd decode step");
+        let (dispatches, fences, peak) = step(parts, logits);
+        let (rows, tokens) = (bucket.row().bucket_m, facts.num_tokens);
+        tracing::trace!(rows, tokens, dispatches, fences, peak, "genfwd step");
     }
 
     /// ONE command buffer on the pool's MTL4 queue, returned once the GPU is done with it

@@ -23,8 +23,9 @@ use objc2_metal::{
 use objc2_metal::MTLBuffer as _;
 
 use crate::interpreter::metal::runtime::RuntimeBindings;
+pub use crate::interpreter::metal::worker::StepFacts;
 use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedPipelineCache};
-use crate::tape::lowered::Fence;
+use crate::tape::lowered::{Fence, MScaling};
 use crate::tape::lowered::RuntimeBindingKind;
 pub use scratchy_ir::model_facts::ModelFacts;
 
@@ -359,13 +360,18 @@ impl Hazards {
     }
 }
 
-/// What the step is: its live rows and sequences, and the most KV blocks a sequence holds at the
-/// tape rung the pool picked (`KvCap`).
+/// What the step is: what its runtime gates ask of it (its live rows, sequences, sampled rows),
+/// the tape variant the pool picked (its KV cap rung, `KvCap`: the most KV blocks a sequence
+/// holds), and the blocks its longest sequence holds (`kv_stage_max_blocks`; 0 until the pool sets
+/// it, when a staging pass covers the model's bound, `max_blocks`).
 #[derive(Clone, Copy)]
 pub struct Step {
-    pub num_tokens: u32,
-    pub num_seqs: u32,
-    pub kv_cap: u32,
+    /// The bucket's rows: every grid scaled to the step's live rows is baked at them.
+    pub rows: u32,
+    pub facts: StepFacts,
+    pub variant: crate::tape::constants::TapeVariant,
+    pub live_blocks: u32,
+    pub max_blocks: u32,
 }
 
 /// What a model's ops read of it: constants of the model.
@@ -388,6 +394,9 @@ pub struct Launch<'k> {
     pub binds: &'k [(u8, u64)],
     pub reads: &'k [Span],
     pub writes: &'k [Span],
+    /// The grid's axis scaled to the step's live rows (and the one set to its sequences), as the
+    /// tape's command scales it.
+    pub scaling: Option<MScaling>,
 }
 
 /// What a run is made of: the step's encoder and argument table, the pipelines, the model's weight
@@ -402,6 +411,8 @@ pub struct RunParts<'a> {
     pub rt: &'a RuntimeBindings,
     /// The split attention's partials scratch: its address and bytes.
     pub partials: (u64, u64),
+    /// The rope-once pre-roped K scratch: its address and bytes.
+    pub roped_k: (u64, u64),
     pub arena: (u64, u64),
 }
 
@@ -417,6 +428,7 @@ pub struct Run<'a, M> {
     pub step: Step,
     rt: &'a RuntimeBindings,
     partials: Span,
+    roped_k: Span,
     arena: Rc<RefCell<Arena>>,
     hazards: RefCell<Hazards>,
     /// Each value a pending sum lands in, and the value it adds there: `add` defers to the norm
@@ -471,6 +483,7 @@ impl<'a, M> Run<'a, M> {
             step,
             rt,
             partials,
+            roped_k,
             arena,
         } = p;
         enc.setArgumentTable(Some(table));
@@ -483,6 +496,7 @@ impl<'a, M> Run<'a, M> {
             step,
             rt,
             partials: Span::new(partials.0, partials.1),
+            roped_k: Span::new(roped_k.0, roped_k.1),
             arena: Rc::new(RefCell::new(Arena::new(arena.0, arena.1))),
             hazards: RefCell::default(),
             pending: RefCell::default(),
@@ -510,6 +524,11 @@ impl<'a, M> Run<'a, M> {
     /// The split attention's partials.
     pub fn partials(&self) -> Span {
         self.partials
+    }
+
+    /// The rope-once pre-roped K.
+    pub fn roped_k(&self) -> Span {
+        self.roped_k
     }
 
     /// Defer a kernel.
@@ -603,8 +622,13 @@ impl<'a, M> Run<'a, M> {
             height: h as usize,
             depth: d as usize,
         };
+        let grid = crate::interpreter::metal::worker::scale_tg_for_num_tokens(
+            size(l.threadgroups),
+            l.scaling,
+            self.step.facts,
+        );
         self.enc
-            .dispatchThreadgroups_threadsPerThreadgroup(size(l.threadgroups), size(l.threads));
+            .dispatchThreadgroups_threadsPerThreadgroup(grid, size(l.threads));
         self.dispatches.set(self.dispatches.get() + 1);
         // A write over the embedded rows leaves them there no longer.
         let embedded = Span::new(self.embedded.get(), 1);
@@ -690,14 +714,29 @@ impl<'a, M> Run<'a, M> {
     }
 }
 
+/// Encode one step of a bucket's rows: the forward over `RunParts`, its logits landed at the
+/// address given; its dispatches, fences and arena peak.
+pub type StepFn = fn(RunParts<'_>, u64) -> (u32, u32, u64);
+
 /// A model's forward on Metal, bound at load: its tensors' addresses, its rotary tables', and its
-/// decode step.
+/// step at each bucket's rows.
 pub struct Binds {
     pub addrs: Vec<u64>,
     pub rope: u64,
-    /// Encode one decode step (one row): the forward over `RunParts`, its logits landed at the
-    /// address given; returns its dispatches, fences and arena peak.
-    pub decode: fn(RunParts<'_>, u64) -> (u32, u32, u64),
+    /// Each bucket's rows and its step.
+    pub steps: &'static [(u32, StepFn)],
+}
+
+impl Binds {
+    /// The step of a bucket of `rows` rows, on a device whose GPU has the NAX matrix unit when
+    /// `nax`: past a verify-sized bucket, the prefill attention is NAX's.
+    pub fn step(&self, rows: u32, nax: bool) -> Option<StepFn> {
+        let prefill = rows > crate::op_abi::METAL_VERIFY_ROWS;
+        (self.steps.iter())
+            .find(|(m, _)| *m == rows)
+            .filter(|_| nax || !prefill)
+            .map(|(_, f)| *f)
+    }
 }
 
 /// A model whose forward Metal runs: implemented by every model's emission, its
@@ -710,7 +749,7 @@ pub trait Forward: crate::interpreter::metal::BindSources {
     }
 }
 
-impl<M> Run<'_, M> {
+impl<M: Model> Run<'_, M> {
     /// The step's inputs at `T` rows.
     pub fn inputs<T>(&self) -> Inputs<T> {
         Inputs {
@@ -722,11 +761,13 @@ impl<M> Run<'_, M> {
         }
     }
 
-    /// Land the forward's result `out` at `at`: its deferred GEMM writes there.
+    /// Land the forward's result `out` at `at`: its deferred GEMM writes there, the step's
+    /// sampled rows then gathered to the front.
     pub fn land<T: Dim, D: Dim>(&self, out: Act<T, D>, at: u64) {
         let mut k = (self.take_lazy(&out.place))
             .expect("a forward's result is its lm_head GEMM, not yet encoded");
         k.out = Act::<T, D>::at(at).place;
         self.encode(k);
+        ops::gather_sampled_rows::<M, T, D>(self, at);
     }
 }

@@ -2776,7 +2776,7 @@ fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
 /// class's proportional rope (Gemma4's, mlx `ProportionalRoPE`, which rotates the first
 /// `rot_dim/2` lanes of EACH head half), with `i + head_dim/2`. Every writer and every rope on
 /// read takes it, so a cache's keys are read as they were written.
-fn rope_lanes(
+pub(crate) fn rope_lanes(
     p: &ModelFacts,
     class: &scratchy_ir::model_facts::HeadGeometry,
     is_global: bool,
@@ -2794,7 +2794,7 @@ fn rope_lanes(
 /// sliding one) re-ropes its span blocks' keys with, as their writer rotated them
 /// ([`rope_lanes`]); the kernels' slots 8, 17, 9 and 15. `None` when the model's keys are rotated
 /// at write (or it has no rope), which is byte-identical to non-spans.
-fn rope_on_read_params(
+pub(crate) fn rope_on_read_params(
     p: &ModelFacts,
     is_global: bool,
 ) -> Result<Option<(scratchy_ir::model_facts::RotWindow, RopeLanes)>, LoweringError> {
@@ -7194,16 +7194,16 @@ const THREADS_PER_GROUP: u32 = 256;
 /// (`fused_gate_up_silu_mul_gemm_steel_*_specialized`). 4 simdgroups
 /// per threadgroup × WM*WN = 2*2 placement → 32×32 output tile.
 /// Matches `STEEL_BM`/`STEEL_BN` in `shaders/fused_gate_up_silu_mul.metal`.
-const MLP_STEEL_TILE: u32 = 32;
+pub(crate) const MLP_STEEL_TILE: u32 = 32;
 
 /// Threads per threadgroup for the steel matrix variant.
 /// `WM * WN * 32 = 2 * 2 * 32 = 128`.
-const MLP_STEEL_THREADS: u32 = 128;
+pub(crate) const MLP_STEEL_THREADS: u32 = 128;
 
 /// Output rows per threadgroup for the M=1 decode variant
 /// (`fused_gate_up_silu_mul_decode_*_specialized`). Matches the
 /// MLX gemv port's `blockM = BM*SM*TM = 4`.
-const MLP_DECODE_BLOCK_M: u32 = 4;
+pub(crate) const MLP_DECODE_BLOCK_M: u32 = 4;
 
 /// A DFlash2 drafter kernel's symbol at the activation dtype.
 fn draft_pick(dtype: DequantDtype, f16: &'static str, bf16: &'static str) -> &'static str {
