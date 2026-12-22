@@ -8,10 +8,24 @@
 
 use syn::Ident;
 
-/// Top-level: the body of the `@forward` carrier `def`.
+/// Top-level: the `@forward` carrier `def`: its parameters, its body and what it returns.
 #[derive(Clone, Debug)]
 pub struct Ast {
+    /// `def f(p: T, …)`'s parameters, in order. Empty for `def f()`, whose inputs are the
+    /// prelude's free names.
+    pub params: Vec<Param>,
     pub statements: Vec<Stmt>,
+    /// The names its final `return` lists, in order: one for `return x`, several for
+    /// `return a, b`. Empty for a carrier with no `return`.
+    pub returns: Vec<Ident>,
+}
+
+/// One carrier parameter, `name: ty`.
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: Ident,
+    /// Its annotation: one identifier.
+    pub ty: Ident,
 }
 
 /// A statement in the DSL body.
@@ -27,6 +41,14 @@ pub enum Stmt {
     /// `(a, b, c) = expr` — tuple destructuring assignment.
     AssignTuple {
         targets: Vec<Ident>,
+        value: Expr,
+        /// As [`Stmt::Assign`]'s.
+        line: Option<u32>,
+    },
+    /// `target[index] = expr`: an indexed assignment, e.g. `kv[layer] = append(kv[layer], k, v)`.
+    AssignIndex {
+        target: Ident,
+        index: Ident,
         value: Expr,
         /// As [`Stmt::Assign`]'s.
         line: Option<u32>,
@@ -108,8 +130,13 @@ pub enum Expr {
     /// enclosing loop variable) at the parse level; validation of
     /// that restriction happens in a later pass.
     Index { target: Box<Expr>, index: Ident },
-    /// A named op call, e.g. `gemm(x, w)`.
-    Call { op: Ident, args: Vec<Expr> },
+    /// A named op call, e.g. `gemm(x, w)` or `rmsnorm(x, w, eps=rms_norm_eps)`: its positional
+    /// arguments, then its keyword arguments in source order.
+    Call {
+        op: Ident,
+        args: Vec<Expr>,
+        kwargs: Vec<(Ident, Expr)>,
+    },
     /// `lhs * rhs` (SwiGLU `gate * up`). Tensor × tensor.
     Mul { lhs: Box<Expr>, rhs: Box<Expr> },
     /// `lhs + rhs`. Admitted when the RHS (or LHS) is a scalar

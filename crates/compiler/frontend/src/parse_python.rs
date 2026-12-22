@@ -12,24 +12,31 @@
 //!
 //! Dialect (a strict subset of Python):
 //!   - `import` / `from` lines (ignored — they are the oracle's).
-//!   - one `@forward` / `@vision_forward(...)`-decorated `def f():`,
-//!     the decorator carrying the compile metadata: `workloads = [...]`,
-//!     `sk_buckets = [...]`, `pixel_pack = path`, `processor = path`.
+//!   - one `@forward` / `@vision_forward(...)`-decorated `def f():` or
+//!     `def f(p: T, …):`, the decorator carrying the compile metadata:
+//!     `workloads = [...]`, `sk_buckets = [...]`, `pixel_pack = path`,
+//!     `processor = path`. Every parameter is annotated with one identifier.
 //!   - `name = expr`            → [`Stmt::Assign`]
 //!   - `(a, b) = expr`          → [`Stmt::AssignTuple`]
+//!   - `name[ivar] = expr`      → [`Stmt::AssignIndex`]
 //!   - `for ivar in range(b):`  → [`Stmt::For`]
 //!   - `if <pred>:` / `else:`   → [`Stmt::If`]
-//!   - a final `return <ident>` naming the last assigned value.
+//!   - a final `return <ident>` naming the last assigned value, or
+//!     `return a, b, …` listing several names.
 //!   - exprs: calls, attribute chains, `[ivar]` indexing, `*`/`+`,
 //!     numeric literals, list literals (only inside reshape / the
-//!     `in` predicate).
+//!     `in` predicate). In a carrier with parameters a call may end in
+//!     keyword arguments, `op(a, b, name=expr)`.
 //!   - comments, docstrings, `;`-separated statements, and bracketed
 //!     line continuation.
 //!
 //! Anything else — classes, comprehensions, walrus, star-args, keyword
-//! args, `while`, `try`, one-line suites, tabs — is a loud error.
+//! args in a `def f():` carrier, `while`, `try`, one-line suites, tabs —
+//! is a loud error. The parser checks forms, never names: whether a
+//! returned name, an assignment target or an index resolves is not its
+//! check.
 
-use crate::ast::{Ast, BoolExpr, BoundExpr, DimSpec, Expr, InSet, Stmt};
+use crate::ast::{Ast, BoolExpr, BoundExpr, DimSpec, Expr, InSet, Param, Stmt};
 use proc_macro2::Span;
 use std::fmt;
 
@@ -64,6 +71,8 @@ pub fn parse_python_file(text: &str) -> Result<PythonCarrier, String> {
         toks: lex(text)?,
         i: 0,
         span: Span::call_site(),
+        kwargs: false,
+        returns: Vec::new(),
     };
     let mut carrier = None;
     loop {
@@ -523,6 +532,10 @@ struct Parser {
     toks: Vec<(Tok, Pos)>,
     i: usize,
     span: Span,
+    /// Whether a call may take keyword arguments: only in a carrier with parameters.
+    kwargs: bool,
+    /// The names the carrier's final `return` lists.
+    returns: Vec<syn::Ident>,
 }
 
 impl Parser {
@@ -598,7 +611,7 @@ impl Parser {
 
     // ── top level ──
 
-    /// Decorators + `def name():` + body. `prior` is the carrier
+    /// Decorators + `def name(params):` + body. `prior` is the carrier
     /// already seen, if any — a second `def` is an error.
     fn carrier(&mut self, prior: Option<PythonCarrier>) -> Result<PythonCarrier, String> {
         if prior.is_some() {
@@ -625,18 +638,42 @@ impl Parser {
         self.bump();
         let arch_name = self.name("the carrier's name")?;
         self.expect_op("(")?;
-        if !self.eat_op(")") {
-            return Err(err(
-                self.at(),
-                "the carrier `def` takes no parameters — its inputs are the prelude's free names",
-            ));
-        }
+        let params = self.params()?;
+        self.kwargs = !params.is_empty();
         let mut carrier = carrier_meta(arch_name, &decorators, def_at)?;
         self.expect_op(":")?;
         self.expect(&Tok::Newline, "a line break after `:`")?;
         self.expect(&Tok::Indent, "an indented block")?;
+        carrier.ast.params = params;
         carrier.ast.statements = self.block(true)?;
+        carrier.ast.returns = std::mem::take(&mut self.returns);
         Ok(carrier)
+    }
+
+    /// The carrier's parameters after the `(`, through the `)`: `name: ty (, name: ty)* [,]`, or
+    /// none. Every parameter is annotated with one identifier.
+    fn params(&mut self) -> Result<Vec<Param>, String> {
+        let mut params = Vec::new();
+        while !self.eat_op(")") {
+            let at = self.at();
+            let name = self.name("a parameter name")?;
+            if !self.eat_op(":") {
+                return Err(err(
+                    at,
+                    format!("parameter `{name}` must be annotated with its type: `{name}: T`"),
+                ));
+            }
+            let ty = self.name("the parameter's type (one identifier)")?;
+            params.push(Param {
+                name: ident(&name, self.span),
+                ty: ident(&ty, self.span),
+            });
+            if !self.eat_op(",") {
+                self.expect_op(")")?;
+                break;
+            }
+        }
+        Ok(params)
     }
 
     // ── statements ──
@@ -724,7 +761,7 @@ impl Parser {
         if self.is_op("=") {
             return Err(err(self.at(), "chained assignment is not part of the DSL"));
         }
-        let value = lower_expr(&value, self.span)?;
+        let value = lower_expr(&value, self.span, self.kwargs)?;
         match lhs {
             PyExpr::Name(n, at) => Ok(Some(Stmt::Assign {
                 target: ident(&n, self.span),
@@ -748,9 +785,25 @@ impl Parser {
                     line: Some(at.line),
                 }))
             }
+            PyExpr::Subscript {
+                value: target,
+                index,
+                at,
+            } => match (*target, *index) {
+                (PyExpr::Name(n, _), PyExpr::Name(i, _)) => Ok(Some(Stmt::AssignIndex {
+                    target: ident(&n, self.span),
+                    index: ident(&i, self.span),
+                    value,
+                    line: Some(at.line),
+                })),
+                _ => Err(err(
+                    at,
+                    "an indexed assignment target is `name[index]`, each a plain identifier",
+                )),
+            },
             other => Err(err(
                 other.at(),
-                "assignment target must be an identifier or a tuple of identifiers",
+                "assignment target must be an identifier, `name[index]` or a tuple of identifiers",
             )),
         }
     }
@@ -804,30 +857,41 @@ impl Parser {
     }
 
     /// `return <ident>` — marks the forward's output, which is the
-    /// last assigned value. Admitted only as the terminal statement,
-    /// and only naming that value. Emits no statement.
+    /// last assigned value — or `return a, b, …`, which lists several
+    /// names. Admitted only as the terminal statement; the single form
+    /// names only that value. Emits no statement: the names are the
+    /// carrier's [`Ast::returns`].
     fn return_stmt(&mut self, prior: &[Stmt]) -> Result<(), String> {
         let at = self.bump().1;
-        let name = match self.peek() {
+        let names: Option<Vec<String>> = match self.peek() {
             Tok::Newline => None,
             _ => match self.expr_or_tuple()? {
-                PyExpr::Name(n, _) => Some(n),
+                PyExpr::Name(n, _) => Some(vec![n]),
+                PyExpr::Tuple(elts, _) if elts.len() >= 2 => (elts.into_iter())
+                    .map(|el| match el {
+                        PyExpr::Name(n, _) => Some(n),
+                        _ => None,
+                    })
+                    .collect(),
                 _ => None,
             },
         };
-        let Some(name) = name else {
+        let Some(names) = names else {
             return Err(err(
                 at,
-                "`return <ident>` must name the forward's final value",
+                "`return <ident>` must name the forward's final value, or `return a, b, …` its values",
             ));
         };
         self.expect(&Tok::Newline, "end of line")?;
-        if !matches!(prior.last(), Some(Stmt::Assign { target, .. }) if target == name.as_str()) {
+        if let [name] = names.as_slice()
+            && !matches!(prior.last(), Some(Stmt::Assign { target, .. }) if target == name.as_str())
+        {
             return Err(err(
                 at,
                 format!("`return {name}` must name the value the preceding statement assigned"),
             ));
         }
+        self.returns = names.iter().map(|n| ident(n, self.span)).collect();
         if self.peek() != &Tok::Dedent {
             return Err(err(
                 self.at(),
@@ -1091,7 +1155,9 @@ fn carrier_meta(
 ) -> Result<PythonCarrier, String> {
     let mut carrier = PythonCarrier {
         ast: Ast {
+            params: Vec::new(),
             statements: Vec::new(),
+            returns: Vec::new(),
         },
         arch_name,
         vision: false,
@@ -1294,7 +1360,8 @@ fn lower_bool(e: &PyExpr, span: Span) -> Result<BoolExpr, String> {
     }
 }
 
-fn lower_expr(e: &PyExpr, span: Span) -> Result<Expr, String> {
+/// `kw`: whether a call may take keyword arguments (a carrier with parameters).
+fn lower_expr(e: &PyExpr, span: Span, kw: bool) -> Result<Expr, String> {
     match e {
         // A simple identifier — `hidden_states`, `input_ids`.
         PyExpr::Name(n, _) => Ok(Expr::Var(ident(n, span))),
@@ -1313,7 +1380,7 @@ fn lower_expr(e: &PyExpr, span: Span) -> Result<Expr, String> {
                 ));
             };
             Ok(Expr::Index {
-                target: Box::new(lower_expr(value, span)?),
+                target: Box::new(lower_expr(value, span, kw)?),
                 index: ident(i, span),
             })
         }
@@ -1322,7 +1389,7 @@ fn lower_expr(e: &PyExpr, span: Span) -> Result<Expr, String> {
             args,
             kwargs,
             at,
-        } => lower_call(func, args, kwargs, *at, span),
+        } => lower_call(func, args, kwargs, *at, span, kw),
         // `gate * up` / `w + 1.0`.
         PyExpr::BinOp {
             op: op @ (BinOp::Mul | BinOp::Add),
@@ -1330,8 +1397,8 @@ fn lower_expr(e: &PyExpr, span: Span) -> Result<Expr, String> {
             rhs,
             ..
         } => {
-            let lhs = Box::new(lower_expr(lhs, span)?);
-            let rhs = Box::new(lower_expr(rhs, span)?);
+            let lhs = Box::new(lower_expr(lhs, span, kw)?);
+            let rhs = Box::new(lower_expr(rhs, span, kw)?);
             Ok(if *op == BinOp::Mul {
                 Expr::Mul { lhs, rhs }
             } else {
@@ -1361,13 +1428,22 @@ fn lower_call(
     kwargs: &[(String, PyExpr)],
     at: Pos,
     span: Span,
+    kw: bool,
 ) -> Result<Expr, String> {
-    if !kwargs.is_empty() {
+    if !kwargs.is_empty() && !kw {
         return Err(err(at, "keyword arguments are not part of the DSL"));
     }
     let PyExpr::Name(op, _) = func else {
         return Err(err(func.at(), "call target must be a plain op name"));
     };
+    if !kwargs.is_empty()
+        && matches!(
+            op.as_str(),
+            "sqrt" | "sqrt_bf16" | "scalar" | "recip_scalar" | "reshape" | "split"
+        )
+    {
+        return Err(err(at, format!("`{op}` takes no keyword arguments")));
+    }
     let name_arg = |usage: &str| match args {
         [PyExpr::Name(n, _)] => Ok(ident(n, span)),
         _ => Err(err(at, usage)),
@@ -1386,7 +1462,7 @@ fn lower_call(
             recip: op == "recip_scalar",
         }),
         ("reshape", [source, shape]) => Ok(Expr::Reshape {
-            source: Box::new(lower_expr(source, span)?),
+            source: Box::new(lower_expr(source, span, kw)?),
             target_shape: lower_dims(shape, span)?,
         }),
         ("reshape", _) => Err(err(
@@ -1395,7 +1471,7 @@ fn lower_call(
         )),
         ("split", [source, PyExpr::List(widths, _)]) => match widths.as_slice() {
             [wa, wb] => Ok(Expr::Split {
-                source: Box::new(lower_expr(source, span)?),
+                source: Box::new(lower_expr(source, span, kw)?),
                 widths: [lower_dim(wa, span)?, lower_dim(wb, span)?],
             }),
             _ => Err(err(
@@ -1411,8 +1487,12 @@ fn lower_call(
             op: ident(op, span),
             args: args
                 .iter()
-                .map(|a| lower_expr(a, span))
+                .map(|a| lower_expr(a, span, kw))
                 .collect::<Result<_, _>>()?,
+            kwargs: kwargs
+                .iter()
+                .map(|(key, value)| Ok((ident(key, span), lower_expr(value, span, kw)?)))
+                .collect::<Result<_, String>>()?,
         }),
     }
 }
@@ -1512,7 +1592,7 @@ mod tests {
         match &ast.statements[0] {
             Stmt::Assign {
                 target,
-                value: Expr::Call { op, args },
+                value: Expr::Call { op, args, .. },
                 ..
             } => {
                 assert_eq!(target.to_string(), "x");
@@ -2101,5 +2181,136 @@ mod tests {
         // (`return logits` is the torch costume's output marker; it
         // does not become a statement).
         assert_eq!(ast.statements.len(), 4);
+    }
+
+    /// `dsl/llama.py`, the first carrier written with parameters, keyword arguments, an indexed
+    /// assignment and two returns.
+    fn llama() -> Ast {
+        parse(include_str!("../../../models/arch/dsl/llama.py"))
+    }
+
+    #[test]
+    fn llama_declares_its_parameters() {
+        let params: Vec<(String, String)> = (llama().params.iter())
+            .map(|p| (p.name.to_string(), p.ty.to_string()))
+            .collect();
+        let want = [
+            ("input_ids", "Tokens"),
+            ("positions", "Positions"),
+            ("kv", "Kv"),
+            ("slots", "Slots"),
+            ("blocks", "Blocks"),
+        ];
+        assert_eq!(
+            params,
+            want.map(|(name, ty)| (name.to_string(), ty.to_string()))
+        );
+    }
+
+    #[test]
+    fn llama_assigns_its_state_by_index() {
+        let ast = llama();
+        let Some(Stmt::For { ivar, body, .. }) = ast.statements.get(2) else {
+            panic!(
+                "expected the layer loop third, got {:?}",
+                ast.statements.get(2)
+            );
+        };
+        let appends: Vec<_> = (body.iter())
+            .filter_map(|s| match s {
+                Stmt::AssignIndex {
+                    target,
+                    index,
+                    value: Expr::Call { op, args, .. },
+                    ..
+                } => Some((target.to_string(), index, op.to_string(), args.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(appends.len(), 1, "{appends:?}");
+        let (target, index, op, args) = &appends[0];
+        assert_eq!((target.as_str(), op.as_str(), *args), ("kv", "append", 4));
+        assert_eq!(*index, ivar);
+    }
+
+    #[test]
+    fn llama_writes_eps_at_each_rmsnorm() {
+        fn rmsnorms<'a>(e: &'a Expr, out: &mut Vec<&'a [(syn::Ident, Expr)]>) {
+            match e {
+                Expr::Call { op, args, kwargs } => {
+                    if op == "rmsnorm" {
+                        out.push(kwargs);
+                    }
+                    args.iter().for_each(|a| rmsnorms(a, out));
+                }
+                Expr::Mul { lhs, rhs } | Expr::Add { lhs, rhs } => {
+                    rmsnorms(lhs, out);
+                    rmsnorms(rhs, out);
+                }
+                _ => {}
+            }
+        }
+        fn walk<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a [(syn::Ident, Expr)]>) {
+            for s in stmts {
+                match s {
+                    Stmt::Assign { value, .. }
+                    | Stmt::AssignTuple { value, .. }
+                    | Stmt::AssignIndex { value, .. } => rmsnorms(value, out),
+                    Stmt::For { body, .. } => walk(body, out),
+                    Stmt::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        walk(then_body, out);
+                        walk(else_body, out);
+                    }
+                }
+            }
+        }
+        let ast = llama();
+        let mut found = Vec::new();
+        walk(&ast.statements, &mut found);
+        assert_eq!(found.len(), 3, "the two per-layer norms and the final one");
+        for kwargs in found {
+            let [(key, Expr::Var(value))] = kwargs else {
+                panic!("expected `eps=<name>`, got {kwargs:?}");
+            };
+            assert_eq!(
+                (key.to_string(), value.to_string()),
+                ("eps".into(), "rms_norm_eps".into())
+            );
+        }
+    }
+
+    #[test]
+    fn llama_returns_its_logits_and_its_state() {
+        let returns: Vec<String> = llama().returns.iter().map(|r| r.to_string()).collect();
+        assert_eq!(returns, ["logits", "kv"]);
+    }
+
+    #[test]
+    fn single_return_is_recorded() {
+        let ast = parse("@forward\ndef f():\n    x = y\n    return x\n");
+        assert!(ast.params.is_empty());
+        assert_eq!(ast.returns.len(), 1);
+        assert_eq!(ast.returns[0], "x");
+    }
+
+    #[test]
+    fn unannotated_parameter_is_rejected() {
+        let e = parse_err("@forward\ndef f(x):\n    y = x\n");
+        assert!(e.starts_with("line 2:7:"), "{e}");
+        assert!(e.contains("parameter `x` must be annotated"), "{e}");
+    }
+
+    #[test]
+    fn keyword_before_positional_is_rejected() {
+        let e = parse_err("@forward\ndef f(x: T):\n    y = g(k=x, x)\n");
+        assert!(e.starts_with("line 3:16:"), "{e}");
+        assert!(
+            e.contains("positional argument follows keyword argument"),
+            "{e}"
+        );
     }
 }

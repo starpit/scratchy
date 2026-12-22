@@ -7,23 +7,20 @@ import torch.nn.functional as F
 
 
 @forward
-def llama():
+def llama(input_ids: Tokens, positions: Positions, kv: Kv, slots: Slots, blocks: Blocks):
+    rotary = rope_table(rope_theta, head_dim, rope_scaling)
     hidden_states = embed(input_ids, embed_tokens)
     for layer in range(num_hidden_layers):
-        normed = rmsnorm(hidden_states, input_layernorm[layer])
-        q = gemm(normed, self_attn.q_proj[layer])
-        k = gemm(normed, self_attn.k_proj[layer])
+        normed = rmsnorm(hidden_states, input_layernorm[layer], eps=rms_norm_eps)
+        q = rope(gemm(normed, self_attn.q_proj[layer]), positions, rotary)
+        k = rope(gemm(normed, self_attn.k_proj[layer]), positions, rotary)
         v = gemm(normed, self_attn.v_proj[layer])
-        (q, k, v) = rope_append(q, k, v, positions, rotary, kv_cache[layer])
-        attn = attention(q, k, v, kv_cache[layer], block_table)
-        oproj = gemm(attn, self_attn.o_proj[layer])
-        hidden_states = add(oproj, hidden_states)
-
-        normed2 = rmsnorm(hidden_states, post_attention_layernorm[layer])
+        kv[layer] = append(kv[layer], k, v, slots)
+        attn = attention(q, kv[layer], blocks)
+        hidden_states = add(gemm(attn, self_attn.o_proj[layer]), hidden_states)
+        normed2 = rmsnorm(hidden_states, post_attention_layernorm[layer], eps=rms_norm_eps)
         gate = silu(gemm(normed2, mlp.gate_proj[layer]))
         up = gemm(normed2, mlp.up_proj[layer])
-        down = gemm(gate * up, mlp.down_proj[layer])
-        hidden_states = add(down, hidden_states)
-    normed = rmsnorm(hidden_states, norm)
-    logits = gemm(normed, lm_head)
-    return logits
+        hidden_states = add(gemm(gate * up, mlp.down_proj[layer]), hidden_states)
+    logits = gemm(rmsnorm(hidden_states, norm, eps=rms_norm_eps), lm_head)
+    return logits, kv
