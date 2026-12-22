@@ -14,6 +14,10 @@
 //! Emits the device type, and the target's `Device` trait with one const per fact, which the
 //! type implements with the declared expressions. A fact may be an expression of the type's
 //! const parameters.
+//!
+//! It also emits what the device's kernels are written against, in the target's crate: `Value`,
+//! a value's element and shape; `Scalar`, a number a claim reads; and `Kernel`, one launch of a
+//! kernel at one use. `kernel!` implements `Kernel`, and a forward's values implement `Value`.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -77,6 +81,34 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         /// The target's device: its hardware facts.
         pub trait Device {
             #(#declared)*
+        }
+
+        /// A value the device's kernels read or write: its element and its shape. Each use of
+        /// a kernel is generic over the values it claims.
+        pub trait Value {
+            type Elem;
+            const ROWS: u64;
+            const COLS: u64;
+        }
+
+        /// A number a claim reads off the forward, such as an `eps`.
+        pub trait Scalar {
+            const VALUE: f64;
+        }
+
+        /// One launch of a kernel at one use: what the device's compiler builds it from (its
+        /// library, its symbol and each constant it sets, by kind), whether the use is one
+        /// the kernel takes, and the grid it runs over.
+        pub trait Kernel {
+            const LIBRARY: &'static str;
+            const SYMBOL: &'static str;
+            const UINTS: &'static [(&'static str, u64)];
+            const INTS: &'static [(&'static str, i64)];
+            const FLOATS: &'static [(&'static str, f64)];
+            const BOOLS: &'static [(&'static str, bool)];
+            const REQUIRES: bool;
+            const INSTANCES: [u64; 3];
+            const LANES: [u64; 3];
         }
 
         #[doc = #doc]

@@ -9,6 +9,7 @@ pub mod embed;
 pub mod fused_add_rmsnorm;
 pub mod fused_gate_up_silu_mul;
 pub mod gemm;
+pub mod launch;
 pub mod rmsnorm;
 pub mod rope;
 pub mod row_program;
@@ -33,6 +34,11 @@ scratchy_inference_macros::workload! {
         PAGE_ROWS = 16,
     }
 }
+
+/// The head dims a coded KV row has: the codec of `shaders/kv_int8.h` covers a head of this
+/// many lanes.
+pub const CODED_HEAD_MIN: u64 = 64;
+pub const CODED_HEAD_MAX: u64 = 512;
 
 /// The most rows a step's residual add and norm run as one program in registers; past them
 /// the fused kernel runs.

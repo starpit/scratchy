@@ -137,13 +137,6 @@ impl StateOf {
     fn facts(&self) -> syn::Path {
         self.beside(&format!("{}Facts", self.kind_name()))
     }
-
-    /// A buffer's type, as `state!` names it. A part held in one buffer is named alone.
-    fn store(&self, part: &Ident, store: Option<&Ident>) -> syn::Path {
-        let part = type_name(&part.to_string());
-        let store = store.map_or(String::new(), |store| type_name(&store.to_string()));
-        self.beside(&format!("{}{part}{store}", self.kind_name()))
-    }
 }
 
 fn parse_states(input: ParseStream) -> Result<Vec<StateOf>> {
@@ -172,24 +165,10 @@ fn parse_states(input: ParseStream) -> Result<Vec<StateOf>> {
 }
 
 struct Symbols {
-    /// What picks the symbol: each an operand's element, or a count of the use.
-    of: Vec<Picked>,
-    /// Each arm: an element's name or a count for each, then the symbol.
-    arms: Vec<(Vec<Pick>, Ident)>,
-}
-
-/// What a symbol is picked by.
-enum Picked {
-    /// `elem(x)`: an operand's element.
-    Elem(Ident),
-    /// Any other expression: a count of the use.
-    Count(Expr),
-}
-
-/// One arm's value of a [`Picked`].
-enum Pick {
-    Elem(Ident),
-    Count(syn::LitInt),
+    /// The operands whose elements pick the symbol.
+    of: Vec<Ident>,
+    /// Each arm: an element's name for each, then the symbol.
+    arms: Vec<(Vec<Ident>, Ident)>,
 }
 
 /// An op of the claimed subtree, over operands and nested ops.
@@ -459,13 +438,6 @@ fn parse_constants(body: ParseStream) -> Result<Vec<Const>> {
 
 /// `elem(x)` → `x`.
 fn elem_of(e: &Expr) -> Result<Ident> {
-    match picked(e) {
-        Picked::Elem(operand) => Ok(operand),
-        Picked::Count(_) => Err(Error::new_spanned(e, "expected `elem(<operand>)`")),
-    }
-}
-
-fn picked(e: &Expr) -> Picked {
     if let Expr::Call(call) = e
         && let Expr::Path(func) = &*call.func
         && func.path.is_ident("elem")
@@ -473,9 +445,9 @@ fn picked(e: &Expr) -> Picked {
         && call.args.len() == 1
         && let Some(operand) = arg.path.get_ident()
     {
-        return Picked::Elem(operand.clone());
+        return Ok(operand.clone());
     }
-    Picked::Count(e.clone())
+    Err(Error::new_spanned(e, "expected `elem(<operand>)`"))
 }
 
 fn parse_symbols(input: ParseStream) -> Result<Symbols> {
@@ -486,9 +458,9 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
     let mut stated: Option<String> = None;
     while !input.is_empty() {
         let lhs: Expr = input.parse()?;
-        let of: Vec<Picked> = match &lhs {
-            Expr::Tuple(t) => t.elems.iter().map(picked).collect(),
-            other => vec![picked(other)],
+        let of: Vec<Ident> = match &lhs {
+            Expr::Tuple(t) => t.elems.iter().map(elem_of).collect::<Result<_>>()?,
+            other => vec![elem_of(other)?],
         };
         let spelled = quote!(#lhs).to_string();
         match &stated {
@@ -499,38 +471,25 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
             Some(first) if *first != spelled => {
                 return Err(Error::new_spanned(
                     &lhs,
-                    "every arm picks by the same elements and counts",
+                    "every arm picks by the same elements",
                 ));
             }
             Some(_) => {}
         }
         input.parse::<Token![=]>()?;
-        let pick = |input: ParseStream| -> Result<Pick> {
-            match input.peek(syn::LitInt) {
-                true => Ok(Pick::Count(input.parse()?)),
-                false => Ok(Pick::Elem(input.parse()?)),
-            }
-        };
-        let picks: Vec<Pick> = if input.peek(syn::token::Paren) {
+        let picks: Vec<Ident> = if input.peek(syn::token::Paren) {
             let inner;
             parenthesized!(inner in input);
-            Punctuated::<Pick, Token![,]>::parse_terminated_with(&inner, pick)?
+            Punctuated::<Ident, Token![,]>::parse_terminated(&inner)?
                 .into_iter()
                 .collect()
         } else {
-            vec![pick(input)?]
+            vec![input.parse()?]
         };
-        let fits = picks.len() == symbols.of.len()
-            && (picks.iter().zip(&symbols.of)).all(|pair| {
-                matches!(
-                    pair,
-                    (Pick::Elem(_), Picked::Elem(_)) | (Pick::Count(_), Picked::Count(_))
-                )
-            });
-        if !fits {
+        if picks.len() != symbols.of.len() {
             return Err(Error::new_spanned(
                 &lhs,
-                "an arm states an element for each `elem(..)` and a count for each other",
+                "an arm states an element for each `elem(..)`",
             ));
         }
         input.parse::<Token![=>]>()?;
@@ -1017,10 +976,10 @@ impl Decl {
     fn generic(&self, operand: &Ident, kind: Operand) -> Result<(Ident, TokenStream)> {
         let ty = param(operand);
         Ok(match kind {
-            Operand::Value => (ty.clone(), quote!(#ty: ::scratchy_inference::kernel::Value)),
+            Operand::Value => (ty.clone(), quote!(#ty: crate::Value)),
             Operand::Scalar => (
                 ty.clone(),
-                quote!(#ty: ::scratchy_inference::kernel::Scalar),
+                quote!(#ty: crate::Scalar),
             ),
             Operand::State => {
                 let facts = self.state(operand)?.facts();
@@ -1071,7 +1030,7 @@ impl Decl {
                 let (ty, _) = self.generic(&state.operand, Operand::State)?;
                 let kind = &state.kind;
                 let unit = format_ident!("{}", unit.to_string().to_uppercase(), span = unit.span());
-                Ok(quote!(<#kind<#ty>>::#unit.get()))
+                Ok(quote!(<#kind<#ty>>::#unit))
             }
             // `kv.keys[1]`: an extent of a state's part.
             Expr::Index(at) => {
@@ -1099,7 +1058,7 @@ impl Decl {
                 let kind = &state.kind;
                 let part = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
                 let index = &at.index;
-                Ok(quote!(<#kind<#ty>>::#part[#index].get()))
+                Ok(quote!(<#kind<#ty>>::#part[#index]))
             }
             other => Err(Error::new_spanned(
                 other,
@@ -1164,7 +1123,7 @@ impl Decl {
                     match self.operand(name) {
                         Some(Operand::Scalar) => {
                             let ty = param(name);
-                            Ok(quote!(<#ty as ::scratchy_inference::kernel::Scalar>::VALUE))
+                            Ok(quote!(<#ty as crate::Scalar>::VALUE))
                         }
                         _ => Err(Error::new(
                             name.span(),
@@ -1192,7 +1151,7 @@ impl Decl {
                     {
                         let ty = self.value(&v.path.segments[0].ident)?;
                         let extent = format_ident!("{}", extent.to_uppercase());
-                        Ok(quote!(<#ty as ::scratchy_inference::kernel::Value>::#extent.get()))
+                        Ok(quote!(<#ty as crate::Value>::#extent))
                     }
                     // A count as a float, for a constant the kernel reads as one.
                     ("float", [n]) => {
@@ -1205,7 +1164,7 @@ impl Decl {
                         let args = (args.iter())
                             .map(|a| self.expr(stage, a))
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
+                        Ok(math(func, &args))
                     }
                     ("rows" | "cols" | "float" | "min" | "max" | "round_up" | "div_ceil", _)
                     | ("next_power_of_two" | "rsqrt" | "clamp", _) => Err(Error::new_spanned(
@@ -1308,64 +1267,80 @@ pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
     }
 }
 
-/// The format an element's name states.
-fn format_of(elem: &Ident) -> Result<TokenStream> {
-    let format = match elem.to_string().as_str() {
-        "f16" => "F16",
-        "bf16" => "Bf16",
-        "f32" => "F32",
-        "u32" => "U32",
-        "i32" => "I32",
-        "i8" => "I8",
-        "u8" => "U8",
-        _ => {
-            return Err(Error::new(
-                elem.span(),
-                "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`",
-            ));
-        }
-    };
-    let format = format_ident!("{format}");
-    Ok(quote!(::scratchy_inference::kernel::Format::#format))
+/// A function of counts a declaration is written in, as a const expression.
+fn math(func: &Ident, args: &[TokenStream]) -> TokenStream {
+    match (func.to_string().as_str(), args) {
+        ("min", [a, b]) => quote!({
+            let (a, b): (u64, u64) = (#a, #b);
+            if a < b { a } else { b }
+        }),
+        ("max", [a, b]) => quote!({
+            let (a, b): (u64, u64) = (#a, #b);
+            if a > b { a } else { b }
+        }),
+        ("round_up", [n, to]) => quote!({
+            let (n, to): (u64, u64) = (#n, #to);
+            n.div_ceil(to) * to
+        }),
+        ("div_ceil", [n, by]) => quote!(u64::div_ceil(#n, #by)),
+        ("next_power_of_two", [n]) => quote!(u64::next_power_of_two(#n)),
+        ("clamp", [n, low, high]) => quote!({
+            let (n, low, high): (u64, u64, u64) = (#n, #low, #high);
+            let under = if n < high { n } else { high };
+            if under > low { under } else { low }
+        }),
+        // `1 / sqrt(n)` as the single-precision value a kernel computes: the root is taken
+        // exactly, of the count widened, and rounded once.
+        ("rsqrt", [n]) => quote!({
+            let n: u64 = #n;
+            assert!(n > 0, "no root of zero");
+            let wide = (n as u128) << 60;
+            let root = wide.isqrt();
+            let sticky = (root * root != wide) as u128;
+            let root = (root | sticky) as f32 / (1u64 << 30) as f32;
+            (1.0 / root) as f64
+        }),
+        _ => unreachable!("the caller matched the function and its arity"),
+    }
 }
 
-/// One launch's items: its type, its symbol, its constants and its `Kernel` impl. `earlier` are
-/// the values the launches before it write, `launches` the types of the kernel's launches.
+/// How a launch names a state's buffer: the accessor `state!` emits for it.
+fn accessor(part: &Ident, store: Option<&Ident>) -> Ident {
+    match store {
+        Some(store) => format_ident!("{part}_{store}"),
+        None => part.clone(),
+    }
+}
+
+/// One launch's items: its type, the trait its symbol is picked by, its constants and its
+/// `Kernel` impl. `earlier` are the values the launches before it write.
 fn expand_stage(
     decl: &Decl,
     stage: &Stage,
     ty: &Ident,
     doc: &str,
     earlier: &[&Ident],
-    launches: &[Ident],
+    first: bool,
 ) -> Result<TokenStream> {
     let library = &stage.library;
 
-    // The symbol, by the formats of the operands `symbols` names: the one stated for them, or
-    // none.
-    let mut symbol_arms = Vec::new();
+    // The symbol is picked by the elements of the operands `symbols` names: rustc resolves
+    // it, and a use at elements no arm states does not compile.
+    let symbol_trait = format_ident!("{ty}Symbol");
+    let mut symbol_impls = Vec::new();
     for (picks, symbol) in &stage.symbols.arms {
-        let picks = (picks.iter())
-            .map(|pick| match pick {
-                Pick::Elem(elem) => format_of(elem),
-                Pick::Count(count) => {
-                    let count: u64 = count.base10_parse()?;
-                    Ok(quote!(#count))
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let elems = picks.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
         let symbol = symbol.to_string();
-        symbol_arms.push(quote!((#(#picks,)*) => (#symbol, true),));
+        symbol_impls.push(quote! {
+            impl #symbol_trait for (#(#elems,)*) {
+                const SYMBOL: &'static str = #symbol;
+            }
+        });
     }
-    let symbol_of = (stage.symbols.of.iter())
-        .map(|picked| match picked {
-            Picked::Elem(operand) => (decl.value(operand)).map(|ty| {
-                quote! {
-                    <<#ty as ::scratchy_inference::kernel::Value>::Elem
-                        as ::scratchy_inference::kernel::Element>::FORMAT
-                }
-            }),
-            Picked::Count(count) => decl.expr(stage, count),
+    let picked = (stage.symbols.of.iter())
+        .map(|operand| {
+            let ty = decl.value(operand)?;
+            Ok(quote!(<#ty as crate::Value>::Elem))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -1383,9 +1358,10 @@ fn expand_stage(
         D: crate::Device,
     };
 
+    // Each constant it states a value for is a const, and an entry of the key by its kind.
     let mut consts = Vec::new();
-    let mut compiled = Vec::new();
-    let mut unset = Vec::new();
+    let (mut uints, mut ints, mut floats, mut bools) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for Const {
         name: constant,
         kind: stated,
@@ -1393,14 +1369,7 @@ fn expand_stage(
     } in &stage.constants
     {
         let (const_ty, variant) = decl.constant(stated.as_ref(), value.as_ref())?;
-        let source_name = constant.to_string();
         let Some(value) = value else {
-            unset.push(quote! {
-                ::scratchy_inference::kernel::Unset {
-                    name: #source_name,
-                    kind: ::scratchy_inference::kernel::Kind::#variant,
-                }
-            });
             continue;
         };
         let expr = decl.expr(stage, value)?;
@@ -1411,62 +1380,42 @@ fn expand_stage(
         };
         let doc = format!("The kernel's `{constant}`.");
         consts.push(quote!(#[doc = #doc] pub const #constant: #const_ty = #expr;));
-        compiled.push(quote! {
-            ::scratchy_inference::kernel::Constant {
-                name: #source_name,
-                value: ::scratchy_inference::kernel::Compiled::#variant(Self::#constant),
-            }
-        });
+        let source_name = constant.to_string();
+        let entry = quote!((#source_name, Self::#constant));
+        match variant.to_string().as_str() {
+            "Uint" => uints.push(entry),
+            "Int" => ints.push(entry),
+            "Float" => floats.push(entry),
+            _ => bools.push(entry),
+        }
     }
 
-    // Each buffer, in binding order: the operand it holds and its role.
-    let mut bindings = Vec::new();
-    let mut stores = Vec::new();
+    // Each buffer binds a state's buffer, or a value the launch may read or write.
     for Bind {
         buffer,
-        index,
         role,
         operand,
         store,
+        ..
     } in &stage.binds
     {
-        if let Some((part, store)) = store {
-            let state = decl.state(operand)?;
-            let at = decl.index(&state.operand)?;
-            let (woven, _) = decl.generic(&state.operand, Operand::State)?;
-            let ty = state.store(part, store.as_ref());
-            let role = match role {
-                Role::Read => quote!(Read),
-                _ => quote!(Write),
-            };
-            let name = buffer.to_string();
-            stores.push(quote! {
-                ::scratchy_inference::kernel::StoreBinding {
-                    name: #name,
-                    index: #index,
-                    operand: #at,
-                    at: <#ty<#woven> as ::scratchy_inference::state::Stored>::AT,
-                    role: ::scratchy_inference::kernel::Role::#role,
-                }
-            });
+        if store.is_some() {
+            decl.state(operand)?;
             continue;
         }
         decl.value(operand)?;
-        let at = decl.index(operand)?;
         let written = decl.written().any(|w| w == operand);
         // A launch reads what the claim reads, and what a launch before it wrote.
         let readable = !written || earlier.contains(&operand);
-        let role = match role {
+        match role {
             Role::Read | Role::ReadAfter(_) if !readable => {
                 return Err(Error::new(
                     operand.span(),
                     format!("`{buffer}` reads `{operand}`, which the kernel writes"),
                 ));
             }
-            Role::Read => quote!(::scratchy_inference::kernel::Role::Read),
             Role::ReadAfter(before) => {
-                let of = decl.index(before)?;
-                quote!(::scratchy_inference::kernel::Role::ReadAfter { of: #of })
+                decl.index(before)?;
             }
             Role::Write | Role::WriteIn(_) if !written => {
                 return Err(Error::new(
@@ -1474,32 +1423,18 @@ fn expand_stage(
                     format!("`{buffer}` writes `{operand}`, which the kernel does not write"),
                 ));
             }
-            Role::Write => quote!(::scratchy_inference::kernel::Role::Write),
             Role::WriteIn(place) => {
                 decl.value(place)?;
-                let of = decl.index(place)?;
-                quote!(::scratchy_inference::kernel::Role::WriteInPlace { of: #of })
             }
-        };
-        let name = buffer.to_string();
-        bindings.push(quote! {
-            ::scratchy_inference::kernel::Binding {
-                name: #name,
-                index: #index,
-                operand: #at,
-                role: #role,
-            }
-        });
+            Role::Read | Role::Write => {}
+        }
     }
 
-    // `requires` is of the use, in the first launch's constants; and every launch states a
-    // symbol for the use's elements.
-    let requires = match &decl.requires {
-        Some(condition) => decl.expr(&decl.stages[0], condition)?,
-        None => quote!(true),
+    // `requires` is of the use, in the first launch's constants.
+    let requires = match (&decl.requires, first) {
+        (Some(condition), true) => decl.expr(&decl.stages[0], condition)?,
+        _ => quote!(true),
     };
-    let stated = (launches.iter()).map(|launch| quote!(<#launch<#(#params,)* D>>::SYMBOL.1));
-    let requires = quote!(#(#stated &&)* (#requires));
     let instances = (stage.instances.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
@@ -1507,7 +1442,15 @@ fn expand_stage(
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
 
+    let symbol_doc = format!("The symbol of `{ty}` for its operands' elements.");
     Ok(quote! {
+        #[doc = #symbol_doc]
+        pub trait #symbol_trait {
+            const SYMBOL: &'static str;
+        }
+
+        #(#symbol_impls)*
+
         #[doc = #doc]
         pub struct #ty<#(#params,)* D>(::core::marker::PhantomData<(#(#params,)* D)>);
 
@@ -1515,32 +1458,23 @@ fn expand_stage(
         where
             #bounds
         {
-            /// The launch's symbol for the operands' elements, and whether it states one.
-            pub const SYMBOL: (&'static str, bool) = match (#(#symbol_of,)*) {
-                #(#symbol_arms)*
-                _ => ("", false),
-            };
-
             #(#consts)*
         }
 
-        impl<#(#params,)* D> ::scratchy_inference::kernel::Kernel for #ty<#(#params,)* D>
+        impl<#(#params,)* D> crate::Kernel for #ty<#(#params,)* D>
         where
             #bounds
+            (#(#picked,)*): #symbol_trait,
         {
-            const KEY: ::scratchy_inference::kernel::Key = ::scratchy_inference::kernel::Key {
-                library: #library,
-                symbol: Self::SYMBOL.0,
-                constants: &[#(#compiled),*],
-                unset: &[#(#unset),*],
-            };
-            const GRID: ::scratchy_inference::kernel::Grid = ::scratchy_inference::kernel::Grid {
-                instances: [#(#instances),*],
-                lanes: [#(#lanes),*],
-            };
+            const LIBRARY: &'static str = #library;
+            const SYMBOL: &'static str = <(#(#picked,)*) as #symbol_trait>::SYMBOL;
+            const UINTS: &'static [(&'static str, u64)] = &[#(#uints),*];
+            const INTS: &'static [(&'static str, i64)] = &[#(#ints),*];
+            const FLOATS: &'static [(&'static str, f64)] = &[#(#floats),*];
+            const BOOLS: &'static [(&'static str, bool)] = &[#(#bools),*];
             const REQUIRES: bool = #requires;
-            const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
-            const STORES: &'static [::scratchy_inference::kernel::StoreBinding] = &[#(#stores),*];
+            const INSTANCES: [u64; 3] = [#(#instances),*];
+            const LANES: [u64; 3] = [#(#lanes),*];
         }
     })
 }
@@ -1576,14 +1510,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 at + 1
             ),
         };
-        stages.push(expand_stage(
-            &decl,
-            stage,
-            stage_ty,
-            &doc,
-            &earlier,
-            &stage_types,
-        )?);
+        stages.push(expand_stage(&decl, stage, stage_ty, &doc, &earlier, at == 0)?);
         for bind in &stage.binds {
             if bind.store.is_none() && matches!(bind.role, Role::Write | Role::WriteIn(_)) {
                 earlier.push(&bind.operand);
@@ -1643,16 +1570,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     ElemOf::Type(elem) => elem_type(elem)?,
                     ElemOf::Operand(operand) => {
                         let of = shaped(operand)?;
-                        quote!(<#of as ::scratchy_inference::kernel::Value>::Elem)
+                        quote!(<#of as crate::Value>::Elem)
                     }
                 };
                 let rows = shape_expr(&decl, &stated.rows, &shaped)?;
                 let cols = shape_expr(&decl, &stated.cols, &shaped)?;
-                (
-                    elem,
-                    quote!(::scratchy_inference::Extent::new(#rows)),
-                    quote!(::scratchy_inference::Extent::new(#cols)),
-                )
+                (elem, rows, cols)
             }
             None => {
                 let statement = decl.claim.iter().find(|s| s.writes == *written);
@@ -1672,9 +1595,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 };
                 let of = shaped(first)?;
                 (
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::ROWS),
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::COLS),
+                    quote!(<#of as crate::Value>::Elem),
+                    quote!(<#of as crate::Value>::ROWS),
+                    quote!(<#of as crate::Value>::COLS),
                 )
             }
         };
@@ -1683,13 +1606,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             #[doc = #doc]
             pub struct #shape<#(#read),*>(::core::marker::PhantomData<(#(#read,)*)>);
 
-            impl<#(#read),*> ::scratchy_inference::kernel::Value for #shape<#(#read),*>
+            impl<#(#read),*> crate::Value for #shape<#(#read),*>
             where
                 #(#read_bounds,)*
             {
                 type Elem = #elem;
-                const ROWS: ::scratchy_inference::Extent = #rows;
-                const COLS: ::scratchy_inference::Extent = #cols;
+                const ROWS: u64 = #rows;
+                const COLS: u64 = #cols;
             }
         });
     }
@@ -1703,84 +1626,64 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         ));
     }
 
-    // The function launches every launch, in order: it begins each, binds each buffer where
-    // its operand lies, and runs it.
+    // The shim launches every launch, in order: it sets each one's pipeline, binds each
+    // buffer where its operand lies, and runs it over its grid.
     let launch_bounds: Vec<TokenStream> = (stage_types.iter())
-        .map(|stage| quote!(#stage<#(#params,)* D>: ::scratchy_inference::kernel::Kernel))
+        .map(|stage| quote!(#stage<#(#params,)* D>: crate::Kernel))
         .collect();
-    // What says which of each operand a launch reads: a value's or a weight's own, and a
-    // state's layer.
-    let of = |operand: &Ident| format_ident!("of_{operand}");
-    let (mut taken, mut taken_as) = (Vec::new(), Vec::new());
-    let mut operand_bounds = Vec::new();
-    for (operand, kind) in &decl.operands {
-        let (ty, _) = decl.generic(operand, *kind)?;
+    // Where each operand lies: a value's address, and a state's buffers with the layer read.
+    let at = |operand: &Ident| format_ident!("at_{operand}");
+    let layer = |operand: &Ident| format_ident!("layer_{operand}");
+    let mut taken = Vec::new();
+    for (operand, kind) in decl.all() {
         match kind {
             Operand::Value => {
-                taken.push(of(operand));
-                taken_as.push(quote!(<#ty as ::scratchy_inference::kernel::Operand>::Of));
-                operand_bounds.push(quote!(#ty: ::scratchy_inference::kernel::Operand));
+                let name = at(operand);
+                taken.push(quote!(#name: crate::launch::Address));
             }
             Operand::Scalar => {}
             Operand::State => {
-                taken.push(of(operand));
-                taken_as.push(quote!(::scratchy_inference::Layer));
+                let state = decl.state(operand)?;
+                let (woven, _) = decl.generic(operand, Operand::State)?;
+                let held = state.beside(&format!("{}Held", state.kind_name()));
+                let (name, layer) = (at(operand), layer(operand));
+                taken.push(quote!(#name: &#held<#woven>));
+                taken.push(quote!(#layer: crate::launch::Layer));
             }
         }
     }
-    for written in decl.written() {
-        let ty = param(written);
-        operand_bounds.push(quote!(#ty: ::scratchy_inference::kernel::Operand<Of = ()>));
-    }
     let mut launches = Vec::new();
-    for (stage, stage_ty) in decl.stages.iter().zip(&stage_types) {
+    for (stage_at, (stage, stage_ty)) in decl.stages.iter().zip(&stage_types).enumerate() {
         let mut bound = Vec::new();
         for bind in &stage.binds {
             let index = bind.index;
-            let index = quote!(::scratchy_inference::kernel::Index::new(#index));
+            let index = quote!(crate::launch::Index::new(#index));
             if let Some((part, store)) = &bind.store {
                 let state = decl.state(&bind.operand)?;
-                let (woven, _) = decl.generic(&state.operand, Operand::State)?;
-                let ty = state.store(part, store.as_ref());
-                let layer = of(&state.operand);
-                bound.push(quote! {
-                    ::scratchy_inference::kernel::Bind::store::<#ty<#woven>>(
-                        &mut binds,
-                        #index,
-                        #layer,
-                    );
-                });
+                let (held, layer) = (at(&state.operand), layer(&state.operand));
+                let buffer = accessor(part, store.as_ref());
+                bound.push(quote!(on.bind(#index, #held.#buffer(#layer));));
                 continue;
             }
             // An operand read directly after another is in that one's buffer.
             if matches!(bind.role, Role::ReadAfter(_)) {
                 continue;
             }
-            let ty = decl.value(&bind.operand)?;
-            let which = match decl.written().any(|w| *w == bind.operand) {
-                true => quote!(()),
-                false => {
-                    let name = of(&bind.operand);
-                    quote!(#name)
-                }
-            };
-            bound.push(quote! {
-                <#ty as ::scratchy_inference::kernel::Operand>::bind(&mut binds, #index, #which);
-            });
+            decl.value(&bind.operand)?;
+            let address = at(&bind.operand);
+            bound.push(quote!(on.bind(#index, #address);));
         }
+        let kernel = quote!(<#stage_ty<#(#params,)* D> as crate::Kernel>);
         launches.push(quote! {
-            let mut binds = ::scratchy_inference::kernel::Launch::launch::<
-                #stage_ty<#(#params,)* D>,
-            >(launcher);
+            on.kernel(pipelines[#stage_at]);
             #(#bound)*
-            ::scratchy_inference::kernel::Bind::run(binds);
+            on.run(crate::launch::Grid::new(#kernel::INSTANCES, #kernel::LANES));
         });
     }
+    let count = decl.stages.len();
     let launch_doc = format!(
-        "Launch `{name}` at this use, `{claimed}`: each launch is begun, each buffer of its \
-         signature is bound where its operand lies, and it is run. `of` says which of each \
-         operand it reads, in the claim's order: a weight's or a state's layer, and nothing \
-         for a value."
+        "Launch `{name}` at this use, `{claimed}`: each launch's pipeline is set, each buffer of \
+         its signature is bound where its operand lies, and it is run over its grid."
     );
     Ok(quote! {
         #(#stages)*
@@ -1788,12 +1691,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         #(#shapes)*
 
         #[doc = #launch_doc]
-        pub fn #name<#(#params,)* D, L>(launcher: &mut L, (#(#taken,)*): (#(#taken_as,)*))
+        pub fn #name<#(#params,)* D>(
+            on: &mut crate::launch::Launcher<'_>,
+            pipelines: [&crate::launch::Pipeline; #count],
+            #(#taken,)*
+        )
         where
             #(#bounds,)*
             #(#launch_bounds,)*
-            #(#operand_bounds,)*
-            L: ::scratchy_inference::kernel::Launch,
         {
             #(#launches)*
         }
@@ -1867,14 +1772,14 @@ fn shape_expr(
                 {
                     let of = shaped(&v.path.segments[0].ident)?;
                     let extent = format_ident!("{}", extent.to_uppercase());
-                    Ok(quote!(<#of as ::scratchy_inference::kernel::Value>::#extent.get()))
+                    Ok(quote!(<#of as crate::Value>::#extent))
                 }
                 (Some("min" | "max" | "round_up" | "div_ceil"), [_, _])
                 | (Some("clamp"), [_, _, _]) => {
                     let args = (args.iter())
                         .map(|a| shape_expr(decl, a, shaped))
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
+                    Ok(math(func.expect("a function matched by name has one"), &args))
                 }
                 _ => Err(Error::new_spanned(
                     call,

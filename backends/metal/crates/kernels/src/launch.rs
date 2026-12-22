@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Metal's launch primitive: the one piece of this target written by hand. A generated shim
+//! sets a kernel's pipeline, binds each buffer of its signature to an address and runs it over
+//! a grid ([`Launcher`]); a generated state holds its buffers here ([`Buffer`], [`Chunked`]).
+//! Everything that says which kernel, which address and which grid is generated.
+
+use std::ptr::NonNull;
+
+use dispatch2::DispatchData;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Bool, ProtocolObject};
+use objc2::{class, msg_send, sel};
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandEncoder, MTL4Compiler,
+    MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
+    MTL4FunctionDescriptor, MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
+    MTLStages,
+};
+
+/// What Metal refused: the call that returned nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    Device,
+    ArgumentTable,
+    ResidencySet,
+    Buffer,
+    Compiler,
+    Library,
+    Pipeline,
+}
+
+/// A size in bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bytes(u64);
+
+impl Bytes {
+    pub const fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+}
+
+/// A count of layers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layers(u64);
+
+impl Layers {
+    pub const fn new(layers: u64) -> Self {
+        Self(layers)
+    }
+}
+
+/// Which layer of a forward, from its first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layer(u64);
+
+impl Layer {
+    pub const fn new(layer: u64) -> Self {
+        Self(layer)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A buffer's place in a kernel's signature.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Index(u32);
+
+impl Index {
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+}
+
+/// Where a kernel reads or writes: an address inside a buffer held here, wired for as long as
+/// the buffer lives. Only a held buffer gives one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Address(u64);
+
+/// What a launch runs over: its threadgroups, and the threads of each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Grid {
+    instances: [u64; 3],
+    lanes: [u64; 3],
+}
+
+impl Grid {
+    pub const fn new(instances: [u64; 3], lanes: [u64; 3]) -> Self {
+        Self { instances, lanes }
+    }
+}
+
+/// The most buffers a kernel binds: the argument table's size.
+const BINDS: usize = 31;
+
+/// The smallest buffer Metal makes.
+const SMALLEST: u64 = 16;
+
+fn object<T: ?Sized + objc2::Message>(it: &Retained<T>) -> *mut AnyObject {
+    Retained::as_ptr(it) as *const AnyObject as *mut AnyObject
+}
+
+/// A residency set. Metal 4 tracks no resources, so every buffer a kernel reaches is in a
+/// committed set its command buffer declares.
+struct Residency(NonNull<AnyObject>);
+
+impl Residency {
+    fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, Failure> {
+        // SAFETY: the selectors are those of `MTLDevice` and `MTLResidencySet`, each sent to an
+        // object of that protocol with the argument types it declares; the descriptor is
+        // autoreleased and the set is owned here until `drop` releases it.
+        unsafe {
+            let device = device as *const ProtocolObject<dyn MTLDevice> as *mut AnyObject;
+            let responds: Bool = msg_send![
+                device,
+                respondsToSelector: sel!(newResidencySetWithDescriptor:error:)
+            ];
+            if !responds.as_bool() {
+                return Err(Failure::ResidencySet);
+            }
+            let desc: *mut AnyObject = msg_send![class!(MTLResidencySetDescriptor), alloc];
+            let desc: *mut AnyObject = msg_send![desc, init];
+            let _: *mut AnyObject = msg_send![desc, autorelease];
+            let mut error: *mut AnyObject = std::ptr::null_mut();
+            let set: *mut AnyObject =
+                msg_send![device, newResidencySetWithDescriptor: desc, error: &mut error];
+            let set = NonNull::new(set).ok_or(Failure::ResidencySet)?;
+            let _: () = msg_send![set.as_ptr(), requestResidency];
+            Ok(Self(set))
+        }
+    }
+}
+
+impl Drop for Residency {
+    fn drop(&mut self) {
+        // SAFETY: the set is owned here; these are `MTLResidencySet`'s own selectors, and
+        // `release` balances the `new` that made it.
+        unsafe {
+            let _: () = msg_send![self.0.as_ptr(), removeAllAllocations];
+            let _: () = msg_send![self.0.as_ptr(), commit];
+            let _: () = msg_send![self.0.as_ptr(), endResidency];
+            let _: () = msg_send![self.0.as_ptr(), release];
+        }
+    }
+}
+
+/// The device: what buffers are held on and pipelines are made by, the one argument table
+/// every launch rebinds, and the residency set that keeps every held buffer wired.
+pub struct Gpu {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
+    arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
+    residency: Residency,
+}
+
+impl Gpu {
+    /// The system's device.
+    pub fn system() -> Result<Self, Failure> {
+        let device = MTLCreateSystemDefaultDevice().ok_or(Failure::Device)?;
+        let compiler = device
+            .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
+            .map_err(|_| Failure::Compiler)?;
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(BINDS);
+        let arguments = device
+            .newArgumentTableWithDescriptor_error(&desc)
+            .map_err(|_| Failure::ArgumentTable)?;
+        let residency = Residency::new(&device)?;
+        Ok(Self {
+            device,
+            compiler,
+            arguments,
+            residency,
+        })
+    }
+
+    /// Wire every buffer held so far, and bind every place of the argument table to
+    /// `resident`, one of them: a kernel's signature may leave a place unbound, and an unbound
+    /// one faults on some drivers.
+    pub fn wire(&self, resident: &Buffer) {
+        // SAFETY: `commit` of `MTLResidencySet`, sent to the set.
+        unsafe {
+            let _: () = msg_send![self.residency.0.as_ptr(), commit];
+        }
+        for index in 0..BINDS {
+            // SAFETY: the address of a live, wired buffer, at a place of the table.
+            unsafe {
+                self.arguments.setAddress_atIndex(resident.address, index);
+            }
+        }
+    }
+
+    /// The pipeline of the kernel `symbol` of a compiled library, `metallib`.
+    pub fn pipeline(&self, metallib: &[u8], symbol: &str) -> Result<Pipeline, Failure> {
+        let library = self
+            .device
+            .newLibraryWithData_error(&DispatchData::from_bytes(metallib))
+            .map_err(|_| Failure::Library)?;
+        let function = MTL4LibraryFunctionDescriptor::new();
+        function.setName(Some(&NSString::from_str(symbol)));
+        function.setLibrary(Some(&*library));
+        let pipeline = MTL4ComputePipelineDescriptor::new();
+        let function: &MTL4FunctionDescriptor = &function;
+        pipeline.setComputeFunctionDescriptor(Some(function));
+        self.compiler
+            .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&pipeline, None)
+            .map(Pipeline)
+            .map_err(|_| Failure::Pipeline)
+    }
+
+    /// What launches a step's kernels into `encoder`.
+    pub fn launcher<'s>(
+        &'s self,
+        encoder: &'s ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    ) -> Launcher<'s> {
+        Launcher {
+            encoder,
+            arguments: &self.arguments,
+        }
+    }
+}
+
+/// A kernel compiled for one use.
+pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
+
+/// A buffer the host and the kernels share, wired.
+pub struct Buffer {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    address: u64,
+}
+
+impl Buffer {
+    /// A buffer of `bytes` on `gpu`.
+    pub fn hold(gpu: &Gpu, bytes: Bytes) -> Result<Self, Failure> {
+        let buffer = gpu
+            .device
+            .newBufferWithLength_options(
+                bytes.0.max(SMALLEST) as usize,
+                MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or(Failure::Buffer)?;
+        // SAFETY: `addAllocation:` of `MTLResidencySet`, sent to the set with a live buffer.
+        unsafe {
+            let _: () = msg_send![gpu.residency.0.as_ptr(), addAllocation: object(&buffer)];
+        }
+        let address = buffer.gpuAddress();
+        Ok(Self { buffer, address })
+    }
+
+    /// The address `bytes` into it.
+    pub fn at(&self, bytes: Bytes) -> Address {
+        Address(self.address + bytes.0)
+    }
+
+    /// The buffer itself, for the host to write and read.
+    pub fn shared(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buffer
+    }
+}
+
+/// Rows a kernel binds as the table of their chunks' addresses, a table a layer.
+pub struct Chunked {
+    /// Held for the addresses its table names.
+    _rows: Buffer,
+    table: Buffer,
+    /// The size of one layer's table.
+    layer: u64,
+}
+
+impl Chunked {
+    /// Each of `layers` holds `bytes`, addressed in chunks of `chunk`.
+    pub fn hold(gpu: &Gpu, layers: Layers, bytes: Bytes, chunk: Bytes) -> Result<Self, Failure> {
+        let chunks = bytes.0.div_ceil(chunk.0);
+        let layer = chunks * size_of::<u64>() as u64;
+        let rows = Buffer::hold(gpu, Bytes(layers.0 * bytes.0))?;
+        let table = Buffer::hold(gpu, Bytes(layers.0 * layer))?;
+        let entries = table.buffer.contents().as_ptr().cast::<u64>();
+        for at in 0..layers.0 {
+            for chunk_at in 0..chunks {
+                let address = rows.address + at * bytes.0 + chunk_at * chunk.0;
+                // SAFETY: the entry lies inside the table, which holds `chunks` addresses a
+                // layer and is shared memory aligned for one.
+                unsafe {
+                    entries.add((at * chunks + chunk_at) as usize).write(address);
+                }
+            }
+        }
+        Ok(Self {
+            _rows: rows,
+            table,
+            layer,
+        })
+    }
+
+    /// The table of `layer`'s chunks.
+    pub fn table(&self, layer: Layer) -> Address {
+        self.table.at(Bytes(layer.0 * self.layer))
+    }
+}
+
+/// A step's launches, encoded as the generated code makes them.
+pub struct Launcher<'s> {
+    encoder: &'s ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+    arguments: &'s ProtocolObject<dyn MTL4ArgumentTable>,
+}
+
+impl Launcher<'_> {
+    /// The kernel the next launch runs.
+    pub fn kernel(&mut self, pipeline: &Pipeline) {
+        self.encoder.setComputePipelineState(&pipeline.0);
+    }
+
+    /// Bind the buffer `index` of the kernel's signature.
+    pub fn bind(&mut self, index: Index, at: Address) {
+        // SAFETY: `at` is inside a live, wired buffer (`Address`), and `index` is a binding of
+        // the kernel's signature, below the table's size.
+        unsafe {
+            self.arguments.setAddress_atIndex(at.0, index.0 as usize);
+        }
+    }
+
+    /// Run the kernel over `grid`, with what is bound.
+    pub fn run(&mut self, grid: Grid) {
+        self.encoder.setArgumentTable(Some(self.arguments));
+        let size = |n: [u64; 3]| MTLSize {
+            width: n[0] as usize,
+            height: n[1] as usize,
+            depth: n[2] as usize,
+        };
+        self.encoder
+            .dispatchThreadgroups_threadsPerThreadgroup(size(grid.instances), size(grid.lanes));
+    }
+
+    /// What is launched after waits for what was launched before, and sees what it wrote.
+    pub fn barrier(&mut self) {
+        self.encoder
+            .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Dispatch,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+    }
+}

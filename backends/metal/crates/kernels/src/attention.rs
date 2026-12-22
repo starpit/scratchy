@@ -456,8 +456,3 @@ scratchy_inference_macros::kernel! {
             of [NAX_TILE_ROW_WARPS * 32, 1, 1],
     },
 }
-
-/// The simdgroup tile: 32 query rows a threadgroup, four warps along them.
-const STEEL_TILE_ROWS: u64 = 32;
-const STEEL_TILE_ROW_WARPS: u64 = 4;
-

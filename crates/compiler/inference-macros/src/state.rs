@@ -83,7 +83,11 @@
 //!   this target holds no such buffer of does not compile there. A part held in one buffer is
 //!   also that buffer by the part's name alone (`PositionsAt<F>`);
 //! - `KvStores<F>`, with the size of what is kept of the kind from step to step (`KEPT`), which
-//!   the pool is sized from. It is a build error unless it holds each of the kind's parts.
+//!   the pool is sized from. It is a build error unless it holds each of the kind's parts;
+//! - `KvHeld<F>`, the buffers themselves, one field each, made by the target's own primitive
+//!   (`crate::launch`): what a forward takes as its `Kv`. A kernel that claims a `Kv` takes this
+//!   type and binds each buffer by its name (`held.keys_codes(layer)`), so a state of another
+//!   kind does not compile there.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -661,6 +665,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let woven = quote!(<F as #facts>);
 
     let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    // The buffers themselves: a field each, how each is made, and where a kernel binds it.
+    let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
     for group in &stores.groups {
         let (part, buffers) = (&group.name, &group.stores);
         for held_part in &group.parts {
@@ -747,11 +753,67 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
             if !store.scratch {
                 kept.push(quote!(<#ty<F>>::LAYERS * <#ty<F>>::BYTES));
             }
+            let field = format_ident!("{part}_{}", store.name);
+            let doc = format!(
+                "Where a kernel binds `{part}.{}` at `layer`: the layer's own where it is kept, \
+                 the one the layers share where it is scratch.",
+                store.name
+            );
+            let layer = quote!(layer.get() % <#ty<F>>::LAYERS);
+            match store.chunks {
+                Some(_) => {
+                    fields.push(quote!(#field: crate::launch::Chunked));
+                    made.push(quote! {
+                        #field: crate::launch::Chunked::hold(
+                            gpu,
+                            crate::launch::Layers::new(<#ty<F>>::LAYERS),
+                            crate::launch::Bytes::new(<#ty<F>>::BYTES),
+                            crate::launch::Bytes::new(<#ty<F>>::CHUNK * <#ty<F>>::ROW_BYTES),
+                        )?
+                    });
+                    bound.push(quote! {
+                        #[doc = #doc]
+                        pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.table(crate::launch::Layer::new(#layer))
+                        }
+                    });
+                }
+                None => {
+                    fields.push(quote!(#field: crate::launch::Buffer));
+                    made.push(quote! {
+                        #field: crate::launch::Buffer::hold(
+                            gpu,
+                            crate::launch::Bytes::new(<#ty<F>>::LAYERS * <#ty<F>>::BYTES),
+                        )?
+                    });
+                    bound.push(quote! {
+                        #[doc = #doc]
+                        pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.at(crate::launch::Bytes::new(#layer * <#ty<F>>::BYTES))
+                        }
+                    });
+                }
+            }
+            // A part held in one buffer is bound by the part's name alone.
+            if buffers.len() == 1 {
+                let doc = format!("Where a kernel binds `{part}`, held in its one buffer.");
+                bound.push(quote! {
+                    #[doc = #doc]
+                    pub fn #part(&self, layer: crate::launch::Layer) -> crate::launch::Address {
+                        self.#field(layer)
+                    }
+                });
+            }
         }
     }
 
     let count = held.len();
     let holds = format_ident!("{name}Stores");
+    let held_ty = format_ident!("{name}Held");
+    let held_doc = format!(
+        "This target's buffers of `{name}`, held: what a forward takes as its `{name}`, and \
+         what a kernel that claims one binds."
+    );
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
     Ok(quote! {
@@ -771,6 +833,24 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 assert!(<#name<F>>::PARTS == #count, #short);
                 0 #(+ #kept)*
             };
+        }
+
+        #[doc = #held_doc]
+        pub struct #held_ty<F> {
+            #(#fields,)*
+            woven: ::core::marker::PhantomData<F>,
+        }
+
+        impl<F: #facts> #held_ty<F> {
+            /// Hold each buffer on `gpu`, at the sizes the kind is woven with.
+            pub fn hold(gpu: &crate::launch::Gpu) -> Result<Self, crate::launch::Failure> {
+                Ok(Self {
+                    #(#made,)*
+                    woven: ::core::marker::PhantomData,
+                })
+            }
+
+            #(#bound)*
         }
     })
 }

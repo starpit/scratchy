@@ -12,14 +12,19 @@ scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macr
 half = "2.3"
 # The kinds of state a kernel claims (`scratchy_models::state`).
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
-# The bake compiles a build's kernels a batch a core, and packs their metallibs as zstd frames
-# against one dictionary trained on them.
-rayon = { workspace = true }
-zstd = { version = "0.14", default-features = false, features = ["zdict_builder"] }
+# Metal itself, for the launch primitive (`launch`).
+objc2 = "0.6"
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2",
+    "MTLAllocation", "MTLBuffer", "MTLCommandEncoder", "MTLComputePipeline", "MTLDevice",
+    "MTLLibrary", "MTLResource", "MTLTypes",
+    "MTL4ArgumentTable", "MTL4CommandEncoder", "MTL4Compiler", "MTL4ComputeCommandEncoder",
+    "MTL4ComputePipeline", "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor",
+    "MTL4PipelineState",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+dispatch2 = "0.3"
 
 [dev-dependencies]
 # The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m"] }
-
-# build.rs uses only `xcrun` via std::process::Command — no crate
-# dependencies needed.
