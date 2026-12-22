@@ -146,23 +146,23 @@ impl Gpu {
         })
     }
 
-    /// A buffer of `bytes` the host and the kernels share, wired at the next [`Gpu::wire`].
+    /// A buffer of `bytes` the host and the kernels share.
     pub(crate) fn buffer(&self, bytes: Bytes) -> Result<Buffer, Failure> {
-        let buffer = self
-            .device
+        self.device
             .newBufferWithLength_options(
                 bytes.get().max(SMALLEST) as usize,
                 MTLResourceOptions::StorageModeShared,
             )
-            .ok_or(Failure::Buffer)?;
-        self.residency.add(&buffer);
-        Ok(buffer)
+            .ok_or(Failure::Buffer)
     }
 
-    /// Wire every buffer made so far, and bind every place of the argument table to
-    /// `resident`: a kernel's signature may leave a place unbound, and an unbound one faults on
-    /// some drivers.
-    pub(crate) fn wire(&self, resident: &Buffer) {
+    /// Wire `buffers`, and bind every place of the argument table to `resident`, one of them:
+    /// a kernel's signature may leave a place unbound, and an unbound one faults on some
+    /// drivers.
+    pub(crate) fn wire<'b>(&self, buffers: impl Iterator<Item = &'b Buffer>, resident: &Buffer) {
+        for buffer in buffers {
+            self.residency.add(buffer);
+        }
         self.residency.commit();
         for index in 0..BINDS {
             // SAFETY: the address of a live, wired buffer, at a place of the table.

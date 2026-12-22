@@ -12,20 +12,10 @@ pub trait Parts {
     const PARTS: &'static [&'static [crate::Extent]];
     /// How many layers each hold one. A step's value is held once.
     const LAYERS: Layers;
-    /// The most rows a sequence holds of it: a paged state's pages times a page's rows, a
-    /// windowed one's window. One for a value held whole: a [`Fixed`] state's, or a step's.
+    /// The most rows of it that are held: for a state, every sequence's of a step (a paged
+    /// one's pages times a page's rows, a windowed one's window, one for a [`Fixed`] one's
+    /// value). One for a step's value, held whole.
     const ROWS: crate::Extent;
-    /// Whose it is.
-    const PER: Per;
-}
-
-/// Whose a kind's value is: what a pool holds one of.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Per {
-    /// A state: each sequence holds its own.
-    Sequence,
-    /// A value the host writes each step: the step holds one.
-    Step,
 }
 
 /// A state's type: what `state!` emits one of per kind of state. A forward takes and returns its
@@ -52,9 +42,14 @@ pub trait Held {
 }
 
 /// What holds an inference's buffers: a target's pool, told of each buffer once
-/// ([`crate::Inference::held`]), as the type its kernels bind it by.
+/// ([`crate::Inference::held`]), as the type its kernels bind it by and with the `rows` it
+/// holds ([`Parts::ROWS`]).
 pub trait Hold {
-    fn store<S: Stored>(&mut self);
+    /// A buffer a kernel binds as it lies.
+    fn whole<S: Stored>(&mut self, rows: crate::Extent);
+
+    /// A buffer a kernel binds as the table of its chunks' addresses, `chunk` rows to each.
+    fn chunks<S: Stored>(&mut self, rows: crate::Extent, chunk: crate::Extent);
 }
 
 /// Which of an inference's buffers: a buffer's place among those of every kind the inference
@@ -111,16 +106,6 @@ pub struct Store {
     pub shape: &'static [crate::Extent],
     /// The size of one element.
     pub elem: Bytes,
-    pub bound: Bound,
-}
-
-/// What a kernel binds of a buffer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Bound {
-    /// The buffer itself.
-    Whole,
-    /// The table of its chunks' addresses, the target's pages to a chunk.
-    Chunks,
 }
 
 /// A size in bytes.
@@ -154,6 +139,9 @@ pub trait Stored {
     const AT: At;
     /// Which of its inference's buffers it is.
     const SLOT: Slot;
+    /// How many of it are held: one a layer of its kind where it is kept from step to step,
+    /// and one that the layers share where it holds its part within a layer.
+    const LAYERS: Layers;
 }
 
 /// Which buffer of a kind: its part's place in [`Held::PARTS`], and its own among that part's

@@ -702,6 +702,7 @@ impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
     type Act = <C as Checkpoint>::Elem;
     const PAGE_ROWS: u64 = W::PAGE_ROWS;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
+    const SEQUENCES: u64 = W::SEQUENCES;
 }
 
 /// Eight rows of one sequence, as main runs it: pages of 16 rows, 128 pages a sequence.

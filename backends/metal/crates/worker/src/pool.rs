@@ -2,94 +2,132 @@
 //! The buffers of a build's inferences: the one region their values lie in, their weights,
 //! and each buffer the target holds a kind in, found by its type's slot.
 //!
-//! A pool is sized from the inferences it serves ([`Sizes`]): each tells it of its buffers
+//! A pool is built from the inferences it serves ([`Building`]): each tells it of its buffers
 //! ([`Inference::held`]), and a buffer is as large as the largest any of them needs.
 
 use objc2_metal::MTLBuffer;
 use scratchy_inference::kernel::{Element, Placed};
-use scratchy_inference::state::{Bound, Bytes, Hold, Life, Parts, Per, Stored};
-use scratchy_inference::{Inference, Layer};
-use scratchy_target_metal_kernels::Workload;
-use scratchy_target_metal_kernels::state::CHUNK_PAGES;
+use scratchy_inference::state::{Bytes, Hold, Parts, Stored};
+use scratchy_inference::{Extent, Inference, Layer};
 
 use crate::gpu::{Buffer, Failure, Gpu};
 
-/// What one slot's buffers are sized from.
-#[derive(Clone, Copy)]
-struct Size {
-    /// One row's bytes, and the rows a buffer holds.
-    row: u64,
-    rows: u64,
-    /// The layers that each hold one.
-    layers: u64,
-    bound: Bound,
-    /// The rows of one chunk of a buffer bound by its chunks.
-    chunk_rows: u64,
+/// One slot's buffers.
+struct Held {
+    /// What a kernel binds at each layer of the kind: the layer's buffer, or the table of its
+    /// chunks.
+    bound: Vec<u64>,
+    /// The buffers themselves: what the host writes, and what keeps `bound` alive.
+    buffers: Vec<Buffer>,
+    /// What each holds.
+    bytes: u64,
 }
 
-/// What a pool is sized from: the largest each buffer is over the inferences it is told of.
-#[derive(Default)]
-pub struct Sizes {
-    each: Vec<Size>,
+/// A pool being built: told of the buffers of each inference it serves, it makes each as
+/// large as the largest any of them needs.
+pub struct Building<'g> {
+    gpu: &'g Gpu,
+    each: Vec<Held>,
     region: u64,
-    /// Which buffer the inference being read tells of next, and the point it is at.
+    /// Which buffer the inference being read tells of next.
     next: usize,
-    sequences: u64,
-    page_rows: u64,
+    failed: Result<(), Failure>,
 }
 
-impl Sizes {
-    /// Size the pool for `I` too.
-    pub fn of<I>(mut self) -> Self
-    where
-        I: Inference,
-        I::Point: Workload,
-    {
+impl Building<'_> {
+    /// Hold `I`'s buffers too.
+    pub fn holding<I: Inference>(mut self) -> Self {
         self.next = 0;
-        self.sequences = <I::Point as Workload>::SEQUENCES;
-        self.page_rows = <I::Point as Workload>::PAGE_ROWS;
         self.region = self.region.max(I::REGION.get());
         I::held(&mut self);
         self
     }
-}
 
-impl Hold for Sizes {
-    fn store<S: Stored>(&mut self) {
-        let row = (S::STORE.shape.iter()).fold(S::STORE.elem.get(), |n, extent| n * extent.get());
-        let size = Size {
-            row,
-            rows: <S::Of as Parts>::ROWS.get()
-                * match <S::Of as Parts>::PER {
-                    Per::Sequence => self.sequences,
-                    Per::Step => 1,
-                },
-            layers: match S::AT.life {
-                Life::Kept => <S::Of as Parts>::LAYERS.get(),
-                // A layer's scratch is free to the next layer: they share one.
-                Life::Scratch => 1,
-            },
-            bound: S::STORE.bound,
-            chunk_rows: CHUNK_PAGES * self.page_rows,
+    /// The pool: the buffers told of, a region and `weights` bytes of weights, all wired.
+    pub fn finish(self, weights: Bytes) -> Result<Pool, Failure> {
+        self.failed?;
+        let region = self.gpu.buffer(Bytes::new(self.region))?;
+        let weights = self.gpu.buffer(weights)?;
+        let held = self.each.iter().flat_map(|held| &held.buffers);
+        self.gpu.wire(held.chain([&region, &weights]), &region);
+        Ok(Pool {
+            region,
+            weights,
+            each: self.each,
+        })
+    }
+
+    /// Make the buffers of the slot told of next, where it has none as large as `bytes`:
+    /// `made` makes one layer's, and gives what a kernel binds of it.
+    fn hold<S: Stored>(
+        &mut self,
+        bytes: u64,
+        made: impl Fn(&Gpu, &mut Vec<Buffer>) -> Result<u64, Failure>,
+    ) {
+        let at = self.next;
+        self.next += 1;
+        if (self.each.get(at)).is_some_and(|held| held.bytes >= bytes) || self.failed.is_err() {
+            return;
+        }
+        let mut buffers = Vec::new();
+        let own: Result<Vec<u64>, Failure> = (0..S::LAYERS.get())
+            .map(|_| made(self.gpu, &mut buffers))
+            .collect();
+        let own = match own {
+            Ok(own) => own,
+            Err(failure) => {
+                self.failed = Err(failure);
+                return;
+            }
+        };
+        // Each layer of the kind binds its own, or the one they share.
+        let bound = (0..<S::Of as Parts>::LAYERS.get() as usize)
+            .map(|layer| own[layer % own.len()])
+            .collect();
+        let held = Held {
+            bound,
+            buffers,
+            bytes,
         };
         // Every inference tells of its buffers in the order of their slots.
-        match self.each.get_mut(self.next) {
-            Some(largest) => {
-                largest.row = largest.row.max(size.row);
-                largest.rows = largest.rows.max(size.rows);
-            }
-            None => self.each.push(size),
+        match self.each.get_mut(at) {
+            Some(smaller) => *smaller = held,
+            None => self.each.push(held),
         }
-        self.next += 1;
     }
 }
 
-/// One slot's buffers.
-struct Held {
-    /// What a kernel binds: each layer's buffer, or the table of the chunks of the one buffer.
-    bound: Vec<u64>,
-    /// The buffers themselves: what the host writes, and what keeps `bound` alive.
-    buffers: Vec<Buffer>,
+/// The bytes of one row of `S`.
+fn row<S: Stored>() -> u64 {
+    (S::STORE.shape.iter()).fold(S::STORE.elem.get(), |bytes, extent| bytes * extent.get())
+}
+
+impl Hold for Building<'_> {
+    fn whole<S: Stored>(&mut self, rows: Extent) {
+        let bytes = row::<S>() * rows.get();
+        self.hold::<S>(bytes, |gpu, buffers| {
+            let buffer = gpu.buffer(Bytes::new(bytes))?;
+            let bound = buffer.gpuAddress();
+            buffers.push(buffer);
+            Ok(bound)
+        });
+    }
+
+    fn chunks<S: Stored>(&mut self, rows: Extent, chunk: Extent) {
+        let (bytes, chunk) = (row::<S>() * rows.get(), row::<S>() * chunk.get());
+        self.hold::<S>(bytes, |gpu, buffers| {
+            let rows = gpu.buffer(Bytes::new(bytes))?;
+            let chunks = bytes.div_ceil(chunk);
+            let table = gpu.buffer(Bytes::new(chunks * Bytes::of::<u64>().get()))?;
+            let addresses: Vec<u64> = (0..chunks)
+                .map(|at| rows.gpuAddress() + at * chunk)
+                .collect();
+            write(&table, &addresses);
+            let bound = table.gpuAddress();
+            buffers.extend([rows, table]);
+            Ok(bound)
+        });
+    }
 }
 
 pub struct Pool {
@@ -99,45 +137,15 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// The buffers `sizes` asks for, a region and `weights` bytes of weights, all wired.
-    pub fn new(gpu: &Gpu, sizes: &Sizes, weights: Bytes) -> Result<Self, Failure> {
-        let region = gpu.buffer(Bytes::new(sizes.region))?;
-        let weights = gpu.buffer(weights)?;
-        let mut each = Vec::with_capacity(sizes.each.len());
-        for size in &sizes.each {
-            let bytes = Bytes::new(size.row * size.rows);
-            each.push(match size.bound {
-                Bound::Whole => {
-                    let buffers = (0..size.layers)
-                        .map(|_| gpu.buffer(bytes))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Held {
-                        bound: buffers.iter().map(|buffer| buffer.gpuAddress()).collect(),
-                        buffers,
-                    }
-                }
-                Bound::Chunks => {
-                    let chunk = size.row * size.chunk_rows;
-                    let chunks = (size.row * size.rows).div_ceil(chunk);
-                    let rows = gpu.buffer(bytes)?;
-                    let table = gpu.buffer(Bytes::new(chunks * Bytes::of::<u64>().get()))?;
-                    let addresses: Vec<u64> = (0..chunks)
-                        .map(|at| rows.gpuAddress() + at * chunk)
-                        .collect();
-                    write(&table, &addresses);
-                    Held {
-                        bound: vec![table.gpuAddress()],
-                        buffers: vec![rows, table],
-                    }
-                }
-            });
+    /// A pool on `gpu`, yet to be told what it holds.
+    pub fn building(gpu: &Gpu) -> Building<'_> {
+        Building {
+            gpu,
+            each: Vec::new(),
+            region: 0,
+            next: 0,
+            failed: Ok(()),
         }
-        gpu.wire(&region);
-        Ok(Self {
-            region,
-            weights,
-            each,
-        })
     }
 
     /// Where the region starts, and the weights.
@@ -151,11 +159,7 @@ impl Pool {
 
     /// What a kernel binds of `S` at `layer`.
     pub(crate) fn bound<S: Stored>(&self, layer: Layer) -> u64 {
-        let held = S::SLOT.of(&self.each);
-        match S::AT.life {
-            Life::Kept => held.bound[layer.get() as usize],
-            Life::Scratch => held.bound[0],
-        }
+        S::SLOT.of(&self.each).bound[layer.get() as usize]
     }
 
     /// Write a step's value: what the host states of the step before it is launched.

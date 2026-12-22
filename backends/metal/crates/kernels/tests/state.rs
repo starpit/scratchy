@@ -2,7 +2,7 @@
 //! The buffers Metal holds each kind in, as `state! { stores of … }` emits them: each table
 //! evaluated at a weave, so every kind's parts are held and every shape is the shaders'.
 
-use scratchy_inference::state::{Bound, Bytes, Held, Hold, Part, Parts, Per, Slot, Store, Stored};
+use scratchy_inference::state::{Bytes, Held, Hold, Part, Parts, Slot, Store, Stored};
 use scratchy_inference::{Extent, Layers};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::state::{
@@ -47,6 +47,7 @@ impl KvFacts for Llama {
     type Act = <C as Checkpoint>::Elem;
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 impl TokensFacts for Llama {
     const HELD: Slot = Slot::FIRST;
@@ -132,6 +133,7 @@ impl KvWindowFacts for Gemma {
     type Act = half::bf16;
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 #[test]
@@ -156,6 +158,7 @@ impl LatentFacts for Glm {
     type Act = half::bf16;
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 /// The two parts of a latent row are held together, as the row's two halves of 288.
@@ -181,6 +184,7 @@ impl RecurrentFacts for Qwen {
     const LINEAR_KEY_HEAD_DIM: u64 = 128;
     const SPEC_DRAFTS: u64 = 2;
     type Act = half::bf16;
+    const SEQUENCES: u64 = 1;
 }
 
 /// A recurrent state is `f32`: the conv ring and the matrix, and for a draft lane three rings
@@ -211,12 +215,14 @@ impl KvRingFacts for Drafter {
     const HEAD_DIM: u64 = 128;
     const SLIDING_WINDOW: u64 = 2048;
     type Act = half::bf16;
+    const SEQUENCES: u64 = 1;
 }
 impl ContextFacts for Drafter {
     const HELD: Slot = Slot::FIRST;
     const HIDDEN_SIZE: u64 = 2048;
     const SLIDING_WINDOW: u64 = 2048;
     type Act = half::bf16;
+    const SEQUENCES: u64 = 1;
 }
 
 /// Its rings are at the activations' element; a context row is 1024 bytes of four-bit codes and
@@ -247,6 +253,7 @@ impl KvFacts for Two {
     type Act = <C as Checkpoint>::Elem;
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 2;
 }
 impl BlocksFacts for Two {
     const HELD: Slot = Slot::FIRST.past(<KvStores<Two> as Held>::PARTS);
@@ -255,21 +262,26 @@ impl BlocksFacts for Two {
     const PAGE_ROWS: u64 = 16;
 }
 
-/// The slot of each buffer a pool is told of, in the order it is told.
-struct Told(Vec<u8>);
+/// The slot of each buffer a pool is told of, in the order it is told, with the rows it holds
+/// and the rows of a chunk where it is bound by its chunks.
+struct Told(Vec<(u8, u64, u64)>);
 impl Hold for Told {
-    fn store<S: Stored>(&mut self) {
-        const EACH: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-        self.0.push(*S::SLOT.of(&EACH));
+    fn whole<S: Stored>(&mut self, rows: Extent) {
+        self.0.push((*S::SLOT.of(&EACH), rows.get(), 0));
+    }
+
+    fn chunks<S: Stored>(&mut self, rows: Extent, chunk: Extent) {
+        self.0.push((*S::SLOT.of(&EACH), rows.get(), chunk.get()));
     }
 }
+
+const EACH: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 /// A buffer's slot is its place among the inference's: a kind's follow the kinds woven before
 /// it, part by part, a part's kept buffers before its scratch one. A pool is told of them in
 /// that order.
 #[test]
 fn a_buffer_has_one_slot_among_its_inferences() {
-    const EACH: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
     assert_eq!(*<KvKeysCodes<Two> as Stored>::SLOT.of(&EACH), 0);
     assert_eq!(*<KvKeysStaged<Two> as Stored>::SLOT.of(&EACH), 2);
     assert_eq!(*<KvValuesCodes<Two> as Stored>::SLOT.of(&EACH), 3);
@@ -277,25 +289,32 @@ fn a_buffer_has_one_slot_among_its_inferences() {
     let mut told = Told(Vec::new());
     <KvStores<Two> as Held>::each(&mut told);
     <BlocksStores<Two> as Held>::each(&mut told);
-    assert_eq!(told.0, EACH);
+    assert_eq!(
+        told.0.iter().map(|(slot, ..)| *slot).collect::<Vec<_>>(),
+        EACH
+    );
 }
 
-/// A paged state's sequence holds its pages' rows, each layer its own; a step's value is held
-/// once, whole.
+/// A state is held for every sequence of a step: a paged one's pages' rows for each, each
+/// layer its own. A step's value is held once, whole.
 #[test]
 fn a_kind_says_how_much_of_it_is_held() {
-    assert_eq!(<Kv<Two> as Parts>::ROWS, Extent::new(128 * 16));
+    assert_eq!(<Kv<Two> as Parts>::ROWS, Extent::new(2 * 128 * 16));
     assert_eq!(<Kv<Two> as Parts>::LAYERS, Layers::new(30));
     assert_eq!(<Blocks<Two> as Parts>::ROWS, Extent::new(1));
     assert_eq!(<Blocks<Two> as Parts>::LAYERS, Layers::new(1));
-    assert_eq!(<Kv<Two> as Parts>::PER, Per::Sequence);
-    assert_eq!(<Blocks<Two> as Parts>::PER, Per::Step);
 }
 
-/// A kernel binds the staged rows as the table of their chunks, and the coded ones as they
-/// lie.
+/// A pool is told the rows each buffer holds, and that a kernel binds the staged rows as the
+/// table of their chunks, 128 pages to each; the layers share the one staged buffer, and each
+/// keeps its own coded one.
 #[test]
 fn the_staged_rows_are_bound_by_their_chunks() {
-    assert_eq!(<KvKeysStaged<Two> as Stored>::STORE.bound, Bound::Chunks);
-    assert_eq!(<KvKeysCodes<Two> as Stored>::STORE.bound, Bound::Whole);
+    let mut told = Told(Vec::new());
+    <KvStores<Two> as Held>::each(&mut told);
+    let rows = 2 * 128 * 16;
+    assert_eq!(told.0[0], (0, rows, 0));
+    assert_eq!(told.0[2], (2, rows, 128 * 16));
+    assert_eq!(<KvKeysCodes<Two> as Stored>::LAYERS, Layers::new(30));
+    assert_eq!(<KvKeysStaged<Two> as Stored>::LAYERS, Layers::new(1));
 }

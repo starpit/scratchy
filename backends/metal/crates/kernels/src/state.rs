@@ -15,12 +15,12 @@ scratchy_inference_macros::state! {
         keys: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
         values: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
     }
 }
@@ -31,12 +31,12 @@ scratchy_inference_macros::state! {
         keys: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
         values: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
     }
 }

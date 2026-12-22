@@ -53,6 +53,7 @@ impl<C: gemma3::Checkpoint> KvWindowFacts for At<C> {
     // The paging main runs it at: pages of 16 rows, 128 pages a sequence.
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 /// gemma-3-1b-it: 26 layers, 1 KV head of 256, a window of 512 rows.
@@ -78,6 +79,7 @@ impl<C: glm4_moe_lite::Checkpoint> LatentFacts for At<C> {
     const QK_ROPE_HEAD_DIM: u64 = C::QK_ROPE_HEAD_DIM;
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 /// glm-4.7-flash: 47 layers, a row of 512 latent lanes beside a 64-lane rope key.
@@ -105,6 +107,7 @@ impl<C: qwen3_5_moe::Checkpoint> RecurrentFacts for At<C> {
     const LINEAR_KEY_HEAD_DIM: u64 = C::LINEAR_KEY_HEAD_DIM;
     // The drafts of the head it runs beside: one checkpoint each.
     const SPEC_DRAFTS: u64 = <qwen3_5_mtp::Qwen3_5_35bA3b as qwen3_5_mtp::Checkpoint>::SPEC_DRAFTS;
+    const SEQUENCES: u64 = 1;
 }
 
 /// qwen3.5-35b-a3b: 30 of its 40 layers are linear; a conv ring of 8192 channels by 3 past
@@ -138,6 +141,7 @@ impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
     // The paging main runs it at: pages of 16 rows, 128 pages a sequence.
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 /// An MTP head's KV cache is the one `Kv` kind, at the head's own facts: qwen3.5-35b-a3b's head
@@ -159,6 +163,7 @@ impl<C: dflash2::Checkpoint> KvRingFacts for Dflash<C> {
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
+    const SEQUENCES: u64 = 1;
 }
 
 impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
@@ -166,6 +171,7 @@ impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
     type Act = C::Elem;
     const HIDDEN_SIZE: u64 = C::HIDDEN_SIZE;
     const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
+    const SEQUENCES: u64 = 1;
 }
 
 /// A DFlash2 drafter keeps a ring of keys and values a layer, and one context window a

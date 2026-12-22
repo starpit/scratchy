@@ -66,9 +66,9 @@
 //!   element is `i8`, `u8`, `i32`, `u32`, `f32`, `f16`, `bf16`, or the kind's own (`act`).
 //!   `row = latent + rope: { … }` states buffers that hold several parts together, under a name
 //!   of their own.
-//! - A buffer stated `by chunks` (`scratch staged: [num_key_value_heads, head_dim] of act by
-//!   chunks`) is one a kernel binds as the table of its chunks' addresses, the target's pages
-//!   to a chunk, rather than as the buffer itself.
+//! - A buffer stated `by chunks of <rows>` (`scratch staged: [num_key_value_heads, head_dim] of
+//!   act by chunks of 128 * page_rows`) is one a kernel binds as the table of its chunks'
+//!   addresses, that many rows to a chunk, rather than as the buffer itself.
 //! - A buffer is kept from one step to the next, each layer its own. A `scratch` one holds the
 //!   part within one layer of one step: that layer's kernels write and read it, and the next
 //!   layer is free to take its place, so coloring places it with the forward's values. A `Step`
@@ -135,8 +135,8 @@ struct StoreDecl {
     scratch: bool,
     shape: Vec<Expr>,
     elem: Ident,
-    /// Whether a kernel binds it as the table of its chunks.
-    chunks: bool,
+    /// The rows of a chunk, where a kernel binds it as the table of its chunks.
+    chunks: Option<Expr>,
 }
 
 fn parse_shape(input: ParseStream, of: &Ident) -> Result<Vec<Expr>> {
@@ -163,15 +163,17 @@ impl Parse for StoreDecl {
             return Err(Error::new(of.span(), "a buffer is `[shape] of <element>`"));
         }
         let elem: Ident = input.parse()?;
-        let chunks = input.peek(Ident);
-        if chunks {
-            let (by, what): (Ident, Ident) = (input.parse()?, input.parse()?);
-            if by != "by" || what != "chunks" {
+        let mut chunks = None;
+        if input.peek(Ident) {
+            let (by, what, of): (Ident, Ident, Ident) =
+                (input.parse()?, input.parse()?, input.parse()?);
+            if by != "by" || what != "chunks" || of != "of" {
                 return Err(Error::new(
                     by.span(),
-                    "after its element a buffer states only `by chunks`",
+                    "after its element a buffer states only `by chunks of <rows>`",
                 ));
             }
+            chunks = Some(input.parse()?);
         }
         Ok(Self {
             name,
@@ -534,9 +536,12 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 quote!(::scratchy_inference::state::#word<#kept<F>>)
             }
         };
-        // The most rows a sequence holds: its pages' where it is paged, else its window.
+        // A state is held for every sequence of a step. The most rows a sequence holds: its
+        // pages' where it is paged, else its window; a `Fixed` state's one value.
+        let sequences = of_facts(&syn::parse_quote!(sequences), &quote!(F), &mut reads)?;
+        held_rows = sequences.clone();
         if kind == "Rows" {
-            held_rows = match (state.paging.is_empty(), &state.retention) {
+            let each = match (state.paging.is_empty(), &state.retention) {
                 (false, _) => quote!(Self::PAGE.get() * Self::SEQUENCE.get()),
                 (
                     true,
@@ -554,6 +559,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                     ));
                 }
             };
+            held_rows = quote!((#each) * #sequences);
         }
         let storage = &state.storage;
         state_impl = quote! {
@@ -592,10 +598,6 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "`{name}`, a value the host writes each step, at the facts `F` it is woven with."
         ),
     };
-    let per = match decl.state {
-        Some(_) => quote!(Sequence),
-        None => quote!(Step),
-    };
     let emitted = quote! {
         #[doc = #facts_doc]
         pub trait #facts {
@@ -614,7 +616,6 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 ::scratchy_inference::Layers::new(#held_layers);
             const ROWS: ::scratchy_inference::Extent =
                 ::scratchy_inference::Extent::new(#held_rows);
-            const PER: ::scratchy_inference::state::Per = ::scratchy_inference::state::Per::#per;
         }
 
         #state_impl
@@ -724,9 +725,17 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 ),
                 false => (quote!(Kept), "kept from one step to the next", kept.len()),
             };
-            let bound = match store.chunks {
-                true => quote!(Chunks),
-                false => quote!(Whole),
+            let rows = quote!(<#name<F> as ::scratchy_inference::state::Parts>::ROWS);
+            let told = match &store.chunks {
+                Some(chunk) => {
+                    let chunk = of_facts(chunk, &woven, &mut Vec::new())?;
+                    quote!(hold.chunks::<#ty<F>>(#rows, ::scratchy_inference::Extent::new(#chunk));)
+                }
+                None => quote!(hold.whole::<#ty<F>>(#rows);),
+            };
+            let layers = match store.scratch {
+                true => quote!(::scratchy_inference::Layers::new(1)),
+                false => quote!(<#name<F> as ::scratchy_inference::state::Parts>::LAYERS),
             };
             let doc = format!("`{name}`'s `{part}.{}`: {life_doc}.", store.name);
             stored.push(quote! {
@@ -739,7 +748,6 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         ::scratchy_inference::state::Store {
                             shape: &[#(::scratchy_inference::Extent::new(#dims)),*],
                             elem: ::scratchy_inference::state::Bytes::of::<#elem>(),
-                            bound: ::scratchy_inference::state::Bound::#bound,
                         };
                     const AT: ::scratchy_inference::state::At = ::scratchy_inference::state::At {
                         part: #part_at,
@@ -750,6 +758,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         <#holds<F> as ::scratchy_inference::state::Held>::PARTS,
                         Self::AT,
                     );
+                    const LAYERS: ::scratchy_inference::Layers = #layers;
                 }
             });
             // A part held in one buffer is that buffer, by the part's name alone.
@@ -762,7 +771,6 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 stored.push(quote!(#[doc = #doc] pub type #alone<F> = #ty<F>;));
             }
             let entry = quote!(<#ty<F> as ::scratchy_inference::state::Stored>::STORE);
-            let told = quote!(hold.store::<#ty<F>>(););
             match store.scratch {
                 true => {
                     scratch.push(entry);
@@ -824,6 +832,8 @@ fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<Tok
             }
             Ok(quote!(#woven::#fact))
         }
+        // A path of several segments is a const the invoking crate names.
+        Expr::Path(p) if p.qself.is_none() && p.path.segments.len() > 1 => Ok(quote!(#p)),
         Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_)) => Ok(quote!(#lit)),
         Expr::Paren(inner) => {
             let inner = of_facts(&inner.expr, woven, reads)?;
@@ -844,7 +854,7 @@ fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<Tok
         }
         other => Err(Error::new_spanned(
             other,
-            "an extent is a name, an integer, or `+ - * /` over them",
+            "an extent is a name, a const's path, an integer, or `+ - * /` over them",
         )),
     }
 }

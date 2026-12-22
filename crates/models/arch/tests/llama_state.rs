@@ -22,6 +22,7 @@ impl<C: Checkpoint> KvFacts for At<C> {
     // The paging main runs it at: pages of 16 rows, 128 pages a sequence.
     const PAGE_ROWS: u64 = 16;
     const SEQUENCE_PAGES: u64 = 128;
+    const SEQUENCES: u64 = 1;
 }
 
 /// A step of 8 rows over 2 sequences.
