@@ -26,6 +26,7 @@ members = [
     "crates/models/quantization",
     "crates/models/spec",
     "crates/compiler/frontend",
+    "crates/compiler/inference-macros",
 ]
 # backends/spyre-hw is its own workspace by design (the card side, compiled
 # against the senlib-rs checkout that sits beside this tree — a path CI
