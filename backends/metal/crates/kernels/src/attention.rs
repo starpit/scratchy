@@ -270,3 +270,189 @@ scratchy_inference_macros::kernel! {
         grid: [rows(q), cols(q) / kv.keys[1], 1] of [32 * ATTN_COMBINE_GROUPS_FC, 1, 1],
     },
 }
+
+/// The matrix unit's tile over a head of up to 128: 64 query rows a threadgroup, 32 keys a
+/// step, four warps along the rows and one along the head.
+const NAX_TILE_ROWS: u64 = 64;
+const NAX_TILE_KEYS: u64 = 32;
+const NAX_TILE_ROW_WARPS: u64 = 4;
+const NAX_TILE_HEAD: u64 = 128;
+
+// A prompt's chunk, one sequence's rows, attended on the matrix unit. The first launch ropes
+// the chunk's queries and keys in place and writes its keys and values, staged and coded. The
+// next two decode the sequence's stored keys, then its values, from their codes into the staged
+// rows. The fourth copies every staged key the sequence holds into a dense scratch, roping the
+// ones stored unrotated; the fifth attends each query over that scratch and the staged values.
+scratchy_inference_macros::kernel! {
+    attention_prefill_nax in "rope",
+    symbols: {
+        elem(q) = f16 => rope_append_f16_specialized,
+        elem(q) = bf16 => rope_append_bf16_specialized,
+    },
+    state: {
+        kv: crate::state::Kv => next,
+        positions: crate::state::Positions,
+        slots: crate::state::Slots,
+        blocks: crate::state::Blocks,
+    },
+    claims: {
+        qr = rope(q, positions, table);
+        kr = rope(k, positions, table);
+        next = append(kv, kr, v, slots);
+        attn = attention(qr, next, blocks)
+    },
+    shape: { attn = [rows(q), cols(q)] of elem(q) },
+    scratch: {
+        roped = [
+            max(kv.sequence, div_ceil(rows(q), kv.page)) * kv.keys[0] * kv.page,
+            kv.keys[1]
+        ] of elem(q),
+    },
+    const: {
+        ROPE_HEAD_DIM = kv.keys[1],
+        ROPE_NUM_Q_HEADS = cols(q) / kv.keys[1],
+        ROPE_NUM_KV_HEADS = kv.keys[0],
+        ROPE_ROT_DIM = cols(table),
+        ROPE_BLOCK_SIZE = kv.page,
+        ROPE_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+        ROPE_PAIR_OFF = cols(table) / 2,
+        ROPE_ROPE_ON_READ = 1,
+        ROPE_KV_INT8 = 1,
+    },
+    bind: {
+        q_inout = write qr in q,
+        k_inout = write kr in k,
+        v_inout = read v,
+        cos_sin = read table,
+        positions = read positions.at,
+        slot_mapping = read slots.rows,
+        kv_cache_k = write next.keys.staged,
+        kv_cache_v = write next.values.staged,
+        kv_codes_k @ 16 = write next.keys.codes,
+        kv_scales_k = write next.keys.scales,
+        kv_codes_v = write next.values.codes,
+        kv_scales_v = write next.values.scales,
+    },
+    requires: rows(q) > VERIFY_ROWS
+        && blocks.used[0] == 1
+        && D::NAX
+        && kv.keys[1] >= CODED_HEAD_MIN
+        && kv.keys[1] <= NAX_TILE_HEAD
+        && next_power_of_two(kv.keys[1]) == kv.keys[1]
+        && kv.page == 16,
+    grid: [rows(q), cols(q) / kv.keys[1], 1] of [kv.keys[1], 1, 1],
+    then in "attention": {
+        symbols: {
+            elem(q) = f16 => kv_stage_f16,
+            elem(q) = bf16 => kv_stage_bf16,
+        },
+        const: {
+            ATTN_HEAD_DIM = kv.keys[1],
+            ATTN_NUM_KV_HEADS = kv.keys[0],
+            ATTN_BLOCK_SIZE = kv.page,
+            ATTN_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_WINDOW: int = 0,
+            ATTN_KV_INT8 = 1,
+        },
+        bind: {
+            cache = write next.keys.staged,
+            block_table = read blocks.pages,
+            seq_used_k = read blocks.used,
+            cu_seqlens_q = read blocks.bounds,
+            slot_mapping = read slots.rows,
+            codes = read next.keys.codes,
+            scales = read next.keys.scales,
+        },
+        grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+    },
+    then in "attention": {
+        symbols: {
+            elem(q) = f16 => kv_stage_f16,
+            elem(q) = bf16 => kv_stage_bf16,
+        },
+        const: {
+            ATTN_HEAD_DIM = kv.keys[1],
+            ATTN_NUM_KV_HEADS = kv.keys[0],
+            ATTN_BLOCK_SIZE = kv.page,
+            ATTN_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_WINDOW: int = 0,
+            ATTN_KV_INT8 = 1,
+        },
+        bind: {
+            cache = write next.values.staged,
+            block_table = read blocks.pages,
+            seq_used_k = read blocks.used,
+            cu_seqlens_q = read blocks.bounds,
+            slot_mapping = read slots.rows,
+            codes = read next.values.codes,
+            scales = read next.values.scales,
+        },
+        grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+    },
+    then in "attention_steel_nax_paged": {
+        symbols: {
+            elem(q) = f16 => rope_once_nax_f16,
+            elem(q) = bf16 => rope_once_nax_bf16,
+        },
+        const: {
+            NAXP_HEAD_DIM = kv.keys[1],
+            NAXP_NUM_Q_HEADS = cols(q) / kv.keys[1],
+            NAXP_NUM_KV_HEADS = kv.keys[0],
+            NAXP_SCALE = rsqrt(kv.keys[1]),
+            NAXP_BLOCK_SIZE = kv.page,
+            NAXP_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            NAXP_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            NAXP_WINDOW: int = 0,
+            NAXP_ROT_DIM = cols(table),
+            NAXP_PAIR_OFF = cols(table) / 2,
+            NAXP_ROPE_ON_READ = 1,
+        },
+        bind: {
+            k_scratch = write roped,
+            block_table = read blocks.pages,
+            k_cache = read next.keys.staged,
+            seq_used_k = read blocks.used,
+            cos_sin = read table,
+        },
+        grid: [div_ceil(kv.keys[0] * kv.page * max(cols(table) / 2, 1), 64), kv.sequence, 1]
+            of [64, 1, 1],
+    },
+    then in "attention_steel_nax_paged": {
+        symbols: {
+            elem(q) = f16 => attention_nax_paged_f16,
+            elem(q) = bf16 => attention_nax_paged_bf16,
+        },
+        const: {
+            NAXP_HEAD_DIM = kv.keys[1],
+            NAXP_NUM_Q_HEADS = cols(q) / kv.keys[1],
+            NAXP_NUM_KV_HEADS = kv.keys[0],
+            NAXP_SCALE = rsqrt(kv.keys[1]),
+            NAXP_BLOCK_SIZE = kv.page,
+            NAXP_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            NAXP_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            NAXP_WINDOW: int = 0,
+            NAXP_ROT_DIM = cols(table),
+            NAXP_PAIR_OFF = cols(table) / 2,
+            NAXP_ROPE_ON_READ = 1,
+            NAXP_TILE_BQ = NAX_TILE_ROWS,
+            NAXP_TILE_BK = NAX_TILE_KEYS,
+            NAXP_TILE_WM = NAX_TILE_ROW_WARPS,
+            NAXP_TILE_WN = 1,
+        },
+        bind: {
+            O = write attn,
+            Q = read qr,
+            cu_seqlens_q = read blocks.bounds,
+            seq_used_k = read blocks.used,
+            block_table = read blocks.pages,
+            k_cache = read next.keys.staged,
+            v_cache = read next.values.staged,
+            k_scratch = read roped,
+            span_ids = read blocks.spans,
+        },
+        grid: [div_ceil(rows(q), NAX_TILE_ROWS), cols(q) / kv.keys[1], blocks.used[0]]
+            of [NAX_TILE_ROW_WARPS * 32, 1, 1],
+    },
+}

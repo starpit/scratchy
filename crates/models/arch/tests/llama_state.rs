@@ -36,6 +36,7 @@ impl<C> SlotsFacts for At<C> {
 impl<C> BlocksFacts for At<C> {
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
+    const PAGE_ROWS: u64 = 16;
 }
 
 type Woven = Kv<At<Smollm2_135m>>;

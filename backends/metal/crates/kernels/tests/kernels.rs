@@ -13,6 +13,8 @@ use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
     AttentionDecodeRopedThen, AttentionDecodeRows, AttentionDecodeRowsAttn,
     AttentionDecodeRowsPartials, AttentionDecodeRowsThen, AttentionDecodeRowsThen3,
+    AttentionPrefillNax, AttentionPrefillNaxRoped, AttentionPrefillNaxThen,
+    AttentionPrefillNaxThen3, AttentionPrefillNaxThen4, AttentionPrefillNaxThen5,
 };
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
@@ -451,6 +453,7 @@ impl<W: Workload> scratchy_target_metal_kernels::state::SlotsFacts for Weave<W> 
 impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W> {
     const SEQUENCES: u64 = W::SEQUENCES;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
+    const PAGE_ROWS: u64 = W::PAGE_ROWS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
@@ -906,4 +909,206 @@ const _: () = {
     assert!(<RowsUse<32, 1> as Kernel>::REQUIRES);
     assert!(!<RowsUse<64, 1> as Kernel>::REQUIRES);
     assert!(<RowsUse<64, 64> as Kernel>::REQUIRES);
+};
+
+/// The prefill attention at a chunk of `ROWS` rows over `SEQUENCES` sequences, on the chip
+/// `GEN`. Type parameters as the rows attention's, the scratch being the roped keys.
+type PrefillUse<const ROWS: u64, const SEQUENCES: u64, const GEN: u32> = AttentionPrefillNax<
+    Rows<ROWS, 576>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
+    Rotary,
+    Rows<ROWS, 192>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
+    Rows<ROWS, 192>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
+    Rows<ROWS, 576>,
+    Rows<ROWS, 192>,
+    Rows<ROWS, 576>,
+    Rows<6144, 64>,
+    AppleGpu<GEN, false>,
+>;
+
+/// A chunk of 512 rows of one sequence, as main's 512-row tape dispatches it on an M5 at 128
+/// pages a sequence: the rows roped and appended, the stored keys and values staged from their
+/// codes, the keys roped once into a scratch, and the matrix unit's attention. Main bakes the
+/// staging's and the roping's page extents as placeholders and sets them each step to the
+/// pages the sequence holds; here they are the pages a sequence may hold.
+#[test]
+fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
+    type W = Weave<Step<512, 1, 128>>;
+    type Q = Rows<512, 576>;
+    type K = Rows<512, 192>;
+    type Roped = AttentionPrefillNaxRoped<Q, W, Rotary, K, W, K, W, W>;
+    type StagedKeys = AttentionPrefillNaxThen<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, D>;
+    type StagedValues = AttentionPrefillNaxThen3<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, D>;
+    type RopedOnce = AttentionPrefillNaxThen4<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, D>;
+    type Attended = AttentionPrefillNaxThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, D>;
+    let named = |name, value| Constant {
+        name,
+        value: Compiled::Uint(value),
+    };
+    let scale = Constant {
+        name: "NAXP_SCALE",
+        value: Compiled::Float(0.125),
+    };
+    let window = |name| Constant {
+        name,
+        value: Compiled::Int(0),
+    };
+    let stores = |bound: &'static [StoreBinding]| -> Vec<(&str, u32, Role)> {
+        (bound.iter())
+            .map(|bound| (bound.name, bound.index, bound.role))
+            .collect()
+    };
+    let values = |bound: &'static [Binding]| -> Vec<(&str, u32, usize, Role)> {
+        (bound.iter())
+            .map(|bound| (bound.name, bound.index, bound.operand, bound.role))
+            .collect()
+    };
+
+    let first = <PrefillUse<512, 1, 17> as Kernel>::KEY;
+    assert_eq!(
+        (first.library, first.symbol),
+        ("rope", "rope_append_bf16_specialized")
+    );
+    assert_eq!(
+        <PrefillUse<512, 1, 17> as Kernel>::GRID.instances,
+        [512, 9, 1]
+    );
+
+    // The keys' staging, then the values': a threadgroup a page, a KV head and a sequence.
+    let staged = [
+        named("ATTN_HEAD_DIM", 64),
+        named("ATTN_NUM_KV_HEADS", 3),
+        named("ATTN_BLOCK_SIZE", 16),
+        named("ATTN_MAX_BLOCKS_PER_SEQ", 128),
+        named("ATTN_BLOCKS_PER_CHUNK", 128),
+        window("ATTN_WINDOW"),
+        named("ATTN_KV_INT8", 1),
+    ];
+    let key = <StagedKeys as Kernel>::KEY;
+    assert_eq!((key.library, key.symbol), ("attention", "kv_stage_bf16"));
+    assert_eq!(key.constants, staged);
+    assert_eq!(<StagedValues as Kernel>::KEY.constants, staged);
+    assert_eq!(
+        <StagedKeys as Kernel>::GRID,
+        Grid {
+            instances: [128, 3, 1],
+            lanes: [512, 1, 1]
+        }
+    );
+    assert_eq!(
+        stores(<StagedKeys as Kernel>::STORES),
+        [
+            ("cache", 0, Role::Write),
+            ("block_table", 1, Role::Read),
+            ("seq_used_k", 2, Role::Read),
+            ("cu_seqlens_q", 3, Role::Read),
+            ("slot_mapping", 4, Role::Read),
+            ("codes", 5, Role::Read),
+            ("scales", 6, Role::Read),
+        ]
+    );
+    // The two differ in the part they stage.
+    let part = |bound: &'static [StoreBinding]| bound[0].at.part;
+    assert_eq!(
+        (
+            part(<StagedKeys as Kernel>::STORES),
+            part(<StagedValues as Kernel>::STORES)
+        ),
+        (0, 1)
+    );
+
+    // The keys roped once: 3 KV heads of a page's 16 rows of 32 pairs are 24 threadgroups of
+    // 64, a page.
+    let roped = [
+        named("NAXP_HEAD_DIM", 64),
+        named("NAXP_NUM_Q_HEADS", 9),
+        named("NAXP_NUM_KV_HEADS", 3),
+        scale,
+        named("NAXP_BLOCK_SIZE", 16),
+        named("NAXP_MAX_BLOCKS_PER_SEQ", 128),
+        named("NAXP_BLOCKS_PER_CHUNK", 128),
+        window("NAXP_WINDOW"),
+        named("NAXP_ROT_DIM", 64),
+        named("NAXP_PAIR_OFF", 32),
+        named("NAXP_ROPE_ON_READ", 1),
+    ];
+    let key = <RopedOnce as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("attention_steel_nax_paged", "rope_once_nax_bf16")
+    );
+    assert_eq!(key.constants, roped);
+    assert_eq!(
+        <RopedOnce as Kernel>::GRID,
+        Grid {
+            instances: [24, 128, 1],
+            lanes: [64, 1, 1]
+        }
+    );
+    // The scratch is the twelfth type parameter: every row of every page of every KV head.
+    assert_eq!(
+        values(<RopedOnce as Kernel>::BINDINGS),
+        [("k_scratch", 0, 11, Role::Write), ("cos_sin", 4, 2, Role::Read)]
+    );
+    assert_eq!(<Roped as Value>::ROWS, Extent::new(128 * 3 * 16));
+    assert_eq!(<Roped as Value>::COLS, Extent::new(64));
+
+    // The attention: the roping's constants and the tile, 8 tiles of 64 rows a query head.
+    let key = <Attended as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("attention_steel_nax_paged", "attention_nax_paged_bf16")
+    );
+    assert_eq!(key.constants[..11], roped);
+    assert_eq!(
+        key.constants[11..],
+        [
+            named("NAXP_TILE_BQ", 64),
+            named("NAXP_TILE_BK", 32),
+            named("NAXP_TILE_WM", 4),
+            named("NAXP_TILE_WN", 1),
+        ]
+    );
+    assert_eq!(
+        <Attended as Kernel>::GRID,
+        Grid {
+            instances: [8, 9, 1],
+            lanes: [128, 1, 1]
+        }
+    );
+    assert_eq!(
+        values(<Attended as Kernel>::BINDINGS),
+        [
+            ("O", 0, 10, Role::Write),
+            ("Q", 1, 8, Role::Read),
+            ("k_scratch", 7, 11, Role::Read),
+        ]
+    );
+    assert_eq!(
+        stores(<Attended as Kernel>::STORES),
+        [
+            ("cu_seqlens_q", 2, Role::Read),
+            ("seq_used_k", 3, Role::Read),
+            ("block_table", 4, Role::Read),
+            ("k_cache", 5, Role::Read),
+            ("v_cache", 6, Role::Read),
+            ("span_ids", 8, Role::Read),
+        ]
+    );
+}
+
+/// Which steps the prefill attention claims: more rows than the rows attention takes whatever
+/// their sequences, of one sequence, on a chip with the matrix unit. Each step of this workload
+/// that some attention claims is claimed by one.
+const _: () = {
+    assert!(<PrefillUse<512, 1, 17> as Kernel>::REQUIRES);
+    assert!(<PrefillUse<64, 1, 17> as Kernel>::REQUIRES);
+    assert!(!<PrefillUse<64, 1, 16> as Kernel>::REQUIRES);
+    assert!(!<PrefillUse<32, 1, 17> as Kernel>::REQUIRES);
+    assert!(!<PrefillUse<64, 64, 17> as Kernel>::REQUIRES);
+    assert!(!<RowsUse<64, 1> as Kernel>::REQUIRES);
+    assert!(!<PrefillUse<64, 2, 17> as Kernel>::REQUIRES);
 };

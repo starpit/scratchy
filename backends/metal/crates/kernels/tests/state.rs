@@ -57,6 +57,7 @@ impl SlotsFacts for Llama {
 impl BlocksFacts for Llama {
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
+    const PAGE_ROWS: u64 = 16;
 }
 impl SeatsFacts for Llama {
     const SEQUENCES: u64 = 2;
@@ -102,6 +103,7 @@ fn a_steps_values_are_u32_rows() {
             (vec![store::<u32>(&[2, 128])], vec![]),
             (vec![store::<u32>(&[2])], vec![]),
             (vec![store::<u32>(&[3])], vec![]),
+            (vec![store::<u32>(&[128, 16])], vec![]),
         ]
     );
     // A sequence's seat, start and saves are one record of six beside its step code.

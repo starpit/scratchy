@@ -115,6 +115,7 @@ scratchy_inference_macros::state! {
         pages: { table: [sequences, sequence_pages] of u32 },
         used: { rows: [sequences] of u32 },
         bounds: { rows: [sequences + 1] of u32 },
+        spans: { ids: [sequence_pages, page_rows] of u32 },
     }
 }
 
