@@ -681,14 +681,11 @@ impl<'a> Body<'a> {
             }
             wave_reads.extend(reads_now);
             wave_writes.extend(writes_now);
-            let fence =
-                fenced.then(|| quote!(::scratchy_inference::kernel::Launch::fence(launcher);));
             body.push(quote! {
                 const {
                     assert!(0 #(+ #held as u32)* == 1, #message);
                     #(#agree)*
                 }
-                #fence
                 #(if #held { #calls })*
             });
         }
