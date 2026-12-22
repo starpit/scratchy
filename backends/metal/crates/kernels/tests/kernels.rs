@@ -139,6 +139,8 @@ impl Launch for Launched {
         self.launches.push((K::KEY.symbol, Vec::new()));
         self
     }
+
+    fn fence(&mut self) {}
 }
 
 impl Launched {

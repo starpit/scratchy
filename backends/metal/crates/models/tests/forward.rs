@@ -67,6 +67,8 @@ impl Launch for Record {
         });
         self.0.last_mut().expect("the launch just begun")
     }
+
+    fn fence(&mut self) {}
 }
 
 impl Bind for &mut Made {

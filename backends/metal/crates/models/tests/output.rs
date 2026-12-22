@@ -59,6 +59,8 @@ impl Launch for Record {
             .push((K::KEY.symbol, K::GRID.instances, Vec::new()));
         self
     }
+
+    fn fence(&mut self) {}
 }
 
 impl Bind for &mut Record {

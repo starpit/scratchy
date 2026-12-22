@@ -20,9 +20,10 @@ type D = AppleGpu<17, false>;
 type Point<const TOKENS: u64> = Step<TOKENS, 1, 128>;
 type At<const TOKENS: u64> = Chat<C, Dense, Point<TOKENS>, D>;
 
-/// The symbols a step launches, in order.
+/// The symbols a step launches, in order, and the fences among them: each as how many
+/// launches it follows.
 #[derive(Default)]
-struct Symbols(Vec<&'static str>);
+struct Symbols(Vec<&'static str>, Vec<usize>);
 
 impl Launch for Symbols {
     type Bind<'l> = Unbound;
@@ -31,12 +32,34 @@ impl Launch for Symbols {
         self.0.push(K::KEY.symbol);
         Unbound
     }
+
+    fn fence(&mut self) {
+        self.1.push(self.0.len());
+    }
+}
+
+fn launched<const TOKENS: u64>() -> Symbols {
+    let mut launched = Symbols::default();
+    <At<TOKENS> as Inference>::step(&mut launched);
+    launched
 }
 
 fn symbols<const TOKENS: u64>() -> Vec<&'static str> {
-    let mut launched = Symbols::default();
-    <At<TOKENS> as Inference>::step(&mut launched);
-    launched.0
+    launched::<TOKENS>().0
+}
+
+/// A launch is behind a fence where it reads what a launch since the last one wrote: a decode
+/// step's 304 launches are behind 244 fences, main's 243 barriers and the one before its
+/// `argmax`. A layer's three projections of one norm run together, behind one fence.
+#[test]
+fn a_launch_is_fenced_from_what_it_reads() {
+    let Symbols(symbols, fences) = launched::<1>();
+    assert_eq!((symbols.len(), fences.len()), (304, 244));
+    // The embedding, the first norm, then the layer's q, k and v projections together.
+    assert_eq!(fences[..4], [0, 1, 2, 5]);
+    assert_eq!(symbols[2..5], ["gemv_bf16_specialized"; 3]);
+    // The output's kernel is behind a fence of its own.
+    assert_eq!(fences[243], 303);
 }
 
 /// A step is the forward's launches and then the output's: main's 303 decode commands and its

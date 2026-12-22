@@ -541,6 +541,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         after: Vec::new(),
         carried: Vec::new(),
         clock: 0,
+        waves: Vec::new(),
     };
     forward.weights(
         &stated,

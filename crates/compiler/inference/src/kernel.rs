@@ -119,6 +119,11 @@ pub trait Launch {
 
     /// Begin a launch of `K`.
     fn launch<K: Kernel>(&mut self) -> Self::Bind<'_>;
+
+    /// Every launch so far is done before any after it: a launch reads what the launches
+    /// before a fence wrote. The launches between two fences touch nothing of one another's,
+    /// so a target is free to run them together.
+    fn fence(&mut self);
 }
 
 /// A launch being bound: each buffer where its operand lies, then it runs.
@@ -156,6 +161,8 @@ impl<F: FnMut(Key)> Launch for Keys<F> {
         (self.0)(K::KEY);
         Unbound
     }
+
+    fn fence(&mut self) {}
 }
 
 /// A launch [`Keys`] begins: it binds nothing and runs nothing.

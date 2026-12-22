@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! An inference's step on the GPU: its launches encoded as they are generated, each bound
-//! through the one argument table and dispatched, then committed.
+//! An inference's step on the GPU: its launches and its fences encoded as they are generated,
+//! each launch bound through the one argument table and dispatched, then committed.
 
 use objc2_metal::{
     MTL4ArgumentTable, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
@@ -59,6 +59,15 @@ impl<'r, T: Table> Launch for Launcher<'r, T> {
             grid: K::GRID,
         }
     }
+
+    fn fence(&mut self) {
+        self.encoder
+            .barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Dispatch,
+                MTLStages::Dispatch,
+                MTL4VisibilityOptions::Device,
+            );
+    }
 }
 
 impl<T> Binding<'_, '_, T> {
@@ -86,12 +95,6 @@ impl<T> Bind for Binding<'_, '_, T> {
 
     fn run(self) {
         let encoder = self.launcher.encoder;
-        // A launch reads what the launches before it wrote.
-        encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-            MTLStages::Dispatch,
-            MTLStages::Dispatch,
-            MTL4VisibilityOptions::Device,
-        );
         encoder.setComputePipelineState(self.pipeline);
         encoder.setArgumentTable(Some(&self.launcher.gpu.arguments));
         let size = |n: [u64; 3]| MTLSize {
