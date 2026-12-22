@@ -19,9 +19,16 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
-/// The const fns of a region. One whose body takes values another wrote places its own
-/// `among` them.
-pub(crate) fn functions(among: bool) -> TokenStream {
+/// Whose region a body's values lie in.
+pub(crate) enum Region {
+    /// Its own: its values are the region's.
+    Own,
+    /// That of the body whose values it takes: its own lie among those.
+    Taken,
+}
+
+/// The const fns of a region.
+pub(crate) fn functions(region: Region) -> TokenStream {
     let classes = quote! {
         /// The buffer each value lies in, as the first value of it, and the uses each buffer
         /// is live over. Two values lie in one where a kernel that runs writes one over the
@@ -106,8 +113,8 @@ pub(crate) fn functions(among: bool) -> TokenStream {
             (class, live)
         }
     };
-    let place = match among {
-        false => quote! {
+    let place = match region {
+        Region::Own => quote! {
             /// Each value's offset and the region's size: a buffer takes the lowest place of
             /// its size that nothing live beside it holds, else the region's end.
             const fn place<const N: usize>(
@@ -168,7 +175,7 @@ pub(crate) fn functions(among: bool) -> TokenStream {
                 (placed, region)
             }
         },
-        true => quote! {
+        Region::Taken => quote! {
             /// Each value's offset, and where the last of them ends. The first values are
             /// `given` where another body placed them; each other buffer takes the lowest
             /// place that meets nothing live beside it: the region's start, or where a value

@@ -1294,19 +1294,30 @@ impl Decl {
     }
 }
 
-/// An element type a declaration names.
-/// Every element a value may have, by the name a declaration writes.
-pub(crate) const ELEMS: [&str; 7] = ["f16", "bf16", "f32", "u32", "i32", "i8", "u8"];
+/// Every element a value may have, in the order the target's `Elem::IS` tells them apart.
+pub(crate) fn elems() -> [TokenStream; 7] {
+    [
+        quote!(::half::f16),
+        quote!(::half::bf16),
+        quote!(f32),
+        quote!(u32),
+        quote!(i32),
+        quote!(i8),
+        quote!(u8),
+    ]
+}
 
+/// An element type a declaration names.
 pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
+    let [f16, bf16, f32, u32, i32, i8, u8] = elems();
     match elem.to_string().as_str() {
-        "f16" => Ok(quote!(::half::f16)),
-        "bf16" => Ok(quote!(::half::bf16)),
-        "f32" => Ok(quote!(f32)),
-        "u32" => Ok(quote!(u32)),
-        "i32" => Ok(quote!(i32)),
-        "i8" => Ok(quote!(i8)),
-        "u8" => Ok(quote!(u8)),
+        "f16" => Ok(f16),
+        "bf16" => Ok(bf16),
+        "f32" => Ok(f32),
+        "u32" => Ok(u32),
+        "i32" => Ok(i32),
+        "i8" => Ok(i8),
+        "u8" => Ok(u8),
         _ => Err(Error::new(
             elem.span(),
             "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`",

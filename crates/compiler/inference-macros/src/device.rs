@@ -79,13 +79,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map(|(fact, ty, value)| quote!(const #fact: #ty = #value;));
     let doc = format!("The device `{name}`.");
     // Each element a value may have is told from the others by its place among them.
-    let elems = (crate::kernel::ELEMS.iter().enumerate())
-        .map(|(is, elem)| {
-            let ty = crate::kernel::elem_type(&proc_macro2::Ident::new(elem, name.span()))?;
-            let is = is as u64;
-            Ok(quote!(impl Elem for #ty { const IS: u64 = #is; }))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let elems = (crate::kernel::elems().into_iter().enumerate()).map(|(is, ty)| {
+        let is = is as u64;
+        quote!(impl Elem for #ty { const IS: u64 = #is; })
+    });
     Ok(quote! {
         /// The target's device: its hardware facts.
         pub trait Device {

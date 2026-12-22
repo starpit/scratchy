@@ -991,7 +991,10 @@ impl Body<'_> {
                       over (a bit a use), and whether this instantiation has it."
             }
         };
-        let coloring = crate::color::functions(!self.inputs.is_empty());
+        let coloring = crate::color::functions(match self.inputs.is_empty() {
+            true => crate::color::Region::Own,
+            false => crate::color::Region::Taken,
+        });
         Ok(quote! {
             #[doc = #doc]
             pub struct Region<#generics>(::core::marker::PhantomData<(#generics,)>);
