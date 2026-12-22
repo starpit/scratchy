@@ -201,7 +201,6 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     );
     let bounds = quote! {
         C: #checkpoint,
-        <C as #checkpoint>::Elem: ::scratchy_inference::kernel::Element,
         Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
         W: #kernels::Workload,
         D: #kernels::Device,

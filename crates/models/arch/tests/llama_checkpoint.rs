@@ -29,3 +29,17 @@ fn smollm2_135m_stores_bf16() {
     fn elem<C: Checkpoint<Elem = half::bf16>>() {}
     elem::<Smollm2_135m>();
 }
+
+#[test]
+fn the_build_selects_each_config_under_its_feature() {
+    /// The hidden size of each checkpoint the build selects.
+    struct Hidden(Vec<u64>);
+    impl scratchy_models::llama::Each for Hidden {
+        fn of<C: Checkpoint>(&mut self) {
+            self.0.push(C::HIDDEN_SIZE);
+        }
+    }
+    let mut hidden = Hidden(Vec::new());
+    scratchy_models::llama::each(&mut hidden);
+    assert_eq!(hidden.0, [Smollm2_135m::HIDDEN_SIZE]);
+}

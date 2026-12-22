@@ -426,7 +426,6 @@ fn loader(
         impl<C, Q, B> Weights<C, Q, B>
         where
             C: #checkpoint,
-            <C as #checkpoint>::Elem: ::scratchy_inference::kernel::Element,
             Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
         {
             /// Each weight the forward reads: a layer's bytes, its layers, and where it lies
@@ -694,7 +693,6 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let (quant, kernels) = (&invocation.quant, &invocation.kernels);
     let of_checkpoint = quote! {
         C: #checkpoint,
-        <C as #checkpoint>::Elem: ::scratchy_inference::kernel::Element,
     };
     let of_quant = quote!(Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,);
     let facts = &forward.facts;

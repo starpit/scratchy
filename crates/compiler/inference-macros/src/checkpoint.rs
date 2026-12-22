@@ -381,7 +381,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     });
 
-    let mut types = Vec::new();
+    let (mut types, mut selected) = (Vec::new(), Vec::new());
     for (i, config) in configs.iter().enumerate() {
         let feature = &config.stem;
         let ident = format_ident!("{}", type_name(&config.stem));
@@ -419,6 +419,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let (ident, ty, lit) = (const_ident(name), kind.ty(), v.literal(*kind));
             Some(quote!(const #ident: #ty = #lit;))
         });
+        selected.push(quote! {
+            #[cfg(feature = #feature)]
+            each.of::<#ident>();
+        });
         types.push(quote! {
             #[doc = #doc]
             #[cfg(feature = #feature)]
@@ -448,15 +452,31 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         "A `{}` checkpoint: what its `config.json` states, and what the arch derives from it.",
         arch.value()
     );
+    let each_doc = format!(
+        "Every `{}` checkpoint this build selects, in the order of their configs' names.",
+        arch.value()
+    );
     Ok(quote! {
         #[doc = #trait_doc]
         pub trait Checkpoint {
             /// The element its weights are stored as (`torch_dtype`).
-            type Elem;
+            type Elem: ::scratchy_inference::kernel::Element;
             #(#consts)*
         }
 
         #(#types)*
+
+        /// What a build does with each checkpoint it selects.
+        pub trait Each {
+            /// One selected checkpoint.
+            fn of<C: Checkpoint>(&mut self);
+        }
+
+        #[doc = #each_doc]
+        pub fn each<E: Each>(each: &mut E) -> &mut E {
+            #(#selected)*
+            each
+        }
 
         #(#tracked)*
     })
