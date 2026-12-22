@@ -28,17 +28,22 @@
 //!   value an earlier one writes. `r = add(a, b); y = rmsnorm(r, w, eps = eps)` claims an add
 //!   and the norm of its sum, and writes both. A positional operand is a value
 //!   (`scratchy_inference::kernel::Value`), a keyword one a scalar (`…::Scalar`).
+//! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
+//!   whose element it has. A value with none has the shape and element of its op's first
+//!   argument.
 //! - **`symbols`** picks the symbol by the element types named on the left; the types on the
 //!   right are `f16`, `bf16` (`half`'s) or `f32`.
 //! - **`const`** lists the constants in the kernel's slot order, from slot 0. A float literal or
 //!   a scalar operand is a float constant; `true` or `false` is a boolean; anything else is an
-//!   unsigned integer.
+//!   unsigned integer. `NAME: int = …` states the kind where the shader reads another (`int`,
+//!   `uint`, `float`, `bool`).
 //! - **`bind`** lists the buffers in the order the kernel binds them, each with its role:
 //!   `read x`, `write y`, or `write y in x` for a value written in place, in `x`'s buffer.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
-//!   integers, `+ - * /`, comparisons with `&&` and `||`, and `min`, `max`, `round_up`.
+//!   integers, `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up` and
+//!   `div_ceil`, and a name in capitals, a const of the declaration's own file.
 //!
 //! It emits, for `rmsnorm`:
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
@@ -46,6 +51,8 @@
 //!   implements `scratchy_inference::kernel::Kernel`, the kernel's entry in the claim inventory:
 //!   its key (library, symbol, constants), grid, whether the use meets `requires`, and each
 //!   buffer's operand and role, all consts computed from those types;
+//! - the type `RmsnormY<X, W, Eps>`, the shape of the value it writes as a function of what it
+//!   reads: the caller's value takes its element and extents from it;
 //! - the function `rmsnorm`, generic the same way, which launches that use on a
 //!   `scratchy_inference::kernel::Launch`.
 
@@ -103,6 +110,40 @@ struct Bind {
     operand: Ident,
 }
 
+/// `y = [rows, cols] of elem(x)`: a written value's extents and whose element it has.
+struct Shape {
+    value: Ident,
+    rows: Expr,
+    cols: Expr,
+    elem: Ident,
+}
+
+fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
+    let mut shapes = Vec::new();
+    while !input.is_empty() {
+        let value: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let extents = exprs(input)?;
+        let [rows, cols] = <[Expr; 2]>::try_from(extents)
+            .map_err(|_| Error::new(value.span(), "a shape is `[rows, cols] of elem(x)`"))?;
+        let of: Ident = input.parse()?;
+        if of != "of" {
+            return Err(Error::new(of.span(), "expected `[rows, cols] of elem(x)`"));
+        }
+        let elem = elem_of(&input.parse()?)?;
+        shapes.push(Shape {
+            value,
+            rows,
+            cols,
+            elem,
+        });
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(shapes)
+}
+
 struct Decl {
     name: Ident,
     library: LitStr,
@@ -110,9 +151,12 @@ struct Decl {
     claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
     operands: Vec<(Ident, Operand)>,
-    constants: Vec<(Ident, Expr)>,
+    /// Each constant: its name, the kind it states (`int`, `uint`, `float`, `bool`), its value.
+    constants: Vec<(Ident, Option<Ident>, Expr)>,
     binds: Vec<Bind>,
     requires: Option<Expr>,
+    /// The shapes it states of the values it writes.
+    shapes: Vec<Shape>,
     groups: Vec<Expr>,
     threads: Vec<Expr>,
 }
@@ -317,6 +361,7 @@ impl Parse for Decl {
 
         let (mut symbols, mut claim, mut constants, mut binds, mut requires, mut grid) =
             (None, None, None, None, None, None);
+        let mut shapes = None;
         while !input.is_empty() {
             let key = match input.peek(Token![const]) {
                 true => {
@@ -347,11 +392,18 @@ impl Parse for Decl {
                     twice(constants.is_some())?;
                     let body;
                     braced!(body in input);
-                    let mut found: Vec<(Ident, Expr)> = Vec::new();
+                    let mut found: Vec<(Ident, Option<Ident>, Expr)> = Vec::new();
                     while !body.is_empty() {
                         let constant: Ident = body.parse()?;
+                        let kind = match body.peek(Token![:]) {
+                            true => {
+                                body.parse::<Token![:]>()?;
+                                Some(body.parse()?)
+                            }
+                            false => None,
+                        };
                         body.parse::<Token![=]>()?;
-                        found.push((constant, body.parse()?));
+                        found.push((constant, kind, body.parse()?));
                         if !body.is_empty() {
                             body.parse::<Token![,]>()?;
                         }
@@ -368,6 +420,12 @@ impl Parse for Decl {
                     twice(requires.is_some())?;
                     requires = Some(input.parse()?);
                 }
+                "shape" => {
+                    twice(shapes.is_some())?;
+                    let body;
+                    braced!(body in input);
+                    shapes = Some(parse_shapes(&body)?);
+                }
                 "grid" => {
                     twice(grid.is_some())?;
                     let groups = exprs(input)?;
@@ -381,7 +439,7 @@ impl Parse for Decl {
                     return Err(Error::new(
                         key.span(),
                         format!(
-                            "`{key}` is not part of a kernel: symbols, claims, const, bind, \
+                            "`{key}` is not part of a kernel: symbols, claims, shape, const, bind, \
                              requires, grid"
                         ),
                     ));
@@ -408,6 +466,7 @@ impl Parse for Decl {
             constants: constants.ok_or_else(|| need("const"))?,
             binds: binds.ok_or_else(|| need("bind"))?,
             requires,
+            shapes: shapes.unwrap_or_default(),
             groups,
             threads,
             name,
@@ -471,6 +530,7 @@ impl Decl {
                         | BinOp::Sub(_)
                         | BinOp::Mul(_)
                         | BinOp::Div(_)
+                        | BinOp::Rem(_)
                         | BinOp::Eq(_)
                         | BinOp::Ne(_)
                         | BinOp::Lt(_)
@@ -487,8 +547,12 @@ impl Decl {
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
-                    if self.constants.iter().any(|(c, _)| c == name) {
+                    if self.constants.iter().any(|(c, ..)| c == name) {
                         return Ok(quote!(Self::#name));
+                    }
+                    // A name in capitals that is no constant of the kernel is one of its file.
+                    if self.operand(name).is_none() && *name == name.to_string().to_uppercase() {
+                        return Ok(quote!(#name));
                     }
                     match self.operand(name) {
                         Some(Operand::Scalar) => {
@@ -523,13 +587,14 @@ impl Decl {
                         let extent = format_ident!("{}", extent.to_uppercase());
                         Ok(quote!(<#ty as ::scratchy_inference::kernel::Value>::#extent.get()))
                     }
-                    ("min" | "max" | "round_up", [a, b]) => {
+                    ("min" | "max" | "round_up" | "div_ceil", [a, b]) => {
                         let (a, b) = (self.expr(a)?, self.expr(b)?);
                         Ok(quote!(::scratchy_inference::kernel::#func(#a, #b)))
                     }
                     _ => Err(Error::new_spanned(
                         call,
-                        "expected `rows(v)`, `cols(v)`, `min(a, b)`, `max(a, b)` or `round_up(n, to)`",
+                        "expected `rows(v)`, `cols(v)`, `min(a, b)`, `max(a, b)`, \
+                         `round_up(n, to)` or `div_ceil(n, by)`",
                     )),
                 }
             }
@@ -542,8 +607,26 @@ impl Decl {
 
     /// A constant's kind, by its expression's form: a float literal or a scalar operand is a
     /// float, `true` or `false` a boolean, anything else an unsigned integer.
-    fn constant(&self, e: &Expr) -> (TokenStream, Ident) {
-        let kind = match e {
+    fn constant(&self, stated: Option<&Ident>, e: &Expr) -> Result<(TokenStream, Ident)> {
+        let kind = match stated.map(Ident::to_string).as_deref() {
+            Some("uint") => ("u64", "Uint"),
+            Some("int") => ("i64", "Int"),
+            Some("float") => ("f64", "Float"),
+            Some("bool") => ("bool", "Bool"),
+            Some(_) => {
+                return Err(Error::new_spanned(
+                    stated,
+                    "a constant is `uint`, `int`, `float` or `bool`",
+                ));
+            }
+            None => self.inferred(e),
+        };
+        let ty = Ident::new(kind.0, Span::call_site());
+        Ok((quote!(#ty), Ident::new(kind.1, Span::call_site())))
+    }
+
+    fn inferred(&self, e: &Expr) -> (&'static str, &'static str) {
+        match e {
             Expr::Lit(lit) if matches!(lit.lit, Lit::Float(_)) => ("f64", "Float"),
             Expr::Lit(lit) if matches!(lit.lit, Lit::Bool(_)) => ("bool", "Bool"),
             Expr::Path(p)
@@ -553,9 +636,7 @@ impl Decl {
                 ("f64", "Float")
             }
             _ => ("u64", "Uint"),
-        };
-        let ty = Ident::new(kind.0, Span::call_site());
-        (quote!(#ty), Ident::new(kind.1, Span::call_site()))
+        }
     }
 }
 
@@ -613,9 +694,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     let mut consts = Vec::new();
     let mut compiled = Vec::new();
-    for (slot, (constant, value)) in decl.constants.iter().enumerate() {
+    for (slot, (constant, stated, value)) in decl.constants.iter().enumerate() {
         let expr = decl.expr(value)?;
-        let (const_ty, variant) = decl.constant(value);
+        let (const_ty, variant) = decl.constant(stated.as_ref(), value)?;
+        // An `int` constant is a count the kernel reads signed.
+        let expr = match variant == "Int" {
+            true => quote!((#expr) as i64),
+            false => expr,
+        };
         let slot =
             u32::try_from(slot).map_err(|_| Error::new(constant.span(), "too many constants"))?;
         let doc = format!("The kernel's `{constant}`, slot {slot}.");
@@ -697,6 +783,88 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
     let claimed = claimed.join("; ");
+    // Each value it writes has a shape: the one stated, else its op's first value operand's.
+    let read: Vec<Ident> = decl.operands.iter().map(|(o, _)| param(o)).collect();
+    let read_bounds: Vec<TokenStream> = (decl.operands.iter())
+        .map(|(operand, kind)| {
+            let ty = param(operand);
+            match kind {
+                Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
+                Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
+            }
+        })
+        .collect();
+    let shape_ty = |value: &Ident| format_ident!("{ty}{}", param(value));
+    // A value operand as a type the shapes can name: a read operand's parameter, or a written
+    // value's shape.
+    let shaped = |operand: &Ident| -> Result<TokenStream> {
+        if decl.claim.iter().any(|s| s.writes == *operand) {
+            let shape = shape_ty(operand);
+            return Ok(quote!(#shape<#(#read),*>));
+        }
+        let ty = decl.value(operand)?;
+        Ok(quote!(#ty))
+    };
+    let mut shapes = Vec::new();
+    for statement in &decl.claim {
+        let written = &statement.writes;
+        let shape = shape_ty(written);
+        let (elem, rows, cols) = match decl.shapes.iter().find(|s| s.value == *written) {
+            Some(stated) => {
+                let of = shaped(&stated.elem)?;
+                let rows = shape_expr(&stated.rows, &shaped)?;
+                let cols = shape_expr(&stated.cols, &shaped)?;
+                (
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
+                    quote!(::scratchy_inference::Extent::new(#rows)),
+                    quote!(::scratchy_inference::Extent::new(#cols)),
+                )
+            }
+            None => {
+                let first = statement.op.args.iter().find_map(|a| match a {
+                    Arg::Named(name) => Some(name),
+                    Arg::Nested(_) => None,
+                });
+                let Some(first) = first else {
+                    return Err(Error::new(
+                        written.span(),
+                        format!(
+                            "`{written}` states no shape, and its op's first argument is no value to take one from"
+                        ),
+                    ));
+                };
+                let of = shaped(first)?;
+                (
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::ROWS),
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::COLS),
+                )
+            }
+        };
+        let doc = format!("The shape of `{written}`, which `{name}` writes, from what it reads.");
+        shapes.push(quote! {
+            #[doc = #doc]
+            pub struct #shape<#(#read),*>(::core::marker::PhantomData<(#(#read,)*)>);
+
+            impl<#(#read),*> ::scratchy_inference::kernel::Value for #shape<#(#read),*>
+            where
+                #(#read_bounds,)*
+            {
+                type Elem = #elem;
+                const ROWS: ::scratchy_inference::Extent = #rows;
+                const COLS: ::scratchy_inference::Extent = #cols;
+            }
+        });
+    }
+    if let Some(stray) =
+        (decl.shapes.iter()).find(|s| !decl.claim.iter().any(|c| c.writes == s.value))
+    {
+        return Err(Error::new(
+            stray.value.span(),
+            format!("`{}` has a shape and no statement writes it", stray.value),
+        ));
+    }
+
     let doc = format!(
         "The kernel `{name}` of `{}.metal`, at one use. It claims `{claimed}`.",
         library.value()
@@ -738,6 +906,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
         }
 
+        #(#shapes)*
+
         #[doc = #launch_doc]
         pub fn #name<#(#params,)* D, L>(launcher: &mut L)
         where
@@ -767,4 +937,55 @@ fn spell(writes: &Ident, op: &Op) -> String {
         format!("{}({})", op.name, all.join(", "))
     }
     format!("{writes} = {}", call(op))
+}
+
+/// A shape's extent: integers, `+ - * /`, parentheses, `rows(v)` and `cols(v)` of a value the
+/// kernel reads or writes, and `min`, `max`, `round_up`.
+fn shape_expr(e: &Expr, shaped: &dyn Fn(&Ident) -> Result<TokenStream>) -> Result<TokenStream> {
+    use syn::BinOp;
+    match e {
+        Expr::Lit(lit) if matches!(lit.lit, Lit::Int(_)) => Ok(quote!(#lit)),
+        Expr::Paren(inner) => {
+            let inner = shape_expr(&inner.expr, shaped)?;
+            Ok(quote!((#inner)))
+        }
+        Expr::Binary(b)
+            if matches!(
+                b.op,
+                BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_)
+            ) =>
+        {
+            let (lhs, rhs) = (shape_expr(&b.left, shaped)?, shape_expr(&b.right, shaped)?);
+            let op = &b.op;
+            Ok(quote!(#lhs #op #rhs))
+        }
+        Expr::Call(call) => {
+            let func = match &*call.func {
+                Expr::Path(func) => func.path.get_ident(),
+                _ => None,
+            };
+            let args: Vec<&Expr> = call.args.iter().collect();
+            match (func.map(Ident::to_string).as_deref(), args.as_slice()) {
+                (Some(extent @ ("rows" | "cols")), [Expr::Path(v)])
+                    if v.path.get_ident().is_some() =>
+                {
+                    let of = shaped(&v.path.segments[0].ident)?;
+                    let extent = format_ident!("{}", extent.to_uppercase());
+                    Ok(quote!(<#of as ::scratchy_inference::kernel::Value>::#extent.get()))
+                }
+                (Some("min" | "max" | "round_up"), [a, b]) => {
+                    let (func, a, b) = (func, shape_expr(a, shaped)?, shape_expr(b, shaped)?);
+                    Ok(quote!(::scratchy_inference::kernel::#func(#a, #b)))
+                }
+                _ => Err(Error::new_spanned(
+                    call,
+                    "expected `rows(v)`, `cols(v)`, `min`, `max` or `round_up`",
+                )),
+            }
+        }
+        other => Err(Error::new_spanned(
+            other,
+            "not an extent a shape is stated in",
+        )),
+    }
 }

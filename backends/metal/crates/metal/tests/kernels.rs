@@ -8,6 +8,7 @@ use scratchy_inference::kernel::{
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal::AppleGpu;
 use scratchy_target_metal::kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
+use scratchy_target_metal::kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
 use scratchy_target_metal::kernels::rmsnorm::{Rmsnorm, rmsnorm};
 
 type C = Smollm2_135m;
@@ -120,5 +121,116 @@ fn a_kernels_function_launches_its_use() {
             "fused_add_rmsnorm_bf16_s_bf16_specialized",
             "rmsnorm_bf16_s_bf16_specialized"
         ]
+    );
+}
+
+/// `q_proj`: `[heads * head_dim, hidden_size]`, stored as the checkpoint's element.
+struct QProj;
+impl Value for QProj {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(C::NUM_ATTENTION_HEADS * C::HEAD_DIM);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+/// The residual stream of a 512-token prefill step.
+struct Prompt;
+impl Value for Prompt {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(512);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+/// A matmul's output takes its rows from the activation and its columns from the weight's
+/// outputs: one token through `q_proj` is `[1, 576]`.
+#[test]
+fn a_gemm_writes_its_rows_by_the_weights_outputs() {
+    type Y = GemvY<Hidden, QProj>;
+    assert_eq!(<Y as Value>::ROWS, Extent::new(1));
+    assert_eq!(<Y as Value>::COLS, Extent::new(576));
+}
+
+/// One token: the matrix-vector kernel claims it, 144 threadgroups of four outputs.
+#[test]
+fn one_row_runs_the_gemv() {
+    type Use = Gemv<Hidden, QProj, GemvY<Hidden, QProj>, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!((key.library, key.symbol), ("gemm", "gemv_bf16_specialized"));
+    let slot = |slot, value| Constant { slot, value };
+    assert_eq!(
+        key.constants,
+        [
+            slot(0, Compiled::Uint(1)),
+            slot(1, Compiled::Uint(576)),
+            slot(2, Compiled::Uint(576)),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            groups: [144, 1, 1],
+            threads: [256, 1, 1]
+        }
+    );
+}
+
+/// Exactly one of the bf16 bodies claims a use. One token is the matrix-vector kernel's on any
+/// chip. A 512-row prefill of a 576-wide matmul is the matrix unit's where the chip has one
+/// (576 is nine tiles of 64), and the blocked body's where it has none.
+const _: () = {
+    type Out<X> = GemvY<X, QProj>;
+    const fn claims<X: Value, G: scratchy_target_metal::Device>() -> [bool; 4]
+    where
+        (<X as Value>::Elem,): scratchy_target_metal::kernels::gemm::GemvSymbol
+            + scratchy_target_metal::kernels::gemm::GemmNaxSymbol
+            + scratchy_target_metal::kernels::gemm::GemmBlockedSymbol
+            + scratchy_target_metal::kernels::gemm::GemmTileSymbol,
+    {
+        [
+            <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+            <GemmNax<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+            <GemmBlocked<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+            <GemmTile<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+        ]
+    }
+    const fn only(claims: [bool; 4], which: usize) -> bool {
+        let mut i = 0;
+        while i < 4 {
+            if claims[i] != (i == which) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    assert!(only(claims::<Hidden, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<Hidden, AppleGpu<16, false>>(), 0));
+    assert!(only(claims::<Prompt, AppleGpu<17, false>>(), 1));
+    assert!(only(claims::<Prompt, AppleGpu<16, false>>(), 2));
+};
+
+/// The matrix unit's body reads its dimensions as signed counts, K then N then M.
+#[test]
+fn the_matrix_units_gemm_states_signed_dimensions() {
+    type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("quantized_qmm_nax", "gemm_nax_bf16_dense")
+    );
+    let slot = |slot, value| Constant { slot, value };
+    assert_eq!(
+        key.constants,
+        [
+            slot(0, Compiled::Int(576)),
+            slot(1, Compiled::Int(576)),
+            slot(2, Compiled::Int(512)),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            groups: [9, 8, 1],
+            threads: [32, 2, 2]
+        }
     );
 }

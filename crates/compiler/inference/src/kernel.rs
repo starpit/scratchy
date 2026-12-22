@@ -64,6 +64,7 @@ pub struct Constant {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Compiled {
     Uint(u64),
+    Int(i64),
     Float(f64),
     Bool(bool),
 }
@@ -99,4 +100,9 @@ pub const fn max(a: u64, b: u64) -> u64 {
 /// `n` rounded up to a multiple of `to`.
 pub const fn round_up(n: u64, to: u64) -> u64 {
     n.div_ceil(to) * to
+}
+
+/// `n / by`, rounded up.
+pub const fn div_ceil(n: u64, by: u64) -> u64 {
+    n.div_ceil(by)
 }
