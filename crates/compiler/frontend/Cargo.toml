@@ -4,16 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The front end of scratchy's forward compiler: parses a model's Python forward spec, classifies it, and emits typed Rust"
+description = "The front end of scratchy's forward compiler: parses a model's Python forward spec into its AST"
 
-# The forward compiler's front end: the Python-costume parser, the classifier and the program it
-# builds, the shape dims, the config rules and the weights manifest, and the typed-Rust emit pass
-# over them. Two consumers, one compile: `scratchy-forward-compiler-macro` (the pipeline) and that
-# crate's build script (the typed-Rust emit pass, whose output the macro crate's own compile
-# type-checks).
+# The forward compiler's front end: the Python-costume parser and the AST it builds.
 [features]
-# The fixtures the macro crate's tests build programs from (`parse_python::parse_body`, the
-# literal and llama-convention weights manifests): on in that crate's dev-dependency edge only.
+# `parse_python::parse_body`, a bare carrier body as its AST, for a dependent's tests.
 test-support = []
 
 [dependencies]

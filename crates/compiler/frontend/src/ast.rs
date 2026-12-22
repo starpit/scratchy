@@ -160,25 +160,15 @@ pub enum Expr {
     /// for divisors like Granite's `logits_scaling`.
     ConfigScalar { name: Ident, recip: bool },
     /// `reshape(source, [d0, d1, ...])` — DSL-authored reshape with
-    /// an explicit target shape. The target shape is preserved here
-    /// for `classify` to thread into [`Program::reshape_targets`]
-    /// keyed by the producing `LocalId`; the classified form drops
-    /// the target list and becomes
-    /// `Expr::Call { op: OpKind::Reshape, args: [source] }`.
-    ///
-    /// G.5.c surface admitted literals and bare bound names. G.5.f.a
-    /// extended each [`DimSpec`] to a binary tree over `*` and `/`
-    /// — the merger reshape's `[num_tokens / vision_merge_factor,
-    /// vision_merge_hidden]` is its first consumer.
+    /// an explicit target shape, each dim a [`DimSpec`]: a literal, a
+    /// bound name, or a tree over `*`, `/` and `+` (the merger reshape's
+    /// `[num_tokens / vision_merge_factor, vision_merge_hidden]`).
     Reshape {
         source: Box<Expr>,
         target_shape: Vec<DimSpec>,
     },
     /// `(a, b) = split(source, [wa, wb])`: `source`'s columns, the first `wa` then the next `wb`
-    /// (`wa + wb` is its width). Admitted only as a tuple assignment's whole RHS; `classify`
-    /// threads the widths into [`Program::split_widths`](crate::classified::Program) keyed by
-    /// each bound local, and the classified form is
-    /// `Expr::Call { op: OpKind::Split, args: [source] }`.
+    /// (`wa + wb` is its width). Admitted only as a tuple assignment's whole RHS.
     Split {
         source: Box<Expr>,
         widths: [DimSpec; 2],

@@ -1436,19 +1436,16 @@ fn lower_call(
     let PyExpr::Name(op, _) = func else {
         return Err(err(func.at(), "call target must be a plain op name"));
     };
-    if !kwargs.is_empty()
-        && matches!(
-            op.as_str(),
-            "sqrt" | "sqrt_bf16" | "scalar" | "recip_scalar" | "reshape" | "split"
-        )
-    {
-        return Err(err(at, format!("`{op}` takes no keyword arguments")));
-    }
     let name_arg = |usage: &str| match args {
         [PyExpr::Name(n, _)] => Ok(ident(n, span)),
         _ => Err(err(at, usage)),
     };
-    match (op.as_str(), args) {
+    // The compile-time forms take no keyword argument: a call with one is an op call.
+    let form = match kwargs.is_empty() {
+        true => op.as_str(),
+        false => "",
+    };
+    match (form, args) {
         ("sqrt" | "sqrt_bf16", _) => Ok(Expr::SqrtBound {
             name: name_arg(
                 "`sqrt(<bound_name>)` / `sqrt_bf16(<bound_name>)` takes exactly one bound identifier",
@@ -2302,6 +2299,39 @@ mod tests {
         let e = parse_err("@forward\ndef f(x):\n    y = x\n");
         assert!(e.starts_with("line 2:7:"), "{e}");
         assert!(e.contains("parameter `x` must be annotated"), "{e}");
+    }
+
+    #[test]
+    fn indexed_assignment_to_anything_but_a_name_is_rejected() {
+        let e = parse_err("@forward\ndef f(x: T):\n    a.b[i] = x\n");
+        assert!(e.starts_with("line 3:"), "{e}");
+        assert!(
+            e.contains("an indexed assignment target is `name[index]`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_parameter_type_that_is_no_identifier_is_rejected() {
+        let e = parse_err("@forward\ndef f(x: 3):\n    y = x\n");
+        assert!(e.starts_with("line 2:10:"), "{e}");
+        assert!(e.contains("the parameter's type (one identifier)"), "{e}");
+    }
+
+    /// A call with a keyword argument is an op call, whatever its name.
+    #[test]
+    fn a_keyword_argument_makes_a_call_an_op_call() {
+        let ast = parse("@forward\ndef f(x: T):\n    y = reshape(x, like=x)\n    return y\n");
+        match &ast.statements[0] {
+            Stmt::Assign {
+                value: Expr::Call { op, args, kwargs },
+                ..
+            } => {
+                assert_eq!(op.to_string(), "reshape");
+                assert_eq!((args.len(), kwargs.len()), (1, 1));
+            }
+            other => panic!("expected an op call, got {other:?}"),
+        }
     }
 
     #[test]
