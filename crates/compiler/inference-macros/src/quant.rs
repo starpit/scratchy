@@ -18,8 +18,10 @@
 //!   - `tables`, `embedding`, `norm_gain` and `kv_cache` have their implicit values where a
 //!     preset omits them: dense tables, no embedding, the gain as its offset, no KV cache
 //!     scheme;
-//!   - each `ignore` entry any preset lists, a path suffix or a `re:<pattern>`, is a boolean of
-//!     every preset.
+//!   - each `ignore` entry any preset lists, a path suffix or a `re:<pattern>`, is an
+//!     associated type of every preset: `storage::Dense` where it lists the entry, else
+//!     `storage::Unstated`, so `storage::Or` reads an ignore before an override before the
+//!     default.
 //! - **Dense.** `Dense` is the quant of a checkpoint no preset applies to: it states no scheme,
 //!   so every weight is `storage::Dense` and every implicit value holds.
 //! - **`quantization_config`**, the block a checkpoint states in its own `config.json`: each
@@ -440,7 +442,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 format!("`scheme.ignore` entry `{entry}` names nothing"),
             ));
         }
-        let ident = format_ident!("SCHEME_IGNORE_{}", screaming(entry));
+        let named: Vec<&str> = words(entry).collect();
+        let ident = format_ident!("SchemeIgnore{}", type_name(&named.join("-")));
         if let Some((other, _)) = ignores
             .iter()
             .find(|(e, seen)| *e != entry && **seen == ident)
@@ -493,18 +496,20 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     };
     let override_types = keyed_types(&overrides, "overrides");
     let module_types = keyed_types(&modules, "modules");
-    let ignore_consts = ignores.iter().map(|(entry, ident)| {
+    let ignore_types = ignores.iter().map(|(entry, ident)| {
         let doc = match entry.strip_prefix("re:") {
             Some(pattern) => format!(
-                "Whether `scheme.ignore` lists the pattern `{pattern}`, which keeps the modules \
-                 whose checkpoint path it matches dense."
+                "`scheme.ignore`'s pattern `{pattern}`: `storage::Dense` where the preset lists \
+                 it, which keeps the modules whose checkpoint path it matches dense; \
+                 `storage::Unstated` where it does not."
             ),
             None => format!(
-                "Whether `scheme.ignore` lists `{entry}`, which keeps the weights whose path \
-                 ends with it dense."
+                "`scheme.ignore`'s `{entry}`: `storage::Dense` where the preset lists it, which \
+                 keeps the weights whose path ends with it dense; `storage::Unstated` where it \
+                 does not."
             ),
         };
-        quote!(#[doc = #doc] const #ident: bool;)
+        quote!(#[doc = #doc] type #ident;)
     });
 
     let types = presets.iter().map(|preset| {
@@ -521,7 +526,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             true => quote!(scheme_tables::Quantized),
             false => quote!(scheme_tables::Dense),
         };
-        let embedding = scheme.embedding;
+        let embedding = match scheme.embedding {
+            true => quote!(scheme_embedding::Quantized),
+            false => quote!(scheme_embedding::Dense),
+        };
         let norm_gain = match scheme.norm_gain_full {
             true => quote!(scheme_norm_gain::Full),
             false => quote!(scheme_norm_gain::Offset),
@@ -539,7 +547,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             None => quote!(storage::Unstated),
         };
         let sidecar = or_unstated(scheme.sidecar.as_ref());
-        let stated_modules = !scheme.modules.is_empty();
+        let modules_map = match scheme.modules.is_empty() {
+            true => quote!(scheme_modules::Absent),
+            false => quote!(scheme_modules::Authoritative),
+        };
         let own_overrides = overrides.iter().map(|(key, ident)| {
             let ty = or_unstated(scheme.overrides.get(key));
             quote!(type #ident = #ty;)
@@ -548,10 +559,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let ty = or_unstated(scheme.modules.get(key));
             quote!(type #ident = #ty;)
         });
-        let own_ignores = ignores.iter().map(|(entry, ident)| {
-            let listed = scheme.ignore.contains(entry);
-            quote!(const #ident: bool = #listed;)
-        });
+        let own_ignores =
+            ignores
+                .iter()
+                .map(|(entry, ident)| match scheme.ignore.contains(entry) {
+                    true => quote!(type #ident = storage::Dense;),
+                    false => quote!(type #ident = storage::Unstated;),
+                });
         let own_config = config.iter().map(|(path, v)| {
             let (ident, kind, doc) = (screaming(path), v.kind(), format!("`{path}`."));
             let (ty, lit) = (kind.ty(), v.literal(kind));
@@ -566,12 +580,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             impl Quant for #ident {
                 type SchemeDefault = #default;
                 type SchemeTables = #tables;
-                const SCHEME_EMBEDDING: bool = #embedding;
+                type SchemeEmbedding = #embedding;
                 type SchemeNormGain = #norm_gain;
                 type SchemeExperts = #experts;
                 type SchemeKvCache = #kv_cache;
                 type SchemeSidecar = #sidecar;
-                const SCHEME_MODULES: bool = #stated_modules;
+                type SchemeModulesMap = #modules_map;
                 #(#own_overrides)*
                 #(#own_modules)*
                 #(#own_ignores)*
@@ -591,9 +605,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     };
     let dense_overrides = unstated(&overrides);
     let dense_modules = unstated(&modules);
-    let dense_ignores = ignores
-        .values()
-        .map(|ident| quote!(const #ident: bool = false;));
+    let dense_ignores = unstated(&ignores);
     if !schemes.contains_key("dense") {
         return Err(at(
             &schemes_path,
@@ -619,8 +631,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// preset states none.
             type SchemeTables;
             /// `scheme.embedding`: whether an untied embedding table is quantized too, under
-            /// quantized tables. False where the preset states none.
-            const SCHEME_EMBEDDING: bool;
+            /// quantized tables. Dense where the preset states none.
+            type SchemeEmbedding;
             /// `scheme.norm_gain`: how a zero-centered norm's gain is stored. Its offset where
             /// the preset states none.
             type SchemeNormGain;
@@ -633,10 +645,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type SchemeSidecar;
             /// Whether it states `scheme.modules`, which is then authoritative: a module the
             /// map does not list is dense.
-            const SCHEME_MODULES: bool;
+            type SchemeModulesMap;
             #(#override_types)*
             #(#module_types)*
-            #(#ignore_consts)*
+            #(#ignore_types)*
         }
 
         /// How a weight is stored: the schemes, each with its parameters.
@@ -663,6 +675,22 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub struct Dense;
             /// The tables are stored at the scheme's storages.
             pub struct Quantized;
+        }
+
+        /// The values of `scheme.embedding`.
+        pub mod scheme_embedding {
+            /// An untied embedding table is dense.
+            pub struct Dense;
+            /// An untied embedding table is quantized too, at the scheme's storages.
+            pub struct Quantized;
+        }
+
+        /// Whether a preset states `scheme.modules`.
+        pub mod scheme_modules {
+            /// It states no map: a weight is held by its overrides and the default.
+            pub struct Absent;
+            /// It states one: a module the map does not list is dense.
+            pub struct Authoritative;
         }
 
         /// The values of `scheme.norm_gain`.
@@ -698,12 +726,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         impl Quant for Dense {
             type SchemeDefault = storage::Dense;
             type SchemeTables = scheme_tables::Dense;
-            const SCHEME_EMBEDDING: bool = false;
+            type SchemeEmbedding = scheme_embedding::Dense;
             type SchemeNormGain = scheme_norm_gain::Offset;
             type SchemeExperts = scheme_experts::Unstated;
             type SchemeKvCache = scheme_kv_cache::Absent;
             type SchemeSidecar = storage::Unstated;
-            const SCHEME_MODULES: bool = false;
+            type SchemeModulesMap = scheme_modules::Absent;
             #(#dense_overrides)*
             #(#dense_modules)*
             #(#dense_ignores)*
