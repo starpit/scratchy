@@ -13,3 +13,6 @@ mod presets;
 pub use presets::enabled_presets;
 
 pub use affine::affine_dequant_b4_to_dtype;
+
+// The storage schemes (`schemes.json`) and the presets (`presets/*.json`), as types.
+scratchy_inference_macros::quant!("presets", "schemes.json");

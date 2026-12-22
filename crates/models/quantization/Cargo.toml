@@ -38,6 +38,7 @@ mlx-affine-b4-g128 = []
 mlx-affine-b4-g128-qembed = []
 mlx-affine-b4-g32 = []
 mlx-affine-b4-g64 = []
+mlx-affine-b4-g64-mlp8 = []
 mlx-affine-b4-g64-mlp8-router8 = []
 mlx-affine-b4-g64-qembed = []
 "mlx-optiq-2.5bit" = []
@@ -67,6 +68,8 @@ mlx = [
 ]
 
 [dependencies]
+# `quant!`: the presets and the storage schemes as Rust types.
+scratchy-inference-macros = { path = "../../compiler/inference-macros" }
 scratchy-tensors = { workspace = true }
 anyhow = { workspace = true }
 half = { workspace = true }

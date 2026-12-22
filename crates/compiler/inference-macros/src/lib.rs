@@ -3,6 +3,7 @@
 
 mod checkpoint;
 mod device;
+mod quant;
 mod state;
 
 /// `checkpoint!("<arch>")`: the arch's `Checkpoint` trait, and one type per
@@ -30,6 +31,16 @@ pub fn state(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn device(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match device::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `quant!("<dir>")`: the `Quant` trait, and one type per `<dir>/<preset>.json` of the invoking
+/// crate, each under its `<preset>` feature.
+#[proc_macro]
+pub fn quant(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match quant::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

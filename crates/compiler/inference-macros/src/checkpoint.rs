@@ -22,7 +22,7 @@ const NOT_CONFIGS: [&str; 3] = ["arch.json", "weights.json", "quantizations.json
 
 /// What a trait const holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Bool,
     Int,
     Float,
@@ -30,7 +30,7 @@ enum Kind {
 
 /// One value a config states.
 #[derive(Clone, Copy, Debug)]
-enum Stated {
+pub(crate) enum Stated {
     Bool(bool),
     Int(u64),
     Float(f64),
@@ -39,7 +39,7 @@ enum Stated {
 impl Stated {
     /// The value of a numeric or boolean JSON field. `None` for anything else: a string, a
     /// `null`, an object, a list, or an integer a `u64` cannot hold.
-    fn of(v: &Value) -> Option<Self> {
+    pub(crate) fn of(v: &Value) -> Option<Self> {
         match v {
             Value::Bool(b) => Some(Self::Bool(*b)),
             Value::Number(n) => match (n.as_u64(), n.is_f64()) {
@@ -51,7 +51,7 @@ impl Stated {
         }
     }
 
-    fn kind(self) -> Kind {
+    pub(crate) fn kind(self) -> Kind {
         match self {
             Self::Bool(_) => Kind::Bool,
             Self::Int(_) => Kind::Int,
@@ -60,7 +60,7 @@ impl Stated {
     }
 
     /// The value as a const of `kind`: an integer a float field states is that float.
-    fn literal(self, kind: Kind) -> TokenStream {
+    pub(crate) fn literal(self, kind: Kind) -> TokenStream {
         match (self, kind) {
             (Self::Bool(b), _) => quote!(#b),
             (Self::Int(i), Kind::Float) => float(i as f64),
@@ -294,7 +294,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 }
 
 impl Kind {
-    fn ty(self) -> TokenStream {
+    pub(crate) fn ty(self) -> TokenStream {
         match self {
             Self::Bool => quote!(bool),
             Self::Int => quote!(u64),
@@ -326,7 +326,7 @@ fn derived(has: &dyn Fn(&str) -> bool) -> Vec<(&'static str, Kind, TokenStream)>
     out
 }
 
-fn read(path: &Path) -> std::result::Result<Value, String> {
+pub(crate) fn read(path: &Path) -> std::result::Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -378,7 +378,7 @@ fn const_ident(key: &str) -> proc_macro2::Ident {
 
 /// A config's type: its stem in UpperCamelCase. A `-` or `.` starts a new word; between two
 /// digits it becomes `_`, so `3.2` stays readable and `smollm2-135m` is `Smollm2_135m`.
-fn type_name(stem: &str) -> String {
+pub(crate) fn type_name(stem: &str) -> String {
     let mut out = String::new();
     let mut boundary = true;
     for c in stem.chars() {
