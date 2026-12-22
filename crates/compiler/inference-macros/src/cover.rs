@@ -5,8 +5,9 @@
 //! and of the covers that do, the one the forward's [`Objective`] costs least is taken. Two
 //! covers of the least cost are a build error, and so is an op no kernel claims.
 //!
-//! - **Alternatives.** Kernels that claim the same subtree are one pattern here: which of them
-//!   runs is their `requires`, a const condition rustc settles per instantiation.
+//! - **Alternatives.** Kernels that state one claim are one pattern here, and two claims of the
+//!   same ops (one keeping a value its own that the other writes) are one choice of the cover:
+//!   which kernel runs is their `requires`, a const condition rustc settles per instantiation.
 //! - **A value inside a claim** (a nested op's) is the kernel's own: no op outside the claim may
 //!   read it. A value a claim's statement writes is one the forward may read.
 //! - **A loop** runs its body once a layer, so a claim may reach from the end of one iteration
@@ -160,6 +161,9 @@ pub(crate) struct Use {
     pub operands: Vec<(String, Src)>,
     /// The op whose value each statement of the claim writes.
     pub writes: Vec<(String, usize)>,
+    /// The other claims of the same ops, each a use of its own pattern: which of them runs is
+    /// their `requires`.
+    pub others: Vec<Use>,
 }
 
 /// A block and the kernels that cover it, in the order they run.
@@ -448,6 +452,7 @@ fn matches(block: &Block, live: &[Name], at: usize, pattern: &Pattern) -> Vec<Us
                 ops,
                 operands: m.operands,
                 writes: m.writes,
+                others: Vec::new(),
             }
         })
         .collect()
@@ -504,13 +509,28 @@ fn cover(
     patterns: &[Pattern],
     objective: &impl Objective,
 ) -> Result<Covered, String> {
-    let uses: Vec<(Use, u64)> = (patterns.iter().enumerate())
+    let mut uses: Vec<(Use, u64)> = Vec::new();
+    for used in (patterns.iter().enumerate())
         .flat_map(|(at, pattern)| matches(&block, live, at, pattern))
-        .map(|used| {
-            let cost = objective.cost(&patterns[used.pattern], &used);
-            (used, cost)
-        })
-        .collect();
+    {
+        let cost = objective.cost(&patterns[used.pattern], &used);
+        // Two claims of the same ops are one choice of the cover.
+        let same = (uses.iter_mut())
+            .find(|(kept, _)| kept.ops == used.ops && kept.pattern != used.pattern);
+        match same {
+            Some((kept, kept_cost)) if *kept_cost == cost => kept.others.push(used),
+            Some((kept, kept_cost)) => {
+                return Err(format!(
+                    "{} and {} claim the same ops{}, and the objective costs one {kept_cost} \
+                     and the other {cost}",
+                    patterns[kept.pattern].kernels.join("/"),
+                    patterns[used.pattern].kernels.join("/"),
+                    at_line(&block.ops[used.ops[0]]),
+                ));
+            }
+            None => uses.push((used, cost)),
+        }
+    }
     for (at, node) in block.ops.iter().enumerate() {
         if !uses.iter().any(|(u, _)| u.ops.contains(&at)) {
             return Err(format!("no kernel claims `{}`{}", node.op, at_line(node)));
@@ -878,4 +898,37 @@ mod tests {
             ["gemm", "silu", "gemm", "mul", "residual_add"]
         );
     }
+
+    /// A claim that keeps the roped rows its own and one that writes them cover the same ops
+    /// where nothing else reads them: one choice, not two covers.
+    #[test]
+    fn two_claims_of_the_same_ops_are_one_choice() {
+        let mut patterns = claims();
+        patterns.retain(|p| !["rope", "append", "attention"].contains(&p.kernels[0].as_str()));
+        patterns.push(pattern(
+            "one_row",
+            "next = append(state, rope(k, positions, table), v, slots); \
+             y = attention(rope(q, positions, table), next, blocks)",
+        ));
+        patterns.push(pattern(
+            "rows",
+            "qr = rope(q, positions, table); kr = rope(k, positions, table); \
+             next = append(state, kr, v, slots); y = attention(qr, next, blocks)",
+        ));
+        let cover = choose(&llama(), &patterns, &FewestKernels).expect("a cover");
+        let looped = cover.looped.expect("llama loops over its layers");
+        let attention = (looped.each.uses.iter())
+            .find(|u| patterns[u.pattern].kernels[0] == "one_row")
+            .expect("the attention's use");
+        assert_eq!(attention.ops.len(), 4);
+        let others: Vec<&str> = (attention.others.iter())
+            .map(|u| patterns[u.pattern].kernels[0].as_str())
+            .collect();
+        assert_eq!(others, ["rows"]);
+        assert_eq!(attention.others[0].ops, attention.ops);
+        // Three projections, the attention, its output's, two fused norms, the MLP and its
+        // output's.
+        assert_eq!(looped.each.cost, 9);
+    }
+
 }
