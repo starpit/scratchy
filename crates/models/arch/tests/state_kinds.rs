@@ -5,7 +5,8 @@
 #![cfg(all(
     feature = "gemma-3-1b-it",
     feature = "glm-4.7-flash",
-    feature = "qwen3.5-35b-a3b"
+    feature = "qwen3.5-35b-a3b",
+    feature = "qwen3.6-35b-a3b-dflash2"
 ))]
 
 use scratchy_inference::state::{
@@ -13,8 +14,8 @@ use scratchy_inference::state::{
 };
 use scratchy_inference::{Extent, Layers};
 use scratchy_models::state::{
-    KvWindow, KvWindowFacts, KvWindowWindow, Latent, LatentFacts, Recurrent, RecurrentCheckpoints,
-    RecurrentFacts,
+    Context, ContextFacts, ContextWindow, Kv, KvFacts, KvWindow, KvWindowFacts, KvWindowWindow,
+    Latent, LatentFacts, Recurrent, RecurrentCheckpoints, RecurrentFacts,
 };
 
 mod gemma3 {
@@ -25,6 +26,12 @@ mod glm4_moe_lite {
 }
 mod qwen3_5_moe {
     scratchy_inference_macros::checkpoint!("qwen3-5-moe");
+}
+mod qwen3_5_mtp {
+    scratchy_inference_macros::checkpoint!("qwen3-5-mtp");
+}
+mod dflash2 {
+    scratchy_inference_macros::checkpoint!("dflash2");
 }
 
 /// `A` and `B` are one type.
@@ -86,13 +93,13 @@ impl<C: qwen3_5_moe::Checkpoint> RecurrentFacts for At<C> {
     const LINEAR_NUM_VALUE_HEADS: u64 = C::LINEAR_NUM_VALUE_HEADS;
     const LINEAR_VALUE_HEAD_DIM: u64 = C::LINEAR_VALUE_HEAD_DIM;
     const LINEAR_KEY_HEAD_DIM: u64 = C::LINEAR_KEY_HEAD_DIM;
-    // A target with no drafter beside it keeps no checkpoint.
-    const SPEC_DRAFTS: u64 = 0;
+    // The drafts of the head it runs beside: one checkpoint each.
+    const SPEC_DRAFTS: u64 = <qwen3_5_mtp::Qwen3_5_35bA3b as qwen3_5_mtp::Checkpoint>::SPEC_DRAFTS;
 }
 
 /// qwen3.5-35b-a3b: 30 of its 40 layers are linear; a conv ring of 8192 channels by 3 past
 /// tokens, and 32 value heads of a 128 by 128 matrix. It is one fixed value a sequence, gone
-/// back to by checkpoint.
+/// back to by checkpoint: one for each of its MTP head's two drafts.
 #[test]
 fn a_recurrent_state_is_fixed_and_checkpointed() {
     type F = At<qwen3_5_moe::Qwen3_5_35bA3b>;
@@ -106,5 +113,54 @@ fn a_recurrent_state_is_fixed_and_checkpointed() {
     same::<<S as State>::Kind, Fixed>();
     same::<<S as State>::Retention, Whole>();
     same::<<S as State>::Rollback, Checkpoints<RecurrentCheckpoints<F>>>();
-    assert_eq!(<RecurrentCheckpoints<F> as Count>::COUNT, 0);
+    assert_eq!(<RecurrentCheckpoints<F> as Count>::COUNT, 2);
+}
+
+/// What a drafter's inference weaves its states with: its own checkpoint, as a head reads it.
+struct Drafter<C>(std::marker::PhantomData<C>);
+
+impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
+    const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+    const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+    const HEAD_DIM: u64 = C::HEAD_DIM;
+}
+
+/// An MTP head's KV cache is the one `Kv` kind, at the head's own facts: qwen3.5-35b-a3b's head
+/// is one layer of 2 KV heads of 256.
+#[test]
+fn an_mtp_heads_kv_is_the_kv_kind() {
+    type S = Kv<Drafter<qwen3_5_mtp::Qwen3_5_35bA3b>>;
+    assert_eq!(<S as State>::LAYERS, Layers::new(1));
+    assert_eq!(S::KEYS, [Extent::new(2), Extent::new(256)]);
+    same::<<S as State>::Rollback, Truncate>();
+}
+
+struct Dflash<C>(std::marker::PhantomData<C>);
+
+impl<C: dflash2::Checkpoint> KvWindowFacts for Dflash<C> {
+    const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+    const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+    const HEAD_DIM: u64 = C::HEAD_DIM;
+    const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
+}
+
+impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
+    const HIDDEN_SIZE: u64 = C::HIDDEN_SIZE;
+    const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
+}
+
+/// A DFlash2 drafter keeps a ring of keys and values a layer, and one context window a
+/// sequence. qwen3.6-35b-a3b's: 6 layers of 8 KV heads of 128, and context rows of 2048, each a
+/// window of 2048 positions.
+#[test]
+fn a_dflash2_drafter_keeps_rings_and_a_context_window() {
+    type F = Dflash<dflash2::Qwen3_6_35bA3bDflash2>;
+    assert_eq!(<KvWindow<F> as State>::LAYERS, Layers::new(6));
+    assert_eq!(KvWindow::<F>::KEYS, [Extent::new(8), Extent::new(128)]);
+    assert_eq!(<KvWindowWindow<F> as Window>::ROWS, Extent::new(2048));
+
+    assert_eq!(<Context<F> as State>::LAYERS, Layers::new(1));
+    assert_eq!(Context::<F>::ROWS, [Extent::new(2048)]);
+    same::<<Context<F> as State>::Retention, Last<ContextWindow<F>>>();
+    assert_eq!(<ContextWindow<F> as Window>::ROWS, Extent::new(2048));
 }

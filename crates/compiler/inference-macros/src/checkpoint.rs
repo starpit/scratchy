@@ -17,6 +17,10 @@
 //! config with a `scheme`, `quantization` or `quantization_config` fails the build. The
 //! `<stem>-<preset>.overrides.json` files are a (checkpoint, preset) pair's and are not read
 //! here.
+//!
+//! A head that ships inside its targets' checkpoints (`arch.json`'s `checkpoint_of`) has no
+//! config of its own: its checkpoints are its targets' configs that carry it, the ones that
+//! state a positive count where its `num_hidden_layers` is read from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -136,20 +140,47 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         names(&read(&weights_path).map_err(&fail)?, &mut named);
     }
 
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| fail(format!("{}: {e}", dir.display())))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| !NOT_CONFIGS.contains(&n) && !n.ends_with(".overrides.json"))
-        })
-        .collect();
+    // The arch's own configs, then those of the archs whose checkpoints it ships in
+    // (`checkpoint_of`): a head has no config of its own, and reads its target's.
+    let mut homes: Vec<PathBuf> = vec![dir.clone()];
+    for target in arch_json
+        .get("checkpoint_of")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let target = target.as_str().ok_or_else(|| {
+            fail(format!(
+                "{}: `checkpoint_of` is not a list of archs",
+                arch_path.display()
+            ))
+        })?;
+        homes.push(dir.with_file_name(target));
+    }
+    // Where a head's layer count comes from in its target's config: the path its
+    // `num_hidden_layers` replaces the target's from. A target's config carries the head where
+    // it states a positive count there.
+    let head_layers = params.iter().find_map(|p| match &p.source {
+        Source::From { path, .. } if p.replaces && p.name == "num_hidden_layers" => Some(path),
+        _ => None,
+    });
+    let mut paths: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for home in &homes {
+        let found = std::fs::read_dir(home)
+            .map_err(|e| fail(format!("{}: {e}", home.display())))?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !NOT_CONFIGS.contains(&n) && !n.ends_with(".overrides.json"))
+            });
+        paths.extend(found.map(|p| (home.clone(), p)));
+    }
     paths.sort();
     let mut drift: Vec<PathBuf> = Vec::new();
     let mut configs: Vec<Config> = Vec::new();
-    for path in paths {
+    for (home, path) in paths {
         let stem = (path.file_stem().and_then(|s| s.to_str()))
             .ok_or_else(|| fail(format!("{}: not a UTF-8 file name", path.display())))?
             .to_string();
@@ -161,12 +192,24 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 path.display()
             )));
         }
-        let overrides = dir.join(format!("{stem}.overrides.json"));
-        if overrides.is_file() {
+        // The config as its own arch reads it, then as this arch does where it is a target's.
+        let mut drifts = vec![home.join(format!("{stem}.overrides.json"))];
+        if home != dir {
+            drifts.push(dir.join(format!("{stem}.overrides.json")));
+        }
+        for overrides in drifts.into_iter().filter(|p| p.is_file()) {
             deep_merge(&mut json, &read(&overrides).map_err(&fail)?);
             drift.push(overrides);
         }
         let json = normalize(json, &aliases);
+        if home != dir {
+            let layers = head_layers
+                .and_then(|path| path.split('.').try_fold(&json, at_segment))
+                .and_then(Value::as_u64);
+            if !layers.is_some_and(|n| n > 0) {
+                continue;
+            }
+        }
         configs.push(Config { stem, path, json });
     }
     if configs.is_empty() {

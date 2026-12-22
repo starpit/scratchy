@@ -16,6 +16,9 @@ mod qwen3_5_moe {
 mod glm4_moe_lite {
     scratchy_inference_macros::checkpoint!("glm4-moe-lite");
 }
+mod qwen3_5_mtp {
+    scratchy_inference_macros::checkpoint!("qwen3-5-mtp");
+}
 
 /// `arch.json`'s `params` expressions, each over the ones above it, and its `config_aliases`:
 /// 64 heads of 64, 8 groups, a state of 128; `rms_norm_eps` is the config's
@@ -51,4 +54,20 @@ fn glm4_moe_lite_derives_its_head() {
     assert_eq!(C::Q_PROJ_OUT, 20 * (192 + 64));
     assert_eq!(C::ATTN_OUT, 20 * 256);
     assert_eq!(C::KV_A_PROJ_OUT, 512 + 64);
+}
+
+/// A head that ships inside its target's checkpoint has no config of its own: it reads the
+/// target's, as a head. qwen3.5-35b-a3b carries one MTP layer over a backbone of 40; the head
+/// drafts over the first 65536 tokens of a vocabulary of 248320, two drafts a step within
+/// eight verify rows.
+#[test]
+fn a_head_reads_its_targets_config() {
+    use qwen3_5_mtp::{Checkpoint, Qwen3_5_35bA3b as C};
+    assert_eq!(C::NUM_HIDDEN_LAYERS, 1);
+    assert_eq!(C::TARGET_NUM_HIDDEN_LAYERS, 40);
+    assert_eq!(C::VOCAB_SIZE, 65536);
+    assert_eq!(C::EMBED_VOCAB_SIZE, 248320);
+    assert_eq!(C::TARGET_VOCAB_SIZE, 248320);
+    assert_eq!(C::SPEC_DRAFTS, 2);
+    assert_eq!(C::SPEC_VERIFY_ROWS, 8);
 }

@@ -50,6 +50,21 @@ pub mod state {
         }
     }
 
+    // A drafter's context window: the rows it made of its target's hidden states, one a
+    // position, of which it keeps the last `sliding_window`. One per sequence, not one a layer.
+    // A prefix-cache hit rebuilds the drafter's rings from it.
+    scratchy_inference_macros::state! {
+        Context: Rows {
+            layers: 1,
+            parts: {
+                rows: [hidden_size],
+            },
+            storage: Narrowest,
+            retention: Last(sliding_window),
+            rollback: Truncate,
+        }
+    }
+
     // A recurrent mixer's state, Gated-DeltaNet's and Mamba-2's: a causal-conv ring of the last
     // `kernel - 1` tokens a channel, and the recurrent matrix of each value head
     // (`crates/state/decoder/gdn/src/layout.rs`). It cannot be truncated: a sequence keeps one
