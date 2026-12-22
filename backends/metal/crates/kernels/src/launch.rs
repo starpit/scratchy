@@ -286,6 +286,21 @@ impl<Of> Buffer<Of> {
         held[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
+    /// Have `fill` write `T`'s bytes where they lie: what is computed at load is written once,
+    /// where the kernels read it.
+    pub fn fill<T: crate::Layered<Of> + crate::Value>(&mut self, fill: impl FnOnce(&mut [u8])) {
+        let at = T::AT.0 as usize;
+        let bytes = (T::ROWS.get() * T::COLS.get()) as usize * size_of::<T::Elem>();
+        // SAFETY: as in `place`.
+        let held = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buffer.contents().as_ptr().cast::<u8>(),
+                self.buffer.length(),
+            )
+        };
+        fill(&mut held[at..at + bytes]);
+    }
+
     /// The buffer itself, for the host to write and read.
     pub fn shared(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer

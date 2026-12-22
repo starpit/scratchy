@@ -4,6 +4,45 @@
 use crate::state::CHUNK_PAGES;
 use crate::{CODED_HEAD_MAX, CODED_HEAD_MIN};
 
+// The table the rope kernels read (`cos_sin`): a row a position the checkpoint may hold, a
+// head's cos then its sin, at the activations' element. Every number it is made from is the checkpoint's, so it is filled
+// once, at load, where the kernels read it, and no step launches anything for it. A checkpoint
+// that scales no frequency has it from its base and its head alone.
+scratchy_inference_macros::kernel! {
+    rope_table in "rope",
+    claims: { table = rope_table(theta, head_dim, scaling) },
+    shape: { table = [max_position_embeddings, head_dim] of act },
+    requires: scaling == 1.0,
+    fills: unscaled,
+}
+
+/// Fill `table`, the bytes of the `Table` `rope_table` claims, with the cos and sin of each
+/// position's angles: the arithmetic every target shares (`scratchy_layers::rotary`), at the
+/// table's element, which is one a real number has.
+pub fn unscaled<Theta, HeadDim, Scaling, Table>(table: &mut [u8])
+where
+    Theta: crate::Scalar,
+    HeadDim: crate::Scalar,
+    Scaling: crate::Scalar,
+    Table: crate::Value,
+{
+    use crate::Elem;
+    use scratchy_layers::rotary;
+    const {
+        assert!(Table::COLS.get() as f64 == HeadDim::VALUE);
+        assert!(matches!(
+            <Table::Elem as Elem>::IS,
+            <half::f16 as Elem>::IS | <half::bf16 as Elem>::IS | <f32 as Elem>::IS
+        ));
+    };
+    let (theta, head) = (Theta::VALUE, Table::COLS.get() as usize);
+    match <Table::Elem as Elem>::IS {
+        <half::f16 as Elem>::IS => rotary::unscaled::<half::f16>(table, theta, head),
+        <half::bf16 as Elem>::IS => rotary::unscaled::<half::bf16>(table, theta, head),
+        _ => rotary::unscaled::<f32>(table, theta, head),
+    }
+}
+
 // A step's rows roped and appended: the queries and keys rotated in place at each row's
 // position, then each row's keys and values written to its slot, at the activations' element
 // for this layer's kernels and coded for the steps to come. A key whose slot the scheduler

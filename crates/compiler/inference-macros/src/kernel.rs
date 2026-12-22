@@ -295,8 +295,12 @@ pub(crate) struct Decl {
     scratch: Vec<Ident>,
     /// Which of its operands are states.
     states: Vec<StateOf>,
-    /// Its launches, in order: the first, then each `then`.
+    /// Its launches, in order: the first, then each `then`. None where it fills what it claims.
     stages: Vec<Stage>,
+    /// The function of its file that fills what it claims once, at load: it launches nothing,
+    /// and states what it claims as `[rows, cols] of act`, over the checkpoint's facts,
+    /// and what it reads are facts of the checkpoint.
+    pub fills: Option<Ident>,
 }
 
 /// The parts of a launch, as a declaration or its `then` states them.
@@ -309,6 +313,14 @@ struct StageParts {
 }
 
 impl StageParts {
+    /// Whether it states no part of a launch.
+    fn states_none(&self) -> bool {
+        self.symbols.is_none()
+            && self.constants.is_none()
+            && self.binds.is_none()
+            && self.grid.is_none()
+    }
+
     /// Parse `key`'s value if it is a part of a launch; whether it was.
     fn take(&mut self, key: &Ident, input: ParseStream) -> Result<bool> {
         let twice = |set: bool| match set {
@@ -718,6 +730,7 @@ impl Parse for Decl {
 
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
         let mut states = None;
+        let mut fills: Option<Ident> = None;
         let mut first = StageParts::default();
         let mut then: Vec<(Ident, LitStr, StageParts)> = Vec::new();
         while !input.is_empty() {
@@ -750,6 +763,10 @@ impl Parse for Decl {
                     "requires" => {
                         twice(requires.is_some())?;
                         requires = Some(input.parse()?);
+                    }
+                    "fills" => {
+                        twice(fills.is_some())?;
+                        fills = Some(input.parse()?);
                     }
                     "shape" => {
                         twice(shapes.is_some())?;
@@ -790,7 +807,7 @@ impl Parse for Decl {
                             key.span(),
                             format!(
                                 "`{key}` is not part of a kernel: symbols, claims, state, shape, \
-                                 scratch, const, bind, requires, grid, then"
+                                 scratch, const, bind, requires, grid, then, fills"
                             ),
                         ));
                     }
@@ -802,13 +819,48 @@ impl Parse for Decl {
         }
         let need = |what: &str| Error::new(name.span(), format!("`{name}` states no `{what}`"));
         let claim = claim.ok_or_else(|| need("claims"))?;
-        let mut stages = vec![first.stage(&name, library.clone())?];
-        for (at, library, parts) in then {
-            stages.push(parts.stage(&at, library)?);
+        let mut stages = Vec::new();
+        match &fills {
+            // What is filled at load is launched by nothing, and is one value of the claim's.
+            Some(fills) => {
+                let launches = !first.states_none() || !then.is_empty();
+                let more = states.is_some() || scratch.is_some();
+                // Its shape is over the checkpoint's facts, at the activations' element: every
+                // number it is made from is the checkpoint's.
+                let shaped = match (claim.as_slice(), shapes.as_deref()) {
+                    ([claimed], Some([shape])) => {
+                        shape.value == claimed.writes
+                            && matches!(&shape.elem, ElemOf::Type(elem) if elem == "act")
+                    }
+                    _ => false,
+                };
+                if launches || more || !shaped {
+                    return Err(Error::new(
+                        fills.span(),
+                        format!(
+                            "`{name}` fills what it claims at load: it states one claim, its \
+                             shape (`[rows, cols] of act`, over the checkpoint's facts), \
+                             `fills` and `requires`, and nothing else"
+                        ),
+                    ));
+                }
+            }
+            None => {
+                stages.push(first.stage(&name, library.clone())?);
+                for (at, library, parts) in then {
+                    stages.push(parts.stage(&at, library)?);
+                }
+            }
         }
         let scratch = scratch.unwrap_or_default();
         let mut shapes = shapes.unwrap_or_default();
         let mut operands = operands(&claim)?;
+        // What is filled at load reads no value of a step: its operands are the checkpoint's.
+        if fills.is_some() {
+            for (_, kind) in &mut operands {
+                *kind = Operand::Scalar;
+            }
+        }
         let states = states.unwrap_or_default();
         for state in &states {
             match operands.iter_mut().find(|(o, _)| *o == state.operand) {
@@ -850,6 +902,7 @@ impl Parse for Decl {
             scratch: names,
             states,
             stages,
+            fills,
             name,
             module: Vec::new(),
         })
@@ -988,6 +1041,13 @@ impl Decl {
             }
         }
         fields
+    }
+
+    /// The extents of what it fills at load, rows then columns, over the checkpoint's facts:
+    /// the value is at the activations' element.
+    pub(crate) fn filled(&self) -> Option<(&Expr, &Expr)> {
+        self.fills.as_ref()?;
+        self.shapes.first().map(|shape| (&shape.rows, &shape.cols))
     }
 
     /// The name of the shape it emits for a value it writes.
@@ -1554,8 +1614,59 @@ fn expand_stage(
     })
 }
 
+/// What a declaration that fills its claim emits: its type at one use, which says whether it
+/// claims the use. The function that fills is its file's own.
+fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
+    let Decl { name, library, .. } = decl;
+    let ty = format_ident!("{}", type_name(&name.to_string()), span = name.span());
+    let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
+    let doc = format!(
+        "What `{name}` claims, `{}`, at one use: `{fills}` fills it once, at load, where the \
+         kernels of the library `{}` read it.",
+        claimed.join("; "),
+        library.value()
+    );
+    let (mut params, mut bounds) = (Vec::new(), Vec::new());
+    for (operand, kind) in decl.all() {
+        let (ty, bound) = decl.generic(operand, kind)?;
+        params.push(ty);
+        bounds.push(bound);
+    }
+    // It launches nothing, so its condition reads no constant of a launch.
+    let none = Stage {
+        library: library.clone(),
+        symbols: Symbols {
+            of: Vec::new(),
+            arms: Vec::new(),
+        },
+        constants: Vec::new(),
+        binds: Vec::new(),
+        instances: Vec::new(),
+        lanes: Vec::new(),
+    };
+    let requires = match &decl.requires {
+        Some(condition) => decl.expr(&none, condition)?,
+        None => quote!(true),
+    };
+    Ok(quote! {
+        #[doc = #doc]
+        pub struct #ty<#(#params),*>(::core::marker::PhantomData<(#(#params,)*)>);
+
+        impl<#(#params),*> #ty<#(#params),*>
+        where
+            #(#bounds,)*
+        {
+            /// Whether the use is one it claims.
+            pub const REQUIRES: bool = #requires;
+        }
+    })
+}
+
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let decl: Decl = syn::parse2(input)?;
+    if let Some(fills) = &decl.fills {
+        return expand_fill(&decl, fills);
+    }
     let Decl { name, library, .. } = &decl;
     let ty = format_ident!("{}", type_name(&name.to_string()), span = name.span());
 
@@ -1986,5 +2097,63 @@ mod tests {
             spell(&found[1].claim[0].writes, &found[1].claim[0].op),
             "y = silu(x)"
         );
+    }
+
+    /// A declaration that fills what it claims launches nothing, and every operand it reads is a
+    /// fact of the checkpoint: its type at a use says only whether it claims the use.
+    #[test]
+    fn what_is_filled_at_load_launches_nothing() {
+        let decl: Decl = syn::parse_str(
+            r#"table_of in "lib",
+               claims: { table = table_of(base, width) },
+               shape: { table = [reach, head_dim / 2] of act },
+               requires: width == 64.0,
+               fills: fill"#,
+        )
+        .expect("parses");
+        assert!(decl.stages.is_empty());
+        assert_eq!(
+            decl.fills.as_ref().map(Ident::to_string).as_deref(),
+            Some("fill")
+        );
+        assert!(
+            decl.operands
+                .iter()
+                .all(|(_, kind)| matches!(kind, Operand::Scalar))
+        );
+        let fills = decl.fills.as_ref().expect("it fills");
+        let emitted = expand_fill(&decl, fills).expect("expands").to_string();
+        assert!(emitted.contains("pub struct TableOf < Base , Width , Table >"));
+        assert!(emitted.contains("pub const REQUIRES : bool"));
+        assert!(!emitted.contains("Launcher"));
+    }
+
+    /// What is filled at load states one claim, `fills` and `requires`: a launch's part beside
+    /// them is refused where it is written.
+    #[test]
+    fn what_is_filled_at_load_states_no_launch() {
+        let refused = |written: &str| match syn::parse_str::<Decl>(written) {
+            Ok(_) => panic!("`{written}` parsed"),
+            Err(error) => error.to_string(),
+        };
+        let says = "fills what it claims at load";
+        let claims = "claims: { table = table_of(base) }";
+        let shape = "shape: { table = [reach, head_dim] of act }";
+        // A launch's part, no shape, a second claim, and an element that is not the
+        // activations'.
+        for written in [
+            format!(r#"t in "lib", {claims}, {shape}, fills: fill, grid: [1, 1, 1] of [1, 1, 1]"#),
+            format!(r#"t in "lib", {claims}, fills: fill"#),
+            format!(
+                r#"t in "lib", claims: {{ table = table_of(base); other = more(base) }},
+                   {shape}, fills: fill"#
+            ),
+            format!(
+                r#"t in "lib", {claims}, shape: {{ table = [reach, head_dim] of bf16 }},
+                   fills: fill"#
+            ),
+        ] {
+            assert!(refused(&written).contains(says), "{written}");
+        }
     }
 }

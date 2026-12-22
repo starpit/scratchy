@@ -2677,6 +2677,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-layers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "memmap2",
+ "rayon",
+ "safetensors",
+ "scratchy-core-model",
+ "scratchy-quantizations",
+ "scratchy-tensors",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
@@ -2835,6 +2851,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "scratchy-inference-macros",
+ "scratchy-layers",
  "scratchy-models",
 ]
 

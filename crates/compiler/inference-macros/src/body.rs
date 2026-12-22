@@ -39,6 +39,16 @@ enum Written {
     Value,
     /// A state a step on: its state's buffers, no value of its own.
     State,
+    /// A weight its kernel fills at load, by which of the body's weights it is.
+    Filled(usize),
+}
+
+/// A weight a kernel fills at load: which of the body's weights, the kernel's `REQUIRES`, and
+/// the function of the kernel's file that fills it, with its types.
+pub(crate) struct Fill {
+    pub(crate) weight: usize,
+    pub(crate) requires: TokenStream,
+    pub(crate) fills: TokenStream,
 }
 
 /// Where a use stands: its block's name, what each of the block's ops writes, and the types of
@@ -115,6 +125,8 @@ pub(crate) struct Body<'a> {
     pub(crate) what: &'static str,
     /// The target's kernels crate.
     pub(crate) kernels: &'a syn::Path,
+    /// The arch's `Checkpoint` trait, where the body has weights: a forward's.
+    pub(crate) checkpoint: Option<&'a syn::Path>,
     pub(crate) inventory: &'a [Decl],
     pub(crate) patterns: &'a [Pattern],
     /// What its values' types are generic over, in order.
@@ -154,6 +166,8 @@ pub(crate) struct Body<'a> {
     pub(crate) layered: bool,
     /// Each weight a kernel reads directly after another, as one buffer, with that other.
     pub(crate) after: Vec<(usize, usize)>,
+    /// Each weight a kernel fills at load, a kernel that claims it at a time.
+    pub(crate) fills: Vec<Fill>,
     /// Each read of a value the block before the loop named: its name, and the use that reads.
     pub(crate) carried: Vec<(Name, u32)>,
     /// The uses emitted so far.
@@ -222,6 +236,58 @@ impl<'a> Body<'a> {
             }
         }
         Ok(out)
+    }
+
+    /// The weight an op of a block fills at load, by the kernel `decl` that fills it: a weight
+    /// of the name the block gives what the op writes, with the extents the kernel states of
+    /// it over the checkpoint's facts. Every kernel that fills it states the same.
+    fn filled(&mut self, covered: &Covered, op: usize, decl: &Decl) -> Result<usize> {
+        let at = match covered.block.ops[op].line {
+            Some(line) => format!("`{}` at line {line}", covered.block.ops[op].op),
+            None => format!("`{}`", covered.block.ops[op].op),
+        };
+        let (Some((rows, cols)), Some(checkpoint)) = (decl.filled(), self.checkpoint) else {
+            return Err(self.fail(format!(
+                "{at} is filled at load, and the {} has no weights",
+                self.what
+            )));
+        };
+        let named = (covered.block.named())
+            .find(|(name, written)| *written == op && name.at.is_none() && name.path.len() == 1);
+        let Some((name, _)) = named else {
+            return Err(self.fail(format!(
+                "{at} is filled at load: the {} names what it writes",
+                self.what
+            )));
+        };
+        let path = name.path[0].clone();
+        let stated = format!("{}, {}", quote!(#rows), quote!(#cols));
+        if let Some(weight) = self.weights.iter().position(|w| w.path == path) {
+            let same = self.fills.iter().any(|fill| fill.weight == weight)
+                && self.weights[weight].stated == stated;
+            return match same {
+                true => Ok(weight),
+                false => Err(self.fail(format!(
+                    "{at} fills `{path}` as `[{stated}]`, and `{path}` is `[{}]`",
+                    self.weights[weight].stated
+                ))),
+            };
+        }
+        let extent = |stated: &syn::Expr| {
+            crate::forward::extent(stated, checkpoint)
+                .map_err(|e| self.fail(format!("`{}` fills `{path}`: {e}", decl.name)))
+        };
+        let (rows, cols) = (extent(rows)?, extent(cols)?);
+        self.weights.push(Weight {
+            ty: format_ident!("{}", type_name(&path)),
+            stated,
+            path,
+            rows,
+            cols,
+            read: true,
+            layered: false,
+        });
+        Ok(self.weights.len() - 1)
     }
 
     /// Where a kernel's items are: its module of the kernels crate.
@@ -351,6 +417,13 @@ impl<'a> Body<'a> {
             format!("{}{layer}", name.path.join("."))
         };
         let at = format!("`{}`'s `{operand}`", kernel.name);
+        // A weight an op of the block fills at load is read as the weight it is.
+        if let (Reads::Value, Src::Op(op)) = (reads, src)
+            && let Some(Written::Filled(weight)) = written[*op]
+        {
+            let ty = &self.weights[weight].ty;
+            return Ok(quote!(#ty<C, Q>));
+        }
         match (reads, src) {
             (Reads::Value, Src::Op(op)) if written[*op] == Some(Written::Value) => {
                 let ty = format_ident!("{tag}{op}");
@@ -456,9 +529,12 @@ impl<'a> Body<'a> {
         for alternative in uses.iter().flatten() {
             for (at, (_, next)) in alternative.decl.claimed().iter().enumerate() {
                 let op = alternative.used.writes[at].1;
-                written[op] = Some(match next {
-                    true => Written::State,
-                    false => Written::Value,
+                written[op] = Some(match (next, &alternative.decl.fills) {
+                    (true, _) => Written::State,
+                    (false, None) => Written::Value,
+                    (false, Some(_)) => {
+                        Written::Filled(self.filled(covered, op, alternative.decl)?)
+                    }
                 });
             }
         }
@@ -488,6 +564,53 @@ impl<'a> Body<'a> {
             };
             let (mut held, mut calls, mut agree, mut named) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            // A use its kernels fill at load launches nothing: the loader fills the weight
+            // with the one that claims it.
+            if alternatives.iter().any(|a| a.decl.fills.is_some()) {
+                let mut claims = Vec::new();
+                for Alternative { decl, used, names } in alternatives {
+                    let (Some(fills), Some(Written::Filled(weight))) =
+                        (&decl.fills, written[used.writes[0].1])
+                    else {
+                        return Err(self.fail(format!(
+                            "{what} is filled at load by one kernel and launched by `{}`",
+                            decl.name
+                        )));
+                    };
+                    let module = self.module(decl);
+                    let mut args = Vec::new();
+                    for (operand, reads) in decl.reads()? {
+                        let src = (names.get(&operand))
+                            .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
+                            .map(|(_, src)| src)
+                            .ok_or_else(|| {
+                                self.fail(format!("`{}` reads no `{operand}` here", decl.name))
+                            })?;
+                        args.push(self.read(decl, &operand, &reads, src, &site)?);
+                    }
+                    let filled = &mut self.weights[weight];
+                    (filled.read, filled.layered) = (true, false);
+                    let weight_ty = &filled.ty;
+                    args.push(quote!(#weight_ty<C, Q>));
+                    let ty = decl.type_ident();
+                    let requires = quote!(<#module::#ty<#(#args),*>>::REQUIRES);
+                    self.fills.push(Fill {
+                        weight,
+                        requires: requires.clone(),
+                        fills: quote!(#module::#fills::<#(#args),*>),
+                    });
+                    claims.push(requires);
+                    named.push(decl.name.to_string());
+                }
+                let message = match named.as_slice() {
+                    [only] => format!("`{only}` claims {what}"),
+                    several => format!("exactly one of {} claims {what}", several.join(", ")),
+                };
+                body.push(quote! {
+                    const { assert!(0 #(+ #claims as u32)* == 1, #message); }
+                });
+                continue;
+            }
             for alternative in alternatives {
                 let Alternative { decl, used, names } = alternative;
                 let module = self.module(decl);
@@ -548,10 +671,20 @@ impl<'a> Body<'a> {
                                 weights.layer::<#ty>(#kernels::launch::Layer::new(#layer))
                             });
                         }
+                        (Reads::Value, Src::Op(op))
+                            if matches!(written[*op], Some(Written::Filled(_))) =>
+                        {
+                            of.push(quote! {
+                                weights.layer::<#ty>(#kernels::launch::Layer::new(0))
+                            });
+                        }
                         _ => of.push(self.lies(&ty)),
                     }
                     match src {
                         Src::Op(op) => {
+                            if let Some(Written::Filled(weight)) = written[*op] {
+                                weighs.insert(operand.clone(), weight);
+                            }
                             if let Some(buffer) = buffer_of[*op] {
                                 self.buffers[buffer].reads.push(now);
                                 access.reads.push(Place::Buffer(buffer));
@@ -938,9 +1071,9 @@ impl Body<'_> {
         // compiler builds it.
         let launches: Vec<TokenStream> = (self.launches.iter())
             .flat_map(|(runs, stages)| {
-                stages.iter().map(move |stage| {
-                    quote!((#runs, <#stage as #kernels::Kernel>::KEY))
-                })
+                stages
+                    .iter()
+                    .map(move |stage| quote!((#runs, <#stage as #kernels::Kernel>::KEY)))
             })
             .collect();
         let launched = launches.len();

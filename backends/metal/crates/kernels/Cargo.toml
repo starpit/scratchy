@@ -12,6 +12,9 @@ scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macr
 half = "2.3"
 # The kinds of state a kernel claims (`scratchy_models::state`).
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
+# The rope table's arithmetic, every target's (`scratchy_layers::rotary`): `rope_table` fills
+# with it.
+scratchy-layers = { path = "../../../../crates/layers" }
 # Metal itself, for the launch primitive (`launch`).
 objc2 = "0.6"
 objc2-metal = { version = "0.3", default-features = false, features = [

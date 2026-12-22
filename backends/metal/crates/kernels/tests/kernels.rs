@@ -114,6 +114,50 @@ fn a_key_its_shader_does_not_hold_does_not_bake() {
     assert!(matches!(bake(&unset, scratch), Err(Failure::Compile)));
 }
 
+/// `rope_theta`, `head_dim` and `rope_scaling` as `llama.py` hands them to `rope_table`.
+struct Theta;
+impl Scalar for Theta {
+    const VALUE: f64 = C::ROPE_THETA;
+}
+struct Head;
+impl Scalar for Head {
+    const VALUE: f64 = C::HEAD_DIM as f64;
+}
+struct Scaling;
+impl Scalar for Scaling {
+    const VALUE: f64 = C::ROPE_SCALING;
+}
+
+/// smollm2-135m scales no frequency, so `rope_table` claims its table, and fills it with each
+/// position's cos then sin at the base 100000 over a head of 64, in bf16: the bytes main's
+/// loader holds for it. A checkpoint that scales its frequencies is not this kernel's.
+#[test]
+fn the_rope_table_is_filled_from_the_checkpoints_base_and_head() {
+    use scratchy_target_metal_kernels::rope::{RopeTable, unscaled};
+    const { assert!(RopeTable::<Theta, Head, Scaling, Rotary>::REQUIRES) };
+    struct Scaled;
+    impl Scalar for Scaled {
+        const VALUE: f64 = 32.0;
+    }
+    const { assert!(!RopeTable::<Theta, Head, Scaled, Rotary>::REQUIRES) };
+
+    let (rows, dim) = (8192usize, 64usize);
+    let mut table = vec![0u8; rows * dim * 2];
+    unscaled::<Theta, Head, Scaling, Rotary>(&mut table);
+    let bf16 = |x: f64| half::bf16::from_f32(x as f32).to_bits().to_ne_bytes();
+    let at = |pos: usize, col: usize| {
+        let at = (pos * dim + col) * 2;
+        [table[at], table[at + 1]]
+    };
+    for pos in [0, 1, 63, 64, 2047, 8191] {
+        for i in 0..dim / 2 {
+            let angle = pos as f64 / 100000.0_f64.powf(2.0 * i as f64 / dim as f64);
+            assert_eq!(at(pos, i), bf16(angle.cos()));
+            assert_eq!(at(pos, dim / 2 + i), bf16(angle.sin()));
+        }
+    }
+}
+
 type D = AppleGpu<17, false>;
 /// The residual stream of a step of `ROWS` tokens.
 struct Stream<const ROWS: u64>;

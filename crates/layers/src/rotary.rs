@@ -112,6 +112,48 @@ pub struct LlamaConfig {
 }
 
 // ---------------------------------------------------------------------------
+// The table, where a loader holds it
+// ---------------------------------------------------------------------------
+
+/// An element the rope kernels read their table in: a cos or a sin, cast from f32.
+pub trait TableElem {
+    /// Fill `table`, whole `rotary_dim`-wide rows of this element, with the cos|sin table of
+    /// `pos · inv_freqs[i]`.
+    fn fill(table: &mut [u8], inv_freqs: &[f64], rotary_dim: usize);
+}
+
+impl TableElem for f32 {
+    fn fill(table: &mut [u8], inv_freqs: &[f64], rotary_dim: usize) {
+        cos_sin_rows(table, inv_freqs, rotary_dim, f32::to_ne_bytes);
+    }
+}
+
+impl TableElem for half::f16 {
+    fn fill(table: &mut [u8], inv_freqs: &[f64], rotary_dim: usize) {
+        cos_sin_rows(table, inv_freqs, rotary_dim, |x| {
+            half::f16::from_f32(x).to_bits().to_ne_bytes()
+        });
+    }
+}
+
+impl TableElem for half::bf16 {
+    fn fill(table: &mut [u8], inv_freqs: &[f64], rotary_dim: usize) {
+        cos_sin_rows(table, inv_freqs, rotary_dim, |x| bf16_bits(x).to_ne_bytes());
+    }
+}
+
+/// Fill `table`, whole `rotary_dim`-wide rows of `E`, with the cos|sin table of a rope whose
+/// frequencies nothing scales: `pos · rope_theta^(-2i / rotary_dim)`, cos in `[0, half)` of each
+/// row and sin in `[half, 2·half)`. The bytes [`RotaryCache::new_partial_from_gpuweights`]
+/// uploads for a checkpoint with no `rope_scaling`, written where the caller holds them.
+pub fn unscaled<E: TableElem>(table: &mut [u8], rope_theta: f64, rotary_dim: usize) {
+    let inv_freqs: Vec<f64> = (0..rotary_dim / 2)
+        .map(|i| 1.0 / rope_theta.powf(2.0 * i as f64 / rotary_dim as f64))
+        .collect();
+    E::fill(table, &inv_freqs, rotary_dim);
+}
+
+// ---------------------------------------------------------------------------
 // RoPE cache
 // ---------------------------------------------------------------------------
 
@@ -844,6 +886,27 @@ mod table_tests {
     /// `bf16_bits` is `half::bf16::from_f32` over every magnitude a cos or sin takes: a strided
     /// sweep of [-1, 1]'s bit patterns, and every pattern whose low half is a tie, with the kept
     /// bit odd and even.
+    /// `unscaled` writes what the cache holds for a checkpoint with no scaling: every entry
+    /// the bf16 of its own cos or sin, at smollm2-135m's base and head.
+    #[test]
+    fn unscaled_fills_the_per_entry_table() {
+        let (theta, dim, rows) = (100000.0_f64, 64usize, 8192usize);
+        let mut table = vec![0u8; rows * dim * 2];
+        unscaled::<half::bf16>(&mut table, theta, dim);
+        let bf16 = |x: f64| half::bf16::from_f32(x as f32).to_bits().to_ne_bytes();
+        for pos in 0..rows {
+            for i in 0..dim / 2 {
+                let angle = pos as f64 * (1.0 / theta.powf(2.0 * i as f64 / dim as f64));
+                let at = |col: usize| {
+                    let at = (pos * dim + col) * 2;
+                    [table[at], table[at + 1]]
+                };
+                assert_eq!(at(i), bf16(angle.cos()), "cos at {pos}, {i}");
+                assert_eq!(at(dim / 2 + i), bf16(angle.sin()), "sin at {pos}, {i}");
+            }
+        }
+    }
+
     #[test]
     fn bf16_bits_rounds_as_half_does() {
         let one = 1.0f32.to_bits();

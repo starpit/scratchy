@@ -53,7 +53,9 @@
 //!   that is a layer of a weight against the weight's type, and copies it once, to its place
 //!   in the target's buffer. `arch.json` says how the arch's checkpoints name a weight's
 //!   tensors (`decoder_safetensors_root`, `top_level_weights`), and the quant's storage gives
-//!   the tensor's suffix;
+//!   the tensor's suffix. A weight the forward writes with a kernel that fills what it claims
+//!   (`rotary = rope_table(…)`) is no tensor: the loader has that kernel's function fill it,
+//!   once, and the forward launches nothing for it;
 //! - **a type per scalar** it reads: a fact of the checkpoint (`RmsNormEps<C>`), or a number
 //!   the forward writes;
 //! - **the region `Region<C, Q, S, D>`**, where each value lies, placed by const fns emitted
@@ -78,7 +80,7 @@ use syn::{Error, Expr, Ident, LitStr, Result, Token};
 
 use scratchy_forward_compiler_frontend::parse_python::parse_python_file;
 
-use crate::body::{Body, Place, Share, Weight};
+use crate::body::{Body, Fill, Place, Share, Weight};
 use crate::checkpoint::type_name;
 use crate::cover::{self, Name};
 
@@ -140,7 +142,7 @@ impl Parse for Invocation {
 }
 
 /// An extent `weights.json` states, over the checkpoint's facts.
-fn extent(stated: &Expr, checkpoint: &syn::Path) -> Result<TokenStream> {
+pub(crate) fn extent(stated: &Expr, checkpoint: &syn::Path) -> Result<TokenStream> {
     use syn::BinOp;
     match stated {
         Expr::Path(name) if name.path.get_ident().is_some() => {
@@ -321,9 +323,11 @@ fn layout(
     }
 
     let (mut each, mut arms, mut complete) = (Vec::new(), Vec::new(), Vec::new());
+    let mut fills_at = Vec::new();
     for (index, at) in read.iter().enumerate() {
         let weight = &forward.weights[*at];
         let (ty, path) = (&weight.ty, &weight.path);
+        let filled: Vec<&Fill> = forward.fills.iter().filter(|f| f.weight == *at).collect();
         let count = match (weight.layered, layers) {
             (true, Some(layers)) => layers.clone(),
             (true, None) => {
@@ -341,6 +345,11 @@ fn layout(
             .collect();
         let tied_to: Vec<&(usize, usize, TokenStream)> =
             tied.iter().filter(|(tied, _, _)| *tied == index).collect();
+        if !filled.is_empty() && !(follows.is_empty() && tied_to.is_empty()) {
+            return Err(forward.fail(format!(
+                "`{path}` is filled at load: it lies apart, and is no other weight's bytes"
+            )));
+        }
         let (after, same) = match (follows.as_slice(), tied_to.as_slice()) {
             ([], []) => (quote!(#index), quote!(#index)),
             ([of], []) => (quote!(#of), quote!(#index)),
@@ -364,6 +373,21 @@ fn layout(
                 #same,
             )
         });
+        // A weight a kernel fills is no tensor of the checkpoint: the kernel that claims it
+        // fills it, once, where it lies.
+        if !filled.is_empty() {
+            for Fill {
+                requires, fills, ..
+            } in filled
+            {
+                fills_at.push(quote! {
+                    if #requires {
+                        into.fill::<#ty<C, Q>>(#fills);
+                    }
+                });
+            }
+            continue;
+        }
         // Which layer of it a tensor is, by the tensor's name.
         let on_disk = spelled(path);
         let is = match weight.layered {
@@ -445,6 +469,7 @@ fn layout(
             /// tensor that is a layer of a weight is checked against the weight's type and
             /// copied once, to where the kernels read it. A checkpoint that lacks one, or
             /// holds one of another element or shape, is refused here and nowhere after.
+            /// A weight a kernel fills from the checkpoint's facts is filled once, there too.
             pub fn load(
                 files: &[&[u8]],
                 into: &mut #kernels::launch::Buffer<Self>,
@@ -458,6 +483,7 @@ fn layout(
                     }
                 }
                 #(#complete)*
+                #(#fills_at)*
                 Ok(())
             }
 
@@ -650,6 +676,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         span: invocation.name.span(),
         what: "forward",
         kernels: &invocation.kernels,
+        checkpoint: Some(&invocation.checkpoint),
         inventory: &inventory,
         patterns: &patterns,
         generics: quote!(C, Q, S, D),
@@ -671,6 +698,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         scratch: Vec::new(),
         layered: false,
         after: Vec::new(),
+        fills: Vec::new(),
         carried: Vec::new(),
         clock: 0,
     };
@@ -853,53 +881,53 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         layers.as_ref(),
         &arch_path,
     )?;
-    let weights = forward
-        .weights
-        .iter()
-        .filter(|weight| weight.read)
-        .enumerate()
-        .map(|(index, weight)| {
-            let Weight { ty, rows, cols, .. } = weight;
-            let doc = format!(
-                "The weight `{}`: `[{}]` as its arch states it, of the checkpoint's element.",
-                weight.path, weight.stated
-            );
-            quote! {
-                #[doc = #doc]
-                pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
+    let weights = read.iter().enumerate().map(|(index, at)| {
+        let weight = &forward.weights[*at];
+        let Weight { ty, rows, cols, .. } = weight;
+        let states = match forward.fills.iter().any(|fill| fill.weight == *at) {
+            true => "the kernel that fills it states it",
+            false => "its arch states it",
+        };
+        let doc = format!(
+            "The weight `{}`: `[{}]` as {states}, of the checkpoint's element.",
+            weight.path, weight.stated
+        );
+        quote! {
+            #[doc = #doc]
+            pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
 
-                impl<C, Q> #kernels::Value for #ty<C, Q>
-                where
-                    #of_checkpoint
-                    #of_quant
-                {
-                    type Elem = <C as #checkpoint>::Elem;
-                    const ROWS: #kernels::Rows = #kernels::Rows::new(#rows);
-                    const COLS: #kernels::Cols = #kernels::Cols::new(#cols);
-                }
-
-                impl<C, Q> #ty<C, Q>
-                where
-                    #of_checkpoint
-                    #of_quant
-                {
-                    /// Which of the forward's weights it is.
-                    pub const WEIGHT: usize = #index;
-                }
-
-                impl<C, Q, D> #kernels::Layered<Weights<C, Q, D>> for #ty<C, Q>
-                where
-                    #of_checkpoint
-                    #of_quant
-                    D: #kernels::Device,
-                {
-                    const AT: #kernels::launch::Bytes =
-                        #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].0);
-                    const STRIDE: #kernels::launch::Bytes =
-                        #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].1);
-                }
+            impl<C, Q> #kernels::Value for #ty<C, Q>
+            where
+                #of_checkpoint
+                #of_quant
+            {
+                type Elem = <C as #checkpoint>::Elem;
+                const ROWS: #kernels::Rows = #kernels::Rows::new(#rows);
+                const COLS: #kernels::Cols = #kernels::Cols::new(#cols);
             }
-        });
+
+            impl<C, Q> #ty<C, Q>
+            where
+                #of_checkpoint
+                #of_quant
+            {
+                /// Which of the forward's weights it is.
+                pub const WEIGHT: usize = #index;
+            }
+
+            impl<C, Q, D> #kernels::Layered<Weights<C, Q, D>> for #ty<C, Q>
+            where
+                #of_checkpoint
+                #of_quant
+                D: #kernels::Device,
+            {
+                const AT: #kernels::launch::Bytes =
+                    #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].0);
+                const STRIDE: #kernels::launch::Bytes =
+                    #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].1);
+            }
+        }
+    });
     let scalars = forward.scalars.iter().map(|fact| {
         let ty = format_ident!("{}", type_name(fact));
         let named = format_ident!("{}", fact.to_uppercase());

@@ -227,6 +227,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         span: invocation.name.span(),
         what: "output",
         kernels: &invocation.kernels,
+        checkpoint: None,
         inventory: &inventory,
         patterns: &patterns,
         generics: quote!(#(#taken,)* S, D),
@@ -257,6 +258,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         scratch: Vec::new(),
         layered: false,
         after: Vec::new(),
+        fills: Vec::new(),
         carried: Vec::new(),
         clock: 0,
     };
