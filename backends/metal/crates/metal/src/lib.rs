@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The Metal target: its device, and its kernels as `kernel!` declarations over `shaders/`.
 
+pub mod kernels;
 pub mod kv_int8_heads;
 
 scratchy_inference_macros::device! {

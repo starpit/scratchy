@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The Metal kernels: one file per shader of `shaders/`, each kernel declared by `kernel!`.
+
+pub mod rmsnorm;

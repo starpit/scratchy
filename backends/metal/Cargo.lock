@@ -2739,6 +2739,7 @@ dependencies = [
  "anyhow",
  "half",
  "rayon",
+ "scratchy-inference-macros",
  "scratchy-tensors",
 ]
 
@@ -2881,8 +2882,10 @@ dependencies = [
  "rayon",
  "safetensors",
  "scratchy-core-common",
+ "scratchy-inference",
  "scratchy-inference-macros",
  "scratchy-layers",
+ "scratchy-models",
  "scratchy-quantizations",
  "scratchy-state-decoder-gdn",
  "scratchy-tensors",

@@ -20,6 +20,8 @@ vision = ["dep:scratchy-vision"]
 [dependencies]
 # `device!` and `kernel!`: the target's device and kernels as Rust types.
 scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
+# The types those macros' output names.
+scratchy-inference = { path = "../../../../crates/compiler/inference" }
 scratchy-tensors = { workspace = true }
 scratchy-core-common = { workspace = true }
 scratchy-layers = { workspace = true }
@@ -94,6 +96,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+# The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m"] }
 # RMSNorm gain-dtype regression test (rmsnorm_scale_dtype_test): builds a tiny
 # bf16 safetensors fixture and loads it through the real metal loader.
 half = { workspace = true }

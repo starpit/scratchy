@@ -2,6 +2,7 @@
 //! The types the inference macros' output names. A proc-macro crate exports no types, so the
 //! vocabulary its declarations are written in lives here.
 
+pub mod kernel;
 pub mod state;
 
 /// The length of one axis.

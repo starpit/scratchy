@@ -3,6 +3,7 @@
 
 mod checkpoint;
 mod device;
+mod kernel;
 mod quant;
 mod state;
 
@@ -41,6 +42,17 @@ pub fn device(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn quant(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match quant::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `kernel! { name in "library", symbols, claims, const, bind, grid }`: the kernel at one use, a
+/// type generic over the values it claims and the device, with its key, grid and buffer roles
+/// as consts.
+#[proc_macro]
+pub fn kernel(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match kernel::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }
