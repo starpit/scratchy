@@ -39,7 +39,7 @@ to the zone when it makes the zone's claim, wherever it lives.
 - **GPU numerics.** A kernel's output against a golden or reference implementation, on real
   silicon: gemm, softmax, rmsnorm, rope, quantized matvec/matmul, dequantization, attention,
   the samplers. Floating-point agreement with a reference is an empirical claim about hardware.
-  - Today: `backends/metal/crates/metal/tests/` and the metal crate's own kernel unit tests;
+  - Today: `backends/metal/crates/kernels/tests/` and the metal crate's own kernel unit tests;
     the `tools/vision_parity/` oracles;
     `backends/spyre/crates/spyre/tests/element_torchspyre_parity.rs`;
     the `nvcc` tests of tk-rs's `crates/cuda/tests/` (an H100's, never CI's).

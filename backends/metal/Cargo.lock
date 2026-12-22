@@ -259,15 +259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "block2"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
-dependencies = [
- "objc2",
-]
-
-[[package]]
 name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,8 +315,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6651c9ed80effdc7db0ff72512157f901af5e3549e341e24b1dd4887d836d838"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -692,18 +681,6 @@ dependencies = [
  "option-ext",
  "redox_users",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "dispatch2"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
-dependencies = [
- "bitflags",
- "block2",
- "libc",
- "objc2",
 ]
 
 [[package]]
@@ -1423,16 +1400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
-dependencies = [
- "getrandom 0.4.3",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1806,17 +1773,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-core-foundation"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
-dependencies = [
- "bitflags",
- "dispatch2",
- "objc2",
-]
-
-[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1839,10 +1795,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags",
- "block2",
- "dispatch2",
  "objc2",
- "objc2-core-foundation",
  "objc2-foundation",
 ]
 
@@ -2019,12 +1972,6 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
-
-[[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "png"
@@ -2657,7 +2604,7 @@ dependencies = [
  "safetensors",
  "scratchy-core-common",
  "scratchy-serving-api",
- "scratchy-target-metal",
+ "scratchy-target-metal-kernels",
  "scratchy-target-metal-worker",
  "scratchy-tls-provider",
  "serde",
@@ -2864,39 +2811,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-target-metal"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block2",
- "dispatch2",
- "half",
- "inventory",
- "libc",
- "memmap2",
- "objc2",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-metal",
- "rand",
- "rayon",
- "safetensors",
- "scratchy-core-common",
- "scratchy-inference",
- "scratchy-inference-macros",
- "scratchy-layers",
- "scratchy-models",
- "scratchy-quantizations",
- "scratchy-state-decoder-gdn",
- "scratchy-tensors",
- "scratchy-vision",
- "serde",
- "serde_json",
- "tracing",
- "zstd",
-]
-
-[[package]]
 name = "scratchy-target-metal-cli"
 version = "0.1.0"
 dependencies = [
@@ -2910,6 +2824,16 @@ dependencies = [
  "scratchy-target-metal-worker",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "scratchy-target-metal-kernels"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "scratchy-inference",
+ "scratchy-inference-macros",
+ "scratchy-models",
 ]
 
 [[package]]
@@ -2929,7 +2853,7 @@ dependencies = [
  "scratchy-models",
  "scratchy-quantizations",
  "scratchy-state-decoder-gdn",
- "scratchy-target-metal",
+ "scratchy-target-metal-kernels",
  "scratchy-tensors",
  "scratchy-vision",
  "serde_json",
@@ -2955,7 +2879,7 @@ dependencies = [
  "scratchy-serving-scheduler",
  "scratchy-serving-worker",
  "scratchy-state-decoder-gdn",
- "scratchy-target-metal",
+ "scratchy-target-metal-kernels",
  "scratchy-target-metal-models",
  "tokenizers",
  "tracing",
@@ -4284,34 +4208,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zstd"
-version = "0.14.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "8.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
-dependencies = [
- "cc",
- "pkg-config",
-]
 
 [[package]]
 name = "zune-core"

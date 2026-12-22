@@ -10,7 +10,7 @@ description = "End-to-end tests for vLLM Rust inference engine"
 default = ["guided-decoding", "metrics", "multimodal", "tls"]
 e2e = []
 otel = ["scratchy-serving-api/otel", "scratchy-core-common/otel"]
-metal = ["dep:scratchy-target-metal", "dep:scratchy-target-metal-worker"]
+metal = ["dep:scratchy-target-metal-kernels", "dep:scratchy-target-metal-worker"]
 rag = ["scratchy-serving-api/rag", "dep:spnl-core"]
 guided-decoding = ["scratchy-serving-api/guided-decoding", "scratchy-target-metal-worker?/guided-decoding"]
 multimodal = ["scratchy-serving-api/multimodal", "scratchy-target-metal-worker?/vision"]
@@ -46,7 +46,7 @@ scratchy-tls-provider = { workspace = true }
 scratchy-serving-api = { workspace = true, features = ["fetch"] }
 # Metal backend — used only to probe Metal 4 availability so GPU-only e2e tests
 # skip on hosted CI runners (paravirtual GPU without Metal 4).
-scratchy-target-metal = { path = "../metal", optional = true }
+scratchy-target-metal-kernels = { path = "../kernels", optional = true }
 scratchy-target-metal-worker = { workspace = true, optional = true }
 spnl-core = { workspace = true, optional = true, features = ["rag"] }
 

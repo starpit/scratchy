@@ -1,0 +1,21 @@
+[package]
+name = "scratchy-target-metal-kernels"
+version = "0.1.0"
+publish = false
+edition = "2024"
+description = "Metal's kernels: the shaders, the device they run on, and each kernel's `kernel!` declaration"
+
+[dependencies]
+# `device!` and `kernel!`: the device and the kernels as Rust types.
+scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
+# The types those macros' output names.
+scratchy-inference = { path = "../../../../crates/compiler/inference" }
+# The elements a kernel's symbol is picked by.
+half = "2.3"
+
+[dev-dependencies]
+# The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m"] }
+
+# build.rs uses only `xcrun` via std::process::Command — no crate
+# dependencies needed.

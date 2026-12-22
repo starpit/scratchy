@@ -6,7 +6,7 @@
 resolver = "2"
 default-members = ["crates/cli"]
 members = [
-    "crates/metal",
+    "crates/kernels",
     "crates/cli",
     "crates/models",
     "crates/worker",

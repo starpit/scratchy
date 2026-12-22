@@ -142,7 +142,7 @@ sent back regardless of how well it works:
 - **No instruction selection** for spyre or metal — the tape comes straight
   from the fused forward.
 - **Metal 4 only.** Classic MTL3 command buffers are banned — enforced by
-  `backends/metal/crates/metal/build.rs` (`guard_no_classic_mtl3`) and by
+  `backends/metal/crates/kernels/build.rs` (`guard_no_classic_mtl3`) and by
   `disallowed-methods` in `clippy.toml`.
 - No new env-var behavior toggles; no `#[allow]`; no weakening tests
   ([`docs/TESTING.md`](docs/TESTING.md)).

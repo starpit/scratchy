@@ -461,7 +461,7 @@ jobs:
       #   they test, or `#[ignore]`d where they need a GPU and a checkpoint.
       - name: Tests (kernels, metal compiler, models crate)
         working-directory: backends/metal
-        run: cargo test -p scratchy-target-metal -p scratchy-target-metal-compiler
+        run: cargo test -p scratchy-target-metal-kernels -p scratchy-target-metal-compiler
           -p scratchy-target-metal-models --tests --features scratchy-models/smollm2-135m --no-fail-fast
 
       # KTIR (Spyre IR) emulator tests: its dialect/interpreter/Metal-backend
@@ -521,7 +521,7 @@ jobs:
         working-directory: backends/metal
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo +nightly test --doc -p scratchy-target-metal
+          cargo +nightly test --doc -p scratchy-target-metal-kernels
 
       # See the clippy job's lock step.
       - name: Compiled no crate outside the macOS scope

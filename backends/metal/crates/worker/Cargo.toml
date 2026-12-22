@@ -8,15 +8,15 @@ description = "The metal worker: the serving `Worker` over the metal target, reg
 
 [features]
 default = []
-# Observability seams — the hooks live in the metal target; core-common carries the shared half.
-forward-telemetry = ["scratchy-target-metal/forward-telemetry", "scratchy-core-common/forward-telemetry"]
-sampler-telemetry = ["scratchy-target-metal/sampler-telemetry", "scratchy-core-common/sampler-telemetry"]
+# Observability seams: core-common carries the shared half.
+forward-telemetry = ["scratchy-core-common/forward-telemetry"]
+sampler-telemetry = ["scratchy-core-common/sampler-telemetry"]
 # Multimodal capability, forwarded from `scr`'s `multimodal` feature.
-vision = ["scratchy-target-metal/vision", "scratchy-target-metal-models/vision"]
+vision = ["scratchy-target-metal-models/vision"]
 guided-decoding = ["scratchy-serving-engine/guided-decoding", "scratchy-serving-worker/guided-decoding"]
 
 [dependencies]
-scratchy-target-metal = { path = "../metal" }
+scratchy-target-metal-kernels = { path = "../kernels" }
 scratchy-serving-worker = { workspace = true }
 scratchy-serving-engine = { workspace = true }
 scratchy-serving-scheduler = { workspace = true }

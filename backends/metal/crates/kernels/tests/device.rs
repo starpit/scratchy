@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `device!`: the Metal device's facts.
 
-use scratchy_target_metal::{AppleGpu, Device};
+use scratchy_target_metal_kernels::{AppleGpu, Device};
 
 /// A simdgroup is 32 lanes and a threadgroup at most 1024 threads, on every chip.
 #[test]

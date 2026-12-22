@@ -7,14 +7,14 @@ use scratchy_inference::kernel::{
     Binding, Compiled, Constant, Grid, Kernel, Launch, Role, Scalar, Value,
 };
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
-use scratchy_target_metal::AppleGpu;
-use scratchy_target_metal::kernels::elementwise::ResidualAdd;
-use scratchy_target_metal::kernels::embed::{Embed, EmbedY};
-use scratchy_target_metal::kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
-use scratchy_target_metal::kernels::fused_gate_up_silu_mul::{GateUpRow, GateUpRowY, GateUpTile};
-use scratchy_target_metal::kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
-use scratchy_target_metal::kernels::rmsnorm::{Rmsnorm, rmsnorm};
-use scratchy_target_metal::kernels::silu_mul::SiluMul;
+use scratchy_target_metal_kernels::AppleGpu;
+use scratchy_target_metal_kernels::elementwise::ResidualAdd;
+use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
+use scratchy_target_metal_kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
+use scratchy_target_metal_kernels::fused_gate_up_silu_mul::{GateUpRow, GateUpRowY, GateUpTile};
+use scratchy_target_metal_kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
+use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
+use scratchy_target_metal_kernels::silu_mul::SiluMul;
 
 type C = Smollm2_135m;
 
@@ -203,12 +203,12 @@ fn one_row_runs_the_gemv() {
 /// (576 is nine tiles of 64), and the blocked body's where it has none.
 const _: () = {
     type Out<X> = GemvY<X, QProj>;
-    const fn claims<X: Value, G: scratchy_target_metal::Device>() -> [bool; 4]
+    const fn claims<X: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 4]
     where
-        (<X as Value>::Elem,): scratchy_target_metal::kernels::gemm::GemvSymbol
-            + scratchy_target_metal::kernels::gemm::GemmNaxSymbol
-            + scratchy_target_metal::kernels::gemm::GemmBlockedSymbol
-            + scratchy_target_metal::kernels::gemm::GemmTileSymbol,
+        (<X as Value>::Elem,): scratchy_target_metal_kernels::gemm::GemvSymbol
+            + scratchy_target_metal_kernels::gemm::GemmNaxSymbol
+            + scratchy_target_metal_kernels::gemm::GemmBlockedSymbol
+            + scratchy_target_metal_kernels::gemm::GemmTileSymbol,
     {
         [
             <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
