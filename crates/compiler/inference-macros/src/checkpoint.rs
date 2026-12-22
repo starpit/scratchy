@@ -265,15 +265,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                         continue;
                     }
                     let v = (path.split('.').try_fold(&config.json, at_segment))
-                        .and_then(Value::as_u64)
-                        .or(*default)
+                        .and_then(Stated::of)
+                        .filter(|v| v.kind() != Kind::Bool)
+                        .or(default.map(Stated::Int))
                         .ok_or_else(|| {
                             fail(format!(
-                                "{}: `params` field `{name}`: the config has no `{path}`",
+                                "{}: `params` field `{name}`: the config has no number at \
+                                 `{path}`",
                                 config.path.display()
                             ))
                         })?;
-                    *slot = Some(Stated::Int(v));
+                    *slot = Some(v);
                 }
             }
             Source::LenOf(path) => {

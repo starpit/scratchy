@@ -23,6 +23,15 @@ fn smollm2_135m_derives_its_head_dim() {
     assert_eq!(Smollm2_135m::HEAD_DIM, 64);
 }
 
+/// Its JSON states `rope_scaling: null`: no frequency is scaled, a factor of 1. A config that
+/// states a `llama3` scaling has its `factor`.
+#[test]
+fn rope_scaling_is_its_factor() {
+    assert_eq!(Smollm2_135m::ROPE_SCALING, 1.0);
+    #[cfg(feature = "llama-3.2-1b")]
+    assert_eq!(scratchy_models::llama::Llama3_2_1b::ROPE_SCALING, 32.0);
+}
+
 /// `torch_dtype` is `bfloat16`.
 #[test]
 fn smollm2_135m_stores_bf16() {

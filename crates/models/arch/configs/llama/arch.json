@@ -1,6 +1,10 @@
 {
   "_comment": "The RoPE base a Llama config omits is the architecture's own: transformers' `LlamaConfig` defaults `rope_theta=10000.0` (`models/llama/configuration_llama.py`), the value Llama-2 checkpoints were trained against and the one llama-2-70b's verbatim config leaves unstated. An explicit config value always wins.",
   "scalar_defaults": { "rope_theta": 10000.0 },
+  "_rope_scaling": "A config's `rope_scaling` is read as its `factor`, what the low frequencies are divided by. A config that states `null` scales nothing (transformers' `LlamaConfig` defaults `rope_scaling=None`), which is a factor of 1.",
+  "params": [
+    { "name": "rope_scaling", "from": "rope_scaling.factor", "default": 1 }
+  ],
   "_weights": "How a Llama checkpoint names and holds its weights. `lm_head` sits at the file's top level, beside `model`. A checkpoint whose config sets `tie_word_embeddings` stores no `lm_head`: the head is the embedding table's bytes (transformers ties a causal LM's output embeddings to its input embeddings).",
   "top_level_weights": ["lm_head"],
   "tied": { "tie_word_embeddings": { "lm_head": "embed_tokens" } }
