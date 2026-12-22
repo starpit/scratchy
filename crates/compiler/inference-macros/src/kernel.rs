@@ -299,6 +299,9 @@ struct Stage {
 
 pub(crate) struct Decl {
     pub name: Ident,
+    /// The module it is declared in, from the root of the sources it was read from. Empty for a
+    /// declaration parsed alone.
+    pub module: Vec<String>,
     library: LitStr,
     pub claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
@@ -886,6 +889,7 @@ impl Parse for Decl {
             states,
             stages,
             name,
+            module: Vec::new(),
         })
     }
 }
@@ -893,6 +897,63 @@ impl Parse for Decl {
 /// An operand's type parameter: its name in UpperCamelCase.
 fn param(operand: &Ident) -> Ident {
     format_ident!("{}", type_name(&operand.to_string()), span = operand.span())
+}
+
+/// What a use hands a kernel for an operand it reads.
+pub(crate) enum Reads {
+    Value,
+    Scalar,
+    /// A state or a step's value of the kind named, and the trait of what it is woven with.
+    State { kind: String, facts: syn::Path },
+}
+
+impl Decl {
+    /// The operands it reads, in its type parameters' order.
+    pub(crate) fn reads(&self) -> Result<Vec<(String, Reads)>> {
+        (self.operands.iter())
+            .map(|(name, kind)| {
+                let reads = match kind {
+                    Operand::Value => Reads::Value,
+                    Operand::Scalar => Reads::Scalar,
+                    Operand::State => {
+                        let state = self.state(name)?;
+                        Reads::State {
+                            kind: state.kind_name(),
+                            facts: state.facts(),
+                        }
+                    }
+                };
+                Ok((name.to_string(), reads))
+            })
+            .collect()
+    }
+
+    /// Each statement of its claim: the name it writes, and whether that is a state a step on,
+    /// which is no value of its own. The values among them are its next type parameters.
+    pub(crate) fn claimed(&self) -> Vec<(String, bool)> {
+        (self.claim.iter())
+            .map(|statement| {
+                let next = (self.states.iter())
+                    .any(|state| state.next.as_ref() == Some(&statement.writes));
+                (statement.writes.to_string(), next)
+            })
+            .collect()
+    }
+
+    /// The values of its own, its last type parameters before the device.
+    pub(crate) fn scratch(&self) -> Vec<String> {
+        self.scratch.iter().map(Ident::to_string).collect()
+    }
+
+    /// Its type's name.
+    pub(crate) fn type_ident(&self) -> Ident {
+        format_ident!("{}", type_name(&self.name.to_string()))
+    }
+
+    /// The name of the shape it emits for a value it writes.
+    pub(crate) fn shape_ident(&self, value: &str) -> Ident {
+        format_ident!("{}{}", self.type_ident(), type_name(value))
+    }
 }
 
 impl Decl {
@@ -1725,7 +1786,7 @@ fn shape_expr(
 /// Every `kernel!` declaration written in `source`, a Rust file's text: wherever `kernel! { … }`
 /// stands, under any path and in any module.
 pub(crate) fn declared(source: &str) -> Result<Vec<Decl>> {
-    fn walk(tokens: TokenStream, out: &mut Vec<Decl>) -> Result<()> {
+    fn walk(tokens: TokenStream, module: &mut Vec<String>, out: &mut Vec<Decl>) -> Result<()> {
         use proc_macro2::{Delimiter, TokenTree};
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         for (at, token) in tokens.iter().enumerate() {
@@ -1735,21 +1796,62 @@ pub(crate) fn declared(source: &str) -> Result<Vec<Decl>> {
             let invoked = at >= 2
                 && matches!(&tokens[at - 2], TokenTree::Ident(name) if name == "kernel")
                 && matches!(&tokens[at - 1], TokenTree::Punct(bang) if bang.as_char() == '!');
-            match invoked && group.delimiter() == Delimiter::Brace {
-                true => out.push(syn::parse2(group.stream())?),
-                false => walk(group.stream(), out)?,
+            if invoked && group.delimiter() == Delimiter::Brace {
+                let mut decl: Decl = syn::parse2(group.stream())?;
+                decl.module = module.clone();
+                out.push(decl);
+                continue;
+            }
+            // `mod name { … }`: what it declares is in that module.
+            let inner = match (at >= 2).then(|| (&tokens[at - 2], &tokens[at - 1])) {
+                Some((TokenTree::Ident(word), TokenTree::Ident(name))) if word == "mod" => {
+                    Some(name.to_string())
+                }
+                _ => None,
+            };
+            let entered = inner.is_some();
+            module.extend(inner);
+            walk(group.stream(), module, out)?;
+            if entered {
+                module.pop();
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(source.parse()?, &mut out)?;
+    walk(source.parse()?, &mut Vec::new(), &mut out)?;
     Ok(out)
 }
 
 /// The claim inventory: every `kernel!` declaration of the Rust files under `dir`, in the
 /// files' order by path. The declarations are the scan: nothing reads a kernel's source.
 pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>, String> {
+    let mut out = Vec::new();
+    for path in sources(dir)? {
+        let source =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut found = declared(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The file's own module: its path under `dir`, a crate root or a `mod.rs` being its
+        // directory's.
+        let under = path.strip_prefix(dir).unwrap_or(&path).with_extension("");
+        let mut file: Vec<String> = (under.iter())
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect();
+        if matches!(file.last().map(String::as_str), Some("lib" | "main" | "mod")) {
+            file.pop();
+        }
+        for decl in &mut found {
+            decl.module = [file.clone(), std::mem::take(&mut decl.module)].concat();
+        }
+        out.extend(found);
+    }
+    Ok(out)
+}
+
+/// The Rust files under `dir`, in order by path.
+pub(crate) fn sources(
+    dir: &std::path::Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
     fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
@@ -1764,13 +1866,7 @@ pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>,
     let mut paths = Vec::new();
     files(dir, &mut paths).map_err(|e| format!("{}: {e}", dir.display()))?;
     paths.sort();
-    let mut out = Vec::new();
-    for path in paths {
-        let source =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        out.extend(declared(&source).map_err(|e| format!("{}: {e}", path.display()))?);
-    }
-    Ok(out)
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1806,6 +1902,8 @@ mod tests {
         let found = declared(source).expect("both parse");
         let names: Vec<String> = found.iter().map(|d| d.name.to_string()).collect();
         assert_eq!(names, ["first", "second"]);
+        assert!(found[0].module.is_empty());
+        assert_eq!(found[1].module, ["inner"]);
         assert_eq!(
             spell(&found[1].claim[0].writes, &found[1].claim[0].op),
             "y = silu(x)"

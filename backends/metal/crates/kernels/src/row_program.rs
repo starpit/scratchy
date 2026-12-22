@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The kernels of `shaders/row_program.metal`: a few row-wise ops over one width run as one
-//! program, the row held in registers between them. The program is the kernel's constants, an
-//! instruction each.
+//! program, the row held in registers between them. The program is the kernel's constants: an
+//! instruction's word and its two floats, each instruction.
 
 use crate::ROW_PROGRAM_ROWS;
 
@@ -34,12 +34,23 @@ scratchy_inference_macros::kernel! {
         RP_THREADS = D::MAX_THREADS,
         RP_LEN = 6,
         RP_WORD_0 = word(LOAD, 0, 0, 0, 0),
+        RP_F_0 = 0.0,
+        RP_G_0 = 0.0,
         RP_WORD_1 = word(LOAD, 1, 1, 0, 0),
+        RP_F_1 = 0.0,
+        RP_G_1 = 0.0,
         RP_WORD_2 = word(ADD, 2, 0, 1, 0),
+        RP_F_2 = 0.0,
+        RP_G_2 = 0.0,
         RP_WORD_3 = word(NORM, 3, 2, 0, 0),
         RP_F_3 = eps,
+        RP_G_3 = 0.0,
         RP_WORD_4 = word(STORE, 0, 2, 0, 0),
+        RP_F_4 = 0.0,
+        RP_G_4 = 0.0,
         RP_WORD_5 = word(STORE, 1, 3, 0, 0),
+        RP_F_5 = 0.0,
+        RP_G_5 = 0.0,
     },
     bind: {
         in0 = read a,

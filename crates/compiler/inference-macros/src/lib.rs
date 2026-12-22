@@ -4,6 +4,7 @@
 mod checkpoint;
 mod cover;
 mod device;
+mod forward;
 mod kernel;
 mod quant;
 mod state;
@@ -65,6 +66,17 @@ pub fn kernel(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn workload(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match workload::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `forward! { name in "<models crate>", checkpoint, quant, kernels: <crate> in "<sources>",
+/// objective }`: the forward `dsl/<name>.py` as a generic Rust function that launches the
+/// kernels its cover chose, with a type per value, weight and scalar those launches name.
+#[proc_macro]
+pub fn forward(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match forward::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

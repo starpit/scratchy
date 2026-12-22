@@ -149,12 +149,23 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
             named("RP_THREADS", Compiled::Uint(1024)),
             named("RP_LEN", Compiled::Uint(6)),
             named("RP_WORD_0", Compiled::Uint(0)),
+            named("RP_F_0", Compiled::Float(0.0)),
+            named("RP_G_0", Compiled::Float(0.0)),
             named("RP_WORD_1", Compiled::Uint(272)),
+            named("RP_F_1", Compiled::Float(0.0)),
+            named("RP_G_1", Compiled::Float(0.0)),
             named("RP_WORD_2", Compiled::Uint(4129)),
+            named("RP_F_2", Compiled::Float(0.0)),
+            named("RP_G_2", Compiled::Float(0.0)),
             named("RP_WORD_3", Compiled::Uint(562)),
             named("RP_F_3", Compiled::Float(1e-5)),
+            named("RP_G_3", Compiled::Float(0.0)),
             named("RP_WORD_4", Compiled::Uint(517)),
+            named("RP_F_4", Compiled::Float(0.0)),
+            named("RP_G_4", Compiled::Float(0.0)),
             named("RP_WORD_5", Compiled::Uint(789)),
+            named("RP_F_5", Compiled::Float(0.0)),
+            named("RP_G_5", Compiled::Float(0.0)),
         ]
     );
     assert_eq!(

@@ -188,8 +188,6 @@ pub(crate) struct Looped {
     pub ivar: String,
     /// The loop's bound, as the forward writes it.
     pub bound: String,
-    /// How many of the body's statements are its head.
-    pub head: usize,
     /// One iteration but the last: the rest of this layer and the next layer's head.
     pub each: Covered,
     /// The last iteration, and what follows the loop.
@@ -197,6 +195,11 @@ pub(crate) struct Looped {
 }
 
 impl Block {
+    /// The op whose value each name has where the block ends.
+    pub(crate) fn named(&self) -> impl Iterator<Item = (&Name, usize)> {
+        self.named.iter().map(|(name, op)| (name, *op))
+    }
+
     fn src(&mut self, e: &Expr, next: bool) -> Result<Src, String> {
         Ok(match e {
             Expr::Var(name) => self.name(vec![name.to_string()], None),
@@ -713,7 +716,6 @@ pub(crate) fn choose(
         looped: Some(Looped {
             ivar: ivar.to_string(),
             bound,
-            head,
             each: cover(each, &live, patterns, objective)?.only()?,
             last: cover(last, &live, patterns, objective)?.only()?,
         }),
@@ -805,7 +807,6 @@ mod tests {
             (looped.ivar.as_str(), looped.bound.as_str()),
             ("layer", "num_hidden_layers")
         );
-        assert_eq!(looped.head, 1);
         // One iteration: the add at its end and the next layer's norm are one kernel.
         let each = [
             "gemm",

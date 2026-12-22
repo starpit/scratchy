@@ -48,6 +48,13 @@ pub trait Value {
     const COLS: crate::Extent;
 }
 
+/// Whether two values have the same extents and the same element.
+pub const fn same<A: Value, B: Value>() -> bool {
+    A::ROWS.get() == B::ROWS.get()
+        && A::COLS.get() == B::COLS.get()
+        && <A::Elem as Element>::FORMAT as u8 == <B::Elem as Element>::FORMAT as u8
+}
+
 /// A scalar a kernel takes compiled in, such as a norm's epsilon.
 pub trait Scalar {
     const VALUE: f64;
