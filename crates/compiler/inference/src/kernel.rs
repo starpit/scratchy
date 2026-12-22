@@ -1,10 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a `kernel!` declaration says about one use of a kernel, as consts.
 
+/// What an element is stored as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    F16,
+    Bf16,
+    F32,
+    U32,
+    I32,
+    I8,
+    U8,
+}
+
+/// An element a value holds. A kernel's symbol is picked by its operands' formats.
+pub trait Element {
+    const FORMAT: Format;
+}
+
+impl Element for half::f16 {
+    const FORMAT: Format = Format::F16;
+}
+impl Element for half::bf16 {
+    const FORMAT: Format = Format::Bf16;
+}
+impl Element for f32 {
+    const FORMAT: Format = Format::F32;
+}
+impl Element for u32 {
+    const FORMAT: Format = Format::U32;
+}
+impl Element for i32 {
+    const FORMAT: Format = Format::I32;
+}
+impl Element for i8 {
+    const FORMAT: Format = Format::I8;
+}
+impl Element for u8 {
+    const FORMAT: Format = Format::U8;
+}
+
 /// A value a kernel reads or writes: its element and its extents.
 pub trait Value {
     /// What one element is stored as.
-    type Elem;
+    type Elem: Element;
     const ROWS: crate::Extent;
     const COLS: crate::Extent;
 }
@@ -21,8 +60,9 @@ pub trait Kernel {
     const KEY: Key;
     /// The instances of it a launch runs, and the lanes of each.
     const GRID: Grid;
-    /// Whether this use meets the kernel's `requires`. Where two kernels claim the same subtree,
-    /// the one whose condition holds runs.
+    /// Whether the kernel claims this use: it states a symbol for the operands' elements, in
+    /// every launch, and the use meets its `requires`. Where two kernels claim the same
+    /// subtree, the one that claims the use runs.
     const REQUIRES: bool;
     /// Each buffer, in the order the kernel binds them: the operand it holds and its role.
     /// Coloring places every value from these.

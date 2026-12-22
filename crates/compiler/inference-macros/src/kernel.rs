@@ -34,8 +34,9 @@
 //! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
 //!   whose element it has; `of f32` (or `u32`, `i8`) states the element itself. A value with
 //!   none has the shape and element of its op's first argument.
-//! - **`symbols`** picks the symbol by the element types named on the left; the types on the
-//!   right are `f16`, `bf16` (`half`'s) or `f32`.
+//! - **`symbols`** picks the symbol by the elements of the operands named on the left; the
+//!   elements on the right are `f16`, `bf16` (`half`'s), `f32`, `u32`, `i32`, `i8` or `u8`. A
+//!   use whose elements no line states has no symbol, and the kernel does not claim it.
 //! - **`const`** lists the constants of the kernel's source, each under the name the source
 //!   reads it by. A float literal, a scalar operand, `float(n)` or arithmetic on one of them is
 //!   a float constant; `true` or `false` is a boolean; anything else is an unsigned integer.
@@ -80,8 +81,9 @@
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
 //!   operands it reads (in the claim's order), the values it writes, and the device. It
 //!   implements `scratchy_inference::kernel::Kernel`, the kernel's entry in the claim inventory:
-//!   its key (library, symbol, constants), grid, whether the use meets `requires`, and each
-//!   buffer's operand and role, all consts computed from those types;
+//!   its key (library, symbol, constants), grid, whether it claims the use (every launch
+//!   states a symbol for the use's elements, and the use meets `requires`), and each buffer's
+//!   operand and role, all consts computed from those types;
 //! - the type `RmsnormY<X, W, Eps>`, the shape of the value it writes as a function of what it
 //!   reads: the caller's value takes its element and extents from it;
 //! - the function `rmsnorm`, generic the same way, which launches that use on a
@@ -1165,34 +1167,55 @@ pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
     }
 }
 
-/// One launch's items: its type, its symbol trait, its constants and its `Kernel` impl.
-/// `earlier` are the values the launches before it write.
+/// The format an element's name states.
+fn format_of(elem: &Ident) -> Result<TokenStream> {
+    let format = match elem.to_string().as_str() {
+        "f16" => "F16",
+        "bf16" => "Bf16",
+        "f32" => "F32",
+        "u32" => "U32",
+        "i32" => "I32",
+        "i8" => "I8",
+        "u8" => "U8",
+        _ => {
+            return Err(Error::new(
+                elem.span(),
+                "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`",
+            ));
+        }
+    };
+    let format = format_ident!("{format}");
+    Ok(quote!(::scratchy_inference::kernel::Format::#format))
+}
+
+/// One launch's items: its type, its symbol, its constants and its `Kernel` impl. `earlier` are
+/// the values the launches before it write, `launches` the types of the kernel's launches.
 fn expand_stage(
     decl: &Decl,
     stage: &Stage,
     ty: &Ident,
     doc: &str,
     earlier: &[&Ident],
+    launches: &[Ident],
 ) -> Result<TokenStream> {
-    let Decl { name, .. } = decl;
     let library = &stage.library;
-    let symbol_trait = format_ident!("{ty}Symbol");
 
-    // The symbol, by the element types of the operands `symbols` names.
-    let mut symbol_impls = Vec::new();
+    // The symbol, by the formats of the operands `symbols` names: the one stated for them, or
+    // none.
+    let mut symbol_arms = Vec::new();
     for (elems, symbol) in &stage.symbols.arms {
-        let elems = elems.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
+        let formats = elems.iter().map(format_of).collect::<Result<Vec<_>>>()?;
         let symbol = symbol.to_string();
-        symbol_impls.push(quote! {
-            impl #symbol_trait for (#(#elems,)*) {
-                const SYMBOL: &'static str = #symbol;
-            }
-        });
+        symbol_arms.push(quote!((#(#formats,)*) => (#symbol, true),));
     }
     let symbol_of = (stage.symbols.of.iter())
         .map(|operand| {
-            (decl.value(operand))
-                .map(|ty| quote!(<#ty as ::scratchy_inference::kernel::Value>::Elem))
+            (decl.value(operand)).map(|ty| {
+                quote! {
+                    <<#ty as ::scratchy_inference::kernel::Value>::Elem
+                        as ::scratchy_inference::kernel::Element>::FORMAT
+                }
+            })
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -1208,7 +1231,6 @@ fn expand_stage(
     let bounds = quote! {
         #(#bounds,)*
         D: crate::Device,
-        (#(#symbol_of,)*): #symbol_trait,
     };
 
     let mut consts = Vec::new();
@@ -1320,11 +1342,14 @@ fn expand_stage(
         });
     }
 
-    // `requires` is of the use, in the first launch's constants.
+    // `requires` is of the use, in the first launch's constants; and every launch states a
+    // symbol for the use's elements.
     let requires = match &decl.requires {
         Some(condition) => decl.expr(&decl.stages[0], condition)?,
         None => quote!(true),
     };
+    let stated = (launches.iter()).map(|launch| quote!(<#launch<#(#params,)* D>>::SYMBOL.1));
+    let requires = quote!(#(#stated &&)* (#requires));
     let instances = (stage.instances.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
@@ -1332,22 +1357,20 @@ fn expand_stage(
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
 
-    let symbol_doc = format!("`{name}`'s symbol, by its operands' element types.");
     Ok(quote! {
         #[doc = #doc]
         pub struct #ty<#(#params,)* D>(::core::marker::PhantomData<(#(#params,)* D)>);
-
-        #[doc = #symbol_doc]
-        pub trait #symbol_trait {
-            const SYMBOL: &'static str;
-        }
-
-        #(#symbol_impls)*
 
         impl<#(#params,)* D> #ty<#(#params,)* D>
         where
             #bounds
         {
+            /// The launch's symbol for the operands' elements, and whether it states one.
+            pub const SYMBOL: (&'static str, bool) = match (#(#symbol_of,)*) {
+                #(#symbol_arms)*
+                _ => ("", false),
+            };
+
             #(#consts)*
         }
 
@@ -1357,7 +1380,7 @@ fn expand_stage(
         {
             const KEY: ::scratchy_inference::kernel::Key = ::scratchy_inference::kernel::Key {
                 library: #library,
-                symbol: <(#(#symbol_of,)*) as #symbol_trait>::SYMBOL,
+                symbol: Self::SYMBOL.0,
                 constants: &[#(#compiled),*],
                 unset: &[#(#unset),*],
             };
@@ -1382,32 +1405,35 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     // Each launch, in order: the first is the kernel's type, the second its `Then`, the third
     // its `Then3`.
+    let stage_types: Vec<Ident> = (0..decl.stages.len())
+        .map(|at| match at {
+            0 => ty.clone(),
+            1 => format_ident!("{ty}Then"),
+            _ => format_ident!("{ty}Then{}", at + 1),
+        })
+        .collect();
     let mut stages = Vec::new();
-    let mut stage_types = Vec::new();
     let mut earlier: Vec<&Ident> = Vec::new();
-    for (at, stage) in decl.stages.iter().enumerate() {
-        let (stage_ty, doc) = match at {
-            0 => (
-                ty.clone(),
-                format!(
-                    "The kernel `{name}` of the library `{}`, at one use. It claims `{claimed}`.",
-                    library.value()
-                ),
+    for (at, (stage, stage_ty)) in decl.stages.iter().zip(&stage_types).enumerate() {
+        let doc = match at {
+            0 => format!(
+                "The kernel `{name}` of the library `{}`, at one use. It claims `{claimed}`.",
+                library.value()
             ),
-            1 => (
-                format_ident!("{ty}Then"),
-                format!("The second launch of `{name}`, directly after its first."),
-            ),
-            _ => (
-                format_ident!("{ty}Then{}", at + 1),
-                format!(
-                    "Launch {} of `{name}`, directly after the one before it.",
-                    at + 1
-                ),
+            1 => format!("The second launch of `{name}`, directly after its first."),
+            _ => format!(
+                "Launch {} of `{name}`, directly after the one before it.",
+                at + 1
             ),
         };
-        stages.push(expand_stage(&decl, stage, &stage_ty, &doc, &earlier)?);
-        stage_types.push(stage_ty);
+        stages.push(expand_stage(
+            &decl,
+            stage,
+            stage_ty,
+            &doc,
+            &earlier,
+            &stage_types,
+        )?);
         for bind in &stage.binds {
             if bind.store.is_none() && matches!(bind.role, Role::Write | Role::WriteIn(_)) {
                 earlier.push(&bind.operand);

@@ -20,7 +20,9 @@ use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
 use scratchy_target_metal_kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
 use scratchy_target_metal_kernels::fused_gate_up_silu_mul::{GateUpRow, GateUpRowY, GateUpTile};
-use scratchy_target_metal_kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
+use scratchy_target_metal_kernels::gemm::{
+    GemmBlocked, GemmNax, GemmTile, GemmTileF16, Gemv, GemvY,
+};
 use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
 use scratchy_target_metal_kernels::rope::RopeAppend;
 use scratchy_target_metal_kernels::silu_mul::SiluMul;
@@ -209,28 +211,33 @@ fn one_row_runs_the_gemv() {
     );
 }
 
-/// Exactly one of the bf16 bodies claims a use. One token is the matrix-vector kernel's on any
-/// chip. A 512-row prefill of a 576-wide matmul is the matrix unit's where the chip has one
-/// (576 is nine tiles of 64), and the blocked body's where it has none.
+/// A step's residual stream stored as f16: `ROWS` rows of the checkpoint's width.
+struct F16Rows<const ROWS: u64>;
+impl<const ROWS: u64> Value for F16Rows<ROWS> {
+    type Elem = half::f16;
+    const ROWS: Extent = Extent::new(ROWS);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+/// Exactly one of the matmul's bodies claims a use, by its rows, its widths, its element and
+/// the chip. One token is the matrix-vector kernel's on any chip, in either element. A 512-row
+/// prefill of a 576-wide bf16 matmul is the matrix unit's where the chip has one (576 is nine
+/// tiles of 64), and the blocked body's where it has none; in f16 it is the one f16 body's. A
+/// body with no symbol for a use's element does not claim it.
 const _: () = {
     type Out<X> = GemvY<X, QProj>;
-    const fn claims<X: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 4]
-    where
-        (<X as Value>::Elem,): scratchy_target_metal_kernels::gemm::GemvSymbol
-            + scratchy_target_metal_kernels::gemm::GemmNaxSymbol
-            + scratchy_target_metal_kernels::gemm::GemmBlockedSymbol
-            + scratchy_target_metal_kernels::gemm::GemmTileSymbol,
-    {
+    const fn claims<X: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 5] {
         [
             <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmNax<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmBlocked<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmTile<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+            <GemmTileF16<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
         ]
     }
-    const fn only(claims: [bool; 4], which: usize) -> bool {
+    const fn only(claims: [bool; 5], which: usize) -> bool {
         let mut i = 0;
-        while i < 4 {
+        while i < 5 {
             if claims[i] != (i == which) {
                 return false;
             }
@@ -242,6 +249,12 @@ const _: () = {
     assert!(only(claims::<Hidden, AppleGpu<16, false>>(), 0));
     assert!(only(claims::<Prompt, AppleGpu<17, false>>(), 1));
     assert!(only(claims::<Prompt, AppleGpu<16, false>>(), 2));
+    assert!(only(claims::<Rows8<576, Act>, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<F16Rows<1>, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<F16Rows<512>, AppleGpu<17, false>>(), 4));
+    assert!(only(claims::<F16Rows<512>, AppleGpu<16, false>>(), 4));
+    // A use no body states a symbol for has no symbol and no claim.
+    assert!(!<GemmTileF16<Prompt, QProj, Out<Prompt>, D>>::SYMBOL.1);
 };
 
 /// The matrix unit's body reads its dimensions as signed counts, K then N then M.
@@ -469,7 +482,7 @@ type Woven = Weave<Step<8, 1, 128>>;
 
 /// A step of eight rows: each projection's output.
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
-impl<const COLS: u64, E> Value for Rows8<COLS, E> {
+impl<const COLS: u64, E: scratchy_inference::kernel::Element> Value for Rows8<COLS, E> {
     type Elem = E;
     const ROWS: Extent = Extent::new(8);
     const COLS: Extent = Extent::new(COLS);

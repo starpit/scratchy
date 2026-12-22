@@ -5,3 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The types the inference macros' output names"
+
+[dependencies]
+# The half-precision elements a value holds.
+half = { workspace = true }
