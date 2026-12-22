@@ -4,6 +4,7 @@
 
 pub mod argmax;
 pub mod attention;
+pub mod bake;
 pub mod elementwise;
 pub mod embed;
 pub mod fused_add_rmsnorm;

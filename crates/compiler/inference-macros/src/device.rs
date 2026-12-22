@@ -165,16 +165,23 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const VALUE: f64;
         }
 
-        /// One launch of a kernel at one use: what the device's compiler builds it from (its
-        /// library, its symbol and each constant it sets, by kind), whether the use is one
-        /// the kernel takes, and the grid it runs over.
+        /// What the device's compiler builds one launch of a kernel from: its library, its
+        /// symbol there and each constant it sets, by kind and under the name the library
+        /// reads it by.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct Key {
+            pub library: &'static str,
+            pub symbol: &'static str,
+            pub uints: &'static [(&'static str, u64)],
+            pub ints: &'static [(&'static str, i64)],
+            pub floats: &'static [(&'static str, f64)],
+            pub bools: &'static [(&'static str, bool)],
+        }
+
+        /// One launch of a kernel at one use: what the device's compiler builds it from,
+        /// whether the use is one the kernel takes, and the grid it runs over.
         pub trait Kernel {
-            const LIBRARY: &'static str;
-            const SYMBOL: &'static str;
-            const UINTS: &'static [(&'static str, u64)];
-            const INTS: &'static [(&'static str, i64)];
-            const FLOATS: &'static [(&'static str, f64)];
-            const BOOLS: &'static [(&'static str, bool)];
+            const KEY: Key;
             const REQUIRES: bool;
             const GRID: crate::launch::Grid;
         }

@@ -939,17 +939,7 @@ impl Body<'_> {
         let launches: Vec<TokenStream> = (self.launches.iter())
             .flat_map(|(runs, stages)| {
                 stages.iter().map(move |stage| {
-                    quote! {
-                        (
-                            #runs,
-                            <#stage as #kernels::Kernel>::LIBRARY,
-                            <#stage as #kernels::Kernel>::SYMBOL,
-                            <#stage as #kernels::Kernel>::UINTS,
-                            <#stage as #kernels::Kernel>::INTS,
-                            <#stage as #kernels::Kernel>::FLOATS,
-                            <#stage as #kernels::Kernel>::BOOLS,
-                        )
-                    }
+                    quote!((#runs, <#stage as #kernels::Kernel>::KEY))
                 })
             })
             .collect();
@@ -1033,17 +1023,9 @@ impl Body<'_> {
                     #placed
                 };
                 /// Every launch of every kernel of every use, in order: whether this
-                /// instantiation runs it, its library, its symbol, and each constant it sets,
-                /// by kind. What a build compiles is the ones that run.
-                pub const LAUNCHES: [(
-                    bool,
-                    &'static str,
-                    &'static str,
-                    &'static [(&'static str, u64)],
-                    &'static [(&'static str, i64)],
-                    &'static [(&'static str, f64)],
-                    &'static [(&'static str, bool)],
-                ); #launched] = [#(#launches),*];
+                /// instantiation runs it, and what the device's compiler builds it from. What
+                /// a build compiles is the ones that run.
+                pub const LAUNCHES: [(bool, #kernels::Key); #launched] = [#(#launches),*];
                 /// Where each kernel's pipelines are among those of the launches that run, and
                 /// last how many those are.
                 pub const PLACES: [usize; #kernels_of + 1] = {

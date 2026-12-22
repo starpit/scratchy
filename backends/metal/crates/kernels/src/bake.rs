@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The bake: the kernel a [`Key`] names, compiled with the key's constants compiled in
+//! ([`bake`]). `xcrun metal -c` on the key's shader, each constant defined under the name
+//! `shaders/baked.h` reads it by, then `xcrun metallib`: one metallib a key, holding its kernel
+//! under its symbol.
+//!
+//! A key comes from a `kernel!` declaration at one use, so the Metal compiler checks every
+//! instance: a constant the shader reads and the declaration does not state, or a symbol the
+//! shader does not instantiate, fails here.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::Key;
+
+/// Why a key did not bake.
+#[derive(Debug)]
+pub enum Failure {
+    /// A constant has no literal in the shading language: past a `uint` or an `int`, or not a
+    /// finite `float`.
+    Constant { name: &'static str },
+    /// The compiler did not start.
+    Toolchain,
+    /// The shader did not compile with the key's constants.
+    Compile,
+    /// The compiled shader did not link into a metallib, or the metallib was not read back.
+    Link,
+    /// The metallib holds no kernel under the key's symbol.
+    Symbol,
+}
+
+/// The shaders a key's library is one of.
+const SHADERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/shaders");
+
+/// A compile's place among its process's: two compiles never share a file.
+static COMPILES: AtomicU64 = AtomicU64::new(0);
+
+/// `-D<name>=<value>`.
+fn defined(name: &str, value: &str) -> String {
+    format!("-D{name}={value}")
+}
+
+/// What `baked.h` reads for a constant `name` of `literal`: its value, and that it is set.
+fn constant(name: &str, literal: String) -> [String; 2] {
+    [
+        defined(&format!("SCRATCHY_CONSTANT_{name}"), &literal),
+        defined(&format!("SCRATCHY_SET_{name}"), "~, 1"),
+    ]
+}
+
+/// Each of `key`'s constants as the compiler is told it. A float is its shortest round-trip
+/// decimal at the width the shader holds it in, which the compiler reads back to the same bits.
+fn constants(key: &Key) -> Result<Vec<String>, Failure> {
+    let mut flags = Vec::new();
+    for &(name, value) in key.uints {
+        let value = u32::try_from(value).map_err(|_| Failure::Constant { name })?;
+        flags.extend(constant(name, format!("{value}u")));
+    }
+    for &(name, value) in key.ints {
+        let value = i32::try_from(value).map_err(|_| Failure::Constant { name })?;
+        flags.extend(constant(name, format!("({value})")));
+    }
+    for &(name, value) in key.floats {
+        let value = value as f32;
+        if !value.is_finite() {
+            return Err(Failure::Constant { name });
+        }
+        flags.extend(constant(name, format!("({value:e}f)")));
+    }
+    for &(name, value) in key.bools {
+        flags.extend(constant(name, value.to_string()));
+    }
+    Ok(flags)
+}
+
+/// Whether `metallib` holds a function named `symbol`: a metallib names each function in a
+/// `NAME` record, the name's length with its terminator and then the name.
+fn names(metallib: &[u8], symbol: &str) -> bool {
+    let Ok(len) = u16::try_from(symbol.len() + 1) else {
+        return false;
+    };
+    let record = [b"NAME", &len.to_le_bytes()[..], symbol.as_bytes(), &[0]].concat();
+    metallib.windows(record.len()).any(|w| w == record)
+}
+
+/// The metallib of the kernel `key` names, compiled in `scratch`, a directory that exists.
+///
+/// The compiler runs inside the shaders on the library's bare file name, so no path of this
+/// build reaches the bytes: the same key bakes the same metallib.
+pub fn bake(key: &Key, scratch: &Path) -> Result<Vec<u8>, Failure> {
+    let compile = COMPILES.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("{}-{}-{compile}", key.library, std::process::id());
+    let (air, lib) = (
+        scratch.join(format!("{stem}.air")),
+        scratch.join(format!("{stem}.metallib")),
+    );
+    let ran = |failure: Failure, command: &mut Command| match command.current_dir(SHADERS).status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err(failure),
+        Err(_) => Err(Failure::Toolchain),
+    };
+    ran(
+        Failure::Compile,
+        Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "-O3", "-c", "-I", "."])
+            .arg("-Wno-modules-import-nested-redundant")
+            .args(constants(key)?)
+            .arg(defined(&format!("SCRATCHY_KERNEL_{}", key.symbol), "~, 1"))
+            .arg(format!("{}.metal", key.library))
+            .arg("-o")
+            .arg(&air),
+    )?;
+    ran(
+        Failure::Link,
+        Command::new("xcrun")
+            .args(["-sdk", "macosx", "metallib"])
+            .arg(&air)
+            .arg("-o")
+            .arg(&lib),
+    )?;
+    let metallib = std::fs::read(&lib).map_err(|_| Failure::Link)?;
+    let _ = std::fs::remove_file(&air);
+    let _ = std::fs::remove_file(&lib);
+    match names(&metallib, key.symbol) {
+        true => Ok(metallib),
+        false => Err(Failure::Symbol),
+    }
+}

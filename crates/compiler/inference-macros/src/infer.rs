@@ -334,17 +334,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 places[places.len() - 1]
             };
             /// Every launch of the forward, then of the output, in order: whether this
-            /// instantiation runs it, its library, its symbol and each constant it sets, by
-            /// kind. The build compiles the ones that run, and a step's pipelines are those.
-            pub const LAUNCHES: [&'static [(
-                bool,
-                &'static str,
-                &'static str,
-                &'static [(&'static str, u64)],
-                &'static [(&'static str, i64)],
-                &'static [(&'static str, f64)],
-                &'static [(&'static str, bool)],
-            )]; 2] = [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
+            /// instantiation runs it, and what the device's compiler builds it from. The
+            /// build compiles the ones that run, and a step's pipelines are those.
+            pub const LAUNCHES: [&'static [(bool, #kernels::Key)]; 2] =
+                [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
         }
 
         /// It holds its one region at where the last of the forward's values ends, or the

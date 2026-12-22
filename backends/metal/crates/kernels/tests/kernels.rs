@@ -30,6 +30,14 @@ use scratchy_target_metal_kernels::{AppleGpu, Kernel, Scalar, Step, Value, Workl
 
 type C = Smollm2_135m;
 
+/// `K`'s kernel compiled from its shader with its key's constants compiled in: its symbol is
+/// one its library instantiates, and each constant the shader reads is one the key sets.
+fn baked<K: Kernel>() {
+    let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let metallib = metal::bake::bake(&K::KEY, scratch);
+    assert!(metallib.is_ok(), "{:?}: {:?}", K::KEY, metallib.err());
+}
+
 /// The residual stream at one token a step: `[1, hidden_size]` of the checkpoint's element.
 struct Hidden;
 impl Value for Hidden {
@@ -58,10 +66,14 @@ type Norm = Rmsnorm<Hidden, Gain, Eps, Hidden, AppleGpu<17, false>>;
 /// constants by name, and one threadgroup a row of 1024 threads, the power of two covering 576.
 #[test]
 fn rmsnorm_at_smollm2_135m() {
-    assert_eq!(<Norm as Kernel>::LIBRARY, "rmsnorm");
-    assert_eq!(<Norm as Kernel>::SYMBOL, "rmsnorm_bf16_s_f16_specialized");
+    baked::<Norm>();
+    assert_eq!(<Norm as Kernel>::KEY.library, "rmsnorm");
     assert_eq!(
-        <Norm as Kernel>::UINTS,
+        <Norm as Kernel>::KEY.symbol,
+        "rmsnorm_bf16_s_f16_specialized"
+    );
+    assert_eq!(
+        <Norm as Kernel>::KEY.uints,
         [
             ("RMSNORM_M", 1),
             ("RMSNORM_HIDDEN_SIZE", 576),
@@ -69,11 +81,11 @@ fn rmsnorm_at_smollm2_135m() {
         ]
     );
     assert_eq!(
-        <Norm as Kernel>::FLOATS,
+        <Norm as Kernel>::KEY.floats,
         [("RMSNORM_EPS", 1e-5), ("RMSNORM_WEIGHT_OFFSET", 0.0)]
     );
-    assert_eq!(<Norm as Kernel>::INTS, []);
-    assert_eq!(<Norm as Kernel>::BOOLS, []);
+    assert_eq!(<Norm as Kernel>::KEY.ints, []);
+    assert_eq!(<Norm as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Norm as Kernel>::GRID.instances(),
@@ -83,6 +95,23 @@ fn rmsnorm_at_smollm2_135m() {
     );
     // It states no `requires`: every use meets it.
     const { assert!(<Norm as Kernel>::REQUIRES) };
+}
+
+/// The bake refuses a key its shader does not hold: a symbol the library does not
+/// instantiate, and a constant the shader reads that the key leaves unset.
+#[test]
+fn a_key_its_shader_does_not_hold_does_not_bake() {
+    use metal::bake::{Failure, bake};
+    let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let key = <Norm as Kernel>::KEY;
+    assert!(bake(&key, scratch).is_ok());
+    let unnamed = metal::Key {
+        symbol: "rmsnorm_bf16_s_f16",
+        ..key
+    };
+    assert!(matches!(bake(&unnamed, scratch), Err(Failure::Symbol)));
+    let unset = metal::Key { floats: &[], ..key };
+    assert!(matches!(bake(&unset, scratch), Err(Failure::Compile)));
 }
 
 type D = AppleGpu<17, false>;
@@ -114,10 +143,14 @@ const _: () = {
 /// normed, the sum stored over the residual and the norm in a buffer of its own.
 #[test]
 fn a_few_rows_add_and_norm_are_a_row_program() {
-    assert_eq!(<AddNormRows<1> as Kernel>::LIBRARY, "row_program");
-    assert_eq!(<AddNormRows<1> as Kernel>::SYMBOL, "row_program_bf16_s_f16");
+    baked::<AddNormRows<1>>();
+    assert_eq!(<AddNormRows<1> as Kernel>::KEY.library, "row_program");
     assert_eq!(
-        <AddNormRows<1> as Kernel>::UINTS,
+        <AddNormRows<1> as Kernel>::KEY.symbol,
+        "row_program_bf16_s_f16"
+    );
+    assert_eq!(
+        <AddNormRows<1> as Kernel>::KEY.uints,
         [
             ("RP_WIDTH", 576),
             ("RP_THREADS", 1024),
@@ -131,7 +164,7 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
         ]
     );
     assert_eq!(
-        <AddNormRows<1> as Kernel>::FLOATS,
+        <AddNormRows<1> as Kernel>::KEY.floats,
         [
             ("RP_F_0", 0.0),
             ("RP_G_0", 0.0),
@@ -147,8 +180,8 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
             ("RP_G_5", 0.0),
         ]
     );
-    assert_eq!(<AddNormRows<1> as Kernel>::INTS, []);
-    assert_eq!(<AddNormRows<1> as Kernel>::BOOLS, []);
+    assert_eq!(<AddNormRows<1> as Kernel>::KEY.ints, []);
+    assert_eq!(<AddNormRows<1> as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <AddNormRows<4> as Kernel>::GRID.instances(),
@@ -162,13 +195,14 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
 /// in the residual's buffer, the norm in the delta's.
 #[test]
 fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
-    assert_eq!(<AddNorm as Kernel>::LIBRARY, "fused_add_rmsnorm");
+    baked::<AddNorm>();
+    assert_eq!(<AddNorm as Kernel>::KEY.library, "fused_add_rmsnorm");
     assert_eq!(
-        <AddNorm as Kernel>::SYMBOL,
+        <AddNorm as Kernel>::KEY.symbol,
         "fused_add_rmsnorm_bf16_s_f16_specialized"
     );
     assert_eq!(
-        <AddNorm as Kernel>::UINTS,
+        <AddNorm as Kernel>::KEY.uints,
         [
             ("FUSED_ARN_M", 8),
             ("FUSED_ARN_HIDDEN_SIZE", 576),
@@ -176,11 +210,11 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
         ]
     );
     assert_eq!(
-        <AddNorm as Kernel>::FLOATS,
+        <AddNorm as Kernel>::KEY.floats,
         [("FUSED_ARN_EPS", 1e-5), ("FUSED_ARN_WEIGHT_OFFSET", 0.0)]
     );
-    assert_eq!(<AddNorm as Kernel>::INTS, []);
-    assert_eq!(<AddNorm as Kernel>::BOOLS, []);
+    assert_eq!(<AddNorm as Kernel>::KEY.ints, []);
+    assert_eq!(<AddNorm as Kernel>::KEY.bools, []);
     assert_eq!(<AddNorm as Kernel>::GRID.lanes(), [1024, 1, 1]);
 }
 
@@ -213,17 +247,18 @@ fn a_gemm_writes_its_rows_by_the_weights_outputs() {
 #[test]
 fn one_row_runs_the_gemv() {
     type Use = Gemv<Hidden, QProj, GemvY<Hidden, QProj>, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("gemm", "gemv_bf16_specialized")
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [("GEMM_M", 1), ("GEMM_N", 576), ("GEMM_K", 576)]
     );
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -284,16 +319,16 @@ const _: () = {
 fn the_matrix_units_gemm_states_signed_dimensions() {
     type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("quantized_qmm_nax", "gemm_nax_bf16_dense")
     );
     assert_eq!(
-        <Use as Kernel>::INTS,
+        <Use as Kernel>::KEY.ints,
         [("QMM_K", 576), ("QMM_N", 576), ("QMM_M", 512)]
     );
-    assert_eq!(<Use as Kernel>::UINTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.uints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -331,17 +366,18 @@ fn embed_gathers_the_tables_rows() {
     type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table>;
     assert_eq!(<Wide as Value>::ROWS.get(), 64);
     type Use = Embed<Ids, Table, Y, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("embed", "embed_bf16_specialized")
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [("EMBED_M", 1), ("EMBED_HIDDEN_SIZE", 576)]
     );
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
 }
 
 /// The SwiGLU activation claims `silu(gate) * up` whole: 1536 elements a token, six
@@ -349,11 +385,12 @@ fn embed_gathers_the_tables_rows() {
 #[test]
 fn silu_mul_claims_the_activation_and_the_product() {
     type Use = SiluMul<Mlp, Mlp, Mlp, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("silu_mul", "silu_mul_bf16")
     );
-    assert_eq!(<Use as Kernel>::UINTS[0].1, 1536);
+    assert_eq!(<Use as Kernel>::KEY.uints[0].1, 1536);
     assert_eq!(<Use as Kernel>::GRID.instances(), [6, 1, 1]);
 }
 
@@ -361,11 +398,12 @@ fn silu_mul_claims_the_activation_and_the_product() {
 #[test]
 fn residual_add_writes_in_place() {
     type Use = ResidualAdd<Hidden, Hidden, Hidden, D>;
-    assert_eq!(<Use as Kernel>::SYMBOL, "residual_add_bf16_specialized");
-    assert_eq!(<Use as Kernel>::UINTS, []);
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    baked::<Use>();
+    assert_eq!(<Use as Kernel>::KEY.symbol, "residual_add_bf16_specialized");
+    assert_eq!(<Use as Kernel>::KEY.uints, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(<Use as Kernel>::GRID.instances(), [3, 1, 1]);
 }
 
@@ -387,15 +425,16 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
         (1, 1536)
     );
     type Use = GateUpRow<Hidden, MlpProj, MlpProj, Y, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         (
             "fused_gate_up_silu_mul",
             "fused_gate_up_silu_mul_decode_bf16_specialized"
         )
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [
             ("FUSED_MLP_DECODE_M", 1),
             ("FUSED_MLP_DECODE_N", 1536),
@@ -403,11 +442,11 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
         ]
     );
     assert_eq!(
-        <Use as Kernel>::BOOLS,
+        <Use as Kernel>::KEY.bools,
         [("FUSED_MLP_DECODE_IS_GELU", false)]
     );
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -423,8 +462,9 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
 fn a_prefills_gated_mlp_runs_the_tiles() {
     type Y = GateUpRowY<Prompt, MlpProj, MlpProj>;
     type Use = GateUpTile<Prompt, MlpProj, MlpProj, Y, D>;
+    baked::<Use>();
     assert_eq!(
-        <Use as Kernel>::SYMBOL,
+        <Use as Kernel>::KEY.symbol,
         "fused_gate_up_silu_mul_gemm_steel_bf16_specialized"
     );
     assert_eq!(
@@ -502,11 +542,11 @@ fn eight_rows_roped_and_appended() {
     // The positions, the state and the slots are kinds: each takes what it is woven with.
     type Use = RopeAppend<Q, Woven, Rotary, K, Woven, K, Woven, Q, K, D>;
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("rope", "rope_append_bf16_specialized")
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [
             ("ROPE_HEAD_DIM", 64),
             ("ROPE_NUM_Q_HEADS", 9),
@@ -519,9 +559,9 @@ fn eight_rows_roped_and_appended() {
             ("ROPE_KV_INT8", 1),
         ]
     );
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -558,11 +598,11 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
     type Then =
         AttentionDecodeRopedThen<Woven, K, Woven, Rotary, K, Woven, Q, Woven, Attn, Partials, D>;
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [
             ("ATTN_HEAD_DIM", 64),
             ("ATTN_NUM_Q_HEADS", 9),
@@ -583,9 +623,9 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
             ("ATTN_FOLD_PAIR_OFF", 32),
         ]
     );
-    assert_eq!(<Use as Kernel>::INTS, [("ATTN_WINDOW", 0)]);
-    assert_eq!(<Use as Kernel>::FLOATS, [("ATTN_SCALE_FC", 0.125)]);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, [("ATTN_WINDOW", 0)]);
+    assert_eq!(<Use as Kernel>::KEY.floats, [("ATTN_SCALE_FC", 0.125)]);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -599,14 +639,14 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
 
     // The combine: one threadgroup a query head, which writes the output from the partials.
     assert_eq!(
-        <Then as Kernel>::SYMBOL,
+        <Then as Kernel>::KEY.symbol,
         "attention_via_cache_v2_combine_bf16_specialized"
     );
     assert_eq!(
-        <Then as Kernel>::UINTS.len()
-            + <Then as Kernel>::INTS.len()
-            + <Then as Kernel>::FLOATS.len()
-            + <Then as Kernel>::BOOLS.len(),
+        <Then as Kernel>::KEY.uints.len()
+            + <Then as Kernel>::KEY.ints.len()
+            + <Then as Kernel>::KEY.floats.len()
+            + <Then as Kernel>::KEY.bools.len(),
         15
     );
     assert_eq!(
@@ -688,11 +728,11 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     >;
     // The first launch is `rope_append`'s own.
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("rope", "rope_append_bf16_specialized")
     );
     assert_eq!(
-        <Use as Kernel>::UINTS,
+        <Use as Kernel>::KEY.uints,
         [
             ("ROPE_HEAD_DIM", 64),
             ("ROPE_NUM_Q_HEADS", 9),
@@ -705,9 +745,9 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
             ("ROPE_KV_INT8", 1),
         ]
     );
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -720,11 +760,14 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     // The second is of another library: it reads the roped queries, the rows the first staged
     // and coded, and each sequence's bounds in the step.
     assert_eq!(
-        (<Scored as Kernel>::LIBRARY, <Scored as Kernel>::SYMBOL),
+        (
+            <Scored as Kernel>::KEY.library,
+            <Scored as Kernel>::KEY.symbol
+        ),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
     );
     assert_eq!(
-        <Scored as Kernel>::UINTS,
+        <Scored as Kernel>::KEY.uints,
         [
             ("ATTN_HEAD_DIM", 64),
             ("ATTN_NUM_Q_HEADS", 9),
@@ -744,9 +787,9 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
             ("ATTN_DECODE_SG", 1),
         ]
     );
-    assert_eq!(<Scored as Kernel>::INTS, [("ATTN_WINDOW", 0)]);
-    assert_eq!(<Scored as Kernel>::FLOATS, [("ATTN_SCALE_FC", 0.125)]);
-    assert_eq!(<Scored as Kernel>::BOOLS, []);
+    assert_eq!(<Scored as Kernel>::KEY.ints, [("ATTN_WINDOW", 0)]);
+    assert_eq!(<Scored as Kernel>::KEY.floats, [("ATTN_SCALE_FC", 0.125)]);
+    assert_eq!(<Scored as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Scored as Kernel>::GRID.instances(),
@@ -757,17 +800,20 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
 
     // The third combines.
     assert_eq!(
-        (<Combined as Kernel>::LIBRARY, <Combined as Kernel>::SYMBOL),
+        (
+            <Combined as Kernel>::KEY.library,
+            <Combined as Kernel>::KEY.symbol
+        ),
         (
             "attention",
             "attention_via_cache_v2_combine_bf16_specialized"
         )
     );
     assert_eq!(
-        <Combined as Kernel>::UINTS.len()
-            + <Combined as Kernel>::INTS.len()
-            + <Combined as Kernel>::FLOATS.len()
-            + <Combined as Kernel>::BOOLS.len(),
+        <Combined as Kernel>::KEY.uints.len()
+            + <Combined as Kernel>::KEY.ints.len()
+            + <Combined as Kernel>::KEY.floats.len()
+            + <Combined as Kernel>::KEY.bools.len(),
         16
     );
     assert_eq!(
@@ -827,8 +873,8 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     type Attended = AttentionPrefillNaxThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, D>;
     assert_eq!(
         (
-            <PrefillUse<512, 1, 17> as Kernel>::LIBRARY,
-            <PrefillUse<512, 1, 17> as Kernel>::SYMBOL
+            <PrefillUse<512, 1, 17> as Kernel>::KEY.library,
+            <PrefillUse<512, 1, 17> as Kernel>::KEY.symbol
         ),
         ("rope", "rope_append_bf16_specialized")
     );
@@ -849,19 +895,19 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     let staged_window = [("ATTN_WINDOW", 0)];
     assert_eq!(
         (
-            <StagedKeys as Kernel>::LIBRARY,
-            <StagedKeys as Kernel>::SYMBOL
+            <StagedKeys as Kernel>::KEY.library,
+            <StagedKeys as Kernel>::KEY.symbol
         ),
         ("attention", "kv_stage_bf16")
     );
-    assert_eq!(<StagedKeys as Kernel>::UINTS, staged);
-    assert_eq!(<StagedKeys as Kernel>::INTS, staged_window);
-    assert_eq!(<StagedKeys as Kernel>::FLOATS, []);
-    assert_eq!(<StagedKeys as Kernel>::BOOLS, []);
-    assert_eq!(<StagedValues as Kernel>::UINTS, staged);
-    assert_eq!(<StagedValues as Kernel>::INTS, staged_window);
-    assert_eq!(<StagedValues as Kernel>::FLOATS, []);
-    assert_eq!(<StagedValues as Kernel>::BOOLS, []);
+    assert_eq!(<StagedKeys as Kernel>::KEY.uints, staged);
+    assert_eq!(<StagedKeys as Kernel>::KEY.ints, staged_window);
+    assert_eq!(<StagedKeys as Kernel>::KEY.floats, []);
+    assert_eq!(<StagedKeys as Kernel>::KEY.bools, []);
+    assert_eq!(<StagedValues as Kernel>::KEY.uints, staged);
+    assert_eq!(<StagedValues as Kernel>::KEY.ints, staged_window);
+    assert_eq!(<StagedValues as Kernel>::KEY.floats, []);
+    assert_eq!(<StagedValues as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <StagedKeys as Kernel>::GRID.instances(),
@@ -887,15 +933,15 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     let scale = [("NAXP_SCALE", 0.125)];
     assert_eq!(
         (
-            <RopedOnce as Kernel>::LIBRARY,
-            <RopedOnce as Kernel>::SYMBOL
+            <RopedOnce as Kernel>::KEY.library,
+            <RopedOnce as Kernel>::KEY.symbol
         ),
         ("attention_steel_nax_paged", "rope_once_nax_bf16")
     );
-    assert_eq!(<RopedOnce as Kernel>::UINTS, roped);
-    assert_eq!(<RopedOnce as Kernel>::INTS, roped_window);
-    assert_eq!(<RopedOnce as Kernel>::FLOATS, scale);
-    assert_eq!(<RopedOnce as Kernel>::BOOLS, []);
+    assert_eq!(<RopedOnce as Kernel>::KEY.uints, roped);
+    assert_eq!(<RopedOnce as Kernel>::KEY.ints, roped_window);
+    assert_eq!(<RopedOnce as Kernel>::KEY.floats, scale);
+    assert_eq!(<RopedOnce as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <RopedOnce as Kernel>::GRID.instances(),
@@ -909,14 +955,17 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
 
     // The attention: the roping's constants and the tile, 8 tiles of 64 rows a query head.
     assert_eq!(
-        (<Attended as Kernel>::LIBRARY, <Attended as Kernel>::SYMBOL),
+        (
+            <Attended as Kernel>::KEY.library,
+            <Attended as Kernel>::KEY.symbol
+        ),
         ("attention_steel_nax_paged", "attention_nax_paged_bf16")
     );
-    assert_eq!(<Attended as Kernel>::UINTS[..9], roped);
-    assert_eq!(<Attended as Kernel>::INTS, roped_window);
-    assert_eq!(<Attended as Kernel>::FLOATS, scale);
+    assert_eq!(<Attended as Kernel>::KEY.uints[..9], roped);
+    assert_eq!(<Attended as Kernel>::KEY.ints, roped_window);
+    assert_eq!(<Attended as Kernel>::KEY.floats, scale);
     assert_eq!(
-        <Attended as Kernel>::UINTS[9..],
+        <Attended as Kernel>::KEY.uints[9..],
         [
             ("NAXP_TILE_BQ", 64),
             ("NAXP_TILE_BK", 32),
@@ -924,7 +973,7 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
             ("NAXP_TILE_WN", 1),
         ]
     );
-    assert_eq!(<Attended as Kernel>::BOOLS, []);
+    assert_eq!(<Attended as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Attended as Kernel>::GRID.instances(),
@@ -969,14 +1018,15 @@ fn a_step_that_samples_every_row_is_one_argmax() {
     type Sampled = Weave<Step<1, 1, 128>>;
     type Tokens = ArgmaxTokens<Logits<1>, Sampled>;
     type Use = Argmax<Logits<1>, Sampled, Tokens, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("argmax", "argmax_bf16")
     );
-    assert_eq!(<Use as Kernel>::UINTS, [("ARGMAX_VOCAB", 49152)]);
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.uints, [("ARGMAX_VOCAB", 49152)]);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -1013,14 +1063,15 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
     type Gathered = ArgmaxSampledRowsGathered<Logits<8>, Woven>;
     type Tokens = ArgmaxSampledRowsTokens<Logits<8>, Woven>;
     type Use = ArgmaxSampledRows<Logits<8>, Woven, Tokens, Gathered, D>;
+    baked::<Use>();
     assert_eq!(
-        (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
+        (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("sample_rows", "gather_sampled_rows_bf16_specialized")
     );
-    assert_eq!(<Use as Kernel>::UINTS, [("GATHER_ROW_STRIDE", 49152)]);
-    assert_eq!(<Use as Kernel>::INTS, []);
-    assert_eq!(<Use as Kernel>::FLOATS, []);
-    assert_eq!(<Use as Kernel>::BOOLS, []);
+    assert_eq!(<Use as Kernel>::KEY.uints, [("GATHER_ROW_STRIDE", 49152)]);
+    assert_eq!(<Use as Kernel>::KEY.ints, []);
+    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
             <Use as Kernel>::GRID.instances(),
@@ -1029,15 +1080,17 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
         ([192, 1, 1], [256, 1, 1])
     );
     type Then = ArgmaxSampledRowsThen<Logits<8>, Woven, Tokens, Gathered, D>;
+    baked::<Then>();
     assert_eq!(
-        (<Then as Kernel>::LIBRARY, <Then as Kernel>::SYMBOL),
+        (<Then as Kernel>::KEY.library, <Then as Kernel>::KEY.symbol),
         ("argmax", "argmax_bf16")
     );
     type Alone = Argmax<Logits<1>, Weave<Step<1, 1, 128>>, Tokens, D>;
-    assert_eq!(<Then as Kernel>::UINTS, <Alone as Kernel>::UINTS);
-    assert_eq!(<Then as Kernel>::INTS, <Alone as Kernel>::INTS);
-    assert_eq!(<Then as Kernel>::FLOATS, <Alone as Kernel>::FLOATS);
-    assert_eq!(<Then as Kernel>::BOOLS, <Alone as Kernel>::BOOLS);
+    baked::<Alone>();
+    assert_eq!(<Then as Kernel>::KEY.uints, <Alone as Kernel>::KEY.uints);
+    assert_eq!(<Then as Kernel>::KEY.ints, <Alone as Kernel>::KEY.ints);
+    assert_eq!(<Then as Kernel>::KEY.floats, <Alone as Kernel>::KEY.floats);
+    assert_eq!(<Then as Kernel>::KEY.bools, <Alone as Kernel>::KEY.bools);
     // One sequence: one row is sampled, and one group scans it.
     assert_eq!(<Then as Kernel>::GRID.instances(), [1, 1, 1]);
     assert_eq!(

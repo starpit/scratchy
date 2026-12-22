@@ -194,14 +194,14 @@ impl Gpu {
         }
     }
 
-    /// The pipeline of the kernel `symbol` of a compiled library, `metallib`.
-    pub fn pipeline(&self, metallib: &[u8], symbol: &str) -> Result<Pipeline, Failure> {
+    /// The pipeline of the kernel `key` names, from the metallib its bake compiled.
+    pub fn pipeline(&self, metallib: &[u8], key: &crate::Key) -> Result<Pipeline, Failure> {
         let library = self
             .device
             .newLibraryWithData_error(&DispatchData::from_bytes(metallib))
             .map_err(|_| Failure::Library)?;
         let function = MTL4LibraryFunctionDescriptor::new();
-        function.setName(Some(&NSString::from_str(symbol)));
+        function.setName(Some(&NSString::from_str(key.symbol)));
         function.setLibrary(Some(&*library));
         let pipeline = MTL4ComputePipelineDescriptor::new();
         let function: &MTL4FunctionDescriptor = &function;
@@ -350,7 +350,12 @@ impl Launcher<'_> {
     /// Bind the buffer at `INDEX` of the kernel's signature: a place of the argument table,
     /// or the build fails.
     pub fn bind<const INDEX: usize>(&mut self, at: Address) {
-        const { assert!(INDEX < BINDS, "a kernel binds a place of the argument table") };
+        const {
+            assert!(
+                INDEX < BINDS,
+                "a kernel binds a place of the argument table"
+            )
+        };
         // SAFETY: `at` is inside a live, wired buffer (`Address`), and `INDEX` is a place of
         // the table, by the assertion above.
         unsafe {

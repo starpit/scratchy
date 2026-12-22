@@ -1538,12 +1538,14 @@ fn expand_stage(
         where
             #bounds
         {
-            const LIBRARY: &'static str = #library;
-            const SYMBOL: &'static str = Self::PICKED.0;
-            const UINTS: &'static [(&'static str, u64)] = &[#(#uints),*];
-            const INTS: &'static [(&'static str, i64)] = &[#(#ints),*];
-            const FLOATS: &'static [(&'static str, f64)] = &[#(#floats),*];
-            const BOOLS: &'static [(&'static str, bool)] = &[#(#bools),*];
+            const KEY: crate::Key = crate::Key {
+                library: #library,
+                symbol: Self::PICKED.0,
+                uints: &[#(#uints),*],
+                ints: &[#(#ints),*],
+                floats: &[#(#floats),*],
+                bools: &[#(#bools),*],
+            };
             const REQUIRES: bool =
                 Self::PICKED.1 #(&& #later)* #requires;
             const GRID: crate::launch::Grid =
