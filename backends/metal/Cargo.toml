@@ -8,7 +8,6 @@ default-members = ["crates/cli"]
 members = [
     "crates/metal",
     "crates/cli",
-    "crates/compiler",
     "crates/models",
     "crates/worker",
     "crates/e2e",
@@ -62,7 +61,6 @@ scratchy-serving-engine = { path = "../../crates/serving/engine" }
 scratchy-serving-scheduler = { path = "../../crates/serving/scheduler" }
 scratchy-serving-worker = { path = "../../crates/serving/worker" }
 scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
-scratchy-subtile = { path = "../../crates/compiler/subtile" }
 scratchy-target-metal-worker = { path = "crates/worker" }
 scratchy-tensors = { path = "../../crates/tensors" }
 scratchy-tls-provider = { path = "../../crates/core/tls-provider" }
