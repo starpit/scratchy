@@ -2,6 +2,7 @@
 //! The inference macros. Each one turns the declaration of one axis into Rust types.
 
 mod checkpoint;
+mod cover;
 mod device;
 mod kernel;
 mod quant;

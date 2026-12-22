@@ -14,3 +14,4 @@ syn = "3"
 proc-macro2 = "1"
 quote = "1"
 serde_json = { workspace = true }
+scratchy-forward-compiler-frontend = { workspace = true }

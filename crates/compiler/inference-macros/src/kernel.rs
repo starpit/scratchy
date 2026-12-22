@@ -90,21 +90,21 @@ struct Symbols {
 }
 
 /// An op of the claimed subtree, over operands and nested ops.
-struct Op {
-    name: Ident,
-    args: Vec<Arg>,
-    kwargs: Vec<(Ident, Arg)>,
+pub(crate) struct Op {
+    pub name: Ident,
+    pub args: Vec<Arg>,
+    pub kwargs: Vec<(Ident, Arg)>,
 }
 
-enum Arg {
+pub(crate) enum Arg {
     Named(Ident),
     Nested(Op),
 }
 
 /// One statement of the claim: the value an op writes.
-struct Statement {
-    writes: Ident,
-    op: Op,
+pub(crate) struct Statement {
+    pub writes: Ident,
+    pub op: Op,
 }
 
 /// A buffer's role.
@@ -410,7 +410,7 @@ fn parse_op(name: Ident, input: ParseStream) -> Result<Op> {
 }
 
 /// `out = op(…)` statements, `;` between them.
-fn parse_claim(input: ParseStream) -> Result<Vec<Statement>> {
+pub(crate) fn parse_claim(input: ParseStream) -> Result<Vec<Statement>> {
     let mut claim = Vec::new();
     while !input.is_empty() {
         let writes: Ident = input.parse()?;
