@@ -98,12 +98,40 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #(#elems)*
 
+        /// A count of a value's rows.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct Rows(u64);
+
+        impl Rows {
+            pub const fn new(rows: u64) -> Self {
+                Self(rows)
+            }
+
+            pub const fn get(self) -> u64 {
+                self.0
+            }
+        }
+
+        /// A count of a value's columns: the elements of one row.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct Cols(u64);
+
+        impl Cols {
+            pub const fn new(cols: u64) -> Self {
+                Self(cols)
+            }
+
+            pub const fn get(self) -> u64 {
+                self.0
+            }
+        }
+
         /// A value the device's kernels read or write: its element and its shape. Each use of
         /// a kernel is generic over the values it claims.
         pub trait Value {
             type Elem: Elem;
-            const ROWS: u64;
-            const COLS: u64;
+            const ROWS: Rows;
+            const COLS: Cols;
         }
 
         /// A value that lies in a region: whose buffer it is, and where from its start.
@@ -148,8 +176,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const FLOATS: &'static [(&'static str, f64)];
             const BOOLS: &'static [(&'static str, bool)];
             const REQUIRES: bool;
-            const INSTANCES: [u64; 3];
-            const LANES: [u64; 3];
+            const GRID: crate::launch::Grid;
         }
 
         #[doc = #doc]

@@ -295,8 +295,8 @@ fn layout(
         };
         each.push(quote! {
             (
-                <#ty<C, Q> as #kernels::Value>::ROWS
-                    * <#ty<C, Q> as #kernels::Value>::COLS
+                <#ty<C, Q> as #kernels::Value>::ROWS.get()
+                    * <#ty<C, Q> as #kernels::Value>::COLS.get()
                     * ::core::mem::size_of::<<#ty<C, Q> as #kernels::Value>::Elem>() as u64,
                 #count,
                 #after,
@@ -565,9 +565,10 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 );
                 Some(quote! {
                     assert!(
-                        <#around as #kernels::Value>::ROWS == <#first as #kernels::Value>::ROWS
-                            && <#around as #kernels::Value>::COLS
-                                == <#first as #kernels::Value>::COLS
+                        <#around as #kernels::Value>::ROWS.get()
+                            == <#first as #kernels::Value>::ROWS.get()
+                            && <#around as #kernels::Value>::COLS.get()
+                                == <#first as #kernels::Value>::COLS.get()
                             && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
                                 == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS,
                         #message
@@ -683,8 +684,8 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                     #of_quant
                 {
                     type Elem = <C as #checkpoint>::Elem;
-                    const ROWS: u64 = #rows;
-                    const COLS: u64 = #cols;
+                    const ROWS: #kernels::Rows = #kernels::Rows::new(#rows);
+                    const COLS: #kernels::Cols = #kernels::Cols::new(#cols);
                 }
 
                 impl<C, Q> #ty<C, Q>

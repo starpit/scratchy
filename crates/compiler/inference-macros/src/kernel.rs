@@ -1195,7 +1195,7 @@ impl Decl {
                     {
                         let ty = self.value(&v.path.segments[0].ident)?;
                         let extent = format_ident!("{}", extent.to_uppercase());
-                        Ok(quote!(<#ty as crate::Value>::#extent))
+                        Ok(quote!(<#ty as crate::Value>::#extent.get()))
                     }
                     // A count as a float, for a constant the kernel reads as one.
                     ("float", [n]) => {
@@ -1542,8 +1542,8 @@ fn expand_stage(
             const BOOLS: &'static [(&'static str, bool)] = &[#(#bools),*];
             const REQUIRES: bool =
                 Self::PICKED.1 #(&& #later)* #requires;
-            const INSTANCES: [u64; 3] = [#(#instances),*];
-            const LANES: [u64; 3] = [#(#lanes),*];
+            const GRID: crate::launch::Grid =
+                crate::launch::Grid::new([#(#instances),*], [#(#lanes),*]);
         }
     })
 }
@@ -1664,8 +1664,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 let of = shaped(first)?;
                 (
                     quote!(<#of as crate::Value>::Elem),
-                    quote!(<#of as crate::Value>::ROWS),
-                    quote!(<#of as crate::Value>::COLS),
+                    quote!(<#of as crate::Value>::ROWS.get()),
+                    quote!(<#of as crate::Value>::COLS.get()),
                 )
             }
         };
@@ -1679,8 +1679,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 #(#read_bounds,)*
             {
                 type Elem = #elem;
-                const ROWS: u64 = #rows;
-                const COLS: u64 = #cols;
+                const ROWS: crate::Rows = crate::Rows::new(#rows);
+                const COLS: crate::Cols = crate::Cols::new(#cols);
             }
         });
     }
@@ -1790,7 +1790,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         launches.push(quote! {
             #(#bound)*
             on.kernel(pipelines[#stage_at]);
-            on.run(crate::launch::Grid::new(#kernel::INSTANCES, #kernel::LANES));
+            on.run(#kernel::GRID);
         });
     }
     let count = decl.stages.len();
@@ -1891,7 +1891,7 @@ fn shape_expr(
                 {
                     let of = shaped(&v.path.segments[0].ident)?;
                     let extent = format_ident!("{}", extent.to_uppercase());
-                    Ok(quote!(<#of as crate::Value>::#extent))
+                    Ok(quote!(<#of as crate::Value>::#extent.get()))
                 }
                 (Some("min" | "max" | "round_up" | "div_ceil"), [_, _])
                 | (Some("clamp"), [_, _, _]) => {

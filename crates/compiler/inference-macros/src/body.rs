@@ -636,10 +636,10 @@ impl<'a> Body<'a> {
                         false => {
                             let value = self.value(&ty);
                             shapes.push(quote! {
-                                (<#shape as #kernels::Value>::ROWS
-                                    == <#value as #kernels::Value>::ROWS
-                                    && <#shape as #kernels::Value>::COLS
-                                        == <#value as #kernels::Value>::COLS
+                                (<#shape as #kernels::Value>::ROWS.get()
+                                    == <#value as #kernels::Value>::ROWS.get()
+                                    && <#shape as #kernels::Value>::COLS.get()
+                                        == <#value as #kernels::Value>::COLS.get()
                                     && <<#shape as #kernels::Value>::Elem as #kernels::Elem>::IS
                                         == <<#value as #kernels::Value>::Elem as #kernels::Elem>::IS)
                             });
@@ -813,8 +813,8 @@ impl Body<'_> {
                     #bounds
                 {
                     type Elem = <#shape as #kernels::Value>::Elem;
-                    const ROWS: u64 = <#shape as #kernels::Value>::ROWS;
-                    const COLS: u64 = <#shape as #kernels::Value>::COLS;
+                    const ROWS: #kernels::Rows = <#shape as #kernels::Value>::ROWS;
+                    const COLS: #kernels::Cols = <#shape as #kernels::Value>::COLS;
                 }
 
                 impl<#generics> #ty<#generics> {
@@ -908,8 +908,8 @@ impl Body<'_> {
             let (ty, conditions) = (&held.ty, &held.held);
             quote! {
                 (
-                    <#ty as #kernels::Value>::ROWS
-                        * <#ty as #kernels::Value>::COLS
+                    <#ty as #kernels::Value>::ROWS.get()
+                        * <#ty as #kernels::Value>::COLS.get()
                         * ::core::mem::size_of::<<#ty as #kernels::Value>::Elem>() as u64,
                     #live,
                     false #(|| #conditions)*,

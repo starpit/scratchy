@@ -96,6 +96,16 @@ impl Grid {
     pub const fn new(instances: [u64; 3], lanes: [u64; 3]) -> Self {
         Self { instances, lanes }
     }
+
+    /// Its threadgroups, an axis each.
+    pub const fn instances(self) -> [u64; 3] {
+        self.instances
+    }
+
+    /// The threads of each threadgroup, an axis each.
+    pub const fn lanes(self) -> [u64; 3] {
+        self.lanes
+    }
 }
 
 /// The most buffers a kernel binds: the argument table's size.

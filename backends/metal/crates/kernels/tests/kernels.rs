@@ -3,6 +3,7 @@
 //! constants and grids expected are the ones main's baked tape for the model dispatches.
 
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
+use scratchy_target_metal_kernels as metal;
 use scratchy_target_metal_kernels::argmax::{Argmax, ArgmaxTokens};
 use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
@@ -33,16 +34,16 @@ type C = Smollm2_135m;
 struct Hidden;
 impl Value for Hidden {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = 1;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(1);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 /// A norm's gain: `[hidden_size]`. Main's tape reads it as f16 beside bf16 activations.
 struct Gain;
 impl Value for Gain {
     type Elem = half::f16;
-    const ROWS: u64 = 1;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(1);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 /// `eps=rms_norm_eps`, as `llama.py` writes it at each `rmsnorm`.
@@ -74,7 +75,10 @@ fn rmsnorm_at_smollm2_135m() {
     assert_eq!(<Norm as Kernel>::INTS, []);
     assert_eq!(<Norm as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Norm as Kernel>::INSTANCES, <Norm as Kernel>::LANES),
+        (
+            <Norm as Kernel>::GRID.instances(),
+            <Norm as Kernel>::GRID.lanes()
+        ),
         ([1, 1, 1], [1024, 1, 1])
     );
     // It states no `requires`: every use meets it.
@@ -86,8 +90,8 @@ type D = AppleGpu<17, false>;
 struct Stream<const ROWS: u64>;
 impl<const ROWS: u64> Value for Stream<ROWS> {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = ROWS;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(ROWS);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 type AddNorm = AddRmsnorm<Stream<8>, Stream<8>, Gain, Eps, Stream<8>, Stream<8>, D>;
@@ -147,8 +151,8 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
     assert_eq!(<AddNormRows<1> as Kernel>::BOOLS, []);
     assert_eq!(
         (
-            <AddNormRows<4> as Kernel>::INSTANCES,
-            <AddNormRows<4> as Kernel>::LANES
+            <AddNormRows<4> as Kernel>::GRID.instances(),
+            <AddNormRows<4> as Kernel>::GRID.lanes()
         ),
         ([4, 1, 1], [1024, 1, 1])
     );
@@ -177,23 +181,23 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     );
     assert_eq!(<AddNorm as Kernel>::INTS, []);
     assert_eq!(<AddNorm as Kernel>::BOOLS, []);
-    assert_eq!(<AddNorm as Kernel>::LANES, [1024, 1, 1]);
+    assert_eq!(<AddNorm as Kernel>::GRID.lanes(), [1024, 1, 1]);
 }
 
 /// `q_proj`, as its arch states it: `[hidden_size, heads * head_dim]`, of the checkpoint's element.
 struct QProj;
 impl Value for QProj {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = C::HIDDEN_SIZE;
-    const COLS: u64 = C::NUM_ATTENTION_HEADS * C::HEAD_DIM;
+    const ROWS: metal::Rows = metal::Rows::new(C::HIDDEN_SIZE);
+    const COLS: metal::Cols = metal::Cols::new(C::NUM_ATTENTION_HEADS * C::HEAD_DIM);
 }
 
 /// The residual stream of a 512-token prefill step.
 struct Prompt;
 impl Value for Prompt {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = 512;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(512);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 /// A matmul's output takes its rows from the activation and its columns from the weight's
@@ -201,8 +205,8 @@ impl Value for Prompt {
 #[test]
 fn a_gemm_writes_its_rows_by_the_weights_outputs() {
     type Y = GemvY<Hidden, QProj>;
-    assert_eq!(<Y as Value>::ROWS, 1);
-    assert_eq!(<Y as Value>::COLS, 576);
+    assert_eq!(<Y as Value>::ROWS.get(), 1);
+    assert_eq!(<Y as Value>::COLS.get(), 576);
 }
 
 /// One token: the matrix-vector kernel claims it, 144 threadgroups of four outputs.
@@ -221,7 +225,10 @@ fn one_row_runs_the_gemv() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([144, 1, 1], [256, 1, 1])
     );
 }
@@ -230,8 +237,8 @@ fn one_row_runs_the_gemv() {
 struct F16Rows<const ROWS: u64>;
 impl<const ROWS: u64> Value for F16Rows<ROWS> {
     type Elem = half::f16;
-    const ROWS: u64 = ROWS;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(ROWS);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 /// Exactly one of the matmul's bodies claims a use, by its rows, its widths, its element and
@@ -288,7 +295,10 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([9, 8, 1], [32, 2, 2])
     );
 }
@@ -297,16 +307,16 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
 struct Table;
 impl Value for Table {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = C::VOCAB_SIZE;
-    const COLS: u64 = C::HIDDEN_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(C::VOCAB_SIZE);
+    const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
 /// A SwiGLU's gate or up at one token: `[1, intermediate_size]`.
 struct Mlp;
 impl Value for Mlp {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = 1;
-    const COLS: u64 = C::INTERMEDIATE_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(1);
+    const COLS: metal::Cols = metal::Cols::new(C::INTERMEDIATE_SIZE);
 }
 
 /// The embedding gathers a row of 576 a token of the step, of the table's element.
@@ -314,9 +324,12 @@ impl Value for Mlp {
 fn embed_gathers_the_tables_rows() {
     type Ids = Weave<Step<1, 1, 128>>;
     type Y = EmbedY<Ids, Table>;
-    assert_eq!((<Y as Value>::ROWS, <Y as Value>::COLS), (1, 576));
+    assert_eq!(
+        (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
+        (1, 576)
+    );
     type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table>;
-    assert_eq!(<Wide as Value>::ROWS, 64);
+    assert_eq!(<Wide as Value>::ROWS.get(), 64);
     type Use = Embed<Ids, Table, Y, D>;
     assert_eq!(
         (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
@@ -341,7 +354,7 @@ fn silu_mul_claims_the_activation_and_the_product() {
         ("silu_mul", "silu_mul_bf16")
     );
     assert_eq!(<Use as Kernel>::UINTS[0].1, 1536);
-    assert_eq!(<Use as Kernel>::INSTANCES, [6, 1, 1]);
+    assert_eq!(<Use as Kernel>::GRID.instances(), [6, 1, 1]);
 }
 
 /// The residual add takes no constant and writes its sum in the residual's buffer.
@@ -353,15 +366,15 @@ fn residual_add_writes_in_place() {
     assert_eq!(<Use as Kernel>::INTS, []);
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
-    assert_eq!(<Use as Kernel>::INSTANCES, [3, 1, 1]);
+    assert_eq!(<Use as Kernel>::GRID.instances(), [3, 1, 1]);
 }
 
 /// `mlp.gate_proj` or `mlp.up_proj`, as its arch states it: `[hidden_size, intermediate_size]`.
 struct MlpProj;
 impl Value for MlpProj {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: u64 = C::HIDDEN_SIZE;
-    const COLS: u64 = C::INTERMEDIATE_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(C::HIDDEN_SIZE);
+    const COLS: metal::Cols = metal::Cols::new(C::INTERMEDIATE_SIZE);
 }
 
 /// One token's gated MLP is one kernel: both projections and the activation, 384 threadgroups
@@ -369,7 +382,10 @@ impl Value for MlpProj {
 #[test]
 fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
     type Y = GateUpRowY<Hidden, MlpProj, MlpProj>;
-    assert_eq!((<Y as Value>::ROWS, <Y as Value>::COLS), (1, 1536));
+    assert_eq!(
+        (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
+        (1, 1536)
+    );
     type Use = GateUpRow<Hidden, MlpProj, MlpProj, Y, D>;
     assert_eq!(
         (<Use as Kernel>::LIBRARY, <Use as Kernel>::SYMBOL),
@@ -393,7 +409,10 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
     assert_eq!(<Use as Kernel>::INTS, []);
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([384, 1, 1], [256, 1, 1])
     );
 }
@@ -409,7 +428,10 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
         "fused_gate_up_silu_mul_gemm_steel_bf16_specialized"
     );
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([48, 16, 1], [128, 1, 1])
     );
     const {
@@ -458,8 +480,8 @@ type Woven = Weave<Step<8, 1, 128>>;
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
 impl<const COLS: u64, E: scratchy_target_metal_kernels::Elem> Value for Rows8<COLS, E> {
     type Elem = E;
-    const ROWS: u64 = 8;
-    const COLS: u64 = COLS;
+    const ROWS: metal::Rows = metal::Rows::new(8);
+    const COLS: metal::Cols = metal::Cols::new(COLS);
 }
 type Act = <C as Checkpoint>::Elem;
 
@@ -467,8 +489,8 @@ type Act = <C as Checkpoint>::Elem;
 struct Rotary;
 impl Value for Rotary {
     type Elem = Act;
-    const ROWS: u64 = C::MAX_POSITION_EMBEDDINGS;
-    const COLS: u64 = C::HEAD_DIM;
+    const ROWS: metal::Rows = metal::Rows::new(C::MAX_POSITION_EMBEDDINGS);
+    const COLS: metal::Cols = metal::Cols::new(C::HEAD_DIM);
 }
 
 /// Eight rows roped and appended, as main's eight-row tape dispatches it: nine query heads of
@@ -501,7 +523,10 @@ fn eight_rows_roped_and_appended() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([8, 9, 1], [64, 1, 1])
     );
     // A head of 64 is one the int8 store codes.
@@ -512,8 +537,8 @@ fn eight_rows_roped_and_appended() {
 struct Row<const COLS: u64>;
 impl<const COLS: u64> Value for Row<COLS> {
     type Elem = Act;
-    const ROWS: u64 = 1;
-    const COLS: u64 = COLS;
+    const ROWS: metal::Rows = metal::Rows::new(1);
+    const COLS: metal::Cols = metal::Cols::new(COLS);
 }
 
 /// One row a sequence, as main's one-row tape dispatches it at 128 pages a sequence, read
@@ -562,12 +587,15 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
     assert_eq!(<Use as Kernel>::FLOATS, [("ATTN_SCALE_FC", 0.125)]);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([1, 3, 9], [64, 1, 1])
     );
     const { assert!(<Use as Kernel>::REQUIRES) };
     // A head's maximum, sum and 64 outputs from each of 8 splits, for 9 heads, as `f32`.
-    assert_eq!(<Partials as Value>::COLS, 9 * 8 * 66);
+    assert_eq!(<Partials as Value>::COLS.get(), 9 * 8 * 66);
 
     // The combine: one threadgroup a query head, which writes the output from the partials.
     assert_eq!(
@@ -582,7 +610,10 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         15
     );
     assert_eq!(
-        (<Then as Kernel>::INSTANCES, <Then as Kernel>::LANES),
+        (
+            <Then as Kernel>::GRID.instances(),
+            <Then as Kernel>::GRID.lanes()
+        ),
         ([1, 9, 1], [64, 1, 1])
     );
 }
@@ -591,8 +622,8 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
 struct Rows<const ROWS: u64, const COLS: u64>;
 impl<const ROWS: u64, const COLS: u64> Value for Rows<ROWS, COLS> {
     type Elem = Act;
-    const ROWS: u64 = ROWS;
-    const COLS: u64 = COLS;
+    const ROWS: metal::Rows = metal::Rows::new(ROWS);
+    const COLS: metal::Cols = metal::Cols::new(COLS);
 }
 
 /// The rows attention at a step of `ROWS` rows over `SEQUENCES` sequences. Type parameters:
@@ -678,7 +709,10 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([8, 9, 1], [64, 1, 1])
     );
     const { assert!(<Use as Kernel>::REQUIRES) };
@@ -714,7 +748,10 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     assert_eq!(<Scored as Kernel>::FLOATS, [("ATTN_SCALE_FC", 0.125)]);
     assert_eq!(<Scored as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Scored as Kernel>::INSTANCES, <Scored as Kernel>::LANES),
+        (
+            <Scored as Kernel>::GRID.instances(),
+            <Scored as Kernel>::GRID.lanes()
+        ),
         ([8, 3, 8], [64, 1, 1])
     );
 
@@ -734,11 +771,14 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
         16
     );
     assert_eq!(
-        (<Combined as Kernel>::INSTANCES, <Combined as Kernel>::LANES),
+        (
+            <Combined as Kernel>::GRID.instances(),
+            <Combined as Kernel>::GRID.lanes()
+        ),
         ([8, 9, 1], [64, 1, 1])
     );
-    assert_eq!(<Partials as Value>::ROWS, 8);
-    assert_eq!(<Partials as Value>::COLS, 9 * 8 * 66);
+    assert_eq!(<Partials as Value>::ROWS.get(), 8);
+    assert_eq!(<Partials as Value>::COLS.get(), 9 * 8 * 66);
 }
 
 /// Which steps the rows attention claims: more than one row, and either few enough rows or one
@@ -792,7 +832,10 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
         ),
         ("rope", "rope_append_bf16_specialized")
     );
-    assert_eq!(<PrefillUse<512, 1, 17> as Kernel>::INSTANCES, [512, 9, 1]);
+    assert_eq!(
+        <PrefillUse<512, 1, 17> as Kernel>::GRID.instances(),
+        [512, 9, 1]
+    );
 
     // The keys' staging, then the values': a threadgroup a page, a KV head and a sequence.
     let staged = [
@@ -821,8 +864,8 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     assert_eq!(<StagedValues as Kernel>::BOOLS, []);
     assert_eq!(
         (
-            <StagedKeys as Kernel>::INSTANCES,
-            <StagedKeys as Kernel>::LANES
+            <StagedKeys as Kernel>::GRID.instances(),
+            <StagedKeys as Kernel>::GRID.lanes()
         ),
         ([128, 3, 1], [512, 1, 1])
     );
@@ -855,14 +898,14 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     assert_eq!(<RopedOnce as Kernel>::BOOLS, []);
     assert_eq!(
         (
-            <RopedOnce as Kernel>::INSTANCES,
-            <RopedOnce as Kernel>::LANES
+            <RopedOnce as Kernel>::GRID.instances(),
+            <RopedOnce as Kernel>::GRID.lanes()
         ),
         ([24, 128, 1], [64, 1, 1])
     );
     // The scratch is every row of every page of every KV head.
-    assert_eq!(<Roped as Value>::ROWS, 128 * 3 * 16);
-    assert_eq!(<Roped as Value>::COLS, 64);
+    assert_eq!(<Roped as Value>::ROWS.get(), 128 * 3 * 16);
+    assert_eq!(<Roped as Value>::COLS.get(), 64);
 
     // The attention: the roping's constants and the tile, 8 tiles of 64 rows a query head.
     assert_eq!(
@@ -883,7 +926,10 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     );
     assert_eq!(<Attended as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Attended as Kernel>::INSTANCES, <Attended as Kernel>::LANES),
+        (
+            <Attended as Kernel>::GRID.instances(),
+            <Attended as Kernel>::GRID.lanes()
+        ),
         ([8, 9, 1], [128, 1, 1])
     );
 }
@@ -912,8 +958,8 @@ const _: () = {
 struct Logits<const ROWS: u64>;
 impl<const ROWS: u64> Value for Logits<ROWS> {
     type Elem = Act;
-    const ROWS: u64 = ROWS;
-    const COLS: u64 = C::VOCAB_SIZE;
+    const ROWS: metal::Rows = metal::Rows::new(ROWS);
+    const COLS: metal::Cols = metal::Cols::new(C::VOCAB_SIZE);
 }
 
 /// A step of one row a sequence samples every row: the greedy sample is `argmax` alone, a
@@ -932,13 +978,16 @@ fn a_step_that_samples_every_row_is_one_argmax() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([1, 1, 1], [1024, 1, 1])
     );
     // A token a sequence, each a `u32`.
     assert_eq!(
-        <Tokens as Value>::ROWS
-            * <Tokens as Value>::COLS
+        <Tokens as Value>::ROWS.get()
+            * <Tokens as Value>::COLS.get()
             * size_of::<<Tokens as Value>::Elem>() as u64,
         4
     );
@@ -973,7 +1022,10 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
     assert_eq!(<Use as Kernel>::FLOATS, []);
     assert_eq!(<Use as Kernel>::BOOLS, []);
     assert_eq!(
-        (<Use as Kernel>::INSTANCES, <Use as Kernel>::LANES),
+        (
+            <Use as Kernel>::GRID.instances(),
+            <Use as Kernel>::GRID.lanes()
+        ),
         ([192, 1, 1], [256, 1, 1])
     );
     type Then = ArgmaxSampledRowsThen<Logits<8>, Woven, Tokens, Gathered, D>;
@@ -987,10 +1039,10 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
     assert_eq!(<Then as Kernel>::FLOATS, <Alone as Kernel>::FLOATS);
     assert_eq!(<Then as Kernel>::BOOLS, <Alone as Kernel>::BOOLS);
     // One sequence: one row is sampled, and one group scans it.
-    assert_eq!(<Then as Kernel>::INSTANCES, [1, 1, 1]);
+    assert_eq!(<Then as Kernel>::GRID.instances(), [1, 1, 1]);
     assert_eq!(
-        <Tokens as Value>::ROWS
-            * <Tokens as Value>::COLS
+        <Tokens as Value>::ROWS.get()
+            * <Tokens as Value>::COLS.get()
             * size_of::<<Tokens as Value>::Elem>() as u64,
         4
     );
