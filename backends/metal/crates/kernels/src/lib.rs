@@ -4,6 +4,7 @@
 
 pub mod argmax;
 pub mod attention;
+pub mod bake;
 pub mod elementwise;
 pub mod embed;
 pub mod fused_add_rmsnorm;
@@ -38,7 +39,6 @@ scratchy_inference_macros::workload! {
 /// the fused kernel runs.
 pub const ROW_PROGRAM_ROWS: u64 = 5;
 
-/// The narrowest and the widest head `shaders/kv_int8.h` codes a row of: its transform runs on
-/// a power of two between them.
-pub const CODED_HEAD_MIN: u64 = 64;
-pub const CODED_HEAD_MAX: u64 = 512;
+// The narrowest and the widest head `shaders/kv_int8.h` codes a row of, which the build script
+// states and writes into the kernels' source too.
+include!(concat!(env!("OUT_DIR"), "/coded_heads_generated.rs"));

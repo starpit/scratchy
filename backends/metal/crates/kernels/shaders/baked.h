@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // A shader whose constants are compiled in. Every value the model, the bucket or the tape fixes
-// reaches its kernels as a `constexpr`: the bake (`scratchy_target_metal::aot::bake`) compiles the
-// kernel a command names once per distinct constant set, defining `SCRATCHY_CONSTANT_<slot>` for
-// every slot of the command's typed constants (`tape/kernel_constants.rs`) and
-// `SCRATCHY_KERNEL_<symbol>` for the one kernel it compiles. A shader that includes this header
+// reaches its kernels as a `constexpr`: the bake (`scratchy_target_metal_kernels::bake`) compiles the
+// kernel a launch names once per distinct constant set, defining `SCRATCHY_CONSTANT_<name>` for
+// every constant its `kernel!` declaration states and `SCRATCHY_KERNEL_<symbol>` for the one
+// kernel it compiles. A shader that includes this header
 // is compiled by the bake only (`build.rs`), and declares no function constant: the pipeline built
 // from a baked kernel sets none.
 //
@@ -16,8 +16,9 @@
 
 #pragma once
 
-// `name`, the value of constant slot `slot`.
-#define SCRATCHY_CONSTANT(type, name, slot) constant constexpr type name = SCRATCHY_CONSTANT_##slot
+// `name`, the value the bake sets under that name. `slot` is its place among the shader's
+// constants, which nothing reads.
+#define SCRATCHY_CONSTANT(type, name, slot) constant constexpr type name = SCRATCHY_CONSTANT_##name
 
 #define SCRATCHY_CAT_(a, b) a##b
 #define SCRATCHY_CAT(a, b) SCRATCHY_CAT_(a, b)
@@ -28,12 +29,12 @@
 #define SCRATCHY_PICK_0(set, unset) unset
 #define SCRATCHY_PICK_1(set, unset) set
 
-// `name`, the value of constant slot `slot` when the bake sets it (`name##_SET`), else zero: a
-// slot only some of a shader's kernels carry, or one a kernel reads only when set.
+// `name`, the value the bake sets under that name when it sets one (`name##_SET`), else zero: a
+// constant only some of a shader's kernels carry, or one a kernel reads only when set.
 #define SCRATCHY_CONSTANT_OPTIONAL(type, name, slot)                                       \
-  constant constexpr bool name##_SET = SCRATCHY_SECOND(SCRATCHY_SET_##slot, 0, ~);        \
+  constant constexpr bool name##_SET = SCRATCHY_SECOND(SCRATCHY_SET_##name, 0, ~);        \
   constant constexpr type name = SCRATCHY_CAT(SCRATCHY_PICK_, SCRATCHY_SECOND(             \
-      SCRATCHY_SET_##slot, 0, ~))(SCRATCHY_CONSTANT_##slot, type())
+      SCRATCHY_SET_##name, 0, ~))(SCRATCHY_CONSTANT_##name, type())
 
 // `1` in the compile the bake made for kernel `sym`, else `0` — usable in `#if`.
 #define SCRATCHY_COMPILES(sym) SCRATCHY_SECOND(SCRATCHY_KERNEL_##sym, 0, ~)

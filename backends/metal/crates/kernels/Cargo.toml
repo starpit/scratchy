@@ -14,6 +14,10 @@ scratchy-inference = { path = "../../../../crates/compiler/inference" }
 half = "2.3"
 # The kinds of state a kernel claims (`scratchy_models::state`).
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
+# The bake compiles a build's kernels a batch a core, and packs their metallibs as zstd frames
+# against one dictionary trained on them.
+rayon = { workspace = true }
+zstd = { version = "0.14", default-features = false, features = ["zdict_builder"] }
 
 [dev-dependencies]
 # The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).

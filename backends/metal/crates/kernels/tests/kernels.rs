@@ -3,7 +3,7 @@
 //! constants and grids expected are the ones main's baked tape for the model dispatches.
 
 use scratchy_inference::kernel::{
-    Bind, Binding, Compiled, Constant, Grid, Index, Kernel, Launch, Operand, Role, Scalar,
+    Bind, Binding, Compiled, Constant, Grid, Index, Kernel, Key, Launch, Operand, Role, Scalar,
     StoreBinding, Value,
 };
 use scratchy_inference::state::{At, Bytes, Life, Stored};
@@ -18,6 +18,7 @@ use scratchy_target_metal_kernels::attention::{
     AttentionPrefillNaxThen3, AttentionPrefillNaxThen4, AttentionPrefillNaxThen5,
     AttentionPrefillSteel, AttentionPrefillSteelThen4, AttentionPrefillSteelThen5,
 };
+use scratchy_target_metal_kernels::bake::bake;
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
 use scratchy_target_metal_kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
@@ -36,6 +37,14 @@ use scratchy_target_metal_kernels::silu_mul::SiluMul;
 use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
 
 type C = Smollm2_135m;
+
+/// `K`'s key, its kernel compiled from its shader with the key's constants compiled in: its
+/// symbol is one its library instantiates, and each constant it sets is one the shader reads.
+fn baked<K: Kernel>() -> Key {
+    let compiled = bake(&[K::KEY]);
+    assert_eq!(compiled.len(), 1);
+    K::KEY
+}
 
 /// The residual stream at one token a step: `[1, hidden_size]` of the checkpoint's element.
 struct Hidden;
@@ -65,7 +74,7 @@ type Norm = Rmsnorm<Hidden, Gain, Eps, Hidden, AppleGpu<17, false>>;
 /// constants by name, and one threadgroup a row of 1024 threads, the power of two covering 576.
 #[test]
 fn rmsnorm_at_smollm2_135m() {
-    let key = <Norm as Kernel>::KEY;
+    let key = baked::<Norm>();
     assert_eq!(key.library, "rmsnorm");
     assert_eq!(key.symbol, "rmsnorm_bf16_s_f16_specialized");
     let named = |name, value| Constant { name, value };
@@ -210,7 +219,7 @@ const _: () = {
 /// normed, the sum stored over the residual and the norm in a buffer of its own.
 #[test]
 fn a_few_rows_add_and_norm_are_a_row_program() {
-    let key = <AddNormRows<1> as Kernel>::KEY;
+    let key = baked::<AddNormRows<1>>();
     assert_eq!(key.library, "row_program");
     assert_eq!(key.symbol, "row_program_bf16_s_f16");
     let named = |name, value| Constant { name, value };
@@ -271,7 +280,7 @@ fn a_few_rows_add_and_norm_are_a_row_program() {
 /// in the residual's buffer, the norm in the delta's.
 #[test]
 fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
-    let key = <AddNorm as Kernel>::KEY;
+    let key = baked::<AddNorm>();
     assert_eq!(key.library, "fused_add_rmsnorm");
     assert_eq!(key.symbol, "fused_add_rmsnorm_bf16_s_f16_specialized");
     let named = |name, value| Constant { name, value };
@@ -395,7 +404,7 @@ fn a_gemm_writes_its_rows_by_the_weights_outputs() {
 #[test]
 fn one_row_runs_the_gemv() {
     type Use = Gemv<Hidden, QProj, GemvY<Hidden, QProj>, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!((key.library, key.symbol), ("gemm", "gemv_bf16_specialized"));
     let named = |name, value| Constant { name, value };
     assert_eq!(
@@ -465,7 +474,7 @@ const _: () = {
 #[test]
 fn the_matrix_units_gemm_states_signed_dimensions() {
     type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("quantized_qmm_nax", "gemm_nax_bf16_dense")
@@ -516,7 +525,7 @@ fn embed_gathers_the_tables_rows() {
     type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table>;
     assert_eq!(<Wide as Value>::ROWS, Extent::new(64));
     type Use = Embed<Ids, Table, Y, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("embed", "embed_bf16_specialized")
@@ -541,7 +550,7 @@ fn embed_gathers_the_tables_rows() {
 #[test]
 fn silu_mul_claims_the_activation_and_the_product() {
     type Use = SiluMul<Mlp, Mlp, Mlp, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!((key.library, key.symbol), ("silu_mul", "silu_mul_bf16"));
     assert_eq!(key.constants[0].value, Compiled::Uint(1536));
     assert_eq!(<Use as Kernel>::GRID.instances, [6, 1, 1]);
@@ -551,7 +560,7 @@ fn silu_mul_claims_the_activation_and_the_product() {
 #[test]
 fn residual_add_writes_in_place() {
     type Use = ResidualAdd<Hidden, Hidden, Hidden, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(key.symbol, "residual_add_bf16_specialized");
     assert!(key.constants.is_empty());
     // Type parameters: delta, residual, then y. `residual` holds `y` in `residual`'s buffer.
@@ -589,7 +598,7 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
         (Extent::new(1), Extent::new(1536))
     );
     type Use = GateUpRow<Hidden, MlpProj, MlpProj, Y, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         (
@@ -639,7 +648,7 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
     type Y = GateUpRowY<Prompt, MlpProj, MlpProj>;
     type Use = GateUpTile<Prompt, MlpProj, MlpProj, Y, D>;
     assert_eq!(
-        <Use as Kernel>::KEY.symbol,
+        baked::<Use>().symbol,
         "fused_gate_up_silu_mul_gemm_steel_bf16_specialized"
     );
     assert_eq!(
@@ -715,7 +724,7 @@ fn eight_rows_roped_and_appended() {
     type K = Rows8<192, Act>;
     // The positions, the state and the slots are kinds: each takes what it is woven with.
     type Use = RopeAppend<Q, Woven, Rotary, K, Woven, K, Woven, Q, K, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("rope", "rope_append_bf16_specialized")
@@ -814,7 +823,7 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
     type Use = AttentionDecodeRoped<Woven, K, Woven, Rotary, K, Woven, Q, Woven, Attn, Partials, D>;
     type Then =
         AttentionDecodeRopedThen<Woven, K, Woven, Rotary, K, Woven, Q, Woven, Attn, Partials, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
@@ -901,7 +910,7 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
     );
 
     // The combine: one threadgroup a query head, which writes the output from the partials.
-    let key = <Then as Kernel>::KEY;
+    let key = baked::<Then>();
     assert_eq!(
         key.symbol,
         "attention_via_cache_v2_combine_bf16_specialized"
@@ -1000,7 +1009,7 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     };
 
     // The first launch is `rope_append`'s own.
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("rope", "rope_append_bf16_specialized")
@@ -1030,7 +1039,7 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
 
     // The second is of another library: it reads the roped queries, the rows the first staged
     // and coded, and each sequence's bounds in the step.
-    let key = <Scored as Kernel>::KEY;
+    let key = baked::<Scored>();
     assert_eq!(
         (key.library, key.symbol),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
@@ -1103,7 +1112,7 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
     );
 
     // The third combines.
-    let key = <Combined as Kernel>::KEY;
+    let key = baked::<Combined>();
     assert_eq!(
         (key.library, key.symbol),
         (
@@ -1190,7 +1199,7 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
             .collect()
     };
 
-    let first = <PrefillUse<512, 1, 17> as Kernel>::KEY;
+    let first = baked::<PrefillUse<512, 1, 17>>();
     assert_eq!(
         (first.library, first.symbol),
         ("rope", "rope_append_bf16_specialized")
@@ -1210,10 +1219,10 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
         window("ATTN_WINDOW"),
         named("ATTN_KV_INT8", 1),
     ];
-    let key = <StagedKeys as Kernel>::KEY;
+    let key = baked::<StagedKeys>();
     assert_eq!((key.library, key.symbol), ("attention", "kv_stage_bf16"));
     assert_eq!(key.constants, staged);
-    assert_eq!(<StagedValues as Kernel>::KEY.constants, staged);
+    assert_eq!(baked::<StagedValues>().constants, staged);
     assert_eq!(
         <StagedKeys as Kernel>::GRID,
         Grid {
@@ -1258,7 +1267,7 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
         named("NAXP_PAIR_OFF", 32),
         named("NAXP_ROPE_ON_READ", 1),
     ];
-    let key = <RopedOnce as Kernel>::KEY;
+    let key = baked::<RopedOnce>();
     assert_eq!(
         (key.library, key.symbol),
         ("attention_steel_nax_paged", "rope_once_nax_bf16")
@@ -1283,7 +1292,7 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     assert_eq!(<Roped as Value>::COLS, Extent::new(64));
 
     // The attention: the roping's constants and the tile, 8 tiles of 64 rows a query head.
-    let key = <Attended as Kernel>::KEY;
+    let key = baked::<Attended>();
     assert_eq!(
         (key.library, key.symbol),
         ("attention_steel_nax_paged", "attention_nax_paged_bf16")
@@ -1353,12 +1362,12 @@ fn a_chunk_is_attended_in_simdgroup_tiles_without_the_matrix_unit() {
     type RopedOnce = AttentionPrefillSteelThen4<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
     type Attended = AttentionPrefillSteelThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
     const { assert!(<Use as Kernel>::REQUIRES) };
-    let key = <RopedOnce as Kernel>::KEY;
+    let key = baked::<RopedOnce>();
     assert_eq!(
         (key.library, key.symbol),
         ("attention_steel_paged", "rope_once_steel_bf16_bd64_bs16")
     );
-    let key = <Attended as Kernel>::KEY;
+    let key = baked::<Attended>();
     assert_eq!(
         (key.library, key.symbol),
         (
@@ -1430,7 +1439,7 @@ fn a_step_that_samples_every_row_is_one_argmax() {
     type Sampled = Weave<Step<1, 1, 128>>;
     type Tokens = ArgmaxTokens<Logits<1>, Sampled>;
     type Use = Argmax<Logits<1>, Sampled, Tokens, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!((key.library, key.symbol), ("argmax", "argmax_bf16"));
     assert_eq!(
         key.constants,
@@ -1492,7 +1501,7 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
     type Gathered = ArgmaxSampledRowsGathered<Logits<8>, Woven>;
     type Tokens = ArgmaxSampledRowsTokens<Logits<8>, Woven>;
     type Use = ArgmaxSampledRows<Logits<8>, Woven, Tokens, Gathered, D>;
-    let key = <Use as Kernel>::KEY;
+    let key = baked::<Use>();
     assert_eq!(
         (key.library, key.symbol),
         ("sample_rows", "gather_sampled_rows_bf16_specialized")
@@ -1512,11 +1521,11 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
         }
     );
     type Then = ArgmaxSampledRowsThen<Logits<8>, Woven, Tokens, Gathered, D>;
-    let then = <Then as Kernel>::KEY;
+    let then = baked::<Then>();
     assert_eq!((then.library, then.symbol), ("argmax", "argmax_bf16"));
     assert_eq!(
         then.constants,
-        <Argmax<Logits<1>, Weave<Step<1, 1, 128>>, Tokens, D> as Kernel>::KEY.constants
+        baked::<Argmax<Logits<1>, Weave<Step<1, 1, 128>>, Tokens, D>>().constants
     );
     // One sequence: one row is sampled, and one group scans it.
     assert_eq!(<Then as Kernel>::GRID.instances, [1, 1, 1]);
