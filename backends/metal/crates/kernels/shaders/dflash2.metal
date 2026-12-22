@@ -19,7 +19,7 @@
 // in the order its rows are.
 
 #ifndef SCRATCHY_MPP
-#error "a library that reaches Metal Performance Primitives is compiled with the kernels crate's `MPP` flags: its `kernel!` declarations state `flags: MPP`"
+#error "a library that reaches Metal Performance Primitives is built as one: its `kernel!` declarations state `build: crate::launch::Build::PRIMITIVES`"
 #endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>

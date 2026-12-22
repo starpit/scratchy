@@ -25,6 +25,24 @@ impl RopeTheta {
     }
 }
 
+/// The lanes of a head a rope rotates, a cos and a sin a pair: even and positive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotaryDim(usize);
+
+impl RotaryDim {
+    /// The lanes, or `None` unless even and positive.
+    pub const fn try_new(v: usize) -> Option<Self> {
+        match v > 0 && v.is_multiple_of(2) {
+            true => Some(Self(v)),
+            false => None,
+        }
+    }
+    /// The lanes as a count.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// `Serialize` for `$ty`, a newtype whose field is private behind a law: as a newtype named by the
 /// path of its checked constructor (`const fn try_new`), over its `get()`. A static tape cannot
 /// spell the private field, so `scratchy-const-tokens` emits a newtype named by a path as that
@@ -45,7 +63,15 @@ serialize_via_try_new!(RopeTheta);
 
 #[cfg(test)]
 mod tests {
-    use super::RopeTheta;
+    use super::{RopeTheta, RotaryDim};
+
+    #[test]
+    fn only_an_even_positive_count_is_a_rotary_dim() {
+        assert_eq!(RotaryDim::try_new(64).map(RotaryDim::get), Some(64));
+        for bad in [0, 1, 63] {
+            assert_eq!(RotaryDim::try_new(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn only_a_finite_positive_base_is_a_rope_theta() {

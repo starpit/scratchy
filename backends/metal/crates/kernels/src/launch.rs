@@ -224,6 +224,19 @@ impl Gpu {
     }
 }
 
+/// How the device's compiler builds a kernel's library: plainly, or as one that reaches Metal
+/// Performance Primitives (the matrix unit's), which the bake compiles at their own settings.
+/// A kernel's declaration states the second (`build: crate::launch::Build::PRIMITIVES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    primitives: bool,
+}
+
+impl Build {
+    pub const PLAIN: Self = Self { primitives: false };
+    pub const PRIMITIVES: Self = Self { primitives: true };
+}
+
 /// A kernel compiled for one use.
 pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 

@@ -396,7 +396,7 @@ const _: () = {
 fn the_matrix_units_gemm_states_signed_dimensions() {
     type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
     baked::<Use>();
-    assert_eq!(<Use as Kernel>::KEY.flags, metal::MPP);
+    assert_eq!(<Use as Kernel>::KEY.build, metal::launch::Build::PRIMITIVES);
     assert_eq!(
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("quantized_qmm_nax", "gemm_nax_bf16_dense")

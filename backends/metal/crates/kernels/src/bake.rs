@@ -49,6 +49,23 @@ fn constant(name: &str, literal: String) -> [String; 2] {
     ]
 }
 
+/// What a library that reaches Metal Performance Primitives is compiled with, and none for
+/// one built plainly. On SDK 26.5 the offline compiler miscompiles `matmul2d` (each call
+/// reduces half its K) below a deployment target of 26.2 (MLX issue #3586, fixed by its PR
+/// #3622), so these libraries are built for 26.2, in the safe math mode and at the language
+/// version mlx compiles them at; a metallib built for a newer OS does not load on an older
+/// one. A shader that includes the primitives refuses to compile without `SCRATCHY_MPP`.
+fn primitives(build: crate::launch::Build) -> impl Iterator<Item = &'static str> {
+    [
+        "-fno-fast-math",
+        "-mmacosx-version-min=26.2",
+        "-std=metal4.0",
+        "-DSCRATCHY_MPP=1",
+    ]
+    .into_iter()
+    .filter(move |_| build == crate::launch::Build::PRIMITIVES)
+}
+
 /// Each of `key`'s constants as the compiler is told it. A float is its shortest round-trip
 /// decimal at the width the shader holds it in, which the compiler reads back to the same bits.
 fn constants(key: &Key) -> Result<Vec<String>, Failure> {
@@ -109,7 +126,7 @@ pub fn bake(key: &Key, scratch: &Path) -> Result<Vec<u8>, Failure> {
         Command::new("xcrun")
             .args(["-sdk", "macosx", "metal", "-O3", "-c", "-I", "."])
             .arg("-Wno-modules-import-nested-redundant")
-            .args(key.flags)
+            .args(primitives(key.build))
             .args(constants(key)?)
             .arg(defined(&format!("SCRATCHY_KERNEL_{}", key.symbol), "~, 1"))
             .arg(format!("{}.metal", key.library))

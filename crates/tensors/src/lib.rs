@@ -29,7 +29,7 @@ pub use dtype::DType;
 pub use lowering_dtype::{ActDtype, ScaleDtype};
 pub use owned_tensor::OwnedTensor;
 pub use raw_mem::RawGpuMem;
-pub use rotary_facts::RopeTheta;
+pub use rotary_facts::{RopeTheta, RotaryDim};
 pub use tensor::{GpuTensor, Home, Placement, TensorView, Unplaced};
 
 /// The stream a weight load queues its host→device copies on. No backend

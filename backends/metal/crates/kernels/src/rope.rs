@@ -30,7 +30,7 @@ where
     Table: crate::Value,
 {
     use crate::Elem;
-    use scratchy_layers::rotary;
+    use scratchy_layers::rotary::{self, RopeTheta, RotaryDim};
     const {
         assert!(Table::COLS.get() as f64 == HeadDim::VALUE);
         assert!(matches!(
@@ -38,7 +38,16 @@ where
             <half::f16 as Elem>::IS | <half::bf16 as Elem>::IS | <f32 as Elem>::IS
         ));
     };
-    let (theta, head) = (Theta::VALUE, Table::COLS.get() as usize);
+    // The base is finite and positive, and a head is whole pairs: laws of the instantiation.
+    let (theta, head) = const {
+        match (
+            RopeTheta::try_new(Theta::VALUE),
+            RotaryDim::try_new(Table::COLS.get() as usize),
+        ) {
+            (Some(theta), Some(head)) => (theta, head),
+            _ => panic!("a rope's base is finite and positive, and its head is whole pairs"),
+        }
+    };
     match <Table::Elem as Elem>::IS {
         <half::f16 as Elem>::IS => rotary::unscaled::<half::f16>(table, theta, head),
         <half::bf16 as Elem>::IS => rotary::unscaled::<half::bf16>(table, theta, head),

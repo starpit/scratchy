@@ -272,8 +272,9 @@ struct Const {
 /// One launch: a kernel of the library, with its constants, buffers and grid.
 struct Stage {
     library: LitStr,
-    /// What else the device's compiler is told for the library: a const of the kernel's file.
-    flags: Option<syn::Path>,
+    /// How the device's compiler builds the library, where not plainly: a const of the
+    /// target's `launch::Build`.
+    build: Option<syn::Path>,
     symbols: Symbols,
     constants: Vec<Const>,
     binds: Vec<Bind>,
@@ -308,7 +309,7 @@ pub(crate) struct Decl {
 /// The parts of a launch, as a declaration or its `then` states them.
 #[derive(Default)]
 struct StageParts {
-    flags: Option<syn::Path>,
+    build: Option<syn::Path>,
     symbols: Option<Symbols>,
     constants: Option<Vec<Const>>,
     binds: Option<Vec<Bind>>,
@@ -319,7 +320,7 @@ impl StageParts {
     /// Whether it states no part of a launch.
     fn states_none(&self) -> bool {
         self.symbols.is_none()
-            && self.flags.is_none()
+            && self.build.is_none()
             && self.constants.is_none()
             && self.binds.is_none()
             && self.grid.is_none()
@@ -332,9 +333,9 @@ impl StageParts {
             false => Ok(()),
         };
         match key.to_string().as_str() {
-            "flags" => {
-                twice(self.flags.is_some())?;
-                self.flags = Some(input.parse()?);
+            "build" => {
+                twice(self.build.is_some())?;
+                self.build = Some(input.parse()?);
             }
             "symbols" => {
                 twice(self.symbols.is_some())?;
@@ -380,7 +381,7 @@ impl StageParts {
         let (instances, lanes) = self.grid.ok_or_else(|| need("grid"))?;
         Ok(Stage {
             library,
-            flags: self.flags,
+            build: self.build,
             symbols: self.symbols.ok_or_else(|| need("symbols"))?,
             constants: self.constants.ok_or_else(|| need("const"))?,
             binds: self.binds.ok_or_else(|| need("bind"))?,
@@ -1499,9 +1500,9 @@ fn expand_stage(
         D: crate::Device,
     };
 
-    let flags = match &stage.flags {
-        Some(flags) => quote!(#flags),
-        None => quote!(&[]),
+    let build = match &stage.build {
+        Some(build) => quote!(#build),
+        None => quote!(crate::launch::Build::PLAIN),
     };
     // Each constant it states a value for is a const, and an entry of the key by its kind.
     let mut consts = Vec::new();
@@ -1622,7 +1623,7 @@ fn expand_stage(
                 ints: &[#(#ints),*],
                 floats: &[#(#floats),*],
                 bools: &[#(#bools),*],
-                flags: #flags,
+                build: #build,
             };
             const REQUIRES: bool =
                 Self::PICKED.1 #(&& #later)* #requires;
@@ -1653,7 +1654,7 @@ fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
     // It launches nothing, so its condition reads no constant of a launch.
     let none = Stage {
         library: library.clone(),
-        flags: None,
+        build: None,
         symbols: Symbols {
             of: Vec::new(),
             arms: Vec::new(),

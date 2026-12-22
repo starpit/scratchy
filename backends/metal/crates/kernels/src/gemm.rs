@@ -40,7 +40,7 @@ scratchy_inference_macros::kernel! {
 // The matrix unit's 64-by-64 tiles, on a chip that has it.
 scratchy_inference_macros::kernel! {
     gemm_nax in "quantized_qmm_nax",
-    flags: crate::MPP,
+    build: crate::launch::Build::PRIMITIVES,
     symbols: {
         elem(x) = bf16 => gemm_nax_bf16_dense,
     },
