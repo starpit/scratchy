@@ -2,13 +2,13 @@
 //! `kernel!`: each kernel instantiated at smollm2-135m, as its forward uses it. The symbols,
 //! constants and grids expected are the ones main's baked tape for the model dispatches.
 
-use scratchy_inference::Extent;
 use scratchy_inference::kernel::{
-    Binding, Compiled, Constant, Grid, Kernel, Launch, Role, Scalar, StoreBinding, Value,
+    Bind, Binding, Compiled, Constant, Grid, Index, Kernel, Launch, Operand, Role, Scalar,
+    StoreBinding, Value,
 };
-use scratchy_inference::state::{At, Life};
+use scratchy_inference::state::{At, Bytes, Life, Stored};
+use scratchy_inference::{Extent, Layer};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
-use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
 use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
     AttentionDecodeRopedThen, AttentionDecodeRows, AttentionDecodeRowsAttn,
@@ -28,6 +28,7 @@ use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
 use scratchy_target_metal_kernels::rope::RopeAppend;
 use scratchy_target_metal_kernels::row_program::{AddRmsnormRows, add_rmsnorm_rows};
 use scratchy_target_metal_kernels::silu_mul::SiluMul;
+use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
 
 type C = Smollm2_135m;
 
@@ -101,11 +102,77 @@ fn rmsnorm_at_smollm2_135m() {
     const { assert!(<Norm as Kernel>::REQUIRES) };
 }
 
-/// What a launcher is handed: each use's key, in launch order.
-struct Launched(Vec<&'static str>);
+/// Where a launch binds a buffer: in the region, in the weights, or a layer's buffer of a state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bound {
+    Value(u64),
+    Weight(u64),
+    Store(At, u64),
+}
+
+/// What a launcher is handed: each launch's symbol and, in the order it binds them, each
+/// buffer's place in the kernel's signature and where it is bound. And the launches run.
+#[derive(Default)]
+struct Launched {
+    launches: Vec<(&'static str, Vec<(u32, Bound)>)>,
+    ran: usize,
+}
+
 impl Launch for Launched {
-    fn launch<K: Kernel>(&mut self) {
-        self.0.push(K::KEY.symbol);
+    type Bind<'l> = &'l mut Launched;
+
+    fn launch<K: Kernel>(&mut self) -> &mut Launched {
+        self.launches.push((K::KEY.symbol, Vec::new()));
+        self
+    }
+}
+
+impl Launched {
+    fn bound(&mut self, index: Index, bound: Bound) {
+        let (_, binds) = self.launches.last_mut().expect("a launch is begun");
+        binds.push((index.get(), bound));
+    }
+}
+
+impl Bind for &mut Launched {
+    fn value(&mut self, index: Index, at: Bytes) {
+        self.bound(index, Bound::Value(at.get()));
+    }
+
+    fn weight(&mut self, index: Index, at: Bytes) {
+        self.bound(index, Bound::Weight(at.get()));
+    }
+
+    fn store<S: Stored>(&mut self, index: Index, layer: Layer) {
+        self.bound(index, Bound::Store(S::AT, layer.get()));
+    }
+
+    fn run(self) {
+        self.ran += 1;
+    }
+}
+
+/// A stand-in for a forward's value: it lies `AT` bytes into the region.
+struct Lies<const AT: u64, V>(std::marker::PhantomData<V>);
+impl<const AT: u64, V: Value> Value for Lies<AT, V> {
+    type Elem = V::Elem;
+    const ROWS: Extent = V::ROWS;
+    const COLS: Extent = V::COLS;
+}
+impl<const AT: u64, V> Operand for Lies<AT, V> {
+    type Of = ();
+
+    fn bind<B: Bind>(binds: &mut B, index: Index, (): ()) {
+        binds.value(index, Bytes::new(AT));
+    }
+}
+
+/// A stand-in for a forward's weight a layer: a gain, each layer's directly after the last's.
+impl Operand for Gain {
+    type Of = Layer;
+
+    fn bind<B: Bind>(binds: &mut B, index: Index, of: Layer) {
+        binds.weight(index, Bytes::new(of.get() * C::HIDDEN_SIZE * 2));
     }
 }
 
@@ -232,21 +299,66 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     );
 }
 
-/// Each kernel's function launches its use: the launcher is handed a type whose facts are consts.
+/// Each kernel's function launches its use: it begins the launch with a type whose facts are
+/// consts, binds each buffer of the kernel's signature where its operand lies, and runs it.
 #[test]
 fn a_kernels_function_launches_its_use() {
-    let mut launched = Launched(Vec::new());
-    add_rmsnorm::<Stream<8>, Stream<8>, Gain, Eps, Stream<8>, Stream<8>, D, _>(&mut launched);
-    add_rmsnorm_rows::<Stream<1>, Stream<1>, Gain, Eps, Stream<1>, Stream<1>, D, _>(&mut launched);
-    rmsnorm::<Hidden, Gain, Eps, Hidden, D, _>(&mut launched);
+    // The sum's two operands at the region's start and 9216 bytes in, and layer 3's gain.
+    type Delta = Lies<0, Stream<8>>;
+    type Residual = Lies<9216, Stream<8>>;
+    let mut launched = Launched::default();
+    add_rmsnorm::<Delta, Residual, Gain, Eps, Residual, Delta, D, _>(
+        &mut launched,
+        ((), (), Layer::new(3)),
+    );
+    // The fused kernel writes the sum over the residual and the norm over the delta.
     assert_eq!(
-        launched.0,
-        [
+        launched.launches,
+        [(
             "fused_add_rmsnorm_bf16_s_f16_specialized",
-            "row_program_bf16_s_f16",
-            "rmsnorm_bf16_s_f16_specialized"
+            vec![
+                (0, Bound::Value(9216)),
+                (1, Bound::Value(0)),
+                (2, Bound::Weight(3 * 1152))
+            ]
+        )]
+    );
+
+    // A row: the program reads the two, writes the sum over the second and the norm apart.
+    type One<const AT: u64> = Lies<AT, Stream<1>>;
+    let mut launched = Launched::default();
+    add_rmsnorm_rows::<One<0>, One<1152>, Gain, Eps, One<1152>, One<2304>, D, _>(
+        &mut launched,
+        ((), (), Layer::new(0)),
+    );
+    rmsnorm::<Lies<0, Hidden>, Gain, Eps, Lies<1152, Hidden>, D, _>(
+        &mut launched,
+        ((), Layer::new(29)),
+    );
+    assert_eq!(
+        launched.launches,
+        [
+            (
+                "row_program_bf16_s_f16",
+                vec![
+                    (0, Bound::Value(0)),
+                    (1, Bound::Value(1152)),
+                    (4, Bound::Value(1152)),
+                    (5, Bound::Value(2304)),
+                    (7, Bound::Weight(0))
+                ]
+            ),
+            (
+                "rmsnorm_bf16_s_f16_specialized",
+                vec![
+                    (0, Bound::Value(1152)),
+                    (1, Bound::Value(0)),
+                    (2, Bound::Weight(29 * 1152))
+                ]
+            )
         ]
     );
+    assert_eq!(launched.ran, 2);
 }
 
 /// `q_proj`, as its arch states it: `[hidden_size, heads * head_dim]`, of the checkpoint's element.
@@ -1154,7 +1266,10 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     // The scratch is the twelfth type parameter: every row of every page of every KV head.
     assert_eq!(
         values(<RopedOnce as Kernel>::BINDINGS),
-        [("k_scratch", 0, 11, Role::Write), ("cos_sin", 4, 2, Role::Read)]
+        [
+            ("k_scratch", 0, 11, Role::Write),
+            ("cos_sin", 4, 2, Role::Read)
+        ]
     );
     assert_eq!(<Roped as Value>::ROWS, Extent::new(128 * 3 * 16));
     assert_eq!(<Roped as Value>::COLS, Extent::new(64));

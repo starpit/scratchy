@@ -12,16 +12,21 @@
 //!   main rewrites those grids each step from the pages in use.
 //!
 //! And where the forward's values lie: each instantiation's one region, its offsets and its
-//! size, consts the forward's coloring computes.
+//! size, consts the forward's coloring computes. Each launch binds its buffers there, in the
+//! weights' buffer at its layer's tensors, and to its layer's buffers of the state.
 
-use scratchy_inference::kernel::{Kernel, Launch};
+use scratchy_inference::Layer;
+use scratchy_inference::kernel::{Bind, Binding, Index, Kernel, Launch, Role};
+use scratchy_inference::state::{At, Bytes, Stored};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
 use scratchy_target_metal_kernels::state::{
     BlocksFacts, KvFacts, PositionsFacts, SlotsFacts, TokensFacts,
 };
 use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
-use scratchy_target_metal_models::llama::{Logits, Region, llama};
+use scratchy_target_metal_models::llama::{
+    InputLayernorm, Logits, MlpGateProj, Norm, Region, SelfAttnQProj, Weights, llama,
+};
 
 type C = Smollm2_135m;
 
@@ -54,19 +59,75 @@ impl<W: Workload> KvFacts for Weave<W> {
 /// One launch: its symbol and the instances it runs.
 type Launched = (&'static str, [u64; 3]);
 
-struct Record(Vec<Launched>);
+/// Where a launch binds a buffer: in the region, in the weights, or a layer's buffer of a state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bound {
+    Value(u64),
+    Weight(u64),
+    Store(At, u64),
+}
+
+/// A launch as the forward made it: its kernel's symbol, instances and declared buffers, and
+/// each buffer it bound, by its place in the kernel's signature.
+struct Made {
+    symbol: &'static str,
+    instances: [u64; 3],
+    declared: &'static [Binding],
+    bound: Vec<(u32, Bound)>,
+    ran: bool,
+}
+
+#[derive(Default)]
+struct Record(Vec<Made>);
+
 impl Launch for Record {
-    fn launch<K: Kernel>(&mut self) {
-        self.0.push((K::KEY.symbol, K::GRID.instances));
+    type Bind<'l> = &'l mut Made;
+
+    fn launch<K: Kernel>(&mut self) -> &mut Made {
+        self.0.push(Made {
+            symbol: K::KEY.symbol,
+            instances: K::GRID.instances,
+            declared: K::BINDINGS,
+            bound: Vec::new(),
+            ran: false,
+        });
+        self.0.last_mut().expect("the launch just begun")
     }
 }
 
-/// The forward's launches at a step of `TOKENS` rows of one sequence of 128 pages, on a chip
-/// of generation `GEN`.
-fn launched<const TOKENS: u64, const GEN: u32>() -> Vec<Launched> {
-    let mut record = Record(Vec::new());
+impl Bind for &mut Made {
+    fn value(&mut self, index: Index, at: Bytes) {
+        self.bound.push((index.get(), Bound::Value(at.get())));
+    }
+
+    fn weight(&mut self, index: Index, at: Bytes) {
+        self.bound.push((index.get(), Bound::Weight(at.get())));
+    }
+
+    fn store<S: Stored>(&mut self, index: Index, layer: Layer) {
+        self.bound
+            .push((index.get(), Bound::Store(S::AT, layer.get())));
+    }
+
+    fn run(self) {
+        self.ran = true;
+    }
+}
+
+/// Everything the forward launches at a step of `TOKENS` rows of one sequence of 128 pages, on
+/// a chip of generation `GEN`.
+fn made<const TOKENS: u64, const GEN: u32>() -> Vec<Made> {
+    let mut record = Record::default();
     llama::<C, Dense, Weave<Step<TOKENS, 1, 128>>, AppleGpu<GEN, false>, _>(&mut record);
     record.0
+}
+
+/// The forward's launches at that step: each one's symbol and instances.
+fn launched<const TOKENS: u64, const GEN: u32>() -> Vec<Launched> {
+    let made = made::<TOKENS, GEN>();
+    made.iter()
+        .map(|made| (made.symbol, made.instances))
+        .collect()
 }
 
 /// The embedding and layer 0's norm, then `layer` thirty times, then the head.
@@ -176,7 +237,7 @@ fn a_chunk_launches_mains_prefill_tape() {
 fn the_logits_are_a_row_of_the_vocabulary_a_token() {
     use scratchy_inference::Extent;
     use scratchy_inference::kernel::Value;
-    type Out = Logits<C, Dense, Weave<Step<8, 1, 128>>>;
+    type Out = Logits<C, Dense, Weave<Step<8, 1, 128>>, AppleGpu<17, false>>;
     assert_eq!(
         (<Out as Value>::ROWS, <Out as Value>::COLS),
         (Extent::new(8), Extent::new(49152))
@@ -281,4 +342,81 @@ fn a_chunk_takes_the_roped_keys_in_place_of_the_partials() {
         sizes,
         [hidden, hidden, hidden, keys, keys, roped, mlp, logits]
     );
+}
+
+/// Every launch runs, and reads from the region only what a launch before it wrote there.
+#[test]
+fn a_launch_reads_what_an_earlier_launch_wrote() {
+    fn check<const TOKENS: u64>() {
+        let mut written = std::collections::HashSet::new();
+        let made = made::<TOKENS, 17>();
+        // The last launch writes the logits where the region has them.
+        type Out<const TOKENS: u64> =
+            Logits<C, Dense, Weave<Step<TOKENS, 1, 128>>, AppleGpu<17, false>>;
+        let logits = Placed::<TOKENS>::PLACED.offsets[Out::<TOKENS>::BUFFER];
+        let head = made.last().expect("the forward launches");
+        assert!(head.bound.contains(&(0, Bound::Value(logits.get()))));
+        for (at, made) in made.iter().enumerate() {
+            assert!(made.ran, "launch {at}");
+            for (index, bound) in &made.bound {
+                let Bound::Value(offset) = bound else {
+                    continue;
+                };
+                let declared = made.declared.iter().find(|buffer| buffer.index == *index);
+                let role = declared.expect("the kernel declares the buffer").role;
+                match role {
+                    Role::Write => {
+                        written.insert(*offset);
+                    }
+                    Role::Read | Role::ReadAfter { .. } | Role::WriteInPlace { .. } => assert!(
+                        written.contains(offset),
+                        "launch {at}, `{}` at {TOKENS} rows, reads {offset} unwritten",
+                        made.symbol
+                    ),
+                }
+            }
+        }
+    }
+    check::<1>();
+    check::<8>();
+    check::<512>();
+}
+
+/// A layer's launches read that layer's weights and its buffers of the state; the add that
+/// closes it reads the next layer's gain with it, and the last layer's the final norm's.
+#[test]
+fn a_layers_launches_read_that_layers_weights_and_state() {
+    let made = made::<1, 17>();
+    let laid = Weights::<C, Dense, ()>::LAID;
+    let weight = |made: &Made| {
+        let weights = made.bound.iter().filter_map(|(_, bound)| match bound {
+            Bound::Weight(at) => Some(*at),
+            _ => None,
+        });
+        weights.collect::<Vec<u64>>()
+    };
+    for layer in [0, 1, 17, 29] {
+        // The layer's ten launches, after the embedding and layer 0's norm.
+        let launches = &made[2 + 10 * layer as usize..][..10];
+        let of = Layer::new(layer);
+        let q = laid.weights[SelfAttnQProj::<C, Dense>::WEIGHT].at(of);
+        assert_eq!(weight(&launches[0]), [q.get()], "layer {layer}");
+        let gate = laid.weights[MlpGateProj::<C, Dense>::WEIGHT].at(of);
+        assert_eq!(weight(&launches[7]), [gate.get()], "layer {layer}");
+        let gain = match layer {
+            29 => laid.weights[Norm::<C, Dense>::WEIGHT].offset,
+            _ => laid.weights[InputLayernorm::<C, Dense>::WEIGHT].at(Layer::new(layer + 1)),
+        };
+        assert_eq!(weight(&launches[9]), [gain.get()], "layer {layer}");
+        // The attention binds the step's own buffers and the layer's of the cache.
+        let stores = launches[3]
+            .bound
+            .iter()
+            .filter_map(|(_, bound)| match bound {
+                Bound::Store(_, layer) => Some(*layer),
+                _ => None,
+            });
+        let layers: std::collections::BTreeSet<u64> = stores.collect();
+        assert_eq!(layers, [0, layer].into_iter().collect(), "layer {layer}");
+    }
 }

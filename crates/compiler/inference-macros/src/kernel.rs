@@ -972,6 +972,13 @@ impl Decl {
             .collect()
     }
 
+    /// Each state a step on its claim writes, with the state operand it is a step on of.
+    pub(crate) fn steps(&self) -> Vec<(String, String)> {
+        (self.states.iter())
+            .filter_map(|state| Some((state.next.as_ref()?.to_string(), state.operand.to_string())))
+            .collect()
+    }
+
     /// Its type's name.
     pub(crate) fn type_ident(&self) -> Ident {
         format_ident!("{}", type_name(&self.name.to_string()))
@@ -1696,23 +1703,96 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         ));
     }
 
-    // The function launches every launch, in order, and is bound as each is.
+    // The function launches every launch, in order: it begins each, binds each buffer where
+    // its operand lies, and runs it.
     let launch_bounds: Vec<TokenStream> = (stage_types.iter())
         .map(|stage| quote!(#stage<#(#params,)* D>: ::scratchy_inference::kernel::Kernel))
         .collect();
-    let launches: Vec<TokenStream> = (stage_types.iter())
-        .map(|stage| quote!(launcher.launch::<#stage<#(#params,)* D>>();))
-        .collect();
-    let launch_doc = format!("Launch `{name}` at this use: `{claimed}`.");
+    // What says which of each operand a launch reads: a value's or a weight's own, and a
+    // state's layer.
+    let of = |operand: &Ident| format_ident!("of_{operand}");
+    let (mut taken, mut taken_as) = (Vec::new(), Vec::new());
+    let mut operand_bounds = Vec::new();
+    for (operand, kind) in &decl.operands {
+        let (ty, _) = decl.generic(operand, *kind)?;
+        match kind {
+            Operand::Value => {
+                taken.push(of(operand));
+                taken_as.push(quote!(<#ty as ::scratchy_inference::kernel::Operand>::Of));
+                operand_bounds.push(quote!(#ty: ::scratchy_inference::kernel::Operand));
+            }
+            Operand::Scalar => {}
+            Operand::State => {
+                taken.push(of(operand));
+                taken_as.push(quote!(::scratchy_inference::Layer));
+            }
+        }
+    }
+    for written in decl.written() {
+        let ty = param(written);
+        operand_bounds.push(quote!(#ty: ::scratchy_inference::kernel::Operand<Of = ()>));
+    }
+    let mut launches = Vec::new();
+    for (stage, stage_ty) in decl.stages.iter().zip(&stage_types) {
+        let mut bound = Vec::new();
+        for bind in &stage.binds {
+            let index = bind.index;
+            let index = quote!(::scratchy_inference::kernel::Index::new(#index));
+            if let Some((part, store)) = &bind.store {
+                let state = decl.state(&bind.operand)?;
+                let (woven, _) = decl.generic(&state.operand, Operand::State)?;
+                let ty = state.store(part, store.as_ref());
+                let layer = of(&state.operand);
+                bound.push(quote! {
+                    ::scratchy_inference::kernel::Bind::store::<#ty<#woven>>(
+                        &mut binds,
+                        #index,
+                        #layer,
+                    );
+                });
+                continue;
+            }
+            // An operand read directly after another is in that one's buffer.
+            if matches!(bind.role, Role::ReadAfter(_)) {
+                continue;
+            }
+            let ty = decl.value(&bind.operand)?;
+            let which = match decl.written().any(|w| *w == bind.operand) {
+                true => quote!(()),
+                false => {
+                    let name = of(&bind.operand);
+                    quote!(#name)
+                }
+            };
+            bound.push(quote! {
+                <#ty as ::scratchy_inference::kernel::Operand>::bind(&mut binds, #index, #which);
+            });
+        }
+        launches.push(quote! {
+            let mut binds = ::scratchy_inference::kernel::Launch::launch::<
+                #stage_ty<#(#params,)* D>,
+            >(launcher);
+            #(#bound)*
+            ::scratchy_inference::kernel::Bind::run(binds);
+        });
+    }
+    let launch_doc = format!(
+        "Launch `{name}` at this use, `{claimed}`: each launch is begun, each buffer of its \
+         signature is bound where its operand lies, and it is run. `of` says which of each \
+         operand it reads, in the claim's order: a weight's or a state's layer, and nothing \
+         for a value."
+    );
     Ok(quote! {
         #(#stages)*
 
         #(#shapes)*
 
         #[doc = #launch_doc]
-        pub fn #name<#(#params,)* D, L>(launcher: &mut L)
+        pub fn #name<#(#params,)* D, L>(launcher: &mut L, (#(#taken,)*): (#(#taken_as,)*))
         where
+            #(#bounds,)*
             #(#launch_bounds,)*
+            #(#operand_bounds,)*
             L: ::scratchy_inference::kernel::Launch,
         {
             #(#launches)*

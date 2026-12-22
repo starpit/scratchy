@@ -108,10 +108,56 @@ pub struct StoreBinding {
     pub role: Role,
 }
 
-/// What launches a kernel: `kernel!`'s function hands it the use, a type whose every fact is a
-/// const.
+/// What launches kernels on a target. `kernel!`'s function begins each launch with the use, a
+/// type whose every fact is a const, binds each buffer of the kernel's signature where its
+/// operand lies, and runs it.
 pub trait Launch {
-    fn launch<K: Kernel>(&mut self);
+    /// A launch being bound.
+    type Bind<'l>: Bind
+    where
+        Self: 'l;
+
+    /// Begin a launch of `K`.
+    fn launch<K: Kernel>(&mut self) -> Self::Bind<'_>;
+}
+
+/// A launch being bound: each buffer where its operand lies, then it runs.
+pub trait Bind {
+    /// A value of the forward: `at` of the instantiation's region.
+    fn value(&mut self, index: Index, at: crate::state::Bytes);
+
+    /// A weight: `at` of the forward's weights.
+    fn weight(&mut self, index: Index, at: crate::state::Bytes);
+
+    /// A layer's buffer of a state.
+    fn store<S: crate::state::Stored>(&mut self, index: Index, layer: crate::Layer);
+
+    /// Run it.
+    fn run(self);
+}
+
+/// The place a kernel's signature gives a buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Index(u32);
+
+impl Index {
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// What a kernel binds a buffer to that lies in the forward's region or its weights: its type
+/// says where.
+pub trait Operand {
+    /// Which of it a launch reads: a weight's layer; nothing, for a value.
+    type Of: Copy;
+
+    /// Bind it as buffer `index` of a launch.
+    fn bind<B: Bind>(binds: &mut B, index: Index, of: Self::Of);
 }
 
 /// One buffer a kernel binds.

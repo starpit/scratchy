@@ -26,15 +26,19 @@
 //! `<Kind>Facts`), and the device `D`:
 //! - **the function `llama`**, which launches the cover's kernels in order on a
 //!   `scratchy_inference::kernel::Launch`. Each call names a kernel's own function with the
-//!   types of what it reads and writes. A loop runs its iterations after its first layer's head
-//!   and before its last layer's tail, as the cover cut it;
+//!   types of what it reads and writes, and hands it the layer of each weight and state it
+//!   reads: the kernel's function binds each buffer where its operand's type says it lies (a
+//!   value at its const offset of the region, a weight at its layer's place in the weights'
+//!   buffer, a state's buffer by its layer). A loop runs its iterations after its first
+//!   layer's head and before its last layer's tail, as the cover cut it, so an iteration's
+//!   launches read this layer's weights and, past the cut, the next one's;
 //! - **alternatives under a const condition.** Where several kernels claim the same ops, each
 //!   is called under its `REQUIRES`, a const of the instantiation, and the build fails unless
 //!   exactly one holds;
-//! - **a type per value** a kernel writes (`Each7`), whose element and extents are the shape
-//!   the kernel states of it, and an alias per value the forward returns (`Logits`). A value
-//!   the forward carries around its loop has one shape: the build fails where an iteration
-//!   writes another;
+//! - **a type per value** a kernel writes (`Each7<C, Q, S, D>`), whose element and extents are
+//!   the shape the kernel states of it, one per value of a kernel's own, and an alias per value
+//!   the forward returns (`Logits`). A value the forward carries around its loop has one
+//!   shape: the build fails where an iteration writes another;
 //! - **a type per weight** it reads (`SelfAttnQProj<C, Q>`), with the extents `weights.json`
 //!   states and the checkpoint's element. A quant that stores a weight otherwise has no
 //!   forward yet: `Q`'s default storage is dense;
@@ -172,6 +176,8 @@ struct Site<'b> {
 /// which of the region's values that is, and the uses it is.
 struct Emitted {
     body: Vec<TokenStream>,
+    /// Whether its launches name the loop's layer.
+    layered: bool,
     named: HashMap<Name, TokenStream>,
     buffers: HashMap<Name, usize>,
     from: u32,
@@ -228,6 +234,11 @@ struct Forward<'a> {
     /// Every value that may lie in a buffer of its own, in the order they are first written.
     buffers: Vec<Held>,
     shared: Vec<Share>,
+    /// Each value of a kernel's own: its type, the shape its kernel gives it, and which of the
+    /// region's values it is.
+    scratch: Vec<(Ident, TokenStream, usize)>,
+    /// Whether the block being emitted names the loop's layer.
+    layered: bool,
     /// Each weight a kernel reads directly after another, as one buffer, with that other.
     after: Vec<(usize, usize)>,
     /// Each read of a value the block before the loop named: its name, and the use that reads.
@@ -396,6 +407,21 @@ impl<'a> Forward<'a> {
         Ok(())
     }
 
+    /// Which layer `[layer]` is where a block's launch reads it: the loop's, the one after
+    /// for what is the next iteration's, and the one there is for what has no layers.
+    fn layer(&mut self, at: Option<&cover::Layer>) -> TokenStream {
+        match at {
+            None => quote!(::scratchy_inference::Layer::new(0)),
+            Some(at) => {
+                self.layered = true;
+                match at.next {
+                    false => quote!(::scratchy_inference::Layer::new(layer)),
+                    true => quote!(::scratchy_inference::Layer::new(layer + 1)),
+                }
+            }
+        }
+    }
+
     /// The type a use hands a kernel for an operand it reads.
     fn read(
         &mut self,
@@ -421,7 +447,7 @@ impl<'a> Forward<'a> {
         match (reads, src) {
             (Reads::Value, Src::Op(op)) if written[*op] == Some(Written::Value) => {
                 let ty = format_ident!("{tag}{op}");
-                Ok(quote!(#ty<C, Q, S>))
+                Ok(quote!(#ty<C, Q, S, D>))
             }
             (Reads::Value, Src::Name(name)) => {
                 let dotted = name.path.join(".");
@@ -527,6 +553,9 @@ impl<'a> Forward<'a> {
         let mut body = Vec::new();
         let mut shaped: HashSet<usize> = HashSet::new();
         let from = self.clock;
+        self.layered = false;
+        // The layer of the state each op steps on.
+        let mut stepped: HashMap<usize, TokenStream> = HashMap::new();
         // Which of the region's values each op's is.
         let mut buffer_of: Vec<Option<usize>> = vec![None; ops.len()];
         for alternatives in &uses {
@@ -547,6 +576,10 @@ impl<'a> Forward<'a> {
                 // weight each is, for those that are weights.
                 let mut places: HashMap<String, Place> = HashMap::new();
                 let mut weighs: HashMap<String, usize> = HashMap::new();
+                // Which of each operand the launch reads: a weight's or a state's layer, and
+                // nothing for a value of the region.
+                let mut of = Vec::new();
+                let mut states: HashMap<String, TokenStream> = HashMap::new();
                 for (operand, reads) in decl.reads()? {
                     let src = (names.get(&operand))
                         .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
@@ -555,6 +588,31 @@ impl<'a> Forward<'a> {
                             self.fail(format!("`{}` reads no `{operand}` here", decl.name))
                         })?;
                     read.push(self.read(decl, &operand, &reads, src, &site)?);
+                    match (&reads, src) {
+                        (Reads::Scalar, _) => {}
+                        (Reads::State { .. }, Src::Name(name)) => {
+                            let layer = self.layer(name.at.as_ref());
+                            states.insert(operand.clone(), layer.clone());
+                            of.push(layer);
+                        }
+                        (Reads::State { .. }, Src::Op(op)) => {
+                            let layer = stepped.get(op).cloned().ok_or_else(|| {
+                                self.fail(format!(
+                                    "`{}` reads `{operand}` for {what}, a state no kernel before \
+                                     it stepped",
+                                    decl.name
+                                ))
+                            })?;
+                            states.insert(operand.clone(), layer.clone());
+                            of.push(layer);
+                        }
+                        (Reads::Value, Src::Name(name))
+                            if self.weights.iter().any(|w| w.path == name.path.join(".")) =>
+                        {
+                            of.push(self.layer(name.at.as_ref()));
+                        }
+                        _ => of.push(quote!(())),
+                    }
                     match src {
                         Src::Op(op) => {
                             if let Some(buffer) = buffer_of[*op] {
@@ -605,7 +663,7 @@ impl<'a> Forward<'a> {
                         Some(buffer) => buffer,
                         None => {
                             self.buffers.push(Held {
-                                ty: quote!(#ty<C, Q, S>),
+                                ty: quote!(#ty<C, Q, S, D>),
                                 held: Vec::new(),
                                 written: now,
                                 reads: Vec::new(),
@@ -631,26 +689,37 @@ impl<'a> Forward<'a> {
                             self.values.push((ty.clone(), shape, wrote, buffer));
                         }
                         false => shapes.push(quote!(
-                            ::scratchy_inference::kernel::same::<#shape, #ty<C, Q, S>>()
+                            ::scratchy_inference::kernel::same::<#shape, #ty<C, Q, S, D>>()
                         )),
                     }
-                    args.push(quote!(#ty<C, Q, S>));
+                    args.push(quote!(#ty<C, Q, S, D>));
                 }
                 let mut scratch = Vec::new();
                 for value in decl.scratch() {
                     let shape = decl.shape_ident(&value);
                     let shape = quote!(#module::#shape<#(#read),*>);
+                    let ty = format_ident!("{tag}{first}{}", decl.shape_ident(&value));
                     self.buffers.push(Held {
-                        ty: shape.clone(),
+                        ty: quote!(#ty<C, Q, S, D>),
                         held: Vec::new(),
                         written: now,
                         reads: Vec::new(),
                         until: now,
                         beyond: Vec::new(),
                     });
+                    self.scratch
+                        .push((ty.clone(), shape, self.buffers.len() - 1));
                     scratch.push(self.buffers.len() - 1);
                     own.push((value, self.buffers.len() - 1));
-                    args.push(shape);
+                    args.push(quote!(#ty<C, Q, S, D>));
+                }
+                // The state each step of its claim writes is its state operand's layer's.
+                for (next, operand) in decl.steps() {
+                    let claimed = decl.claimed();
+                    let at = claimed.iter().position(|(value, _)| *value == next);
+                    if let (Some(at), Some(layer)) = (at, states.get(&operand)) {
+                        stepped.insert(used.writes[at].1, layer.clone());
+                    }
                 }
                 let (ty, function) = (decl.type_ident(), &decl.name);
                 let requires = quote!(
@@ -693,7 +762,7 @@ impl<'a> Forward<'a> {
                     );
                     agree.push(quote!(assert!(!#requires || (#(#shapes)&&*), #message);));
                 }
-                calls.push(quote!(#module::#function::<#(#args,)* D, L>(launcher);));
+                calls.push(quote!(#module::#function::<#(#args,)* D, L>(launcher, (#(#of,)*));));
                 held.push(requires);
                 named.push(decl.name.to_string());
             }
@@ -714,7 +783,7 @@ impl<'a> Forward<'a> {
             .filter(|(_, op)| written[*op] == Some(Written::Value))
             .map(|(name, op)| {
                 let ty = format_ident!("{tag}{op}");
-                (name.clone(), quote!(#ty<C, Q, S>))
+                (name.clone(), quote!(#ty<C, Q, S, D>))
             })
             .collect();
         let buffers = (covered.block.named())
@@ -722,6 +791,7 @@ impl<'a> Forward<'a> {
             .collect();
         Ok(Emitted {
             body,
+            layered: self.layered,
             named,
             buffers,
             from,
@@ -1028,6 +1098,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         values: Vec::new(),
         buffers: Vec::new(),
         shared: Vec::new(),
+        scratch: Vec::new(),
+        layered: false,
         after: Vec::new(),
         carried: Vec::new(),
         clock: 0,
@@ -1112,17 +1184,31 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 ))
             });
             let (ahead, each_body, last_body) = (&before.body, &each.body, &last.body);
+            let first = before.layered.then(|| quote!(let layer: u64 = 0;));
+            let every = match each.layered {
+                true => quote!(layer),
+                false => quote!(_),
+            };
+            let end = last.layered.then(|| quote!(let layer: u64 = #bound - 1;));
             let ran = format!("the loop over `{}` runs at least once", looped.ivar);
             let body = vec![quote! {
                 const {
                     assert!(#bound >= 1, #ran);
                     #(#carried)*
                 }
-                #(#ahead)*
-                for _ in 1..#bound {
+                // The first layer's head, each layer's rest with the next one's head, and the
+                // last layer's rest.
+                {
+                    #first
+                    #(#ahead)*
+                }
+                for #every in 0..#bound - 1 {
                     #(#each_body)*
                 }
-                #(#last_body)*
+                {
+                    #end
+                    #(#last_body)*
+                }
             }];
             let (mut named, mut buffers) = (before.named, before.buffers);
             named.extend(last.named);
@@ -1149,7 +1235,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 let doc = format!("`{name}`, which `{arch}` returns.");
                 returned.push(quote! {
                     #[doc = #doc]
-                    pub type #alias<C, Q, S> = #value;
+                    pub type #alias<C, Q, S, D> = #value;
                 });
             }
             None if forward.params.iter().any(|(param, _)| name == param) => {}
@@ -1210,6 +1296,22 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     /// Which of the forward's weights it is.
                     pub const WEIGHT: usize = #index;
                 }
+
+                impl<C, Q> ::scratchy_inference::kernel::Operand for #ty<C, Q>
+                where
+                    #of_checkpoint
+                    #of_quant
+                {
+                    type Of = ::scratchy_inference::Layer;
+
+                    fn bind<B: ::scratchy_inference::kernel::Bind>(
+                        binds: &mut B,
+                        index: ::scratchy_inference::kernel::Index,
+                        of: ::scratchy_inference::Layer,
+                    ) {
+                        binds.weight(index, Weights::<C, Q, ()>::LAID.weights[#index].at(of));
+                    }
+                }
             }
         });
     let scalars = forward.scalars.iter().map(|fact| {
@@ -1235,16 +1337,23 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         }
     });
-    let values = forward.values.iter().map(|(ty, shape, doc, buffer)| {
+    let own = forward.scratch.iter().map(|(ty, shape, buffer)| {
+        let doc = "A value of a kernel's own, as the kernel shapes it.".to_string();
+        (ty, shape, doc, buffer)
+    });
+    let written =
+        (forward.values.iter()).map(|(ty, shape, doc, buffer)| (ty, shape, doc.clone(), buffer));
+    let values = written.chain(own).map(|(ty, shape, doc, buffer)| {
         quote! {
             #[doc = #doc]
-            pub struct #ty<C, Q, S>(::core::marker::PhantomData<(C, Q, S)>);
+            pub struct #ty<C, Q, S, D>(::core::marker::PhantomData<(C, Q, S, D)>);
 
-            impl<C, Q, S> ::scratchy_inference::kernel::Value for #ty<C, Q, S>
+            impl<C, Q, S, D> ::scratchy_inference::kernel::Value for #ty<C, Q, S, D>
             where
                 #of_checkpoint
                 #of_quant
                 #woven
+                D: #kernels::Device,
             {
                 type Elem = <#shape as ::scratchy_inference::kernel::Value>::Elem;
                 const ROWS: ::scratchy_inference::Extent =
@@ -1253,9 +1362,27 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     <#shape as ::scratchy_inference::kernel::Value>::COLS;
             }
 
-            impl<C, Q, S> #ty<C, Q, S> {
+            impl<C, Q, S, D> #ty<C, Q, S, D> {
                 /// Which of the region's values it is.
                 pub const BUFFER: usize = #buffer;
+            }
+
+            impl<C, Q, S, D> ::scratchy_inference::kernel::Operand for #ty<C, Q, S, D>
+            where
+                #of_checkpoint
+                #of_quant
+                #woven
+                D: #kernels::Device,
+            {
+                type Of = ();
+
+                fn bind<B: ::scratchy_inference::kernel::Bind>(
+                    binds: &mut B,
+                    index: ::scratchy_inference::kernel::Index,
+                    (): (),
+                ) {
+                    binds.value(index, const { Region::<C, Q, S, D>::PLACED.offsets[#buffer] });
+                }
             }
         }
     });
