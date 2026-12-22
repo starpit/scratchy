@@ -5,6 +5,10 @@
 //! - **Storages.** Each key of the schemes file is a type of the `storage` module, with one
 //!   const parameter per entry of its `params`: `"mlx-affine"` is
 //!   `storage::MlxAffine<const BITS: u64, const GROUP_SIZE: u64>`, `"dense"` is `storage::Dense`.
+//!   Each stores a weight as tensors, by role (`codes`, `scale`, `offset`, `act`): a role its
+//!   scheme states is a type (`storage::MlxAffineScale<BITS, GROUP_SIZE>`) with one trait per
+//!   key stated, its element (`Tensor`), the word it packs into (`Packed`), the block of the
+//!   weight one element covers (`Blocked`) and its name in the checkpoint (`Named`).
 //! - **Presets.** Every `<dir>/<preset>.json` is a type under `#[cfg(feature = "<preset>")]`
 //!   implementing `Quant`, which states its `scheme` whole:
 //!   - `default` is the storage it names with its parameters applied (`Quant::SchemeDefault`);
@@ -65,6 +69,122 @@ const STORAGE_KEYS: [&str; 5] = ["params", "codes", "scale", "offset", "act"];
 struct StorageScheme {
     params: Vec<(String, Vec<u64>)>,
     packs: bool,
+    /// The tensors it stores a weight as, by role: `codes`, `scale`, `offset`, `act`.
+    tensors: Vec<(&'static str, Tensor)>,
+}
+
+/// The roles of a storage's tensors.
+const ROLES: [&str; 4] = ["codes", "scale", "offset", "act"];
+
+/// One tensor a storage stores, as its scheme states it. Each field is a type, `None` where the
+/// scheme does not state the key.
+struct Tensor {
+    elem: TokenStream,
+    word: Option<TokenStream>,
+    block: Option<[TokenStream; 2]>,
+    suffix: Option<String>,
+}
+
+/// An element: a number format (`u4`, `i8`, `e4m3`, `ue8m0`), `checkpoint` (the dtype the
+/// checkpoint stores) or `act` (the activation's). `{param}` is the storage's parameter.
+fn elem(text: &str) -> Fallible<TokenStream> {
+    // A width: digits, or `{param}`.
+    fn width(text: &str) -> Option<TokenStream> {
+        if let Some(param) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+            let param = Ident::new(&param.to_uppercase(), Span::call_site());
+            return Some(quote!(#param));
+        }
+        let n = Literal::u64_unsuffixed(text.parse().ok()?);
+        Some(quote!(#n))
+    }
+    let float = |digits: &str| {
+        let (e, m) = digits.split_once('m')?;
+        Some((width(e)?, width(m)?))
+    };
+    let found = match text {
+        "act" => Some(quote!(elem::Act)),
+        "checkpoint" => Some(quote!(elem::Checkpoint)),
+        _ => None,
+    };
+    let found = found
+        .or_else(|| {
+            text.strip_prefix("ue")
+                .and_then(float)
+                .map(|(e, m)| quote!(elem::Ue<#e, #m>))
+        })
+        .or_else(|| {
+            text.strip_prefix('e')
+                .and_then(float)
+                .map(|(e, m)| quote!(elem::E<#e, #m>))
+        })
+        .or_else(|| {
+            text.strip_prefix('u')
+                .and_then(width)
+                .map(|n| quote!(elem::U<#n>))
+        })
+        .or_else(|| {
+            text.strip_prefix('i')
+                .and_then(width)
+                .map(|n| quote!(elem::I<#n>))
+        });
+    found.ok_or(format!(
+        "`{text}` is no element: `act`, `checkpoint`, `u<N>`, `i<N>`, `e<E>m<M>` or `ue<E>m<M>`"
+    ))
+}
+
+/// One side of a block: a count (digits or `{param}`) or an axis of the multiply, `M`, `N`, `K`.
+fn side(v: &Value) -> Fallible<TokenStream> {
+    match v {
+        Value::Number(n) => {
+            let n = Literal::u64_unsuffixed(n.as_u64().ok_or(format!("`{n}` is no count"))?);
+            Ok(quote!(side::Count<#n>))
+        }
+        Value::String(text) => match text.as_str() {
+            "M" => Ok(quote!(side::M)),
+            "N" => Ok(quote!(side::N)),
+            "K" => Ok(quote!(side::K)),
+            _ => match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+                Some(param) => {
+                    let param = Ident::new(&param.to_uppercase(), Span::call_site());
+                    Ok(quote!(side::Count<#param>))
+                }
+                None => Err(format!(
+                    "`{text}` is no side: a count, `{{param}}`, `M`, `N` or `K`"
+                )),
+            },
+        },
+        other => Err(format!("{other} is no side of a block")),
+    }
+}
+
+fn tensor(role: &str, v: &Value) -> Fallible<Tensor> {
+    let obj = v.as_object().ok_or(format!("`{role}` is not an object"))?;
+    if let Some(key) = obj
+        .keys()
+        .find(|k| !["suffix", "elem", "word", "block"].contains(&k.as_str()))
+    {
+        return Err(format!("`{role}` has no key `{key}`"));
+    }
+    let text = |key: &str| match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or(format!("`{role}.{key}` is not a string")),
+    };
+    let block = match obj.get("block") {
+        None => None,
+        Some(v) => match v.as_array().map(Vec::as_slice) {
+            Some([rows, cols]) => Some([side(rows)?, side(cols)?]),
+            _ => return Err(format!("`{role}.block` is not two sides")),
+        },
+    };
+    Ok(Tensor {
+        elem: elem(text("elem")?.ok_or(format!("`{role}` states no `elem`"))?)?,
+        word: text("word")?.map(elem).transpose()?,
+        block,
+        suffix: text("suffix")?.map(str::to_string),
+    })
 }
 
 type Schemes = BTreeMap<String, StorageScheme>;
@@ -94,7 +214,24 @@ fn schemes(json: &Value) -> Fallible<Schemes> {
         let packs = scheme
             .get("codes")
             .is_some_and(|codes| codes.get("word").is_some());
-        out.insert(name.clone(), StorageScheme { params, packs });
+        let mut tensors = Vec::new();
+        for role in ROLES {
+            if let Some(stated) = scheme.get(role) {
+                let stated = tensor(role, stated).map_err(|e| format!("`{name}`: {e}"))?;
+                tensors.push((role, stated));
+            }
+        }
+        if !tensors.iter().any(|(role, _)| *role == "codes") {
+            return Err(format!("`{name}` states no `codes`"));
+        }
+        out.insert(
+            name.clone(),
+            StorageScheme {
+                params,
+                packs,
+                tensors,
+            },
+        );
     }
     Ok(out)
 }
@@ -465,21 +602,62 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             .map(|(param, allowed)| format!(" `{param}` is one of {allowed:?}."))
             .collect();
         let doc = format!("`\"{name}\"`.{}", takes.concat());
-        match names.is_empty() {
-            true => quote! {
-                #[doc = #doc]
-                pub struct #ident;
-                impl<Else> Or<Else> for #ident {
-                    type Out = Self;
+        let generics = match names.is_empty() {
+            true => quote!(),
+            false => quote!(<#(const #names: u64),*>),
+        };
+        let args = match names.is_empty() {
+            true => quote!(),
+            false => quote!(<#(#names),*>),
+        };
+        // Each tensor it stores is a type of its own, with a trait per key its scheme states.
+        let mut roles = Vec::new();
+        let mut tensors = Vec::new();
+        for role in ROLES {
+            let role_ty = format_ident!("{}", type_name(role));
+            let Some((_, stated)) = scheme.tensors.iter().find(|(r, _)| *r == role) else {
+                roles.push(quote!(type #role_ty = Unstated;));
+                continue;
+            };
+            let part = format_ident!("{ident}{role_ty}");
+            let doc = format!("`\"{name}\"`'s `{role}`.");
+            let elem = &stated.elem;
+            let word = stated.word.as_ref().map(|word| {
+                quote!(impl #generics Packed for #part #args { type Word = #word; })
+            });
+            let block = stated.block.as_ref().map(|[rows, cols]| {
+                quote! {
+                    impl #generics Blocked for #part #args {
+                        type Rows = #rows;
+                        type Cols = #cols;
+                    }
                 }
-            },
-            false => quote! {
+            });
+            let suffix = stated.suffix.as_ref().map(|suffix| {
+                quote!(impl #generics Named for #part #args { const SUFFIX: &'static str = #suffix; })
+            });
+            tensors.push(quote! {
                 #[doc = #doc]
-                pub struct #ident<#(const #names: u64),*>;
-                impl<Else, #(const #names: u64),*> Or<Else> for #ident<#(#names),*> {
-                    type Out = Self;
+                pub struct #part #generics;
+                impl #generics Tensor for #part #args {
+                    type Elem = #elem;
                 }
-            },
+                #word
+                #block
+                #suffix
+            });
+            roles.push(quote!(type #role_ty = #part #args;));
+        }
+        quote! {
+            #[doc = #doc]
+            pub struct #ident #generics;
+            impl<Else, #(const #names: u64),*> Or<Else> for #ident #args {
+                type Out = Self;
+            }
+            impl #generics Stored for #ident #args {
+                #(#roles)*
+            }
+            #(#tensors)*
         }
     });
 
@@ -664,6 +842,68 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
             impl<Else> Or<Else> for Unstated {
                 type Out = Else;
+            }
+
+            /// What a storage stores a weight as: its tensors, by role. `Unstated` where its
+            /// scheme states none.
+            pub trait Stored {
+                /// The weight's own tensor.
+                type Codes;
+                /// One element a block of the weight.
+                type Scale;
+                /// One element a block of the weight.
+                type Offset;
+                /// The quant of the activation the weight multiplies.
+                type Act;
+            }
+
+            /// One tensor a storage stores: its element.
+            pub trait Tensor {
+                type Elem;
+            }
+
+            /// A tensor whose elements pack into words.
+            pub trait Packed {
+                type Word;
+            }
+
+            /// A tensor of one element a block of the weight `[N, K]`: the block's two sides.
+            pub trait Blocked {
+                type Rows;
+                type Cols;
+            }
+
+            /// A tensor the checkpoint stores: its name there, after the weight's.
+            pub trait Named {
+                const SUFFIX: &'static str;
+            }
+
+            /// What an element is.
+            pub mod elem {
+                /// The activation's element: a dense weight's.
+                pub struct Act;
+                /// The dtype the checkpoint stores.
+                pub struct Checkpoint;
+                /// An unsigned integer of `BITS` bits.
+                pub struct U<const BITS: u64>;
+                /// A signed integer of `BITS` bits.
+                pub struct I<const BITS: u64>;
+                /// A float of a sign, `E` exponent bits and `M` mantissa bits.
+                pub struct E<const E: u64, const M: u64>;
+                /// An unsigned float of `E` exponent bits and `M` mantissa bits.
+                pub struct Ue<const E: u64, const M: u64>;
+            }
+
+            /// One side of a block.
+            pub mod side {
+                /// A count of elements.
+                pub struct Count<const N: u64>;
+                /// The multiply's rows: the activation's.
+                pub struct M;
+                /// The weight's outputs.
+                pub struct N;
+                /// The weight's inputs.
+                pub struct K;
             }
 
             #(#storages)*

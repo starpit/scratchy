@@ -99,3 +99,43 @@ fn dense_states_no_scheme() {
     same::<<Dense as Quant>::SchemeEmbedding, scheme_embedding::Dense>();
     same::<<Dense as Quant>::SchemeIgnoreLmHead, Unstated>();
 }
+
+/// `schemes.json`'s `mlx-affine`: codes of `bits`-bit integers packed into u32 words at
+/// `weight`, and a scale and an offset at the checkpoint's dtype, one a group of `group_size`
+/// inputs, at `scales` and `biases`. It quantizes no activation.
+#[test]
+fn mlx_affine_stores_codes_a_scale_and_an_offset() {
+    use storage::{Blocked, Named, Packed, Stored, Tensor, elem, side};
+    type S = MlxAffine<4, 64>;
+    same::<<<S as Stored>::Codes as Tensor>::Elem, elem::U<4>>();
+    same::<<<S as Stored>::Codes as Packed>::Word, elem::U<32>>();
+    same::<<<S as Stored>::Scale as Tensor>::Elem, elem::Checkpoint>();
+    same::<<<S as Stored>::Scale as Blocked>::Rows, side::Count<1>>();
+    same::<<<S as Stored>::Scale as Blocked>::Cols, side::Count<64>>();
+    same::<<S as Stored>::Act, Unstated>();
+    assert_eq!(
+        [
+            <<S as Stored>::Codes as Named>::SUFFIX,
+            <<S as Stored>::Scale as Named>::SUFFIX,
+            <<S as Stored>::Offset as Named>::SUFFIX,
+        ],
+        ["weight", "scales", "biases"]
+    );
+}
+
+/// `fp8-per-tensor-static`: E4M3 codes, one scale a tensor, and the activation quantized to
+/// E4M3 with a stored scale. `dense`: the activation's element, and nothing else.
+#[test]
+fn fp8_and_dense_store_what_their_schemes_state() {
+    use storage::{Blocked, Named, Stored, Tensor, elem, side};
+    type Fp8 = storage::Fp8PerTensorStatic;
+    same::<<<Fp8 as Stored>::Codes as Tensor>::Elem, elem::E<4, 3>>();
+    same::<<<Fp8 as Stored>::Scale as Blocked>::Rows, side::N>();
+    same::<<<Fp8 as Stored>::Scale as Blocked>::Cols, side::K>();
+    same::<<<Fp8 as Stored>::Act as Tensor>::Elem, elem::E<4, 3>>();
+    same::<<<Fp8 as Stored>::Act as Blocked>::Rows, side::M>();
+    assert_eq!(<<Fp8 as Stored>::Act as Named>::SUFFIX, "input_scale");
+
+    same::<<<storage::Dense as Stored>::Codes as Tensor>::Elem, elem::Act>();
+    same::<<storage::Dense as Stored>::Scale, Unstated>();
+}
