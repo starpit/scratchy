@@ -269,6 +269,19 @@ impl<'a> Body<'a> {
         Ok(taken)
     }
 
+    /// Whose buffer the body's values lie in: its own region's, or that of the values it
+    /// takes.
+    pub(crate) fn within(&self) -> TokenStream {
+        let kernels = self.kernels;
+        match self.inputs.first() {
+            Some((_, ty, _)) => quote!(<#ty as #kernels::Placed>::In),
+            None => {
+                let generics = &self.generics;
+                quote!(Region<#generics>)
+            }
+        }
+    }
+
     /// The kinds the body's function takes, as the one value it takes them in: the type, and
     /// the function's parameter of it. A body that takes none has neither.
     pub(crate) fn kinds(&self) -> (TokenStream, TokenStream) {
@@ -298,8 +311,7 @@ impl<'a> Body<'a> {
 
     /// Where a value of the region lies: its place in the region's buffer.
     fn lies(&self, value: &TokenStream) -> TokenStream {
-        let kernels = self.kernels;
-        quote!(region.at(#kernels::launch::Bytes::new(<#value as #kernels::Placed>::AT)))
+        quote!(region.of::<#value>())
     }
 
     /// Which layer `[layer]` is where a block's launch reads it: the loop's, the one after
@@ -533,7 +545,7 @@ impl<'a> Body<'a> {
                         {
                             let layer = self.layer(name.at.as_ref());
                             of.push(quote! {
-                                weights.at(#kernels::launch::Bytes::new(<#ty>::at::<D>(#layer)))
+                                weights.layer::<#ty>(#kernels::launch::Layer::new(#layer))
                             });
                         }
                         _ => of.push(self.lies(&ty)),
@@ -790,6 +802,7 @@ impl Body<'_> {
         let written =
             (self.values.iter()).map(|(ty, shape, doc, buffer)| (ty, shape, doc.clone(), buffer));
         let kernels = self.kernels;
+        let within = self.within();
         let values = written.chain(own).map(|(ty, shape, doc, buffer)| {
             quote! {
                 #[doc = #doc]
@@ -813,7 +826,10 @@ impl Body<'_> {
                 where
                     #bounds
                 {
-                    const AT: u64 = Region::<#generics>::PLACED.0[#buffer];
+                    type In = #within;
+                    const AT: #kernels::launch::Bytes = #kernels::launch::Bytes::new(
+                        Region::<#generics>::PLACED.0[#buffer],
+                    );
                 }
             }
         });
@@ -908,7 +924,8 @@ impl Body<'_> {
         }
         // The values it takes are the first listed, each where the body that wrote it placed
         // it.
-        let given = (self.inputs.iter()).map(|(_, ty, _)| quote!(<#ty as #kernels::Placed>::AT));
+        let given =
+            (self.inputs.iter()).map(|(_, ty, _)| quote!(<#ty as #kernels::Placed>::AT.get()));
         let align = quote!(<D as #kernels::Device>::ALIGN);
         let placed = match self.inputs.is_empty() {
             true => quote!(Self::place(&Self::BUFFERS, &Self::SHARED, #align)),

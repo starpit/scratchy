@@ -106,9 +106,30 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const COLS: u64;
         }
 
-        /// A value that lies in an inference's region: where, from the region's start.
+        /// A value that lies in a region: whose buffer it is, and where from its start.
         pub trait Placed: Value {
-            const AT: u64;
+            type In;
+            const AT: crate::launch::Bytes;
+        }
+
+        /// What lies in the buffer held for `In` a layer at a time: where its first layer's
+        /// lies, and how far apart its layers are.
+        pub trait Layered<In> {
+            const AT: crate::launch::Bytes;
+            const STRIDE: crate::launch::Bytes;
+        }
+
+        /// What holds the buffer of `Of`, and at what size.
+        pub trait Holds<Of> {
+            const BYTES: crate::launch::Bytes;
+        }
+
+        /// What is held a layer at a time and bound by the table of its chunks' addresses:
+        /// its layers, a layer's size and a chunk's.
+        pub trait Chunks {
+            const LAYERS: crate::launch::Layers;
+            const BYTES: crate::launch::Bytes;
+            const CHUNK: crate::launch::Bytes;
         }
 
         /// A number a claim reads off the forward, such as an `eps`.

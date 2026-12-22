@@ -296,8 +296,14 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         true => quote!(),
         false => quote!(S: #(#facts)+*,),
     };
+    // Every value it takes lies in one region: the first's.
+    let within = body.within();
+    let placed = taken.iter().enumerate().map(|(at, taken)| match at {
+        0 => quote!(#taken: #kernels::Placed,),
+        _ => quote!(#taken: #kernels::Placed<In = #within>,),
+    });
     let bounds = quote! {
-        #(#taken: #kernels::Placed,)*
+        #(#placed)*
         #woven
         D: #kernels::Device,
     };
@@ -349,7 +355,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         pub fn #function<#generics>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer,
+            region: &#kernels::launch::Buffer<#within>,
             #takes_kinds
         )
         where

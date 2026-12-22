@@ -767,30 +767,26 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                  the one the layers share where it is scratch.",
                 store.name
             );
-            // The layers share a scratch buffer, so its one place is every layer's.
-            let (taken, layer, offset) = match store.scratch {
-                true => (
-                    quote!(_layer),
-                    quote!(crate::launch::Layer::new(0)),
-                    quote!(0),
-                ),
-                false => (
-                    quote!(layer),
-                    quote!(layer),
-                    quote!(layer.get() * <#ty<F>>::BYTES),
-                ),
-            };
             match store.chunks {
                 Some(_) => {
-                    fields.push(quote!(#field: crate::launch::Chunked));
-                    made.push(quote! {
-                        #field: crate::launch::Chunked::hold(
-                            gpu,
-                            crate::launch::Layers::new(<#ty<F>>::LAYERS),
-                            crate::launch::Bytes::new(<#ty<F>>::BYTES),
-                            crate::launch::Bytes::new(<#ty<F>>::CHUNK * <#ty<F>>::ROW_BYTES),
-                        )?
+                    stored.push(quote! {
+                        impl<F: #facts> crate::Chunks for #ty<F> {
+                            const LAYERS: crate::launch::Layers =
+                                crate::launch::Layers::new(<#ty<F>>::LAYERS);
+                            const BYTES: crate::launch::Bytes =
+                                crate::launch::Bytes::new(<#ty<F>>::BYTES);
+                            const CHUNK: crate::launch::Bytes = crate::launch::Bytes::new(
+                                <#ty<F>>::CHUNK * <#ty<F>>::ROW_BYTES,
+                            );
+                        }
                     });
+                    fields.push(quote!(#field: crate::launch::Chunked<#ty<F>>));
+                    made.push(quote!(#field: crate::launch::Chunked::hold(gpu)?));
+                    // The layers share a scratch buffer's one table.
+                    let (taken, layer) = match store.scratch {
+                        true => (quote!(_layer), quote!(crate::launch::Layer::new(0))),
+                        false => (quote!(layer), quote!(layer)),
+                    };
                     bound.push(quote! {
                         #[doc = #doc]
                         pub fn #field(&self, #taken: crate::launch::Layer) -> crate::launch::Address {
@@ -799,17 +795,29 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     });
                 }
                 None => {
-                    fields.push(quote!(#field: crate::launch::Buffer));
-                    made.push(quote! {
-                        #field: crate::launch::Buffer::hold(
-                            gpu,
-                            crate::launch::Bytes::new(<#ty<F>>::LAYERS * <#ty<F>>::BYTES),
-                        )?
+                    // The layers share a scratch buffer, so its one place is every layer's.
+                    let stride = match store.scratch {
+                        true => quote!(0),
+                        false => quote!(<#ty<F>>::BYTES),
+                    };
+                    stored.push(quote! {
+                        impl<F: #facts> crate::Holds<#ty<F>> for #ty<F> {
+                            const BYTES: crate::launch::Bytes =
+                                crate::launch::Bytes::new(<#ty<F>>::LAYERS * <#ty<F>>::BYTES);
+                        }
+
+                        impl<F: #facts> crate::Layered<#ty<F>> for #ty<F> {
+                            const AT: crate::launch::Bytes = crate::launch::Bytes::new(0);
+                            const STRIDE: crate::launch::Bytes =
+                                crate::launch::Bytes::new(#stride);
+                        }
                     });
+                    fields.push(quote!(#field: crate::launch::Buffer<#ty<F>>));
+                    made.push(quote!(#field: crate::launch::Buffer::hold::<#ty<F>>(gpu)?));
                     bound.push(quote! {
                         #[doc = #doc]
-                        pub fn #field(&self, #taken: crate::launch::Layer) -> crate::launch::Address {
-                            self.#field.at(crate::launch::Bytes::new(#offset))
+                        pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.layer::<#ty<F>>(layer)
                         }
                     });
                 }

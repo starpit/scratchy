@@ -694,12 +694,18 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 {
                     /// Which of the forward's weights it is.
                     pub const WEIGHT: usize = #index;
+                }
 
-                    /// Where `layer`'s tensor of it lies in the weights' buffer, on a device.
-                    pub const fn at<D: #kernels::Device>(layer: u64) -> u64 {
-                        let (offset, stride) = Weights::<C, Q, D>::LAID.0[#index];
-                        offset + layer * stride
-                    }
+                impl<C, Q, D> #kernels::Layered<Weights<C, Q, D>> for #ty<C, Q>
+                where
+                    #of_checkpoint
+                    #of_quant
+                    D: #kernels::Device,
+                {
+                    const AT: #kernels::launch::Bytes =
+                        #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].0);
+                    const STRIDE: #kernels::launch::Bytes =
+                        #kernels::launch::Bytes::new(Weights::<C, Q, D>::LAID.0[#index].1);
                 }
             }
         });
@@ -778,8 +784,8 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         pub fn #name<C, Q, S, D>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer,
-            weights: &#kernels::launch::Buffer,
+            region: &#kernels::launch::Buffer<Region<C, Q, S, D>>,
+            weights: &#kernels::launch::Buffer<Weights<C, Q, D>>,
             #takes_kinds
         )
         where

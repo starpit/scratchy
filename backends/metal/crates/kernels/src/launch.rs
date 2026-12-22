@@ -4,6 +4,7 @@
 //! a grid ([`Launcher`]); a generated state holds its buffers here ([`Buffer`], [`Chunked`]).
 //! Everything that says which kernel, which address and which grid is generated.
 
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use dispatch2::DispatchData;
@@ -38,6 +39,10 @@ pub struct Bytes(u64);
 impl Bytes {
     pub const fn new(bytes: u64) -> Self {
         Self(bytes)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
     }
 }
 
@@ -180,7 +185,7 @@ impl Gpu {
     /// Wire every buffer held so far, and bind every place of the argument table to
     /// `resident`, one of them: a kernel's signature may leave a place unbound, and an unbound
     /// one faults on some drivers.
-    pub fn wire(&self, resident: &Buffer) {
+    pub fn wire<Of>(&self, resident: &Buffer<Of>) {
         // SAFETY: `commit` of `MTLResidencySet`, sent to the set.
         unsafe {
             let _: () = msg_send![self.residency.0.as_ptr(), commit];
@@ -226,19 +231,25 @@ impl Gpu {
 /// A kernel compiled for one use.
 pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 
-/// A buffer the host and the kernels share, wired.
-pub struct Buffer {
+/// A buffer the host and the kernels share, wired, held for `Of`: what lies in it, and
+/// where, are consts of the types that say they lie in `Of`'s buffer.
+pub struct Buffer<Of> {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     address: u64,
+    of: PhantomData<fn() -> Of>,
 }
 
-impl Buffer {
-    /// A buffer of `bytes` on `gpu`.
-    pub fn hold(gpu: &Gpu, bytes: Bytes) -> Result<Self, Failure> {
+impl<Of> Buffer<Of> {
+    /// `Of`'s buffer on `gpu`, at the size `By` holds it at.
+    pub fn hold<By: crate::Holds<Of>>(gpu: &Gpu) -> Result<Self, Failure> {
+        Self::sized(gpu, By::BYTES.0)
+    }
+
+    fn sized(gpu: &Gpu, bytes: u64) -> Result<Self, Failure> {
         let buffer = gpu
             .device
             .newBufferWithLength_options(
-                bytes.0.max(SMALLEST) as usize,
+                bytes.max(SMALLEST) as usize,
                 MTLResourceOptions::StorageModeShared,
             )
             .ok_or(Failure::Buffer)?;
@@ -247,12 +258,21 @@ impl Buffer {
             let _: () = msg_send![gpu.residency.0.as_ptr(), addAllocation: object(&buffer)];
         }
         let address = buffer.gpuAddress();
-        Ok(Self { buffer, address })
+        Ok(Self {
+            buffer,
+            address,
+            of: PhantomData,
+        })
     }
 
-    /// The address `bytes` into it.
-    pub fn at(&self, bytes: Bytes) -> Address {
-        Address(self.address + bytes.0)
+    /// Where the value `T` lies.
+    pub fn of<T: crate::Placed<In = Of>>(&self) -> Address {
+        Address(self.address + T::AT.0)
+    }
+
+    /// Where `layer`'s `T` lies.
+    pub fn layer<T: crate::Layered<Of>>(&self, layer: Layer) -> Address {
+        Address(self.address + T::AT.0 + layer.0 * T::STRIDE.0)
     }
 
     /// The buffer itself, for the host to write and read.
@@ -261,26 +281,27 @@ impl Buffer {
     }
 }
 
-/// Rows a kernel binds as the table of their chunks' addresses, a table a layer.
-pub struct Chunked {
+/// `Of`'s rows, which a kernel binds as the table of their chunks' addresses, a table a layer.
+pub struct Chunked<Of> {
     /// Held for the addresses its table names.
-    _rows: Buffer,
-    table: Buffer,
+    _rows: Buffer<Of>,
+    table: Buffer<Of>,
     /// The size of one layer's table.
     layer: u64,
 }
 
-impl Chunked {
-    /// Each of `layers` holds `bytes`, addressed in chunks of `chunk`.
-    pub fn hold(gpu: &Gpu, layers: Layers, bytes: Bytes, chunk: Bytes) -> Result<Self, Failure> {
-        let chunks = bytes.0.div_ceil(chunk.0);
+impl<Of: crate::Chunks> Chunked<Of> {
+    /// Each of `Of`'s layers holds its bytes, addressed in its chunks.
+    pub fn hold(gpu: &Gpu) -> Result<Self, Failure> {
+        let (layers, bytes, chunk) = (Of::LAYERS.0, Of::BYTES.0, Of::CHUNK.0);
+        let chunks = bytes.div_ceil(chunk);
         let layer = chunks * size_of::<u64>() as u64;
-        let rows = Buffer::hold(gpu, Bytes(layers.0 * bytes.0))?;
-        let table = Buffer::hold(gpu, Bytes(layers.0 * layer))?;
+        let rows = Buffer::<Of>::sized(gpu, layers * bytes)?;
+        let table = Buffer::<Of>::sized(gpu, layers * layer)?;
         let entries = table.buffer.contents().as_ptr().cast::<u64>();
-        for at in 0..layers.0 {
+        for at in 0..layers {
             for chunk_at in 0..chunks {
-                let address = rows.address + at * bytes.0 + chunk_at * chunk.0;
+                let address = rows.address + at * bytes + chunk_at * chunk;
                 // SAFETY: the entry lies inside the table, which holds `chunks` addresses a
                 // layer and is shared memory aligned for one.
                 unsafe {
@@ -299,7 +320,7 @@ impl Chunked {
 
     /// The table of `layer`'s chunks.
     pub fn table(&self, layer: Layer) -> Address {
-        self.table.at(Bytes(layer.0 * self.layer))
+        Address(self.table.address + layer.0 * self.layer)
     }
 }
 

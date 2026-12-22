@@ -22,10 +22,11 @@
 //!   forward returns under the names the output takes. An output that takes a value its
 //!   forward does not return does not compile. The output's first use waits for the forward's
 //!   launches: that is its own region's `BARRIERS`, nothing stated here;
-//! - **the type `Chat<C, Q, W, D>`** and its consts: its region's size (the larger of where
-//!   the forward's values end and where the output's do among them), its weights' size, how
-//!   many launches the forward runs, and `LAUNCHES`, every launch of the two as the device's
-//!   compiler builds it: the build's instance list.
+//! - **the type `Chat<C, Q, W, D>`**: it holds the forward's region (at the larger of where
+//!   the forward's values end and where the output's do among them) and the weights' buffer,
+//!   the target's `Holds` of each, so a buffer of either is held at that size and no other.
+//!   Its consts are how many launches the forward runs, and `LAUNCHES`, every launch of the
+//!   two as the device's compiler builds it: the build's instance list.
 
 use std::path::PathBuf;
 
@@ -267,6 +268,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         kinds(&output_mod, &output_kinds),
     );
     let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
+    let forward_weights = quote!(#forward_mod::Weights::<C, Q, D>);
     let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
     Ok(quote! {
         #(const _: &[u8] = include_bytes!(#tracked);)*
@@ -296,8 +298,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub fn #function<C, Q, W, D>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer,
-            weights: &#kernels::launch::Buffer,
+            region: &#kernels::launch::Buffer<#forward_region>,
+            weights: &#kernels::launch::Buffer<#forward_weights>,
             held: &Held<C, W>,
         )
         where
@@ -326,14 +328,6 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         where
             #bounds
         {
-            /// The size of its one region: where the last of the forward's values ends, or
-            /// the last of the output's among them.
-            pub const REGION: u64 = {
-                let (forward, output) = (#forward_region::PLACED.1, #output_region::PLACED.1);
-                if forward > output { forward } else { output }
-            };
-            /// The size of its weights' one buffer.
-            pub const WEIGHTS: u64 = #forward_mod::Weights::<C, Q, D>::LAID.1;
             /// How many launches the forward runs: its pipelines are the first of the step's.
             pub const FORWARD: usize = {
                 let places = #forward_region::PLACES;
@@ -351,6 +345,27 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 &'static [(&'static str, f64)],
                 &'static [(&'static str, bool)],
             )]; 2] = [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
+        }
+
+        /// It holds its one region at where the last of the forward's values ends, or the
+        /// last of the output's among them.
+        impl<C, Q, W, D> #kernels::Holds<#forward_region> for #name<C, Q, W, D>
+        where
+            #bounds
+        {
+            const BYTES: #kernels::launch::Bytes = {
+                let (forward, output) = (#forward_region::PLACED.1, #output_region::PLACED.1);
+                #kernels::launch::Bytes::new(if forward > output { forward } else { output })
+            };
+        }
+
+        /// It holds its weights' one buffer at the size the forward lays them in.
+        impl<C, Q, W, D> #kernels::Holds<#forward_weights> for #name<C, Q, W, D>
+        where
+            #bounds
+        {
+            const BYTES: #kernels::launch::Bytes =
+                #kernels::launch::Bytes::new(#forward_weights::LAID.1);
         }
     })
 }
