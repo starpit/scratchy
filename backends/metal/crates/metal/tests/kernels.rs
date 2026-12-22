@@ -11,6 +11,7 @@ use scratchy_target_metal::AppleGpu;
 use scratchy_target_metal::kernels::elementwise::ResidualAdd;
 use scratchy_target_metal::kernels::embed::{Embed, EmbedY};
 use scratchy_target_metal::kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
+use scratchy_target_metal::kernels::fused_gate_up_silu_mul::{GateUpRow, GateUpRowY, GateUpTile};
 use scratchy_target_metal::kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
 use scratchy_target_metal::kernels::rmsnorm::{Rmsnorm, rmsnorm};
 use scratchy_target_metal::kernels::silu_mul::SiluMul;
@@ -339,4 +340,90 @@ fn residual_add_writes_in_place() {
         ]
     );
     assert_eq!(<Use as Kernel>::GRID.groups, [3, 1, 1]);
+}
+
+/// `mlp.gate_proj` or `mlp.up_proj`: `[intermediate_size, hidden_size]`.
+struct MlpProj;
+impl Value for MlpProj {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(C::INTERMEDIATE_SIZE);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+/// One token's gated MLP is one kernel: both projections and the activation, 384 threadgroups
+/// of four outputs, reading `gate_proj` and `up_proj` as one buffer.
+#[test]
+fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
+    type Y = GateUpRowY<Hidden, MlpProj, MlpProj>;
+    assert_eq!(
+        (<Y as Value>::ROWS, <Y as Value>::COLS),
+        (Extent::new(1), Extent::new(1536))
+    );
+    type Use = GateUpRow<Hidden, MlpProj, MlpProj, Y, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        (
+            "fused_gate_up_silu_mul",
+            "fused_gate_up_silu_mul_decode_bf16_specialized"
+        )
+    );
+    let named = |name, value| Constant { name, value };
+    assert_eq!(
+        key.constants,
+        [
+            named("FUSED_MLP_DECODE_M", Compiled::Uint(1)),
+            named("FUSED_MLP_DECODE_N", Compiled::Uint(1536)),
+            named("FUSED_MLP_DECODE_K", Compiled::Uint(576)),
+            named("FUSED_MLP_DECODE_IS_GELU", Compiled::Bool(false)),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            groups: [384, 1, 1],
+            threads: [256, 1, 1]
+        }
+    );
+    // Type parameters: x, gate, up, then y. Buffer 2 holds `gate`, then `up` directly after it.
+    let bound = |index, operand, role| Binding {
+        index,
+        operand,
+        role,
+    };
+    assert_eq!(
+        <Use as Kernel>::BINDINGS,
+        [
+            bound(0, 3, Role::Write),
+            bound(1, 0, Role::Read),
+            bound(2, 1, Role::Read),
+            bound(2, 2, Role::ReadAfter { of: 1 }),
+        ]
+    );
+}
+
+/// A 512-row prefill's gated MLP runs the tiled body: 48 by 16 tiles of 32. Exactly one of the
+/// two bodies claims a use.
+#[test]
+fn a_prefills_gated_mlp_runs_the_tiles() {
+    type Y = GateUpRowY<Prompt, MlpProj, MlpProj>;
+    type Use = GateUpTile<Prompt, MlpProj, MlpProj, Y, D>;
+    assert_eq!(
+        <Use as Kernel>::KEY.symbol,
+        "fused_gate_up_silu_mul_gemm_steel_bf16_specialized"
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            groups: [48, 16, 1],
+            threads: [128, 1, 1]
+        }
+    );
+    const {
+        assert!(<Use as Kernel>::REQUIRES);
+        assert!(!<GateUpRow<Prompt, MlpProj, MlpProj, Y, D> as Kernel>::REQUIRES);
+        type One = GateUpRowY<Hidden, MlpProj, MlpProj>;
+        assert!(<GateUpRow<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
+        assert!(!<GateUpTile<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
+    };
 }

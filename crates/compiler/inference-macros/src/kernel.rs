@@ -39,8 +39,9 @@
 //!   shader reads another (`int`, `uint`, `float`, `bool`). `NAME: uint = unset` is a constant
 //!   of the shader this kernel leaves unset: the shader reads its `NAME_SET` as false.
 //! - **`bind`** lists the buffers the kernel binds, each with its role: `read x`, `write y`, or
-//!   `write y in x` for a value written in place, in `x`'s buffer. A buffer's index is one past
-//!   the buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
+//!   `write y in x` for a value written in place, in `x`'s buffer. `read a + b` is one buffer the
+//!   kernel reads two operands from, `b` directly after `a`. A buffer's index is one past the
+//!   buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
@@ -102,6 +103,8 @@ struct Statement {
 /// A buffer's role.
 enum Role {
     Read,
+    /// Read from the buffer of the operand named, directly after it.
+    ReadAfter(Ident),
     Write,
     /// Written in the buffer of the operand named.
     WriteIn(Ident),
@@ -360,11 +363,33 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
             }
         };
         binds.push(Bind {
-            buffer,
+            buffer: buffer.clone(),
             index,
             role,
             operand,
         });
+        // `read a + b`: the operands that follow in the same buffer.
+        while input.peek(Token![+]) {
+            let plus: Token![+] = input.parse()?;
+            let Some(Bind {
+                role: Role::Read | Role::ReadAfter(_),
+                operand: before,
+                ..
+            }) = binds.last()
+            else {
+                return Err(Error::new(
+                    plus.span,
+                    "only a buffer the kernel reads holds several operands",
+                ));
+            };
+            let role = Role::ReadAfter(before.clone());
+            binds.push(Bind {
+                buffer: buffer.clone(),
+                index,
+                role,
+                operand: input.parse()?,
+            });
+        }
         if !input.is_empty() {
             input.parse::<Token![,]>()?;
         }
@@ -795,6 +820,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 ));
             }
             Role::Read => quote!(::scratchy_inference::kernel::Role::Read),
+            Role::ReadAfter(_) if written => {
+                return Err(Error::new(
+                    operand.span(),
+                    format!("`{buffer}` reads `{operand}`, which the kernel writes"),
+                ));
+            }
+            Role::ReadAfter(before) => {
+                let of = decl.index(before)?;
+                quote!(::scratchy_inference::kernel::Role::ReadAfter { of: #of })
+            }
             Role::Write | Role::WriteIn(_) if !written => {
                 return Err(Error::new(
                     operand.span(),

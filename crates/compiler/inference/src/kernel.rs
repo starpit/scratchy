@@ -104,6 +104,9 @@ pub struct Grid {
 pub enum Role {
     /// It reads the value.
     Read,
+    /// It reads the value from the buffer of the operand `of`, where it lies directly after it:
+    /// the kernel reads the two as one.
+    ReadAfter { of: usize },
     /// It writes the value, in a buffer of its own.
     Write,
     /// It writes the value in place: in the buffer of the operand `of`, which it overwrites.
