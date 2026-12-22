@@ -19,6 +19,3 @@ test-support = []
 [dependencies]
 syn = "3"
 proc-macro2 = "1"
-serde_json = { workspace = true }
-# The compiler ids the front end shares with the rest of the compiler.
-scratchy-tensors = { workspace = true }

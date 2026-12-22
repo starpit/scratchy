@@ -72,9 +72,6 @@ scratchy-serving-api = { workspace = true, optional = true }
 scratchy-core-model = { workspace = true }
 # Model downloads (`scr model pull`), so `fetch` only.
 scratchy-core-hub = { workspace = true, optional = true }
-# The compiled variants' dumps (`BackboneDumpRegistration`), which `model info` and its stem
-# completion walk.
-scratchy-forward-compiler = { workspace = true }
 # The model scope's compiled HF registry (`compiled_hf_registry()`), which `model names`
 # completes from. A target's binary turns it on (`features = ["model"]`).
 model = { package = "scratchy-models", path = "../../models/arch", optional = true, default-features = false }

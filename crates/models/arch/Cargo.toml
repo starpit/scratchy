@@ -739,8 +739,6 @@ hf-completions = ["dep:ureq", "dep:scratchy-tls"]
 scratchy-quantizations = { workspace = true }
 
 [build-dependencies]
-# The scope's metadata (`ScopeMetadata`), and the selected arches the registry resolves.
-scratchy-models-build = { path = "../build" }
 serde_json = { workspace = true }
 # The registry's Hub queries fan out on rayon (`hf_registry_build.rs`).
 rayon = { workspace = true }
