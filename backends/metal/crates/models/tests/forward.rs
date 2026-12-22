@@ -84,6 +84,29 @@ fn eight_rows_launch_mains_tape() {
     expect(&launched::<8, 17>(), &layer, "gemv_bf16_specialized");
 }
 
+/// A chunk of 512 rows of one sequence on a chip with the matrix unit: the commands of main's
+/// tape that run on such a step. The keys and values are staged, the keys roped once, and the
+/// attention runs on the matrix unit.
+#[test]
+fn a_chunk_launches_mains_prefill_tape() {
+    let layer = [
+        "gemm_nax_bf16_dense",
+        "gemm_bf16_blocked",
+        "gemm_bf16_blocked",
+        "rope_append_bf16_specialized",
+        "kv_stage_bf16",
+        "kv_stage_bf16",
+        "rope_once_nax_bf16",
+        "attention_nax_paged_bf16",
+        "gemm_nax_bf16_dense",
+        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+        "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
+        "gemm_nax_bf16_dense",
+        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+    ];
+    expect(&launched::<512, 17>(), &layer, "gemm_nax_bf16_dense");
+}
+
 /// The rotary table is a weight no tensor of the checkpoint is: a row a position the
 /// checkpoint may hold, a head wide, at the checkpoint's element, in the weights' one buffer.
 /// The loader fills it, and no step launches anything for it.
