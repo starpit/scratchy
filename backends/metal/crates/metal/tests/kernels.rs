@@ -72,7 +72,8 @@ fn rmsnorm_at_smollm2_135m() {
             bound(1, Role::Read)
         ]
     );
-    assert!(<Norm as Kernel>::REQUIRES);
+    // It states no `requires`: every use meets it.
+    const { assert!(<Norm as Kernel>::REQUIRES) };
 }
 
 /// What a launcher is handed: each use's key, in launch order.
