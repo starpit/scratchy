@@ -2589,7 +2589,6 @@ dependencies = [
  "scratchy-core-config",
  "scratchy-core-hub",
  "scratchy-core-model",
- "scratchy-forward-compiler",
  "scratchy-models",
  "scratchy-serving-api",
  "scratchy-tls",
@@ -2598,15 +2597,6 @@ dependencies = [
  "tracing",
  "ureq",
  "uuid",
-]
-
-[[package]]
-name = "scratchy-const-tokens"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde",
 ]
 
 [[package]]
@@ -2680,50 +2670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-forward-compiler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "inventory",
- "scratchy-core-config",
- "scratchy-ir",
- "scratchy-layers",
- "scratchy-state-decoder-gdn",
- "scratchy-tensors",
- "scratchy-vision",
- "serde_json",
-]
-
-[[package]]
-name = "scratchy-forward-compiler-frontend"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "scratchy-tensors",
- "serde_json",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "scratchy-forward-compiler-macro"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "regex",
- "scratchy-forward-compiler",
- "scratchy-forward-compiler-frontend",
- "scratchy-ir",
- "scratchy-state-decoder-gdn",
- "scratchy-subtile",
- "scratchy-tensors",
- "serde_json",
- "syn 3.0.10",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "scratchy-golden-hash"
 version = "0.1.0"
 
@@ -2743,13 +2689,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-ir"
+name = "scratchy-inference"
+version = "0.1.0"
+
+[[package]]
+name = "scratchy-inference-macros"
 version = "0.1.0"
 dependencies = [
- "scratchy-layers",
- "scratchy-state-decoder-gdn",
- "scratchy-tensors",
- "scratchy-tp-world",
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2772,24 +2722,10 @@ dependencies = [
 name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
- "rayon",
- "scratchy-models-build",
+ "half",
+ "scratchy-inference",
+ "scratchy-inference-macros",
  "scratchy-quantizations",
- "scratchy-tls",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "scratchy-models-build"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "rayon",
- "scratchy-core-model",
- "scratchy-forward-compiler-macro",
- "scratchy-hf-hub-downloader",
- "serde_json",
 ]
 
 [[package]]
@@ -2831,7 +2767,6 @@ dependencies = [
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-core-model",
- "scratchy-forward-compiler",
  "scratchy-quantizations",
  "scratchy-serving-engine",
  "scratchy-serving-scheduler",
@@ -2928,17 +2863,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-subtile"
-version = "0.1.0"
-dependencies = [
- "half",
- "scratchy-ir",
- "scratchy-tensors",
- "scratchy-tp-world",
- "serde_json",
-]
-
-[[package]]
 name = "scratchy-target-metal"
 version = "0.1.0"
 dependencies = [
@@ -2957,12 +2881,10 @@ dependencies = [
  "rayon",
  "safetensors",
  "scratchy-core-common",
- "scratchy-forward-compiler",
- "scratchy-ir",
+ "scratchy-inference-macros",
  "scratchy-layers",
  "scratchy-quantizations",
  "scratchy-state-decoder-gdn",
- "scratchy-subtile",
  "scratchy-tensors",
  "scratchy-vision",
  "serde",
@@ -2988,24 +2910,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-target-metal-compiler"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "scratchy-const-tokens",
- "scratchy-forward-compiler",
- "scratchy-forward-compiler-frontend",
- "scratchy-forward-compiler-macro",
- "scratchy-ir",
- "scratchy-subtile",
- "scratchy-target-metal",
- "scratchy-tensors",
- "serde",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "scratchy-target-metal-models"
 version = "0.1.0"
 dependencies = [
@@ -3016,17 +2920,13 @@ dependencies = [
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-core-model",
- "scratchy-forward-compiler",
- "scratchy-forward-compiler-macro",
  "scratchy-golden-hash",
  "scratchy-hf-hub-downloader",
  "scratchy-layers",
  "scratchy-models",
- "scratchy-models-build",
  "scratchy-quantizations",
  "scratchy-state-decoder-gdn",
  "scratchy-target-metal",
- "scratchy-target-metal-compiler",
  "scratchy-tensors",
  "scratchy-vision",
  "serde_json",
@@ -3048,7 +2948,6 @@ dependencies = [
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-core-model",
- "scratchy-forward-compiler",
  "scratchy-serving-engine",
  "scratchy-serving-scheduler",
  "scratchy-serving-worker",
@@ -3089,10 +2988,6 @@ dependencies = [
  "rustls-webpki",
  "zeroize",
 ]
-
-[[package]]
-name = "scratchy-tp-world"
-version = "0.1.0"
 
 [[package]]
 name = "scratchy-vision"

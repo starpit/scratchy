@@ -2,6 +2,7 @@
 //! The inference macros. Each one turns the declaration of one axis into Rust types.
 
 mod checkpoint;
+mod device;
 mod state;
 
 /// `checkpoint!("<arch>")`: the arch's `Checkpoint` trait, and one type per
@@ -19,6 +20,16 @@ pub fn checkpoint(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn state(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match state::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `device! { Name<const …> { FACT: Type = expr, … } }`: the device type, and the target's
+/// `Device` trait with one const per fact.
+#[proc_macro]
+pub fn device(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match device::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }
