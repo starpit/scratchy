@@ -38,6 +38,9 @@
   procmacro expansion."
 - "you captured that this replaces the FUF->tape path, right? it's ok to break the build while we
   shift over"
+- Owner, 12-22: "the plan is probably misleading on quant!... quant! and checkpoint! purely turn
+  the json files into rust types. then forward! turns the forward into a rust function that is
+  generic over Checkpoint and Quant."
 
 ## The axes
 
@@ -216,8 +219,10 @@ model, per point or per instance.
     its values as a const. The arch's defaults (`arch.json`) and derived facts (`head_dim` where
     the config omits it) are const expressions in that generated code, evaluated by rustc. The
     weight shapes in `weights.json` are const expressions over the same consts.
-  - **Quant preset → `Quant`.** Each preset in scope becomes a generated Rust type implementing
-    `Quant`, giving each weight's storage as a type. Step 2 is dense bf16.
+  - **Quant preset → `Quant`.** Each preset JSON in scope becomes a generated Rust type
+    implementing `Quant`, carrying what its JSON states and nothing else. `quant!` knows no
+    forward and no weight list: which storage a weight of the forward gets is resolved by
+    `forward!`, whose function is generic over `Checkpoint` and `Quant`. Step 2 is dense bf16.
   - Each workload point of `W` is a type, carrying tokens per step and the rest.
 
   The JSON is read once, only to emit these types. Nothing reads a config at run time, and
@@ -425,9 +430,11 @@ hand.
      JSON omits is a rustc error at that impl.
    - **`null` and object values** such as `rope_scaling` are not generated here. Their form is
      decided when the op that reads them is claimed.
-   - **`quant!` is its own commit, 2b.** It emits the `Quant` trait (each weight's storage as an
-     associated type) and one type per preset in scope. Step 2 is dense: each weight is stored as
-     the checkpoint's `Elem`. Its storage types get their own spec in 2b.
+   - **`quant!` is its own commit, 2b.** Like `checkpoint!`, it purely turns JSON into Rust
+     types (owner, 12-22): the `Quant` trait and one type per preset JSON in scope, each carrying
+     what its JSON states. It does not name the forward's weights or assign them storage; that is
+     `forward!`'s, generic over `Checkpoint` and `Quant`. Step 2 is dense, where each weight is
+     stored as the checkpoint's `Elem`.
    - **Config files** are every `configs/<arch>/*.json` except `arch.json`, `weights.json` and
      `quantizations.json`. A type's name is its stem in UpperCamelCase (`Smollm2_135m` for
      `smollm2-135m`), and a const's name is its key in SCREAMING_SNAKE_CASE. Integers become
