@@ -21,10 +21,49 @@ pub trait State {
     const PARTS: &'static [Part];
 }
 
-/// One part of a state: one row's shape for [`Rows`], the whole value's for [`Fixed`].
+/// One part of a state: one row's shape for [`Rows`], the whole value's for [`Fixed`], and the
+/// buffers it is held in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Part {
     pub shape: &'static [crate::Extent],
+    /// The buffers that keep it from one step to the next, each layer its own: what the pool is
+    /// sized from.
+    pub kept: &'static [Store],
+    /// The buffers that hold it within one layer of one step, written and read by that layer's
+    /// kernels and free to the next layer: coloring places these with the forward's values.
+    pub scratch: &'static [Store],
+}
+
+/// One buffer of a part: what it holds of one row for [`Rows`], of the whole value for
+/// [`Fixed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Store {
+    pub shape: &'static [crate::Extent],
+    /// The size of one element.
+    pub elem: Bytes,
+}
+
+/// A size in bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bytes(u64);
+
+impl Bytes {
+    /// The size of one `T`.
+    pub const fn of<T>() -> Self {
+        Self(core::mem::size_of::<T>() as u64)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// One buffer of a state's part, as a type: `state!` emits one per buffer a part states, and a
+/// kernel that binds the buffer names it.
+pub trait Stored {
+    /// What one element is stored as.
+    type Elem;
+    const STORE: Store;
 }
 
 /// [`State::Kind`]: [`Rows`] or [`Fixed`].

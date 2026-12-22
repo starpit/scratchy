@@ -78,7 +78,19 @@ fn a_latent_cache_is_one_row_of_two_parts() {
     const ROPE: [Extent; 1] = [Extent::new(64)];
     assert_eq!(
         <S as State>::PARTS,
-        [Part { shape: &LATENT }, Part { shape: &ROPE }]
+        [
+            // The latent state's buffers are not stated yet: its carrier is not rebuilt.
+            Part {
+                shape: &LATENT,
+                kept: &[],
+                scratch: &[],
+            },
+            Part {
+                shape: &ROPE,
+                kept: &[],
+                scratch: &[],
+            }
+        ]
     );
     same::<<S as State>::Retention, All>();
     same::<<S as State>::Storage, Narrowest>();
@@ -123,6 +135,7 @@ impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
+    type Act = C::Elem;
 }
 
 /// An MTP head's KV cache is the one `Kv` kind, at the head's own facts: qwen3.5-35b-a3b's head

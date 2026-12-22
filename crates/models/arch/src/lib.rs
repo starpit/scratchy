@@ -10,9 +10,20 @@ pub mod state {
     scratchy_inference_macros::state! {
         Kv: Rows {
             layers: num_hidden_layers,
+            // A row is kept coded: a head's `head_dim` codes and the one scale they share. A
+            // layer's kernels also hold the rows a step reads at the activations' element,
+            // which the next layer overwrites.
             parts: {
-                keys: [num_key_value_heads, head_dim],
-                values: [num_key_value_heads, head_dim],
+                keys: [num_key_value_heads, head_dim] {
+                    codes: [num_key_value_heads, head_dim] of i8,
+                    scales: [num_key_value_heads] of f32,
+                    scratch staged: [num_key_value_heads, head_dim] of act,
+                },
+                values: [num_key_value_heads, head_dim] {
+                    codes: [num_key_value_heads, head_dim] of i8,
+                    scales: [num_key_value_heads] of f32,
+                    scratch staged: [num_key_value_heads, head_dim] of act,
+                },
             },
             storage: Narrowest,
             retention: All,

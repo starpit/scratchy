@@ -850,7 +850,7 @@ impl Decl {
 }
 
 /// An element type a declaration names.
-fn elem_type(elem: &Ident) -> Result<TokenStream> {
+pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
     match elem.to_string().as_str() {
         "f16" => Ok(quote!(::half::f16)),
         "bf16" => Ok(quote!(::half::bf16)),
