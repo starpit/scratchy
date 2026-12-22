@@ -30,11 +30,16 @@ use quote::{format_ident, quote};
 use serde_json::Value;
 use syn::{Error, LitStr, Result};
 
-/// The files of `configs/<arch>/` that are not a checkpoint's config.
-const NOT_CONFIGS: [&str; 3] = ["arch.json", "weights.json", "quantizations.json"];
+/// Whether a file of `configs/<arch>/` is one of those that are not a checkpoint's config.
+fn not_config(file: &str) -> bool {
+    matches!(file, "arch.json" | "weights.json" | "quantizations.json")
+        || file.ends_with(".overrides.json")
+}
 
-/// The keys that state a quant, which a checkpoint's config does not.
-const QUANT_KEYS: [&str; 3] = ["scheme", "quantization", "quantization_config"];
+/// Whether a key states a quant, which a checkpoint's config does not.
+fn states_quant(key: &str) -> bool {
+    matches!(key, "scheme" | "quantization" | "quantization_config")
+}
 
 /// Merge `overlay` onto `base`: where both are objects, key by key; elsewhere the overlay's
 /// value replaces the base's.
@@ -128,7 +133,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let arch_path = dir.join("arch.json");
     // An arch with nothing to declare has no `arch.json`.
     let arch_json = match arch_path.is_file() {
-        true => read(&arch_path).map_err(&fail)?,
+        true => read(&arch_path).map_err(|e| fail(e.to_string()))?,
         false => Value::Object(serde_json::Map::new()),
     };
     let params = params(&arch_json).map_err(|e| fail(format!("{}: {e}", arch_path.display())))?;
@@ -137,7 +142,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let weights_path = dir.join("weights.json");
     let mut named: BTreeSet<String> = BTreeSet::new();
     if weights_path.is_file() {
-        names(&read(&weights_path).map_err(&fail)?, &mut named);
+        names(
+            &read(&weights_path).map_err(|e| fail(e.to_string()))?,
+            &mut named,
+        );
     }
 
     // The arch's own configs, then those of the archs whose checkpoints it ships in
@@ -173,7 +181,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| !NOT_CONFIGS.contains(&n) && !n.ends_with(".overrides.json"))
+                    .is_some_and(|n| !not_config(n))
             });
         paths.extend(found.map(|p| (home.clone(), p)));
     }
@@ -184,8 +192,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         let stem = (path.file_stem().and_then(|s| s.to_str()))
             .ok_or_else(|| fail(format!("{}: not a UTF-8 file name", path.display())))?
             .to_string();
-        let mut json = read(&path).map_err(&fail)?;
-        if let Some(quant) = QUANT_KEYS.iter().find(|key| json.get(**key).is_some()) {
+        let mut json = read(&path).map_err(|e| fail(e.to_string()))?;
+        let stated = json
+            .as_object()
+            .into_iter()
+            .flat_map(|stated| stated.keys());
+        if let Some(quant) = { stated }.find(|key| states_quant(key)) {
             return Err(fail(format!(
                 "{}: a checkpoint's config states no quant, and this one has `{quant}`; a \
                  quantized checkpoint is its dense config and a preset",
@@ -198,7 +210,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             drifts.push(dir.join(format!("{stem}.overrides.json")));
         }
         for overrides in drifts.into_iter().filter(|p| p.is_file()) {
-            deep_merge(&mut json, &read(&overrides).map_err(&fail)?);
+            deep_merge(
+                &mut json,
+                &read(&overrides).map_err(|e| fail(e.to_string()))?,
+            );
             drift.push(overrides);
         }
         let json = normalize(json, &aliases);
@@ -660,15 +675,17 @@ enum Source {
     LenOf(String),
 }
 
-fn params(arch_json: &Value) -> std::result::Result<Vec<Param>, String> {
+fn params(arch_json: &Value) -> Result<Vec<Param>> {
     let Some(list) = arch_json.get("params") else {
         return Ok(Vec::new());
     };
-    let list = list.as_array().ok_or("`params` is not a list")?;
+    let list = list
+        .as_array()
+        .ok_or_else(|| crate::said("`params` is not a list"))?;
     let mut out = Vec::new();
     for entry in list {
         let name = (entry.get("name").and_then(Value::as_str))
-            .ok_or("a `params` entry has no `name`")?
+            .ok_or_else(|| crate::said("a `params` entry has no `name`"))?
             .to_string();
         let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
         let source = match (
@@ -682,14 +699,16 @@ fn params(arch_json: &Value) -> std::result::Result<Vec<Param>, String> {
                 default: entry.get("default").and_then(Value::as_u64),
             },
             (None, Some(expr), None, None) => Source::Expr(expr),
-            (None, None, Some(value), None) => Source::Value(value.as_u64().ok_or(format!(
-                "`params` field `{name}`: `value` is not an unsigned integer"
-            ))?),
+            (None, None, Some(value), None) => Source::Value(value.as_u64().ok_or_else(|| {
+                crate::said(format!(
+                    "`params` field `{name}`: `value` is not an unsigned integer"
+                ))
+            })?),
             (None, None, None, Some(path)) => Source::LenOf(path),
             _ => {
-                return Err(format!(
+                return Err(crate::said(format!(
                     "`params` field `{name}` states one of `from`, `expr`, `value` and `len_of`"
-                ));
+                )));
             }
         };
         let replaces = entry
@@ -716,8 +735,8 @@ fn at_segment<'a>(at: &'a Value, segment: &str) -> Option<&'a Value> {
 /// A `params` expression as a const expression of the trait: a name is that field, with
 /// integers, `+ - * /` (`//` is `/`: the floor quotient), parentheses and `sqrt(x)`, an exact
 /// integer root.
-fn param_expr(src: &str) -> std::result::Result<TokenStream, String> {
-    fn tokens(e: &syn::Expr) -> std::result::Result<TokenStream, String> {
+fn param_expr(src: &str) -> Result<TokenStream> {
+    fn tokens(e: &syn::Expr) -> Result<TokenStream> {
         match e {
             syn::Expr::Path(p) if p.path.get_ident().is_some() => {
                 let field = const_ident(&p.path.segments[0].ident.to_string());
@@ -752,12 +771,14 @@ fn param_expr(src: &str) -> std::result::Result<TokenStream, String> {
                     root
                 }))
             }
-            _ => Err("not a name, an integer, `+ - * /`, parentheses or `sqrt(x)`".to_string()),
+            _ => Err(crate::said(
+                "not a name, an integer, `+ - * /`, parentheses or `sqrt(x)`",
+            )),
         }
     }
     let parsed: syn::Expr = syn::parse_str(&src.replace("//", "/"))
-        .map_err(|e| format!("`{src}` is not an expression: {e}"))?;
-    tokens(&parsed).map_err(|e| format!("`{src}`: {e}"))
+        .map_err(|e| crate::said(format!("`{src}` is not an expression: {e}")))?;
+    tokens(&parsed).map_err(|e| crate::said(format!("`{src}`: {e}")))
 }
 
 /// Every name beneath `v`: the identifiers of its strings (a weight's shape is a list of dim
@@ -778,9 +799,10 @@ fn names(v: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-pub(crate) fn read(path: &Path) -> std::result::Result<Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+pub(crate) fn read(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| crate::said(format!("{}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| crate::said(format!("{}: {e}", path.display())))
 }
 
 /// `arch.json`'s `key`, a map of strings.

@@ -64,20 +64,6 @@ impl Layer {
     pub const fn new(layer: u64) -> Self {
         Self(layer)
     }
-
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// A buffer's place in a kernel's signature.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Index(u32);
-
-impl Index {
-    pub const fn new(index: u32) -> Self {
-        Self(index)
-    }
 }
 
 /// Where a kernel reads or writes: an address inside a buffer held here, wired for as long as
@@ -346,12 +332,14 @@ impl Launcher<'_> {
         self.encoder.setComputePipelineState(&pipeline.0);
     }
 
-    /// Bind the buffer `index` of the kernel's signature.
-    pub fn bind(&mut self, index: Index, at: Address) {
-        // SAFETY: `at` is inside a live, wired buffer (`Address`), and `index` is a binding of
-        // the kernel's signature, below the table's size.
+    /// Bind the buffer at `INDEX` of the kernel's signature: a place of the argument table,
+    /// or the build fails.
+    pub fn bind<const INDEX: usize>(&mut self, at: Address) {
+        const { assert!(INDEX < BINDS, "a kernel binds a place of the argument table") };
+        // SAFETY: `at` is inside a live, wired buffer (`Address`), and `INDEX` is a place of
+        // the table, by the assertion above.
         unsafe {
-            self.arguments.setAddress_atIndex(at.0, index.0 as usize);
+            self.arguments.setAddress_atIndex(at.0, INDEX);
         }
     }
 

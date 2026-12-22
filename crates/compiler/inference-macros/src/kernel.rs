@@ -1208,7 +1208,7 @@ impl Decl {
                         let args = (args.iter())
                             .map(|a| self.expr(stage, a))
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(math(func, &args))
+                        math(func, &args)
                     }
                     ("rows" | "cols" | "float" | "min" | "max" | "round_up" | "div_ceil", _)
                     | ("next_power_of_two" | "rsqrt" | "clamp", _) => Err(Error::new_spanned(
@@ -1326,8 +1326,8 @@ pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
 }
 
 /// A function of counts a declaration is written in, as a const expression.
-fn math(func: &Ident, args: &[TokenStream]) -> TokenStream {
-    match (func.to_string().as_str(), args) {
+fn math(func: &Ident, args: &[TokenStream]) -> Result<TokenStream> {
+    Ok(match (func.to_string().as_str(), args) {
         ("min", [a, b]) => quote!({
             let (a, b): (u64, u64) = (#a, #b);
             if a < b { a } else { b }
@@ -1358,8 +1358,13 @@ fn math(func: &Ident, args: &[TokenStream]) -> TokenStream {
             let root = (root | sticky) as f32 / (1u64 << 30) as f32;
             (1.0 / root) as f64
         }),
-        _ => unreachable!("the caller matched the function and its arity"),
-    }
+        _ => {
+            return Err(Error::new(
+                func.span(),
+                "no function of counts by this name takes these arguments",
+            ));
+        }
+    })
 }
 
 /// How a launch names a state's buffer: the accessor `state!` emits for it.
@@ -1370,15 +1375,17 @@ fn accessor(part: &Ident, store: Option<&Ident>) -> Ident {
     }
 }
 
-/// One launch's items: its type, the trait its symbol is picked by, its constants and its
-/// `Kernel` impl. `earlier` are the values the launches before it write.
+/// One launch's items: its type, its constants and its `Kernel` impl. `earlier` are the values
+/// the launches before it write. The kernel's first launch is handed the launches after it
+/// and the use's `requires`: whether the kernel takes a use is the first launch's to say.
 fn expand_stage(
     decl: &Decl,
     stage: &Stage,
     ty: &Ident,
     doc: &str,
     earlier: &[&Ident],
-    first: bool,
+    later: &[Ident],
+    requires: Option<&Expr>,
 ) -> Result<TokenStream> {
     let library = &stage.library;
 
@@ -1496,19 +1503,16 @@ fn expand_stage(
 
     // A use is one the kernel takes where every launch states a symbol for its elements and
     // it meets `requires`, which is of the use, in the first launch's constants.
-    let requires = match (&decl.requires, first) {
-        (Some(condition), true) => {
+    let requires = match requires {
+        Some(condition) => {
             let condition = decl.expr(&decl.stages[0], condition)?;
             quote!(&& (#condition))
         }
-        _ => quote!(),
+        None => quote!(),
     };
-    let later: Vec<TokenStream> = match first {
-        true => (decl.stage_idents().iter().skip(1))
-            .map(|later| quote!(<#later<#(#params,)* D>>::PICKED.1))
-            .collect(),
-        false => Vec::new(),
-    };
+    let later: Vec<TokenStream> = (later.iter())
+        .map(|later| quote!(<#later<#(#params,)* D>>::PICKED.1))
+        .collect();
     let instances = (stage.instances.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
@@ -1571,13 +1575,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 at + 1
             ),
         };
+        // Whether the kernel takes a use is its first launch's to say.
+        let (later, requires): (&[Ident], _) = match at {
+            0 => (&stage_types[1..], decl.requires.as_ref()),
+            _ => (&[], None),
+        };
         stages.push(expand_stage(
-            &decl,
-            stage,
-            stage_ty,
-            &doc,
-            &earlier,
-            at == 0,
+            &decl, stage, stage_ty, &doc, &earlier, later, requires,
         )?);
         for bind in &stage.binds {
             if bind.store.is_none() && matches!(bind.role, Role::Write | Role::WriteIn(_)) {
@@ -1769,13 +1773,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         read.extend(reads);
         wrote.extend(writes);
         for bind in &stage.binds {
-            let index = bind.index;
-            let index = quote!(crate::launch::Index::new(#index));
+            let index = proc_macro2::Literal::u64_unsuffixed(u64::from(bind.index));
             if let Some((part, store)) = &bind.store {
                 let state = decl.state(&bind.operand)?;
                 let (held, layer) = (&state.operand, layer(&state.operand));
                 let buffer = accessor(part, store.as_ref());
-                bound.push(quote!(on.bind(#index, lies.#held.#buffer(lies.#layer));));
+                bound.push(quote!(on.bind::<#index>(lies.#held.#buffer(lies.#layer));));
                 continue;
             }
             // An operand read directly after another is in that one's buffer.
@@ -1784,7 +1787,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
             decl.value(&bind.operand)?;
             let address = &bind.operand;
-            bound.push(quote!(on.bind(#index, lies.#address);));
+            bound.push(quote!(on.bind::<#index>(lies.#address);));
         }
         let kernel = quote!(<#stage_ty<#(#params,)* D> as crate::Kernel>);
         launches.push(quote! {
@@ -1880,28 +1883,27 @@ fn shape_expr(
             Ok(quote!(#lhs #op #rhs))
         }
         Expr::Call(call) => {
-            let func = match &*call.func {
+            let Some(func) = (match &*call.func {
                 Expr::Path(func) => func.path.get_ident(),
                 _ => None,
+            }) else {
+                return Err(Error::new_spanned(
+                    call,
+                    "a shape calls a function by its name",
+                ));
             };
             let args: Vec<&Expr> = call.args.iter().collect();
-            match (func.map(Ident::to_string).as_deref(), args.as_slice()) {
-                (Some(extent @ ("rows" | "cols")), [Expr::Path(v)])
-                    if v.path.get_ident().is_some() =>
-                {
+            match (func.to_string().as_str(), args.as_slice()) {
+                (extent @ ("rows" | "cols"), [Expr::Path(v)]) if v.path.get_ident().is_some() => {
                     let of = shaped(&v.path.segments[0].ident)?;
                     let extent = format_ident!("{}", extent.to_uppercase());
                     Ok(quote!(<#of as crate::Value>::#extent.get()))
                 }
-                (Some("min" | "max" | "round_up" | "div_ceil"), [_, _])
-                | (Some("clamp"), [_, _, _]) => {
+                ("min" | "max" | "round_up" | "div_ceil", [_, _]) | ("clamp", [_, _, _]) => {
                     let args = (args.iter())
                         .map(|a| shape_expr(decl, a, shaped))
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(math(
-                        func.expect("a function matched by name has one"),
-                        &args,
-                    ))
+                    math(func, &args)
                 }
                 _ => Err(Error::new_spanned(
                     call,

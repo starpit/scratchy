@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 use scratchy_forward_compiler_frontend::ast::{Ast, BoundExpr, Expr, Stmt};
+use syn::Result;
 
 use crate::kernel::{Arg, Op, Statement};
 
@@ -121,11 +122,27 @@ pub(crate) struct Name {
     pub at: Option<Layer>,
 }
 
-/// `[layer]`: the loop's variable, and whether it is the next iteration's.
+/// Which iteration of a loop a statement runs in, where a block is built for one.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Iteration {
+    /// The block's own.
+    This,
+    /// The one after: its `[layer]` is the layer after.
+    Next,
+}
+
+/// Whether an op a claim matches is the claim's own statement or nested in one.
+#[derive(Clone, Copy)]
+enum Depth {
+    Statement,
+    Nested,
+}
+
+/// `[layer]`: the loop's variable, and which iteration's it is.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Layer {
     pub ivar: String,
-    pub next: bool,
+    pub of: Iteration,
 }
 
 /// One op of a block.
@@ -154,7 +171,7 @@ pub(crate) struct Block {
 /// One kernel's use: the ops it covers and what its claim's names stand for.
 #[derive(Clone, Debug)]
 pub(crate) struct Use {
-    pub pattern: usize,
+    pattern: usize,
     /// The ops it covers, ascending.
     pub ops: Vec<usize>,
     /// What each operand of the claim is.
@@ -166,12 +183,19 @@ pub(crate) struct Use {
     pub others: Vec<Use>,
 }
 
+impl Use {
+    /// The claim it is a use of.
+    pub(crate) fn pattern<'p>(&self, patterns: &'p [Pattern]) -> &'p Pattern {
+        &patterns[self.pattern]
+    }
+}
+
 /// A block and the kernels that cover it, in the order they run.
 pub(crate) struct Covered {
     pub block: Block,
     pub uses: Vec<Use>,
     /// What the forward's objective costs them.
-    pub cost: u64,
+    cost: u64,
     /// Another cover that costs as little, where there is one.
     tied: Option<String>,
 }
@@ -200,7 +224,7 @@ impl Block {
         self.named.iter().map(|(name, op)| (name, *op))
     }
 
-    fn src(&mut self, e: &Expr, next: bool) -> Result<Src, String> {
+    fn src(&mut self, e: &Expr, of: Iteration) -> Result<Src> {
         Ok(match e {
             Expr::Var(name) => self.name(vec![name.to_string()], None),
             Expr::Path(path) => self.name(path.iter().map(|s| s.to_string()).collect(), None),
@@ -208,29 +232,29 @@ impl Block {
                 let path = match target.as_ref() {
                     Expr::Var(name) => vec![name.to_string()],
                     Expr::Path(path) => path.iter().map(|s| s.to_string()).collect(),
-                    _ => return Err("an index is of a name".to_string()),
+                    _ => return Err(crate::said("an index is of a name")),
                 };
                 let at = Layer {
                     ivar: index.to_string(),
-                    next,
+                    of,
                 };
                 self.name(path, Some(at))
             }
             Expr::Call { op, args, kwargs } => {
                 let args = (args.iter())
-                    .map(|a| self.src(a, next))
-                    .collect::<Result<_, _>>()?;
+                    .map(|a| self.src(a, of))
+                    .collect::<Result<_>>()?;
                 let kwargs = (kwargs.iter())
-                    .map(|(k, a)| Ok((k.to_string(), self.src(a, next)?)))
-                    .collect::<Result<_, String>>()?;
+                    .map(|(k, a)| Ok((k.to_string(), self.src(a, of)?)))
+                    .collect::<Result<_>>()?;
                 self.push(op.to_string(), args, kwargs)
             }
             Expr::Mul { lhs, rhs } => {
-                let args = vec![self.src(lhs, next)?, self.src(rhs, next)?];
+                let args = vec![self.src(lhs, of)?, self.src(rhs, of)?];
                 self.push("mul".to_string(), args, Vec::new())
             }
             Expr::Add { lhs, rhs } => {
-                let args = vec![self.src(lhs, next)?, self.src(rhs, next)?];
+                let args = vec![self.src(lhs, of)?, self.src(rhs, of)?];
                 self.push("add".to_string(), args, Vec::new())
             }
             Expr::ScalarLit(number) => Src::Number(number.to_bits()),
@@ -238,7 +262,7 @@ impl Block {
             | Expr::ConfigScalar { .. }
             | Expr::Reshape { .. }
             | Expr::Split { .. } => {
-                return Err("this form has no cover yet".to_string());
+                return Err(crate::said("this form has no cover yet"));
             }
         })
     }
@@ -266,8 +290,8 @@ impl Block {
         Src::Op(self.ops.len() - 1)
     }
 
-    /// One statement. `next`: it is the next iteration's, so `[layer]` is the layer after.
-    fn statement(&mut self, statement: &Stmt, next: bool) -> Result<(), String> {
+    /// One statement, of the iteration `of`.
+    fn statement(&mut self, statement: &Stmt, of: Iteration) -> Result<()> {
         let (name, value, line) = match statement {
             Stmt::Assign {
                 target,
@@ -291,18 +315,18 @@ impl Block {
                     path: vec![target.to_string()],
                     at: Some(Layer {
                         ivar: index.to_string(),
-                        next,
+                        of,
                     }),
                 },
                 value,
                 line,
             ),
             Stmt::AssignTuple { .. } | Stmt::If { .. } | Stmt::For { .. } => {
-                return Err("this statement has no cover yet".to_string());
+                return Err(crate::said("this statement has no cover yet"));
             }
         };
         let first = self.ops.len();
-        match self.src(value, next)? {
+        match self.src(value, of)? {
             Src::Op(op) => {
                 for node in &mut self.ops[first..] {
                     node.line = *line;
@@ -313,10 +337,10 @@ impl Block {
                 self.named.insert(name, op);
                 Ok(())
             }
-            _ => Err(format!(
+            _ => Err(crate::said(format!(
                 "`{}` names another value: a statement is an op",
                 name.path.join(".")
-            )),
+            ))),
         }
     }
 
@@ -340,7 +364,7 @@ struct Match<'a> {
 }
 
 impl Match<'_> {
-    fn op(&mut self, pattern: &Op, at: usize, nested: bool) -> bool {
+    fn op(&mut self, pattern: &Op, at: usize, depth: Depth) -> bool {
         let node = &self.block.ops[at];
         let same = pattern.name == node.op
             && node.args.len() == pattern.args.len()
@@ -350,7 +374,7 @@ impl Match<'_> {
             return false;
         }
         self.ops.push(at);
-        if nested {
+        if let Depth::Nested = depth {
             self.inner.push(at);
         }
         let args = node.args.iter().zip(&pattern.args);
@@ -362,7 +386,7 @@ impl Match<'_> {
 
     fn arg(&mut self, arg: &Arg, src: &Src) -> bool {
         match (arg, src) {
-            (Arg::Nested(inner), Src::Op(at)) => self.op(inner, *at, true),
+            (Arg::Nested(inner), Src::Op(at)) => self.op(inner, *at, Depth::Nested),
             (Arg::Nested(_), _) => false,
             (Arg::Named(name), src) => {
                 let name = name.to_string();
@@ -429,7 +453,7 @@ fn matches(block: &Block, live: &[Name], at: usize, pattern: &Pattern) -> Vec<Us
                 writes: found.writes.clone(),
                 inner: found.inner.clone(),
             };
-            if next.op(&statement.op, root, false) {
+            if next.op(&statement.op, root, Depth::Statement) {
                 next.writes.push((statement.writes.to_string(), root));
                 rest(next, later, out);
             }
@@ -511,7 +535,7 @@ fn cover(
     live: &[Name],
     patterns: &[Pattern],
     objective: &impl Objective,
-) -> Result<Covered, String> {
+) -> Result<Covered> {
     let mut uses: Vec<(Use, u64)> = Vec::new();
     for used in
         (patterns.iter().enumerate()).flat_map(|(at, pattern)| matches(&block, live, at, pattern))
@@ -523,27 +547,31 @@ fn cover(
         match same {
             Some((kept, kept_cost)) if *kept_cost == cost => kept.others.push(used),
             Some((kept, kept_cost)) => {
-                return Err(format!(
+                return Err(crate::said(format!(
                     "{} and {} claim the same ops{}, and the objective costs one {kept_cost} \
                      and the other {cost}",
                     patterns[kept.pattern].kernels.join("/"),
                     patterns[used.pattern].kernels.join("/"),
                     at_line(&block.ops[used.ops[0]]),
-                ));
+                )));
             }
             None => uses.push((used, cost)),
         }
     }
     for (at, node) in block.ops.iter().enumerate() {
         if !uses.iter().any(|(u, _)| u.ops.contains(&at)) {
-            return Err(format!("no kernel claims `{}`{}", node.op, at_line(node)));
+            return Err(crate::said(format!(
+                "no kernel claims `{}`{}",
+                node.op,
+                at_line(node)
+            )));
         }
     }
     let mut covered = vec![false; block.ops.len()];
     let Some((cost, chosen, tied)) = cheapest(&uses, &mut covered, &mut HashMap::new()) else {
-        return Err(
-            "the kernels' claims overlap: no choice of them covers every op once".to_string(),
-        );
+        return Err(crate::said(
+            "the kernels' claims overlap: no choice of them covers every op once",
+        ));
     };
     let mut uses: Vec<Use> = chosen.into_iter().map(|at| uses[at].0.clone()).collect();
     let tied = tied.then(|| {
@@ -580,27 +608,27 @@ fn cover(
     })
 }
 
-fn block(statements: &[(&Stmt, bool)]) -> Result<Block, String> {
+fn block(statements: &[(&Stmt, Iteration)]) -> Result<Block> {
     let mut block = Block::default();
-    for (statement, next) in statements {
-        block.statement(statement, *next)?;
+    for (statement, of) in statements {
+        block.statement(statement, *of)?;
     }
     Ok(block)
 }
 
-fn now(statements: &[Stmt]) -> Vec<(&Stmt, bool)> {
-    statements.iter().map(|s| (s, false)).collect()
+fn now(statements: &[Stmt]) -> Vec<(&Stmt, Iteration)> {
+    statements.iter().map(|s| (s, Iteration::This)).collect()
 }
 
-fn next(statements: &[Stmt]) -> Vec<(&Stmt, bool)> {
-    statements.iter().map(|s| (s, true)).collect()
+fn next(statements: &[Stmt]) -> Vec<(&Stmt, Iteration)> {
+    statements.iter().map(|s| (s, Iteration::Next)).collect()
 }
 
 impl Covered {
     /// The cover, where no other costs as little.
-    fn only(self) -> Result<Self, String> {
+    fn only(self) -> Result<Self> {
         match self.tied {
-            Some(tie) => Err(tie),
+            Some(tie) => Err(crate::said(tie)),
             None => Ok(self),
         }
     }
@@ -627,43 +655,32 @@ impl Covered {
 }
 
 /// The cover of `ast` by `patterns` that `objective` costs least.
-pub(crate) fn choose(
-    ast: &Ast,
-    patterns: &[Pattern],
-    objective: &impl Objective,
-) -> Result<Cover, String> {
+pub(crate) fn choose(ast: &Ast, patterns: &[Pattern], objective: &impl Objective) -> Result<Cover> {
     let returns: Vec<Name> = (ast.returns.iter())
         .map(|name| Name {
             path: vec![name.to_string()],
             at: None,
         })
         .collect();
-    let loops = (ast.statements.iter())
-        .filter(|s| matches!(s, Stmt::For { .. }))
-        .count();
-    let at = ast
-        .statements
-        .iter()
-        .position(|s| matches!(s, Stmt::For { .. }));
-    let Some(at) = at else {
+    let mut loops = (ast.statements.iter().enumerate()).filter_map(|(at, s)| match s {
+        Stmt::For {
+            ivar, end, body, ..
+        } => Some((at, ivar, end, body)),
+        _ => None,
+    });
+    let Some((at, ivar, end, body)) = loops.next() else {
         return Ok(Cover {
             before: cover(block(&now(&ast.statements))?, &returns, patterns, objective)?.only()?,
             looped: None,
         });
     };
-    if loops > 1 {
-        return Err("a forward of several loops has no cover yet".to_string());
+    if loops.next().is_some() {
+        return Err(crate::said("a forward of several loops has no cover yet"));
     }
-    let Stmt::For {
-        ivar, end, body, ..
-    } = &ast.statements[at]
-    else {
-        unreachable!("`at` is where the loop is")
-    };
     let (ahead, behind) = (&ast.statements[..at], &ast.statements[at + 1..]);
 
     // The three blocks of a cut after the body's first `head` statements.
-    let cut = |head: usize| -> Result<[Block; 3], String> {
+    let cut = |head: usize| -> Result<[Block; 3]> {
         let before = [now(ahead), now(&body[..head])].concat();
         let each = [now(&body[head..]), next(&body[..head])].concat();
         let last = [now(&body[head..]), now(behind)].concat();
@@ -688,20 +705,20 @@ pub(crate) fn choose(
         }
     }
     let Some(least) = cuts.iter().map(|(_, covered)| covered.cost).min() else {
-        return Err(refused.unwrap_or_else(|| "a loop's body is empty".to_string()));
+        return Err(refused.unwrap_or_else(|| crate::said("a loop's body is empty")));
     };
     cuts.retain(|(_, covered)| covered.cost == least);
     if let Some(tie) = cuts.iter().find_map(|(_, covered)| covered.tied.clone()) {
-        return Err(tie);
+        return Err(crate::said(tie));
     }
     let (head, taken) = &cuts[0];
     let other =
         (cuts.iter()).find(|(h, c)| c.uncut(*h, body.len()) != taken.uncut(*head, body.len()));
     if let Some((other, _)) = other {
-        return Err(format!(
+        return Err(crate::said(format!(
             "two covers cost {least} each: the loop cut after {head} of its statements, and \
              after {other}"
-        ));
+        )));
     }
     let head = *head;
     let blocks = cut(head)?;
@@ -841,7 +858,7 @@ mod tests {
                 .find(|(o, _)| o == "w")
                 .expect("a gain");
             match src {
-                Src::Name(name) => (name.path.join("."), name.at.clone().expect("a layer").next),
+                Src::Name(name) => (name.path.join("."), name.at.clone().expect("a layer").of),
                 other => panic!("a gain is a weight, not {other:?}"),
             }
         };
@@ -852,8 +869,8 @@ mod tests {
         assert_eq!(
             fused,
             [
-                ("post_attention_layernorm".to_string(), false),
-                ("input_layernorm".to_string(), true)
+                ("post_attention_layernorm".to_string(), Iteration::This),
+                ("input_layernorm".to_string(), Iteration::Next)
             ]
         );
     }
@@ -866,7 +883,9 @@ mod tests {
             .err()
             .expect("no cover");
         assert!(
-            refused.starts_with("no kernel claims `rope` (line "),
+            refused
+                .to_string()
+                .starts_with("no kernel claims `rope` (line "),
             "{refused}"
         );
     }
@@ -882,7 +901,10 @@ mod tests {
         let refused = choose(&llama(), &patterns, &FewestKernels)
             .err()
             .expect("a tie");
-        assert!(refused.starts_with("two covers cost "), "{refused}");
+        assert!(
+            refused.to_string().starts_with("two covers cost "),
+            "{refused}"
+        );
     }
 
     #[test]

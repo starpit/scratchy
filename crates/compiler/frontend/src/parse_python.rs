@@ -71,7 +71,7 @@ pub fn parse_python_file(text: &str) -> Result<PythonCarrier, String> {
         toks: lex(text)?,
         i: 0,
         span: Span::call_site(),
-        kwargs: false,
+        kwargs: Keywords::Refused,
         returns: Vec::new(),
     };
     let mut carrier = None;
@@ -533,7 +533,7 @@ struct Parser {
     i: usize,
     span: Span,
     /// Whether a call may take keyword arguments: only in a carrier with parameters.
-    kwargs: bool,
+    kwargs: Keywords,
     /// The names the carrier's final `return` lists.
     returns: Vec<syn::Ident>,
 }
@@ -639,7 +639,10 @@ impl Parser {
         let arch_name = self.name("the carrier's name")?;
         self.expect_op("(")?;
         let params = self.params()?;
-        self.kwargs = !params.is_empty();
+        self.kwargs = match params.is_empty() {
+            true => Keywords::Refused,
+            false => Keywords::Taken,
+        };
         let mut carrier = carrier_meta(arch_name, &decorators, def_at)?;
         self.expect_op(":")?;
         self.expect(&Tok::Newline, "a line break after `:`")?;
@@ -1360,8 +1363,14 @@ fn lower_bool(e: &PyExpr, span: Span) -> Result<BoolExpr, String> {
     }
 }
 
-/// `kw`: whether a call may take keyword arguments (a carrier with parameters).
-fn lower_expr(e: &PyExpr, span: Span, kw: bool) -> Result<Expr, String> {
+/// Whether a carrier's calls may take keyword arguments: those of a carrier with parameters.
+#[derive(Clone, Copy)]
+enum Keywords {
+    Refused,
+    Taken,
+}
+
+fn lower_expr(e: &PyExpr, span: Span, kw: Keywords) -> Result<Expr, String> {
     match e {
         // A simple identifier — `hidden_states`, `input_ids`.
         PyExpr::Name(n, _) => Ok(Expr::Var(ident(n, span))),
@@ -1428,9 +1437,9 @@ fn lower_call(
     kwargs: &[(String, PyExpr)],
     at: Pos,
     span: Span,
-    kw: bool,
+    kw: Keywords,
 ) -> Result<Expr, String> {
-    if !kwargs.is_empty() && !kw {
+    if let (false, Keywords::Refused) = (kwargs.is_empty(), kw) {
         return Err(err(at, "keyword arguments are not part of the DSL"));
     }
     let PyExpr::Name(op, _) = func else {

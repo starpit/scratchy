@@ -434,11 +434,11 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         .map_err(|e| fail(format!("{}: {e}", source.display())))?
         .ast;
     let shapes = models.join("configs").join(&arch).join("weights.json");
-    let stated = crate::checkpoint::read(&shapes).map_err(&fail)?;
+    let stated = crate::checkpoint::read(&shapes).map_err(|e| fail(e.to_string()))?;
     // An arch with nothing to declare has no `arch.json`.
     let arch_path = models.join("configs").join(&arch).join("arch.json");
     let arch_json = match arch_path.is_file() {
-        true => crate::checkpoint::read(&arch_path).map_err(&fail)?,
+        true => crate::checkpoint::read(&arch_path).map_err(|e| fail(e.to_string()))?,
         false => serde_json::Value::Null,
     };
 

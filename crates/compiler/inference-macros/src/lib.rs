@@ -15,6 +15,12 @@ mod scan;
 mod state;
 mod workload;
 
+/// A build error with no place yet: what a file of a declaration states wrongly. The macro
+/// that read the file reports it at the declaration.
+pub(crate) fn said(message: impl std::fmt::Display) -> syn::Error {
+    syn::Error::new(proc_macro2::Span::call_site(), message)
+}
+
 /// `checkpoint!("<arch>")`: the arch's `Checkpoint` trait, and one type per
 /// `configs/<arch>/<stem>.json` of the invoking crate, each under its `<stem>` feature.
 #[proc_macro]

@@ -45,24 +45,27 @@ use syn::{Error, LitStr, Result};
 
 use crate::checkpoint::{Stated, read, type_name};
 
-type Fallible<T> = std::result::Result<T, String>;
+/// Whether a preset's `scheme` has a key of this name.
+fn scheme_key(key: &str) -> bool {
+    matches!(
+        key,
+        "default"
+            | "experts"
+            | "tables"
+            | "embedding"
+            | "norm_gain"
+            | "overrides"
+            | "modules"
+            | "ignore"
+            | "sidecar"
+            | "kv_cache"
+    )
+}
 
-/// The keys of a preset's `scheme`.
-const SCHEME_KEYS: [&str; 10] = [
-    "default",
-    "experts",
-    "tables",
-    "embedding",
-    "norm_gain",
-    "overrides",
-    "modules",
-    "ignore",
-    "sidecar",
-    "kv_cache",
-];
-
-/// The keys of a storage scheme.
-const STORAGE_KEYS: [&str; 5] = ["params", "codes", "scale", "offset", "act"];
+/// Whether a storage scheme has a key of this name: its parameters, and a tensor of each role.
+fn storage_key(key: &str) -> bool {
+    key == "params" || Role::ALL.iter().any(|role| role.key() == key)
+}
 
 /// One storage scheme: its parameters with the values each may take, and whether its codes pack
 /// into words.
@@ -70,11 +73,31 @@ struct StorageScheme {
     params: Vec<(String, Vec<u64>)>,
     packs: bool,
     /// The tensors it stores a weight as, by role: `codes`, `scale`, `offset`, `act`.
-    tensors: Vec<(&'static str, Tensor)>,
+    tensors: Vec<(Role, Tensor)>,
 }
 
-/// The roles of a storage's tensors.
-const ROLES: [&str; 4] = ["codes", "scale", "offset", "act"];
+/// A role of a storage's tensors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Codes,
+    Scale,
+    Offset,
+    Act,
+}
+
+impl Role {
+    const ALL: [Self; 4] = [Self::Codes, Self::Scale, Self::Offset, Self::Act];
+
+    /// The key a scheme states its tensor under.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Codes => "codes",
+            Self::Scale => "scale",
+            Self::Offset => "offset",
+            Self::Act => "act",
+        }
+    }
+}
 
 /// One tensor a storage stores, as its scheme states it. Each field is a type, `None` where the
 /// scheme does not state the key.
@@ -87,7 +110,7 @@ struct Tensor {
 
 /// An element: a number format (`u4`, `i8`, `e4m3`, `ue8m0`), `checkpoint` (the dtype the
 /// checkpoint stores) or `act` (the activation's). `{param}` is the storage's parameter.
-fn elem(text: &str) -> Fallible<TokenStream> {
+fn elem(text: &str) -> Result<TokenStream> {
     // A width: digits, or `{param}`.
     fn width(text: &str) -> Option<TokenStream> {
         if let Some(param) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
@@ -127,16 +150,21 @@ fn elem(text: &str) -> Fallible<TokenStream> {
                 .and_then(width)
                 .map(|n| quote!(elem::I<#n>))
         });
-    found.ok_or(format!(
-        "`{text}` is no element: `act`, `checkpoint`, `u<N>`, `i<N>`, `e<E>m<M>` or `ue<E>m<M>`"
-    ))
+    found.ok_or_else(|| {
+        crate::said(format!(
+            "`{text}` is no element: `act`, `checkpoint`, `u<N>`, `i<N>`, `e<E>m<M>` or `ue<E>m<M>`"
+        ))
+    })
 }
 
 /// One side of a block: a count (digits or `{param}`) or an axis of the multiply, `M`, `N`, `K`.
-fn side(v: &Value) -> Fallible<TokenStream> {
+fn side(v: &Value) -> Result<TokenStream> {
     match v {
         Value::Number(n) => {
-            let n = Literal::u64_unsuffixed(n.as_u64().ok_or(format!("`{n}` is no count"))?);
+            let n = Literal::u64_unsuffixed(
+                n.as_u64()
+                    .ok_or_else(|| crate::said(format!("`{n}` is no count")))?,
+            );
             Ok(quote!(side::Count<#n>))
         }
         Value::String(text) => match text.as_str() {
@@ -148,39 +176,43 @@ fn side(v: &Value) -> Fallible<TokenStream> {
                     let param = Ident::new(&param.to_uppercase(), Span::call_site());
                     Ok(quote!(side::Count<#param>))
                 }
-                None => Err(format!(
+                None => Err(crate::said(format!(
                     "`{text}` is no side: a count, `{{param}}`, `M`, `N` or `K`"
-                )),
+                ))),
             },
         },
-        other => Err(format!("{other} is no side of a block")),
+        other => Err(crate::said(format!("{other} is no side of a block"))),
     }
 }
 
-fn tensor(role: &str, v: &Value) -> Fallible<Tensor> {
-    let obj = v.as_object().ok_or(format!("`{role}` is not an object"))?;
+fn tensor(role: &str, v: &Value) -> Result<Tensor> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| crate::said(format!("`{role}` is not an object")))?;
     if let Some(key) = obj
         .keys()
         .find(|k| !["suffix", "elem", "word", "block"].contains(&k.as_str()))
     {
-        return Err(format!("`{role}` has no key `{key}`"));
+        return Err(crate::said(format!("`{role}` has no key `{key}`")));
     }
     let text = |key: &str| match obj.get(key) {
         None => Ok(None),
         Some(v) => v
             .as_str()
             .map(Some)
-            .ok_or(format!("`{role}.{key}` is not a string")),
+            .ok_or_else(|| crate::said(format!("`{role}.{key}` is not a string"))),
     };
     let block = match obj.get("block") {
         None => None,
         Some(v) => match v.as_array().map(Vec::as_slice) {
             Some([rows, cols]) => Some([side(rows)?, side(cols)?]),
-            _ => return Err(format!("`{role}.block` is not two sides")),
+            _ => return Err(crate::said(format!("`{role}.block` is not two sides"))),
         },
     };
     Ok(Tensor {
-        elem: elem(text("elem")?.ok_or(format!("`{role}` states no `elem`"))?)?,
+        elem: elem(
+            text("elem")?.ok_or_else(|| crate::said(format!("`{role}` states no `elem`")))?,
+        )?,
         word: text("word")?.map(elem).transpose()?,
         block,
         suffix: text("suffix")?.map(str::to_string),
@@ -189,15 +221,17 @@ fn tensor(role: &str, v: &Value) -> Fallible<Tensor> {
 
 type Schemes = BTreeMap<String, StorageScheme>;
 
-fn schemes(json: &Value) -> Fallible<Schemes> {
-    let obj = json.as_object().ok_or("not a JSON object")?;
+fn schemes(json: &Value) -> Result<Schemes> {
+    let obj = json
+        .as_object()
+        .ok_or_else(|| crate::said("not a JSON object"))?;
     let mut out = Schemes::new();
     for (name, scheme) in obj {
         let scheme = scheme
             .as_object()
-            .ok_or(format!("`{name}` is not an object"))?;
-        if let Some(key) = scheme.keys().find(|k| !STORAGE_KEYS.contains(&k.as_str())) {
-            return Err(format!("`{name}` has no key `{key}`"));
+            .ok_or_else(|| crate::said(format!("`{name}` is not an object")))?;
+        if let Some(key) = scheme.keys().find(|k| !storage_key(k)) {
+            return Err(crate::said(format!("`{name}` has no key `{key}`")));
         }
         let mut params = Vec::new();
         for (param, allowed) in scheme
@@ -208,21 +242,24 @@ fn schemes(json: &Value) -> Fallible<Schemes> {
         {
             let allowed = (allowed.as_array())
                 .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
-                .ok_or(format!("`{name}.params.{param}` is not a list of integers"))?;
+                .ok_or_else(|| {
+                    crate::said(format!("`{name}.params.{param}` is not a list of integers"))
+                })?;
             params.push((param.clone(), allowed));
         }
         let packs = scheme
             .get("codes")
             .is_some_and(|codes| codes.get("word").is_some());
         let mut tensors = Vec::new();
-        for role in ROLES {
-            if let Some(stated) = scheme.get(role) {
-                let stated = tensor(role, stated).map_err(|e| format!("`{name}`: {e}"))?;
+        for role in Role::ALL {
+            if let Some(stated) = scheme.get(role.key()) {
+                let stated = tensor(role.key(), stated)
+                    .map_err(|e| crate::said(format!("`{name}`: {e}")))?;
                 tensors.push((role, stated));
             }
         }
-        if !tensors.iter().any(|(role, _)| *role == "codes") {
-            return Err(format!("`{name}` states no `codes`"));
+        if !tensors.iter().any(|(role, _)| *role == Role::Codes) {
+            return Err(crate::said(format!("`{name}` states no `codes`")));
         }
         out.insert(
             name.clone(),
@@ -246,27 +283,29 @@ struct Storage {
 impl Storage {
     /// The storage an entry states whole, `{"storage": <name>, <param>: <value>, …}`: the
     /// scheme's `default`, or its `sidecar`.
-    fn stated(entry: &Value, what: &str, schemes: &Schemes) -> Fallible<Self> {
+    fn stated(entry: &Value, what: &str, schemes: &Schemes) -> Result<Self> {
         let obj = entry
             .as_object()
-            .ok_or(format!("`{what}` is not an object"))?;
-        let name = (obj.get("storage").and_then(Value::as_str)).ok_or(format!(
-            "`{what}.storage` names no storage, and inherits none"
-        ))?;
+            .ok_or_else(|| crate::said(format!("`{what}` is not an object")))?;
+        let name = (obj.get("storage").and_then(Value::as_str)).ok_or_else(|| {
+            crate::said(format!(
+                "`{what}.storage` names no storage, and inherits none"
+            ))
+        })?;
         Self::with_params(obj, what, name, Vec::new(), schemes)
     }
 
     /// The storage an entry of `overrides` or `modules` states: its own storage and parameters,
     /// the default's where it states none of its own. A parameter is inherited only by an entry
     /// of the default's storage.
-    fn entry(entry: &Value, what: &str, default: &Self, schemes: &Schemes) -> Fallible<Self> {
+    fn entry(entry: &Value, what: &str, default: &Self, schemes: &Schemes) -> Result<Self> {
         let obj = entry
             .as_object()
-            .ok_or(format!("`{what}` is not an object"))?;
+            .ok_or_else(|| crate::said(format!("`{what}` is not an object")))?;
         let name = match obj.get("storage") {
             Some(name) => name
                 .as_str()
-                .ok_or(format!("`{what}.storage` is not a string"))?,
+                .ok_or_else(|| crate::said(format!("`{what}.storage` is not a string")))?,
             None => default.name.as_str(),
         };
         let inherited = match default.name == name {
@@ -285,18 +324,20 @@ impl Storage {
         name: &str,
         mut params: Vec<(String, u64)>,
         schemes: &Schemes,
-    ) -> Fallible<Self> {
+    ) -> Result<Self> {
         let scheme = schemes.get(name).ok_or_else(|| {
             let known: Vec<&str> = schemes.keys().map(String::as_str).collect();
-            format!(
+            crate::said(format!(
                 "`{what}` names the storage `{name}`, not one of: {}",
                 known.join(", ")
-            )
+            ))
         })?;
         for (key, value) in obj.iter().filter(|(k, _)| *k != "storage") {
-            let value = (value.as_u64()).ok_or(format!(
-                "`{what}.{key}` is {value}, not an unsigned integer"
-            ))?;
+            let value = (value.as_u64()).ok_or_else(|| {
+                crate::said(format!(
+                    "`{what}.{key}` is {value}, not an unsigned integer"
+                ))
+            })?;
             match params.iter_mut().find(|(p, _)| p == key) {
                 Some(slot) => slot.1 = value,
                 None => params.push((key.clone(), value)),
@@ -304,14 +345,14 @@ impl Storage {
         }
         for (param, value) in &params {
             let Some((_, allowed)) = scheme.params.iter().find(|(p, _)| p == param) else {
-                return Err(format!(
+                return Err(crate::said(format!(
                     "`{what}.{param}`: `{name}` declares no such parameter"
-                ));
+                )));
             };
             if !allowed.contains(value) {
-                return Err(format!(
+                return Err(crate::said(format!(
                     "`{what}.{param}` is {value}; `{name}` takes one of {allowed:?}"
-                ));
+                )));
             }
         }
         // In the scheme's own parameter order, which is the storage type's.
@@ -319,9 +360,9 @@ impl Storage {
             .map(|(param, _)| {
                 (params.iter().find(|(p, _)| p == param))
                     .cloned()
-                    .ok_or(format!("`{what}` gives `{name}` no `{param}`"))
+                    .ok_or_else(|| crate::said(format!("`{what}` gives `{name}` no `{param}`")))
             })
-            .collect::<Fallible<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             name: name.to_string(),
             params,
@@ -363,13 +404,13 @@ fn entries(
     block: &str,
     default: &Storage,
     schemes: &Schemes,
-) -> Fallible<BTreeMap<String, Storage>> {
+) -> Result<BTreeMap<String, Storage>> {
     let Some(map) = obj.get(block) else {
         return Ok(BTreeMap::new());
     };
     let map = map
         .as_object()
-        .ok_or(format!("`scheme.{block}` is not an object"))?;
+        .ok_or_else(|| crate::said(format!("`scheme.{block}` is not an object")))?;
     (map.iter())
         .map(|(key, entry)| {
             let what = format!("scheme.{block}.{key}");
@@ -378,56 +419,75 @@ fn entries(
         .collect()
 }
 
-fn scheme(root: &Value, schemes: &Schemes) -> Fallible<Scheme> {
-    let obj = (root.get("scheme").and_then(Value::as_object)).ok_or("no `scheme` object")?;
-    if let Some(key) = obj.keys().find(|k| !SCHEME_KEYS.contains(&k.as_str())) {
-        return Err(format!("`scheme` has no key `{key}`"));
+fn scheme(root: &Value, schemes: &Schemes) -> Result<Scheme> {
+    let obj = (root.get("scheme").and_then(Value::as_object))
+        .ok_or_else(|| crate::said("no `scheme` object"))?;
+    if let Some(key) = obj.keys().find(|k| !scheme_key(k)) {
+        return Err(crate::said(format!("`scheme` has no key `{key}`")));
     }
-    let default = obj.get("default").ok_or("`scheme.default` is missing")?;
+    let default = obj
+        .get("default")
+        .ok_or_else(|| crate::said("`scheme.default` is missing"))?;
     let default = Storage::stated(default, "scheme.default", schemes)?;
 
     let embedding = match obj.get("embedding") {
         None => false,
-        Some(v) => v.as_bool().ok_or("`scheme.embedding` is not a boolean")?,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| crate::said("`scheme.embedding` is not a boolean"))?,
     };
     let tables_quantized = match (obj.get("tables"), embedding) {
         (None, false) => false,
         (None, true) => {
-            return Err("`scheme.embedding` is read only under `\"tables\": \"quantized\"`".into());
+            return Err(crate::said(
+                "`scheme.embedding` is read only under `\"tables\": \"quantized\"`",
+            ));
         }
         (Some(v), _) if v.as_str() == Some("quantized") => true,
-        (Some(v), _) => return Err(format!("`scheme.tables` is {v}, not `\"quantized\"`")),
+        (Some(v), _) => {
+            return Err(crate::said(format!(
+                "`scheme.tables` is {v}, not `\"quantized\"`"
+            )));
+        }
     };
     let norm_gain_full = match obj.get("norm_gain") {
         None => false,
         Some(v) if v.as_str() == Some("full") => true,
-        Some(v) => return Err(format!("`scheme.norm_gain` is {v}, not `\"full\"`")),
+        Some(v) => {
+            return Err(crate::said(format!(
+                "`scheme.norm_gain` is {v}, not `\"full\"`"
+            )));
+        }
     };
     let per_expert = match obj.get("experts").and_then(Value::as_str) {
         Some("stacked") => false,
         Some("per_expert") => true,
-        _ => return Err("`scheme.experts` is neither `\"stacked\"` nor `\"per_expert\"`".into()),
+        _ => {
+            return Err(crate::said(
+                "`scheme.experts` is neither `\"stacked\"` nor `\"per_expert\"`",
+            ));
+        }
     };
     let overrides = entries(obj, "overrides", &default, schemes)?;
     let modules = entries(obj, "modules", &default, schemes)?;
     let packs = schemes.get(&default.name).is_some_and(|s| s.packs);
     if !packs && (tables_quantized || !overrides.is_empty() || !modules.is_empty()) {
-        return Err(format!(
+        return Err(crate::said(format!(
             "`tables`, `overrides` and `modules` are read only under a default whose codes pack \
              into words, and `{}`'s do not",
             default.name
-        ));
+        )));
     }
     let ignore = match obj.get("ignore") {
         None => Vec::new(),
         Some(v) => (v.as_array())
             .and_then(|a| a.iter().map(|e| e.as_str().map(str::to_string)).collect())
-            .ok_or("`scheme.ignore` is not a list of strings")?,
+            .ok_or_else(|| crate::said("`scheme.ignore` is not a list of strings"))?,
     };
     let kv_cache = match obj.get("kv_cache") {
         None => false,
         Some(Value::Object(_)) => true,
-        Some(_) => return Err("`scheme.kv_cache` is not an object".into()),
+        Some(_) => return Err(crate::said("`scheme.kv_cache` is not an object")),
     };
     let sidecar = (obj.get("sidecar"))
         .map(|entry| Storage::stated(entry, "scheme.sidecar", schemes))
@@ -505,15 +565,15 @@ fn keyed(
     block: &str,
     prefix: &str,
     of: impl Fn(&Scheme) -> &BTreeMap<String, Storage>,
-) -> Fallible<BTreeMap<String, Ident>> {
+) -> Result<BTreeMap<String, Ident>> {
     let keys: BTreeSet<&String> = presets.iter().flat_map(|p| of(&p.scheme).keys()).collect();
     let mut out: BTreeMap<String, Ident> = BTreeMap::new();
     for key in keys {
         let ident = format_ident!("{prefix}{}", type_name(key));
         if let Some((other, _)) = out.iter().find(|(_, seen)| **seen == ident) {
-            return Err(format!(
+            return Err(crate::said(format!(
                 "`scheme.{block}`: `{key}` and `{other}` are both `{ident}`"
-            ));
+            )));
         }
         out.insert(key.clone(), ident);
     }
@@ -531,8 +591,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let dir = Path::new(&manifest).join(dir_name.value());
     let schemes_path = Path::new(&manifest).join(schemes_name.value());
     let at = |path: &Path, e: String| fail(format!("{}: {e}", path.display()));
-    let schemes =
-        schemes(&read(&schemes_path).map_err(&fail)?).map_err(|e| at(&schemes_path, e))?;
+    let schemes = schemes(&read(&schemes_path).map_err(|e| fail(e.to_string()))?)
+        .map_err(|e| at(&schemes_path, e.to_string()))?;
 
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| fail(format!("{}: {e}", dir.display())))?
@@ -545,8 +605,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         let stem = (path.file_stem().and_then(|s| s.to_str()))
             .ok_or_else(|| at(&path, "not a UTF-8 file name".into()))?
             .to_string();
-        let json = read(&path).map_err(&fail)?;
-        let scheme = scheme(&json, &schemes).map_err(|e| at(&path, e))?;
+        let json = read(&path).map_err(|e| fail(e.to_string()))?;
+        let scheme = scheme(&json, &schemes).map_err(|e| at(&path, e.to_string()))?;
         let mut config = BTreeMap::new();
         if let Some(block) = json.get("quantization_config") {
             leaves(
@@ -568,9 +628,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     // What any preset states, which every preset then answers.
     let overrides = keyed(&presets, "overrides", "SchemeOverrides", |s| &s.overrides)
-        .map_err(|e| at(&dir, e))?;
-    let modules =
-        keyed(&presets, "modules", "SchemeModules", |s| &s.modules).map_err(|e| at(&dir, e))?;
+        .map_err(|e| at(&dir, e.to_string()))?;
+    let modules = keyed(&presets, "modules", "SchemeModules", |s| &s.modules)
+        .map_err(|e| at(&dir, e.to_string()))?;
     let mut ignores: BTreeMap<String, Ident> = BTreeMap::new();
     for entry in presets.iter().flat_map(|p| &p.scheme.ignore) {
         if words(entry).next().is_none() {
@@ -613,9 +673,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         // Each tensor it stores is a type of its own, with a trait per key its scheme states.
         let mut roles = Vec::new();
         let mut tensors = Vec::new();
-        for role in ROLES {
+        for role in Role::ALL {
+            let (role, stated_as) = (role.key(), role);
             let role_ty = format_ident!("{}", type_name(role));
-            let Some((_, stated)) = scheme.tensors.iter().find(|(r, _)| *r == role) else {
+            let Some((_, stated)) = scheme.tensors.iter().find(|(r, _)| *r == stated_as) else {
                 roles.push(quote!(type #role_ty = Unstated;));
                 continue;
             };

@@ -209,7 +209,7 @@ impl<'a> Body<'a> {
         let (inventory, patterns) = (self.inventory, self.patterns);
         let mut out = Vec::new();
         for used in std::iter::once(used).chain(&used.others) {
-            let pattern = &patterns[used.pattern];
+            let pattern = used.pattern(patterns);
             for kernel in &pattern.kernels {
                 let decl = (inventory.iter())
                     .find(|decl| decl.name == kernel)
@@ -321,9 +321,9 @@ impl<'a> Body<'a> {
             None => quote!(0),
             Some(at) => {
                 self.layered = true;
-                match at.next {
-                    false => quote!(layer),
-                    true => quote!((layer + 1)),
+                match at.of {
+                    cover::Iteration::This => quote!(layer),
+                    cover::Iteration::Next => quote!((layer + 1)),
                 }
             }
         }
