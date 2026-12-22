@@ -456,8 +456,15 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     let mut elems: Vec<Ident> = Vec::new();
     let mut counts = Vec::new();
     let mut state_impl = quote!();
-    // A step's value is held once, whole.
+    // A step's value is held once, whole, and is the host's to write.
     let (mut held_layers, mut held_rows) = (quote!(1), quote!(1));
+    let (told, step_impl) = match &decl.state {
+        Some(_) => (quote!(whole), quote!()),
+        None => (
+            quote!(written),
+            quote!(impl<F: #facts> ::scratchy_inference::state::Step for #name<F> {}),
+        ),
+    };
     if let Some(state) = &decl.state {
         let layers = of_facts(&state.layers, &quote!(F), &mut reads)?;
         held_layers = layers.clone();
@@ -616,8 +623,17 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 ::scratchy_inference::Layers::new(#held_layers);
             const ROWS: ::scratchy_inference::Extent =
                 ::scratchy_inference::Extent::new(#held_rows);
+
+            fn hold<S, H>(hold: &mut H)
+            where
+                S: ::scratchy_inference::state::Stored<Of = Self>,
+                H: ::scratchy_inference::state::Hold,
+            {
+                hold.#told::<S>(<Self as ::scratchy_inference::state::Parts>::ROWS);
+            }
         }
 
+        #step_impl
         #state_impl
 
         impl<F: #facts> #name<F> {
@@ -731,7 +747,9 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     let chunk = of_facts(chunk, &woven, &mut Vec::new())?;
                     quote!(hold.chunks::<#ty<F>>(#rows, ::scratchy_inference::Extent::new(#chunk));)
                 }
-                None => quote!(hold.whole::<#ty<F>>(#rows);),
+                None => quote! {
+                    <#name<F> as ::scratchy_inference::state::Parts>::hold::<#ty<F>, H>(hold);
+                },
             };
             let layers = match store.scratch {
                 true => quote!(::scratchy_inference::Layers::new(1)),

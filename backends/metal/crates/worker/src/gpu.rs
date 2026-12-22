@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The device a build runs on: its Metal 4 queue, the allocator and command buffer every step
-//! encodes into, the event a step's end is waited on, the one argument table every launch
-//! rebinds, and the residency set that keeps every buffer a kernel reaches wired.
+//! The device a build runs on: its Metal 4 queue, the ring of commands its steps are encoded
+//! in, the event a step's end is waited on, the one argument table every launch rebinds, and
+//! the residency set that keeps every buffer a kernel reaches wired.
 
 use std::ptr::NonNull;
 
@@ -10,8 +10,9 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send, sel};
 use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
-    MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTLBuffer,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSharedEvent,
+    MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
+    MTLBuffer, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSharedEvent,
+    MTLStages,
 };
 use scratchy_inference::state::Bytes;
 
@@ -104,20 +105,64 @@ impl Drop for Residency {
     }
 }
 
+/// The steps a build has encoded at once: the one in flight, the one queued behind it, and the
+/// one being written.
+pub(crate) const RING: usize = 3;
+
+/// A turn of the ring's commands: an allocator, the command buffer it backs, and the event
+/// value the last step encoded here signals when it ends.
+struct Commands {
+    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    buffer: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    signal: u64,
+}
+
+/// A turn of the ring, taken for a step: the last step encoded in it has ended, so its commands
+/// and the buffers the host writes for it are this step's alone.
+pub struct Turn(usize);
+
+impl Turn {
+    /// This turn's among `each` turn's.
+    pub(crate) fn of<'x, X>(&self, each: &'x [X]) -> &'x X {
+        &each[self.0]
+    }
+}
+
 /// A step committed to the queue: what [`Gpu::wait`] waits on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Committed(u64);
+pub struct Committed {
+    signal: u64,
+    turn: Turn,
+}
+
+impl Committed {
+    /// The turn it was encoded in.
+    pub(crate) fn turn(&self) -> &Turn {
+        &self.turn
+    }
+}
+
+/// A committed step that has ended: what it returned is the host's to read.
+pub struct Ended<'c>(&'c Committed);
+
+impl Ended<'_> {
+    /// The turn it was encoded in.
+    pub(crate) fn turn(&self) -> &Turn {
+        &self.0.turn
+    }
+}
 
 pub struct Gpu {
     pub(crate) device: Device,
     queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
-    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
-    commands: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    ring: [Commands; RING],
+    /// The turn the next step takes.
+    next: usize,
     event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// The event value the last committed step signals.
+    signal: u64,
     /// The one argument table every launch rebinds: its bindings are read at the dispatch.
     pub(crate) arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     residency: Residency,
-    committed: Committed,
 }
 
 impl Gpu {
@@ -125,8 +170,14 @@ impl Gpu {
     pub fn new() -> Result<Self, Failure> {
         let device = MTLCreateSystemDefaultDevice().ok_or(Failure::Device)?;
         let queue = device.newMTL4CommandQueue().ok_or(Failure::Queue)?;
-        let allocator = device.newCommandAllocator().ok_or(Failure::Allocator)?;
-        let commands = device.newCommandBuffer().ok_or(Failure::CommandBuffer)?;
+        let commands = || {
+            Ok(Commands {
+                allocator: device.newCommandAllocator().ok_or(Failure::Allocator)?,
+                buffer: device.newCommandBuffer().ok_or(Failure::CommandBuffer)?,
+                signal: 0,
+            })
+        };
+        let ring = [commands()?, commands()?, commands()?];
         let event = device.newSharedEvent().ok_or(Failure::Event)?;
         let desc = MTL4ArgumentTableDescriptor::new();
         desc.setMaxBufferBindCount(BINDS);
@@ -137,12 +188,12 @@ impl Gpu {
         Ok(Self {
             device,
             queue,
-            allocator,
-            commands,
+            ring,
+            next: 0,
             event,
+            signal: 0,
             arguments,
             residency,
-            committed: Committed(0),
         })
     }
 
@@ -173,43 +224,80 @@ impl Gpu {
         }
     }
 
-    /// Begin a step's commands: its encoder.
-    pub(crate) fn begin(&self) -> Result<Encoder, Failure> {
-        self.allocator.reset();
-        self.commands
-            .beginCommandBufferWithAllocator(&self.allocator);
+    /// Take the ring's next turn for a step, once the last step encoded in it has ended.
+    pub fn turn(&mut self) -> Turn {
+        let taken = self.next;
+        self.next = (taken + 1) % RING;
+        self.until(self.ring[taken].signal);
+        Turn(taken)
+    }
+
+    /// Begin a step's commands in its turn: its encoder, behind whatever the queue still runs.
+    pub(crate) fn begin(&self, turn: &Turn) -> Result<Encoder, Failure> {
+        let commands = turn.of(&self.ring);
+        commands.allocator.reset();
+        commands
+            .buffer
+            .beginCommandBufferWithAllocator(&commands.allocator);
         // SAFETY: `useResidencySet:` of `MTL4CommandBuffer`, sent to the command buffer with
         // the live set.
         unsafe {
             let _: () =
-                msg_send![object(&self.commands), useResidencySet: self.residency.0.as_ptr()];
+                msg_send![object(&commands.buffer), useResidencySet: self.residency.0.as_ptr()];
         }
-        self.commands
+        let encoder = commands
+            .buffer
             .computeCommandEncoder()
-            .ok_or(Failure::Encoder)
+            .ok_or(Failure::Encoder)?;
+        // The queue's event wait orders this step after the one before it, and this makes that
+        // one's writes visible to it.
+        let stages = MTLStages::Dispatch | MTLStages::Blit;
+        encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+            stages,
+            stages,
+            MTL4VisibilityOptions::Device,
+        );
+        Ok(encoder)
     }
 
-    /// End a step's commands and commit them.
-    pub(crate) fn commit(&mut self, encoder: Encoder) -> Committed {
+    /// End a step's commands and commit them, behind the step committed before it: Metal 4
+    /// does not order a queue's command buffers.
+    pub(crate) fn commit(&mut self, turn: Turn, encoder: Encoder) -> Committed {
         encoder.endEncoding();
-        self.commands.endCommandBuffer();
-        let commands: &ProtocolObject<dyn MTL4CommandBuffer> = &self.commands;
-        let mut committed = [NonNull::from(commands)];
+        let before = self.signal;
+        self.signal += 1;
+        let commands = &mut self.ring[turn.0];
+        commands.buffer.endCommandBuffer();
+        commands.signal = self.signal;
+        let event = ProtocolObject::from_ref(&*self.event);
+        if self.event.signaledValue() < before {
+            self.queue.waitForEvent_value(event, before);
+        }
+        let buffer: &ProtocolObject<dyn MTL4CommandBuffer> = &commands.buffer;
+        let mut committed = [NonNull::from(buffer)];
         // SAFETY: one live command buffer, ended, at the pointer and count given.
         unsafe {
             self.queue.commit_count(NonNull::from(&mut committed[0]), 1);
         }
-        self.committed = Committed(self.committed.0 + 1);
-        self.queue
-            .signalEvent_value(ProtocolObject::from_ref(&*self.event), self.committed.0);
-        self.committed
+        self.queue.signalEvent_value(event, self.signal);
+        Committed {
+            signal: self.signal,
+            turn,
+        }
     }
 
     /// Wait for a committed step to end.
-    pub fn wait(&self, step: Committed) {
-        while !self
-            .event
-            .waitUntilSignaledValue_timeoutMS(step.0, u64::MAX)
+    pub fn wait<'c>(&self, step: &'c Committed) -> Ended<'c> {
+        self.until(step.signal);
+        Ended(step)
+    }
+
+    /// Wait until the event has been signaled `signal`.
+    fn until(&self, signal: u64) {
+        while self.event.signaledValue() < signal
+            && !self
+                .event
+                .waitUntilSignaledValue_timeoutMS(signal, u64::MAX)
         {}
     }
 }

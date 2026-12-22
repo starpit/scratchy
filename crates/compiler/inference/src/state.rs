@@ -16,7 +16,14 @@ pub trait Parts {
     /// one's pages times a page's rows, a windowed one's window, one for a [`Fixed`] one's
     /// value). One for a step's value, held whole.
     const ROWS: crate::Extent;
+
+    /// Tell `hold` of the buffer `S` of this kind, one a kernel binds as it lies: a state's is
+    /// held from step to step, a step's value is the host's to write before each step.
+    fn hold<S: Stored<Of = Self>, H: Hold>(hold: &mut H);
 }
+
+/// A value the host writes each step: what `state!` emits for a `Step`.
+pub trait Step: Parts {}
 
 /// A state's type: what `state!` emits one of per kind of state. A forward takes and returns its
 /// states, and the scheduler reads their retention and rollback.
@@ -47,6 +54,12 @@ pub trait Held {
 pub trait Hold {
     /// A buffer a kernel binds as it lies.
     fn whole<S: Stored>(&mut self, rows: crate::Extent);
+
+    /// A buffer of a step's value: the host writes it before a step and the step's kernels
+    /// bind it as it lies, so each step in flight has its own.
+    fn written<S: Stored>(&mut self, rows: crate::Extent)
+    where
+        S::Of: Step;
 
     /// A buffer a kernel binds as the table of its chunks' addresses, `chunk` rows to each.
     fn chunks<S: Stored>(&mut self, rows: crate::Extent, chunk: crate::Extent);
