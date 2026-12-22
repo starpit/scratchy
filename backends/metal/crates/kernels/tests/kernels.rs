@@ -8,7 +8,7 @@ use scratchy_inference::kernel::{
 };
 use scratchy_inference::state::{At, Life};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
-use scratchy_target_metal_kernels::AppleGpu;
+use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
 use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
     AttentionDecodeRopedThen, AttentionDecodeRows, AttentionDecodeRowsAttn,
@@ -439,27 +439,30 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
     };
 }
 
-/// What an inference weaves `Kv` with at smollm2-135m, paged as main runs it: pages of 16 rows,
-/// 128 pages a sequence, in a step of eight rows.
-struct Woven;
-impl scratchy_target_metal_kernels::state::PositionsFacts for Woven {
-    const TOKENS: u64 = 8;
+/// What an inference weaves the kinds with at smollm2-135m and a point of the workload: each
+/// fact a kind names is the checkpoint's or the point's.
+struct Weave<W>(std::marker::PhantomData<W>);
+impl<W: Workload> scratchy_target_metal_kernels::state::PositionsFacts for Weave<W> {
+    const TOKENS: u64 = W::TOKENS;
 }
-impl scratchy_target_metal_kernels::state::SlotsFacts for Woven {
-    const TOKENS: u64 = 8;
+impl<W: Workload> scratchy_target_metal_kernels::state::SlotsFacts for Weave<W> {
+    const TOKENS: u64 = W::TOKENS;
 }
-impl scratchy_target_metal_kernels::state::BlocksFacts for Woven {
-    const SEQUENCES: u64 = 1;
-    const SEQUENCE_PAGES: u64 = 128;
+impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W> {
+    const SEQUENCES: u64 = W::SEQUENCES;
+    const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
 }
-impl scratchy_target_metal_kernels::state::KvFacts for Woven {
+impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     type Act = <C as Checkpoint>::Elem;
-    const PAGE_ROWS: u64 = 16;
-    const SEQUENCE_PAGES: u64 = 128;
+    const PAGE_ROWS: u64 = W::PAGE_ROWS;
+    const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
 }
+
+/// Eight rows of one sequence, as main runs it: pages of 16 rows, 128 pages a sequence.
+type Woven = Weave<Step<8, 1, 128>>;
 
 /// A step of eight rows: each projection's output.
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
@@ -574,6 +577,8 @@ impl<const COLS: u64> Value for Row<COLS> {
 /// threadgroup that writes, then the combine.
 #[test]
 fn one_row_is_roped_written_and_attended_in_two_launches() {
+    // One row of one sequence.
+    type Woven = Weave<Step<1, 1, 128>>;
     // Type parameters: the state, the raw keys, the positions, the rope table, the raw values,
     // the slots, the queries and the blocks; then the output and the partials.
     type Q = Row<576>;
@@ -703,38 +708,18 @@ impl<const ROWS: u64, const COLS: u64> Value for Rows<ROWS, COLS> {
     const COLS: Extent = Extent::new(COLS);
 }
 
-/// What an inference weaves the step's kinds with at a step of `TOKENS` rows over `SEQUENCES`
-/// sequences.
-struct Step<const TOKENS: u64, const SEQUENCES: u64>;
-impl<const TOKENS: u64, const SEQUENCES: u64>
-    scratchy_target_metal_kernels::state::PositionsFacts for Step<TOKENS, SEQUENCES>
-{
-    const TOKENS: u64 = TOKENS;
-}
-impl<const TOKENS: u64, const SEQUENCES: u64> scratchy_target_metal_kernels::state::SlotsFacts
-    for Step<TOKENS, SEQUENCES>
-{
-    const TOKENS: u64 = TOKENS;
-}
-impl<const TOKENS: u64, const SEQUENCES: u64> scratchy_target_metal_kernels::state::BlocksFacts
-    for Step<TOKENS, SEQUENCES>
-{
-    const SEQUENCES: u64 = SEQUENCES;
-    const SEQUENCE_PAGES: u64 = 128;
-}
-
 /// The rows attention at a step of `ROWS` rows over `SEQUENCES` sequences. Type parameters:
 /// the queries, the positions, the rope table, the keys, the state, the values, the slots and
 /// the blocks; then the roped queries and keys, the output and the partials.
 type RowsUse<const ROWS: u64, const SEQUENCES: u64> = AttentionDecodeRows<
     Rows<ROWS, 576>,
-    Step<ROWS, SEQUENCES>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
     Rotary,
     Rows<ROWS, 192>,
-    Woven,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
     Rows<ROWS, 192>,
-    Step<ROWS, SEQUENCES>,
-    Step<ROWS, SEQUENCES>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
+    Weave<Step<ROWS, SEQUENCES, 128>>,
     Rows<ROWS, 576>,
     Rows<ROWS, 192>,
     Rows<ROWS, 576>,

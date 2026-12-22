@@ -7,6 +7,7 @@ mod device;
 mod kernel;
 mod quant;
 mod state;
+mod workload;
 
 /// `checkpoint!("<arch>")`: the arch's `Checkpoint` trait, and one type per
 /// `configs/<arch>/<stem>.json` of the invoking crate, each under its `<stem>` feature.
@@ -54,6 +55,16 @@ pub fn quant(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn kernel(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match kernel::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `workload! { Name { AXIS: [rungs], AXIS, FACT = expr } }`: the target's `Workload` trait with
+/// one const per fact, the point type over its axes, and each axis's rungs.
+#[proc_macro]
+pub fn workload(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match workload::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

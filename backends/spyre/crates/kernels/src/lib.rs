@@ -23,3 +23,17 @@ scratchy_inference_macros::device! {
         LX_FP16: u64 = 2 * 1024 * 1024 / 2,
     }
 }
+
+// A step's rows: one row a sequence at decode, alone or in a batch, or a chunk of one prompt.
+// A sequence's keys are held in blocks of 128 rows.
+scratchy_inference_macros::workload! {
+    Step {
+        TOKENS: [
+            1, 2, 4, 7, 8, 11, 15, 16, 17, 19, 21, 23, 25, 27, 29, 31, 32, 35, 39, 43, 47, 55, 63,
+            71, 80, 88, 96, 112, 128, 192, 256, 384, 512,
+        ],
+        SEQUENCES: [1, 2, 4, 8, 16, 32],
+        SEQUENCE_PAGES,
+        PAGE_ROWS = 128,
+    }
+}

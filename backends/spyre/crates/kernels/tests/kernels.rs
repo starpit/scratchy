@@ -125,3 +125,13 @@ fn add_leaves_a_tail() {
         ]
     );
 }
+
+/// The workload's points: a batch of up to 32 sequences, a chunk of up to 512 rows, blocks of
+/// 128 rows.
+const _: () = {
+    use scratchy_target_spyre_kernels::{SEQUENCES_RUNGS, Step, TOKENS_RUNGS, Workload};
+    assert!(<Step<32, 32, 64> as Workload>::PAGE_ROWS == 128);
+    assert!(<Step<512, 1, 64> as Workload>::TOKENS == 512);
+    assert!(SEQUENCES_RUNGS[5] == 32);
+    assert!(TOKENS_RUNGS.len() == 33 && TOKENS_RUNGS[32] == 512);
+};

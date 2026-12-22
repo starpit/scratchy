@@ -21,6 +21,16 @@ scratchy_inference_macros::device! {
     }
 }
 
+// A step's rows, the sequences they are of, and the pages a sequence may hold, each of 16 rows.
+scratchy_inference_macros::workload! {
+    Step {
+        TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096],
+        SEQUENCES,
+        SEQUENCE_PAGES,
+        PAGE_ROWS = 16,
+    }
+}
+
 /// The narrowest and the widest head `shaders/kv_int8.h` codes a row of: its transform runs on
 /// a power of two between them.
 pub const CODED_HEAD_MIN: u64 = 64;
