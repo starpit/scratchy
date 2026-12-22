@@ -16,7 +16,8 @@
 //! const parameters.
 //!
 //! It also emits what the device's kernels are written against, in the target's crate: `Value`,
-//! a value's element and shape; `Scalar`, a number a claim reads; and `Kernel`, one launch of a
+//! a value's element and shape; `Placed`, where one lies in a region; `Scalar`, a number a claim
+//! reads; and `Kernel`, one launch of a
 //! kernel at one use. `kernel!` implements `Kernel`, and a forward's values implement `Value`.
 
 use proc_macro2::TokenStream;
@@ -89,6 +90,11 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Elem;
             const ROWS: u64;
             const COLS: u64;
+        }
+
+        /// A value that lies in an inference's region: where, from the region's start.
+        pub trait Placed: Value {
+            const AT: u64;
         }
 
         /// A number a claim reads off the forward, such as an `eps`.

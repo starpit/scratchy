@@ -22,6 +22,7 @@ scratchy_inference_macros::device! {
         SIMD: u64 = 32,
         MAX_THREADS: u64 = 1024,
         NAX: bool = GEN >= 17,
+        ALIGN: u64 = 16,
     }
 }
 

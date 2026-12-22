@@ -446,7 +446,15 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     for (part, shape) in &decl.parts {
         let ident = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
         // A part's shape is a const of the kind, beside the kind's own.
-        let own = ["PARTS", "LAYERS", "HELD", "PAGE", "SEQUENCE", "WINDOW", "CHECKPOINTS"];
+        let own = [
+            "PARTS",
+            "LAYERS",
+            "HELD",
+            "PAGE",
+            "SEQUENCE",
+            "WINDOW",
+            "CHECKPOINTS",
+        ];
         if own.iter().any(|own| ident == own) {
             return Err(Error::new(
                 part.span(),
@@ -759,7 +767,19 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                  the one the layers share where it is scratch.",
                 store.name
             );
-            let layer = quote!(layer.get() % <#ty<F>>::LAYERS);
+            // The layers share a scratch buffer, so its one place is every layer's.
+            let (taken, layer, offset) = match store.scratch {
+                true => (
+                    quote!(_layer),
+                    quote!(crate::launch::Layer::new(0)),
+                    quote!(0),
+                ),
+                false => (
+                    quote!(layer),
+                    quote!(layer),
+                    quote!(layer.get() * <#ty<F>>::BYTES),
+                ),
+            };
             match store.chunks {
                 Some(_) => {
                     fields.push(quote!(#field: crate::launch::Chunked));
@@ -773,8 +793,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     });
                     bound.push(quote! {
                         #[doc = #doc]
-                        pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
-                            self.#field.table(crate::launch::Layer::new(#layer))
+                        pub fn #field(&self, #taken: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.table(#layer)
                         }
                     });
                 }
@@ -788,8 +808,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     });
                     bound.push(quote! {
                         #[doc = #doc]
-                        pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
-                            self.#field.at(crate::launch::Bytes::new(#layer * <#ty<F>>::BYTES))
+                        pub fn #field(&self, #taken: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.at(crate::launch::Bytes::new(#offset))
                         }
                     });
                 }

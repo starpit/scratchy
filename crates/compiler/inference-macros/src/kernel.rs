@@ -943,6 +943,50 @@ impl Decl {
         format_ident!("{}", type_name(&self.name.to_string()))
     }
 
+    /// The type of each of its launches, in order: the first is the kernel's type, the second
+    /// its `Then`, the third its `Then3`.
+    pub(crate) fn stage_idents(&self) -> Vec<Ident> {
+        let ty = self.type_ident();
+        (0..self.stages.len())
+            .map(|at| match at {
+                0 => ty.clone(),
+                1 => format_ident!("{ty}Then"),
+                _ => format_ident!("{ty}Then{}", at + 1),
+            })
+            .collect()
+    }
+
+    /// The state operands it reads, and those of them a step on its claim writes.
+    pub(crate) fn stepped(&self) -> Vec<String> {
+        (self.states.iter())
+            .filter(|state| state.next.is_some())
+            .map(|state| state.operand.to_string())
+            .collect()
+    }
+
+    /// The type of where its operands lie: what its function takes.
+    pub(crate) fn lies_ident(&self) -> Ident {
+        format_ident!("{}Lies", self.type_ident())
+    }
+
+    /// That type's fields, in order: a value's address under the value's name, and a state's
+    /// held buffers under the state's name with the layer read as its `_layer`. A scalar lies
+    /// nowhere.
+    pub(crate) fn lies(&self) -> Vec<Ident> {
+        let mut fields = Vec::new();
+        for (operand, kind) in self.all() {
+            match kind {
+                Operand::Value => fields.push(operand.clone()),
+                Operand::Scalar => {}
+                Operand::State => {
+                    fields.push(operand.clone());
+                    fields.push(format_ident!("{operand}_layer"));
+                }
+            }
+        }
+        fields
+    }
+
     /// The name of the shape it emits for a value it writes.
     pub(crate) fn shape_ident(&self, value: &str) -> Ident {
         format_ident!("{}{}", self.type_ident(), type_name(value))
@@ -977,10 +1021,7 @@ impl Decl {
         let ty = param(operand);
         Ok(match kind {
             Operand::Value => (ty.clone(), quote!(#ty: crate::Value)),
-            Operand::Scalar => (
-                ty.clone(),
-                quote!(#ty: crate::Scalar),
-            ),
+            Operand::Scalar => (ty.clone(), quote!(#ty: crate::Scalar)),
             Operand::State => {
                 let facts = self.state(operand)?.facts();
                 let ty = format_ident!("{ty}At");
@@ -1487,15 +1528,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
     let claimed = claimed.join("; ");
 
-    // Each launch, in order: the first is the kernel's type, the second its `Then`, the third
-    // its `Then3`.
-    let stage_types: Vec<Ident> = (0..decl.stages.len())
-        .map(|at| match at {
-            0 => ty.clone(),
-            1 => format_ident!("{ty}Then"),
-            _ => format_ident!("{ty}Then{}", at + 1),
-        })
-        .collect();
+    let stage_types = decl.stage_idents();
     let mut stages = Vec::new();
     let mut earlier: Vec<&Ident> = Vec::new();
     for (at, (stage, stage_ty)) in decl.stages.iter().zip(&stage_types).enumerate() {
@@ -1510,7 +1543,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 at + 1
             ),
         };
-        stages.push(expand_stage(&decl, stage, stage_ty, &doc, &earlier, at == 0)?);
+        stages.push(expand_stage(
+            &decl,
+            stage,
+            stage_ty,
+            &doc,
+            &earlier,
+            at == 0,
+        )?);
         for bind in &stage.binds {
             if bind.store.is_none() && matches!(bind.role, Role::Write | Role::WriteIn(_)) {
                 earlier.push(&bind.operand);
@@ -1632,37 +1672,82 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map(|stage| quote!(#stage<#(#params,)* D>: crate::Kernel))
         .collect();
     // Where each operand lies: a value's address, and a state's buffers with the layer read.
-    let at = |operand: &Ident| format_ident!("at_{operand}");
-    let layer = |operand: &Ident| format_ident!("layer_{operand}");
-    let mut taken = Vec::new();
+    let layer = |operand: &Ident| format_ident!("{operand}_layer");
+    let lies = decl.lies_ident();
+    let (mut taken, mut woven) = (Vec::new(), Vec::new());
     for (operand, kind) in decl.all() {
         match kind {
             Operand::Value => {
-                let name = at(operand);
-                taken.push(quote!(#name: crate::launch::Address));
+                let doc = format!("Where `{operand}` lies.");
+                taken.push(quote!(#[doc = #doc] pub #operand: crate::launch::Address));
             }
             Operand::Scalar => {}
             Operand::State => {
                 let state = decl.state(operand)?;
-                let (woven, _) = decl.generic(operand, Operand::State)?;
+                let (of, bound) = decl.generic(operand, Operand::State)?;
                 let held = state.beside(&format!("{}Held", state.kind_name()));
-                let (name, layer) = (at(operand), layer(operand));
-                taken.push(quote!(#name: &#held<#woven>));
-                taken.push(quote!(#layer: crate::launch::Layer));
+                let layer = layer(operand);
+                let doc = format!("The buffers `{operand}` is held in.");
+                let layer_doc = format!("The layer of `{operand}` this use reads.");
+                taken.push(quote!(#[doc = #doc] pub #operand: &'held #held<#of>));
+                taken.push(quote!(#[doc = #layer_doc] pub #layer: crate::launch::Layer));
+                woven.push((of, bound));
             }
         }
     }
+    let (woven, woven_bounds): (Vec<Ident>, Vec<TokenStream>) = woven.into_iter().unzip();
+    let held = match woven.is_empty() {
+        true => quote!(),
+        false => quote!('held,),
+    };
+    let anon = match woven.is_empty() {
+        true => quote!(),
+        false => quote!('_,),
+    };
     let mut launches = Vec::new();
+    // What the launches since the last barrier read and wrote: a value by its name, a state's
+    // buffer by its state, part and name.
+    let spelled = |bind: &Bind| match &bind.store {
+        Some((part, store)) => {
+            let state = decl.state(&bind.operand).map(|s| s.operand.to_string());
+            let store = store.as_ref().map_or(String::new(), Ident::to_string);
+            state.map(|state| format!("{state}.{part}.{store}"))
+        }
+        None => Ok(bind.operand.to_string()),
+    };
+    let (mut read, mut wrote): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     for (stage_at, (stage, stage_ty)) in decl.stages.iter().zip(&stage_types).enumerate() {
         let mut bound = Vec::new();
+        // A launch waits for the ones before it where it reads or writes what one of them
+        // wrote, or writes what one of them read.
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        for bind in &stage.binds {
+            let name = spelled(bind)?;
+            match bind.role {
+                Role::Read | Role::ReadAfter(_) => reads.push(name),
+                Role::Write => writes.push(name),
+                Role::WriteIn(ref place) => {
+                    writes.push(name);
+                    writes.push(place.to_string());
+                }
+            }
+        }
+        let waits = reads.iter().chain(&writes).any(|name| wrote.contains(name))
+            || writes.iter().any(|name| read.contains(name));
+        if waits {
+            bound.push(quote!(on.barrier();));
+            (read, wrote) = (Vec::new(), Vec::new());
+        }
+        read.extend(reads);
+        wrote.extend(writes);
         for bind in &stage.binds {
             let index = bind.index;
             let index = quote!(crate::launch::Index::new(#index));
             if let Some((part, store)) = &bind.store {
                 let state = decl.state(&bind.operand)?;
-                let (held, layer) = (at(&state.operand), layer(&state.operand));
+                let (held, layer) = (&state.operand, layer(&state.operand));
                 let buffer = accessor(part, store.as_ref());
-                bound.push(quote!(on.bind(#index, #held.#buffer(#layer));));
+                bound.push(quote!(on.bind(#index, lies.#held.#buffer(lies.#layer));));
                 continue;
             }
             // An operand read directly after another is in that one's buffer.
@@ -1670,17 +1755,18 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 continue;
             }
             decl.value(&bind.operand)?;
-            let address = at(&bind.operand);
-            bound.push(quote!(on.bind(#index, #address);));
+            let address = &bind.operand;
+            bound.push(quote!(on.bind(#index, lies.#address);));
         }
         let kernel = quote!(<#stage_ty<#(#params,)* D> as crate::Kernel>);
         launches.push(quote! {
-            on.kernel(pipelines[#stage_at]);
             #(#bound)*
+            on.kernel(pipelines[#stage_at]);
             on.run(crate::launch::Grid::new(#kernel::INSTANCES, #kernel::LANES));
         });
     }
     let count = decl.stages.len();
+    let lies_doc = format!("Where each operand of a use of `{name}` lies.");
     let launch_doc = format!(
         "Launch `{name}` at this use, `{claimed}`: each launch's pipeline is set, each buffer of \
          its signature is bound where its operand lies, and it is run over its grid."
@@ -1690,11 +1776,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #(#shapes)*
 
+        #[doc = #lies_doc]
+        pub struct #lies<#held #(#woven_bounds,)*> {
+            #(#taken,)*
+        }
+
         #[doc = #launch_doc]
         pub fn #name<#(#params,)* D>(
             on: &mut crate::launch::Launcher<'_>,
             pipelines: [&crate::launch::Pipeline; #count],
-            #(#taken,)*
+            lies: #lies<#anon #(#woven,)*>,
         )
         where
             #(#bounds,)*
@@ -1779,7 +1870,10 @@ fn shape_expr(
                     let args = (args.iter())
                         .map(|a| shape_expr(decl, a, shaped))
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(math(func.expect("a function matched by name has one"), &args))
+                    Ok(math(
+                        func.expect("a function matched by name has one"),
+                        &args,
+                    ))
                 }
                 _ => Err(Error::new_spanned(
                     call,
