@@ -81,16 +81,12 @@ const fn over(live: &[Span]) -> u128 {
     mask
 }
 
-/// Place every value of an instantiation. The values that share a buffer are one class, live
-/// wherever any of them is; the classes are then placed as [`color`] places them, in the order
-/// their first values are listed. A value the instantiation does not have lies nowhere: its
-/// offset is the region's size.
-pub const fn place<const N: usize>(
+/// Each value's class, the first listed of the values it lies in one buffer with, and the
+/// launches each class is live over, by its first value.
+const fn classes<const N: usize>(
     buffers: &[Buffer; N],
     shared: &[Shared],
-    align: Bytes,
-) -> Colored<N> {
-    // Each value's class: the first listed of the values it shares a buffer with.
+) -> ([usize; N], [u128; N]) {
     let mut class = [0usize; N];
     let mut at = 0;
     while at < N {
@@ -169,6 +165,19 @@ pub const fn place<const N: usize>(
         }
         a += 1;
     }
+    (class, live)
+}
+
+/// Place every value of an instantiation. The values that share a buffer are one class, live
+/// wherever any of them is; the classes are then placed as [`color`] places them, in the order
+/// their first values are listed. A value the instantiation does not have lies nowhere: its
+/// offset is the region's size.
+pub const fn place<const N: usize>(
+    buffers: &[Buffer; N],
+    shared: &[Shared],
+    align: Bytes,
+) -> Colored<N> {
+    let (class, live) = classes(buffers, shared);
 
     let mut offsets = [0u64; N];
     let mut region = 0u64;
@@ -208,6 +217,93 @@ pub const fn place<const N: usize>(
                 region = taken + buffers[at].bytes.get();
             }
             offsets[at] = taken;
+        }
+        at += 1;
+    }
+    let mut placed = [Bytes::new(region); N];
+    let mut at = 0;
+    while at < N {
+        if buffers[at].held {
+            placed[at] = Bytes::new(offsets[class[at]]);
+        }
+        at += 1;
+    }
+    Colored {
+        offsets: placed,
+        region: Bytes::new(region),
+    }
+}
+
+/// Place the values of what runs after a forward, in the forward's region. The first
+/// `given.len()` of `buffers` are the forward's values it reads, each where `given` says it
+/// lies and live for as long as it is read. Every other value of the forward is dead by then,
+/// so each of the rest takes the lowest multiple of `align` at which no value live beside it
+/// lies, from the region's start. `region` is where the last of them ends: the inference's
+/// region is the larger of it and the forward's.
+pub const fn place_among<const N: usize>(
+    given: &[Bytes],
+    buffers: &[Buffer; N],
+    shared: &[Shared],
+    align: Bytes,
+) -> Colored<N> {
+    assert!(given.len() <= N, "a value given is one of the buffers");
+    let (class, live) = classes(buffers, shared);
+    let mut offsets = [0u64; N];
+    let mut at = 0;
+    while at < N {
+        if at < given.len() {
+            assert!(
+                buffers[at].held && class[at] == at,
+                "each value given lies in a buffer of its own"
+            );
+            offsets[at] = given[at].get();
+        } else if class[at] == at && buffers[at].held {
+            // The lowest place that meets nothing live beside it: the region's start, or
+            // where a value placed before it ends.
+            let bytes = buffers[at].bytes.get();
+            let mut taken = u64::MAX;
+            let mut after = 0;
+            while after <= at {
+                let candidate = match after {
+                    0 => 0,
+                    _ if class[after - 1] == after - 1 && buffers[after - 1].held => {
+                        let end = offsets[after - 1] + buffers[after - 1].bytes.get();
+                        end.div_ceil(align.get()) * align.get()
+                    }
+                    _ => u64::MAX,
+                };
+                if candidate < taken {
+                    let mut free = true;
+                    let mut other = 0;
+                    while other < at {
+                        if class[other] == other
+                            && buffers[other].held
+                            && live[other] & live[at] != 0
+                            && candidate < offsets[other] + buffers[other].bytes.get()
+                            && offsets[other] < candidate + bytes
+                        {
+                            free = false;
+                        }
+                        other += 1;
+                    }
+                    if free {
+                        taken = candidate;
+                    }
+                }
+                after += 1;
+            }
+            offsets[at] = taken;
+        }
+        at += 1;
+    }
+    let mut region = 0u64;
+    let mut at = 0;
+    while at < N {
+        if buffers[at].held {
+            let end = offsets[class[at]] + buffers[at].bytes.get();
+            if end > region {
+                region = end;
+            }
         }
         at += 1;
     }
@@ -472,5 +568,59 @@ mod tests {
         ];
         const PLACED: Colored<2> = color(&PAIR, Bytes::new(16));
         assert_eq!(PLACED.offsets.map(Bytes::get), [0, 1152]);
+    }
+
+    /// What runs after a forward lies among the forward's dead values: a value written over
+    /// one the forward handed it lies there, and its own values lie from the region's start,
+    /// clear of what it still reads.
+    #[test]
+    fn what_follows_a_forward_lies_among_its_dead_values() {
+        const fn values(at: Bytes) -> Colored<4> {
+            let logits = Bytes::new(98_304);
+            let buffers = [
+                // The forward's logits, read by the first launch.
+                Buffer {
+                    bytes: logits,
+                    live: &[Span { from: 0, until: 0 }],
+                    held: true,
+                },
+                // The sampled rows' logits, written over them and read by the second.
+                Buffer {
+                    bytes: logits,
+                    live: &[Span { from: 0, until: 1 }],
+                    held: true,
+                },
+                // The tokens, live to the end.
+                Buffer {
+                    bytes: Bytes::new(4),
+                    live: &[Span { from: 1, until: 1 }],
+                    held: true,
+                },
+                // A value of a kernel that does not run here.
+                Buffer {
+                    bytes: Bytes::new(64),
+                    live: &[Span { from: 1, until: 1 }],
+                    held: false,
+                },
+            ];
+            let shared = [Shared {
+                value: 1,
+                with: 0,
+                holds: true,
+                in_place: true,
+            }];
+            place_among(&[at], &buffers, &shared, ALIGN)
+        }
+        // The logits at the region's start: the tokens lie directly after them.
+        const AFTER: Colored<4> = values(Bytes::new(0));
+        assert_eq!(AFTER.offsets.map(Bytes::get), [0, 0, 98_304, 98_304 + 4]);
+        assert_eq!(AFTER.region.get(), 98_304 + 4);
+        // The logits further in: the tokens lie at the start, over values that are dead.
+        const BEFORE: Colored<4> = values(Bytes::new(26_304));
+        assert_eq!(
+            BEFORE.offsets.map(Bytes::get),
+            [26_304, 26_304, 0, 26_304 + 98_304]
+        );
+        assert_eq!(BEFORE.region.get(), 26_304 + 98_304);
     }
 }

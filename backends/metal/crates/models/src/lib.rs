@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The models, compiled for Metal: each arch's forward as generic Rust over Metal's kernels.
 //! `forward!` reads the arch's `.py` and the kernels' declarations, and emits the function
-//! that launches them.
+//! that launches them; `output!` does the same for what an inference returns from a forward's
+//! values.
 
 /// `dsl/llama.py`.
 pub mod llama {
@@ -9,6 +10,15 @@ pub mod llama {
         llama in "../../../../crates/models/arch",
         checkpoint: scratchy_models::llama::Checkpoint,
         quant: scratchy_quantizations,
+        kernels: scratchy_target_metal_kernels in "../kernels/src",
+        objective: FewestKernels,
+    }
+}
+
+/// What a text inference returns: the token sampled at each sampled row of the step.
+pub mod generate {
+    scratchy_inference_macros::output! {
+        Generate(logits) -> Tokens { tokens = sample(logits, params) },
         kernels: scratchy_target_metal_kernels in "../kernels/src",
         objective: FewestKernels,
     }

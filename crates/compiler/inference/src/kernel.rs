@@ -160,6 +160,12 @@ pub trait Operand {
     fn bind<B: Bind>(binds: &mut B, index: Index, of: Self::Of);
 }
 
+/// A value that lies in an inference's region: where. Each offset is a const of the
+/// instantiation, so a launch binds it as a literal.
+pub trait Placed: Value {
+    const AT: crate::state::Bytes;
+}
+
 /// One buffer a kernel binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {

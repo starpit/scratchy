@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The inference macros. Each one turns the declaration of one axis into Rust types.
 
+mod body;
 mod checkpoint;
 mod cover;
 mod device;
 mod forward;
 mod kernel;
+mod output;
 mod quant;
 mod state;
 mod workload;
@@ -77,6 +79,17 @@ pub fn workload(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn forward(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match forward::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `output! { Name(values) -> Returned { ops }, kernels: <crate> in "<sources>", objective }`:
+/// what an inference returns from a forward's values, as a generic Rust function that launches
+/// the kernels its cover chose, with a type per value those launches write.
+#[proc_macro]
+pub fn output(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match output::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }
