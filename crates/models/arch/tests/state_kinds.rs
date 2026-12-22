@@ -136,6 +136,10 @@ impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     type Act = C::Elem;
+    // The paging main runs it at: pages of 16 rows, chunks of 128 pages, 128 pages a sequence.
+    const PAGE_ROWS: u64 = 16;
+    const CHUNK_PAGES: u64 = 128;
+    const SEQUENCE_PAGES: u64 = 128;
 }
 
 /// An MTP head's KV cache is the one `Kv` kind, at the head's own facts: qwen3.5-35b-a3b's head

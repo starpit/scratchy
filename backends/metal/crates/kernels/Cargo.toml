@@ -12,6 +12,8 @@ scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macr
 scratchy-inference = { path = "../../../../crates/compiler/inference" }
 # The elements a kernel's symbol is picked by.
 half = "2.3"
+# The kinds of state a kernel claims (`scratchy_models::state`).
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
 
 [dev-dependencies]
 # The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).

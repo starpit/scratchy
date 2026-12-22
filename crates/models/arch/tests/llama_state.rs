@@ -17,6 +17,10 @@ impl<C: Checkpoint> KvFacts for At<C> {
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     type Act = C::Elem;
+    // The paging main runs it at: pages of 16 rows, chunks of 128 pages, 128 pages a sequence.
+    const PAGE_ROWS: u64 = 16;
+    const CHUNK_PAGES: u64 = 128;
+    const SEQUENCE_PAGES: u64 = 128;
 }
 
 type Woven = Kv<At<Smollm2_135m>>;
@@ -69,6 +73,14 @@ fn each_buffer_is_a_type_with_its_element() {
     assert_eq!(elem::<KvKeysStaged<At135m>, half::bf16>(), SCRATCH[0]);
     assert_eq!(KEPT[0].elem.get(), 1);
     assert_eq!(SCRATCH[0].elem.get(), 2);
+}
+
+/// Its paging is what it is woven with.
+#[test]
+fn kv_is_paged_as_it_is_woven() {
+    assert_eq!(Woven::PAGE, Extent::new(16));
+    assert_eq!(Woven::CHUNK, Extent::new(128));
+    assert_eq!(Woven::SEQUENCE, Extent::new(128));
 }
 
 /// `Rows`, stored `Narrowest`, every row kept, rolled back by truncation.

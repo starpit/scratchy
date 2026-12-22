@@ -4,8 +4,9 @@
 
 use scratchy_inference::Extent;
 use scratchy_inference::kernel::{
-    Binding, Compiled, Constant, Grid, Kernel, Launch, Role, Scalar, Value,
+    Binding, Compiled, Constant, Grid, Kernel, Launch, Role, Scalar, StoreBinding, Value,
 };
+use scratchy_inference::state::{At, Life};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::AppleGpu;
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
@@ -14,6 +15,7 @@ use scratchy_target_metal_kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
 use scratchy_target_metal_kernels::fused_gate_up_silu_mul::{GateUpRow, GateUpRowY, GateUpTile};
 use scratchy_target_metal_kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
 use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
+use scratchy_target_metal_kernels::rope::RopeAppend;
 use scratchy_target_metal_kernels::silu_mul::SiluMul;
 
 type C = Smollm2_135m;
@@ -426,4 +428,112 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
         assert!(<GateUpRow<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
         assert!(!<GateUpTile<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
     };
+}
+
+/// What an inference weaves `Kv` with at smollm2-135m, paged as main runs it: pages of 16 rows,
+/// chunks of 128 pages, 128 pages a sequence.
+struct Woven;
+impl scratchy_models::state::KvFacts for Woven {
+    const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+    const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+    const HEAD_DIM: u64 = C::HEAD_DIM;
+    type Act = <C as Checkpoint>::Elem;
+    const PAGE_ROWS: u64 = 16;
+    const CHUNK_PAGES: u64 = 128;
+    const SEQUENCE_PAGES: u64 = 128;
+}
+
+/// A step of eight rows: each projection's output, and what the host states of each row.
+struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
+impl<const COLS: u64, E> Value for Rows8<COLS, E> {
+    type Elem = E;
+    const ROWS: Extent = Extent::new(8);
+    const COLS: Extent = Extent::new(COLS);
+}
+type Act = <C as Checkpoint>::Elem;
+
+/// The rope table: a row a position, `head_dim` wide, its cosines then its sines.
+struct Rotary;
+impl Value for Rotary {
+    type Elem = Act;
+    const ROWS: Extent = Extent::new(C::MAX_POSITION_EMBEDDINGS);
+    const COLS: Extent = Extent::new(C::HEAD_DIM);
+}
+
+/// Eight rows roped and appended, as main's eight-row tape dispatches it: nine query heads of
+/// 64 threads a row, pages of 16 in chunks of 128, and every buffer of the state it writes.
+/// Main also sets `ROPE_ROPE_ON_READ`, for span blocks; `llama.py` ropes its keys where they
+/// are written, so this declaration leaves it unset.
+#[test]
+fn eight_rows_roped_and_appended() {
+    type Q = Rows8<576, Act>;
+    type K = Rows8<192, Act>;
+    type Ids = Rows8<1, u32>;
+    type Use = RopeAppend<Q, Ids, Rotary, K, Woven, K, Ids, Q, K, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("rope", "rope_append_bf16_specialized")
+    );
+    let named = |name, value| Constant {
+        name,
+        value: Compiled::Uint(value),
+    };
+    assert_eq!(
+        key.constants,
+        [
+            named("ROPE_HEAD_DIM", 64),
+            named("ROPE_NUM_Q_HEADS", 9),
+            named("ROPE_NUM_KV_HEADS", 3),
+            named("ROPE_ROT_DIM", 64),
+            named("ROPE_BLOCK_SIZE", 16),
+            named("ROPE_BLOCKS_PER_CHUNK", 128),
+            named("ROPE_PAIR_OFF", 32),
+            named("ROPE_KV_INT8", 1),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            groups: [8, 9, 1],
+            threads: [64, 1, 1]
+        }
+    );
+    // A head of 64 is one the int8 store codes.
+    const { assert!(<Use as Kernel>::REQUIRES) };
+    // The state is the fifth operand. Its staged rows at 6 and 7, then from 16 the keys' codes
+    // and scales and the values'.
+    let store = |index, part, life, store| StoreBinding {
+        index,
+        operand: 4,
+        at: At { part, life, store },
+        role: Role::Write,
+    };
+    assert_eq!(
+        <Use as Kernel>::STORES,
+        [
+            store(6, 0, Life::Scratch, 0),
+            store(7, 1, Life::Scratch, 0),
+            store(16, 0, Life::Kept, 0),
+            store(17, 0, Life::Kept, 1),
+            store(18, 1, Life::Kept, 0),
+            store(19, 1, Life::Kept, 1),
+        ]
+    );
+    // The queries and the keys are rotated where they lie.
+    assert_eq!(
+        <Use as Kernel>::BINDINGS[..2],
+        [
+            Binding {
+                index: 0,
+                operand: 7,
+                role: Role::WriteInPlace { of: 0 }
+            },
+            Binding {
+                index: 1,
+                operand: 8,
+                role: Role::WriteInPlace { of: 3 }
+            },
+        ]
+    );
 }

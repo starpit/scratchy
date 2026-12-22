@@ -8,6 +8,7 @@ pub mod fused_add_rmsnorm;
 pub mod fused_gate_up_silu_mul;
 pub mod gemm;
 pub mod rmsnorm;
+pub mod rope;
 pub mod silu_mul;
 
 scratchy_inference_macros::device! {
@@ -17,3 +18,8 @@ scratchy_inference_macros::device! {
         NAX: bool = GEN >= 17,
     }
 }
+
+/// The narrowest and the widest head `shaders/kv_int8.h` codes a row of: its transform runs on
+/// a power of two between them.
+pub const CODED_HEAD_MIN: u64 = 64;
+pub const CODED_HEAD_MAX: u64 = 512;

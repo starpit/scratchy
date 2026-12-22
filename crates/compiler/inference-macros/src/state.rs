@@ -27,6 +27,10 @@
 //!   write and read it, and the next layer is free to take its place, so coloring places it
 //!   with the forward's values. An element is `i8`, `u32`, `f32`, `f16`, `bf16`, or a name the
 //!   state is woven with, such as `act`, the checkpoint's own.
+//! - **Paging** of a `Rows` state, `paging: { page: <rows>, chunk: <pages>, sequence: <pages> }`:
+//!   its rows are held a page at a time, the pages a chunk at a time, and a sequence holds at
+//!   most `sequence` pages. Each is a const of the state (`PAGE`, `CHUNK`, `SEQUENCE`), which the
+//!   kernels that address its buffers compile in.
 //! - **Retention** of a `Rows` state: `All`, or `Last(<rows>)` for a windowed one. A `Fixed`
 //!   state states none.
 //! - **Rollback:** `Truncate`, or `Checkpoints(<count>)`, the checkpoints a sequence keeps of a
@@ -60,6 +64,8 @@ struct Decl {
     kind: Ident,
     layers: Expr,
     parts: Vec<PartDecl>,
+    /// `page`, `chunk` and `sequence`, each with its extent, where the state states its paging.
+    paging: Vec<(Ident, Expr)>,
     storage: Ident,
     /// `All`, or `Last(<rows>)`. A `Fixed` state states none.
     retention: Option<Counted>,
@@ -145,6 +151,7 @@ impl Parse for Decl {
 
         let (mut layers, mut parts, mut storage, mut retention, mut rollback) =
             (None, None, None, None, None);
+        let mut paging: Option<Vec<(Ident, Expr)>> = None;
         while !body.is_empty() {
             let key: Ident = body.parse()?;
             body.parse::<Token![:]>()?;
@@ -185,6 +192,35 @@ impl Parse for Decl {
                     }
                     parts = Some(found);
                 }
+                "paging" => {
+                    twice(paging.is_some())?;
+                    let inner;
+                    braced!(inner in body);
+                    let mut found: Vec<(Ident, Expr)> = Vec::new();
+                    while !inner.is_empty() {
+                        let unit: Ident = inner.parse()?;
+                        inner.parse::<Token![:]>()?;
+                        let known =
+                            ["page", "chunk", "sequence"].contains(&unit.to_string().as_str());
+                        if !known || found.iter().any(|(seen, _)| *seen == unit) {
+                            return Err(Error::new(
+                                unit.span(),
+                                "a paging states `page`, `chunk` and `sequence`, each once",
+                            ));
+                        }
+                        found.push((unit, inner.parse()?));
+                        if !inner.is_empty() {
+                            inner.parse::<Token![,]>()?;
+                        }
+                    }
+                    if found.len() != 3 || kind != "Rows" {
+                        return Err(Error::new(
+                            key.span(),
+                            "a `Rows` state's paging states `page`, `chunk` and `sequence`",
+                        ));
+                    }
+                    paging = Some(found);
+                }
                 "storage" => {
                     twice(storage.is_some())?;
                     storage = Some(body.parse()?);
@@ -201,7 +237,7 @@ impl Parse for Decl {
                     return Err(Error::new(
                         key.span(),
                         format!(
-                            "`{key}` is not part of a state: layers, parts, storage, retention, rollback"
+                            "`{key}` is not part of a state: layers, parts, paging, storage, retention, rollback"
                         ),
                     ));
                 }
@@ -218,6 +254,7 @@ impl Parse for Decl {
         Ok(Self {
             layers: layers.ok_or_else(|| need("layers"))?,
             parts,
+            paging: paging.unwrap_or_default(),
             storage: storage.ok_or_else(|| need("storage"))?,
             retention,
             rollback: rollback.ok_or_else(|| need("rollback"))?,
@@ -241,14 +278,31 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let layers = of_facts(&decl.layers, &mut reads)?;
 
     let facts = format_ident!("{name}Facts");
+    let mut paged = Vec::new();
+    for (unit, extent) in &decl.paging {
+        let ident = format_ident!("{}", unit.to_string().to_uppercase(), span = unit.span());
+        let extent = of_facts(extent, &mut reads)?;
+        let doc = match unit.to_string().as_str() {
+            "page" => "The rows of one page.",
+            "chunk" => "The pages of one chunk.",
+            _ => "The most pages a sequence holds.",
+        };
+        paged.push(quote! {
+            #[doc = #doc]
+            pub const #ident: ::scratchy_inference::Extent = ::scratchy_inference::Extent::new(#extent);
+        });
+    }
     // The elements the declaration names that the state is woven with.
     let mut elems: Vec<Ident> = Vec::new();
     let (mut named, mut table, mut stored) = (Vec::new(), Vec::new(), Vec::new());
-    for PartDecl {
-        name: part,
-        shape,
-        stores,
-    } in &decl.parts
+    for (
+        part_at,
+        PartDecl {
+            name: part,
+            shape,
+            stores,
+        },
+    ) in decl.parts.iter().enumerate()
     {
         let ident = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
         let dims = (shape.iter())
@@ -284,11 +338,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     quote!(F::#fact)
                 }
             };
-            let life = match store.scratch {
+            let life_doc = match store.scratch {
                 true => "held within one layer of one step",
                 false => "kept from one step to the next",
             };
-            let doc = format!("`{name}`'s `{part}.{}`: {life}.", store.name);
+            let (life, store_at) = match store.scratch {
+                true => (quote!(Scratch), scratch.len()),
+                false => (quote!(Kept), kept.len()),
+            };
+            let doc = format!("`{name}`'s `{part}.{}`: {life_doc}.", store.name);
             stored.push(quote! {
                 #[doc = #doc]
                 pub struct #ty<F>(::core::marker::PhantomData<F>);
@@ -299,6 +357,11 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                             shape: &[#(::scratchy_inference::Extent::new(#dims)),*],
                             elem: ::scratchy_inference::state::Bytes::of::<#elem>(),
                         };
+                    const AT: ::scratchy_inference::state::At = ::scratchy_inference::state::At {
+                        part: #part_at,
+                        life: ::scratchy_inference::state::Life::#life,
+                        store: #store_at,
+                    };
                 }
             });
             let entry = quote!(<#ty<F> as ::scratchy_inference::state::Stored>::STORE);
@@ -408,6 +471,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         impl<F: #facts> #name<F> {
             #(#named)*
+            #(#paged)*
         }
 
         #(#stored)*

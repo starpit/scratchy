@@ -64,6 +64,26 @@ pub trait Stored {
     /// What one element is stored as.
     type Elem;
     const STORE: Store;
+    /// Which of its state's buffers it is.
+    const AT: At;
+}
+
+/// Which buffer of a state: its part's place in [`State::PARTS`], and its own among that part's
+/// [`Part::kept`] or [`Part::scratch`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct At {
+    pub part: usize,
+    pub life: Life,
+    pub store: usize,
+}
+
+/// How long a buffer holds its part.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Life {
+    /// From one step to the next: [`Part::kept`].
+    Kept,
+    /// Within one layer of one step: [`Part::scratch`].
+    Scratch,
 }
 
 /// [`State::Kind`]: [`Rows`] or [`Fixed`].

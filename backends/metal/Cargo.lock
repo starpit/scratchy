@@ -2617,6 +2617,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-forward-compiler-frontend"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "scratchy-golden-hash"
 version = "0.1.0"
 
@@ -2645,6 +2653,7 @@ version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "scratchy-forward-compiler-frontend",
  "serde_json",
  "syn 3.0.10",
 ]

@@ -25,6 +25,7 @@ pub mod state {
                     scratch staged: [num_key_value_heads, head_dim] of act,
                 },
             },
+            paging: { page: page_rows, chunk: chunk_pages, sequence: sequence_pages },
             storage: Narrowest,
             retention: All,
             rollback: Truncate,

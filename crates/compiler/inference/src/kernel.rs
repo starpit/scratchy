@@ -27,6 +27,20 @@ pub trait Kernel {
     /// Each buffer, in the order the kernel binds them: the operand it holds and its role.
     /// Coloring places every value from these.
     const BINDINGS: &'static [Binding];
+    /// Each buffer of a state it binds.
+    const STORES: &'static [StoreBinding];
+}
+
+/// One buffer of a state a kernel binds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StoreBinding {
+    /// The buffer index the kernel's signature gives it.
+    pub index: u32,
+    /// Which operand the state is: its place among the kernel's type parameters.
+    pub operand: usize,
+    /// Which of the state's buffers.
+    pub at: crate::state::At,
+    pub role: Role,
 }
 
 /// What launches a kernel: `kernel!`'s function hands it the use, a type whose every fact is a

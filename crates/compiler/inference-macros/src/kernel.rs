@@ -42,6 +42,14 @@
 //!   `write y in x` for a value written in place, in `x`'s buffer. `read a + b` is one buffer the
 //!   kernel reads two operands from, `b` directly after `a`. A buffer's index is one past the
 //!   buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
+//! - **`state`**, optional: `kv: path::Kv` says the operand `kv` is a state of the kind `Kv`, as
+//!   `state!` emits it; `kv: path::Kv => next` also says the claim's `next` is that state a
+//!   step on, in the same buffers. The kernel binds the state's buffers by the names its
+//!   declaration gives them, `read kv.keys.codes` or `write next.keys.codes`, each the type
+//!   `state!` emits for it (`KvKeysCodes`): a state with no such buffer does not compile here.
+//!   In an expression `kv.keys[1]` is an extent of a part and `kv.page` a unit of its paging.
+//!   The kernel's type takes what the state is woven with (`KvAt: KvFacts`) where a value
+//!   operand's type would stand, and its `STORES` lists each buffer it binds.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **`scratch`**, optional: `partials = [rows, cols] of f32` is a value of the kernel's own,
 //!   outside the claim, which one of its launches writes and a later one reads.
@@ -80,6 +88,67 @@ use crate::checkpoint::type_name;
 enum Operand {
     Value,
     Scalar,
+    /// A state, of the kind the declaration's `state` names.
+    State,
+}
+
+/// `kv: Kv => next`: the operand `kv` is a state of the kind `Kv`, and the claim's `next` is
+/// that state a step on, in the same buffers.
+struct StateOf {
+    operand: Ident,
+    kind: syn::Path,
+    next: Option<Ident>,
+}
+
+impl StateOf {
+    /// The kind's path with its last name replaced.
+    fn beside(&self, name: &str) -> syn::Path {
+        let mut path = self.kind.clone();
+        let last = path.segments.last_mut().expect("a path has a segment");
+        last.ident = Ident::new(name, last.ident.span());
+        path
+    }
+
+    fn kind_name(&self) -> String {
+        let last = self.kind.segments.last().expect("a path has a segment");
+        last.ident.to_string()
+    }
+
+    /// The trait of what the state is woven with, as `state!` names it.
+    fn facts(&self) -> syn::Path {
+        self.beside(&format!("{}Facts", self.kind_name()))
+    }
+
+    /// A buffer's type, as `state!` names it.
+    fn store(&self, part: &Ident, store: &Ident) -> syn::Path {
+        let (part, store) = (type_name(&part.to_string()), type_name(&store.to_string()));
+        self.beside(&format!("{}{part}{store}", self.kind_name()))
+    }
+}
+
+fn parse_states(input: ParseStream) -> Result<Vec<StateOf>> {
+    let mut states = Vec::new();
+    while !input.is_empty() {
+        let operand: Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let kind: syn::Path = input.parse()?;
+        let next = match input.peek(Token![=>]) {
+            true => {
+                input.parse::<Token![=>]>()?;
+                Some(input.parse()?)
+            }
+            false => None,
+        };
+        states.push(StateOf {
+            operand,
+            kind,
+            next,
+        });
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(states)
 }
 
 struct Symbols {
@@ -126,6 +195,8 @@ struct Bind {
     index: u32,
     role: Role,
     operand: Ident,
+    /// `operand.part.store`: the buffer of a state it binds, where the operand is one.
+    store: Option<(Ident, Ident)>,
 }
 
 /// `y = [rows, cols] of elem(x)`: a written value's extents and whose element it has.
@@ -202,6 +273,8 @@ pub(crate) struct Decl {
     shapes: Vec<Shape>,
     /// The values of its own that one launch writes and a later one reads.
     scratch: Vec<Ident>,
+    /// Which of its operands are states.
+    states: Vec<StateOf>,
     /// Its launches, in order: the first, then the `then`.
     stages: Vec<Stage>,
 }
@@ -500,6 +573,21 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
         input.parse::<Token![=]>()?;
         let role: Ident = input.parse()?;
         let operand: Ident = input.parse()?;
+        let store = match input.peek(Token![.]) {
+            true => {
+                input.parse::<Token![.]>()?;
+                let part: Ident = input.parse()?;
+                input.parse::<Token![.]>()?;
+                Some((part, input.parse()?))
+            }
+            false => None,
+        };
+        if store.is_some() && (input.peek(Token![in]) || input.peek(Token![+])) {
+            return Err(Error::new(
+                operand.span(),
+                "a state's buffer is bound `read s.part.buffer` or `write s.part.buffer`",
+            ));
+        }
         let role = match (role.to_string().as_str(), input.peek(Token![in])) {
             ("read", false) => Role::Read,
             ("write", false) => Role::Write,
@@ -519,6 +607,7 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
             index,
             role,
             operand,
+            store,
         });
         // `read a + b`: the operands that follow in the same buffer.
         while input.peek(Token![+]) {
@@ -540,6 +629,7 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
                 index,
                 role,
                 operand: input.parse()?,
+                store: None,
             });
         }
         if !input.is_empty() {
@@ -557,6 +647,7 @@ impl Parse for Decl {
         input.parse::<Token![,]>()?;
 
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
+        let mut states = None;
         let mut first = StageParts::default();
         let mut then: Option<(Ident, StageParts)> = None;
         while !input.is_empty() {
@@ -573,6 +664,12 @@ impl Parse for Decl {
                         let body;
                         braced!(body in input);
                         claim = Some(parse_claim(&body)?);
+                    }
+                    "state" => {
+                        twice(states.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        states = Some(parse_states(&body)?);
                     }
                     "requires" => {
                         twice(requires.is_some())?;
@@ -616,7 +713,7 @@ impl Parse for Decl {
                         return Err(Error::new(
                             key.span(),
                             format!(
-                                "`{key}` is not part of a kernel: symbols, claims, shape, \
+                                "`{key}` is not part of a kernel: symbols, claims, state, shape, \
                                  scratch, const, bind, requires, grid, then"
                             ),
                         ));
@@ -635,7 +732,27 @@ impl Parse for Decl {
         }
         let scratch = scratch.unwrap_or_default();
         let mut shapes = shapes.unwrap_or_default();
-        let operands = operands(&claim)?;
+        let mut operands = operands(&claim)?;
+        let states = states.unwrap_or_default();
+        for state in &states {
+            match operands.iter_mut().find(|(o, _)| *o == state.operand) {
+                Some((_, kind)) => *kind = Operand::State,
+                None => {
+                    return Err(Error::new(
+                        state.operand.span(),
+                        format!("`{}` is no operand the kernel claims", state.operand),
+                    ));
+                }
+            }
+            if let Some(next) = &state.next
+                && !claim.iter().any(|s| s.writes == *next)
+            {
+                return Err(Error::new(
+                    next.span(),
+                    format!("`{next}` is no value the claim writes"),
+                ));
+            }
+        }
         for own in &scratch {
             let taken = operands.iter().any(|(o, _)| *o == own.value)
                 || claim.iter().any(|s| s.writes == own.value);
@@ -655,6 +772,7 @@ impl Parse for Decl {
             requires,
             shapes,
             scratch: names,
+            states,
             stages,
             name,
         })
@@ -674,9 +792,36 @@ impl Decl {
         read.chain(self.written().map(|name| (name, Operand::Value)))
     }
 
-    /// The values it writes: the claim's, then its scratch.
+    /// The values it writes: the claim's, then its scratch. A state a step on is no value of its
+    /// own: it is its state's buffers.
     fn written(&self) -> impl Iterator<Item = &Ident> {
-        (self.claim.iter().map(|s| &s.writes)).chain(&self.scratch)
+        (self.claim.iter().map(|s| &s.writes))
+            .filter(|w| !self.states.iter().any(|s| s.next.as_ref() == Some(w)))
+            .chain(&self.scratch)
+    }
+
+    /// The state `name` is: the operand, or the claim's name for it a step on.
+    fn state(&self, name: &Ident) -> Result<&StateOf> {
+        (self.states.iter())
+            .find(|s| s.operand == *name || s.next.as_ref() == Some(name))
+            .ok_or_else(|| Error::new(name.span(), format!("`{name}` is no state of the kernel")))
+    }
+
+    /// An operand's type parameter and its bound. A state's is what it is woven with.
+    fn generic(&self, operand: &Ident, kind: Operand) -> Result<(Ident, TokenStream)> {
+        let ty = param(operand);
+        Ok(match kind {
+            Operand::Value => (ty.clone(), quote!(#ty: ::scratchy_inference::kernel::Value)),
+            Operand::Scalar => (
+                ty.clone(),
+                quote!(#ty: ::scratchy_inference::kernel::Scalar),
+            ),
+            Operand::State => {
+                let facts = self.state(operand)?.facts();
+                let ty = format_ident!("{ty}At");
+                (ty.clone(), quote!(#ty: #facts))
+            }
+        })
     }
 
     fn operand(&self, name: &Ident) -> Option<Operand> {
@@ -737,6 +882,49 @@ impl Decl {
                 let (lhs, rhs) = (self.expr(stage, &b.left)?, self.expr(stage, &b.right)?);
                 let op = &b.op;
                 Ok(quote!(#lhs #op #rhs))
+            }
+            // `kv.page`: a unit of a state's paging.
+            Expr::Field(field) => {
+                let (Expr::Path(base), syn::Member::Named(unit)) = (&*field.base, &field.member)
+                else {
+                    return Err(Error::new_spanned(e, "a field is of a state: `s.page`"));
+                };
+                let Some(name) = base.path.get_ident() else {
+                    return Err(Error::new_spanned(e, "a field is of a state: `s.page`"));
+                };
+                let state = self.state(name)?;
+                let (ty, _) = self.generic(&state.operand, Operand::State)?;
+                let kind = &state.kind;
+                let unit = format_ident!("{}", unit.to_string().to_uppercase(), span = unit.span());
+                Ok(quote!(<#kind<#ty>>::#unit.get()))
+            }
+            // `kv.keys[1]`: an extent of a state's part.
+            Expr::Index(at) => {
+                let Expr::Field(field) = &*at.expr else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "an index is of a state's part: `s.part[n]`",
+                    ));
+                };
+                let (Expr::Path(base), syn::Member::Named(part)) = (&*field.base, &field.member)
+                else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "an index is of a state's part: `s.part[n]`",
+                    ));
+                };
+                let Some(name) = base.path.get_ident() else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "an index is of a state's part: `s.part[n]`",
+                    ));
+                };
+                let state = self.state(name)?;
+                let (ty, _) = self.generic(&state.operand, Operand::State)?;
+                let kind = &state.kind;
+                let part = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
+                let index = &at.index;
+                Ok(quote!(<#kind<#ty>>::#part[#index].get()))
             }
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
@@ -899,11 +1087,8 @@ fn expand_stage(
     let mut params = Vec::new();
     let mut bounds = Vec::new();
     for (operand, kind) in decl.all() {
-        let ty = param(operand);
-        bounds.push(match kind {
-            Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
-            Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
-        });
+        let (ty, bound) = decl.generic(operand, kind)?;
+        bounds.push(bound);
         params.push(ty);
     }
     let bounds = quote! {
@@ -950,13 +1135,34 @@ fn expand_stage(
 
     // Each buffer, in binding order: the operand it holds and its role.
     let mut bindings = Vec::new();
+    let mut stores = Vec::new();
     for Bind {
         buffer,
         index,
         role,
         operand,
+        store,
     } in &stage.binds
     {
+        if let Some((part, store)) = store {
+            let state = decl.state(operand)?;
+            let at = decl.index(&state.operand)?;
+            let (woven, _) = decl.generic(&state.operand, Operand::State)?;
+            let ty = state.store(part, store);
+            let role = match role {
+                Role::Read => quote!(Read),
+                _ => quote!(Write),
+            };
+            stores.push(quote! {
+                ::scratchy_inference::kernel::StoreBinding {
+                    index: #index,
+                    operand: #at,
+                    at: <#ty<#woven> as ::scratchy_inference::state::Stored>::AT,
+                    role: ::scratchy_inference::kernel::Role::#role,
+                }
+            });
+            continue;
+        }
         decl.value(operand)?;
         let at = decl.index(operand)?;
         let written = decl.written().any(|w| w == operand);
@@ -1039,6 +1245,7 @@ fn expand_stage(
             };
             const REQUIRES: bool = #requires;
             const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
+            const STORES: &'static [::scratchy_inference::kernel::StoreBinding] = &[#(#stores),*];
         }
     })
 }
@@ -1072,7 +1279,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         stages.push(expand_stage(&decl, stage, &stage_ty, &doc, &earlier)?);
         stage_types.push(stage_ty);
         for bind in &stage.binds {
-            if matches!(bind.role, Role::Write | Role::WriteIn(_)) {
+            if bind.store.is_none() && matches!(bind.role, Role::Write | Role::WriteIn(_)) {
                 earlier.push(&bind.operand);
             }
         }
@@ -1081,6 +1288,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     // the one it overwrites.
     let bound: Vec<&Ident> = (decl.stages.iter())
         .flat_map(|stage| &stage.binds)
+        .filter(|bind| bind.store.is_none())
         .flat_map(|bind| match &bind.role {
             Role::WriteIn(place) => vec![&bind.operand, place],
             _ => vec![&bind.operand],
@@ -1098,25 +1306,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut params = Vec::new();
     let mut bounds = Vec::new();
     for (operand, kind) in decl.all() {
-        let ty = param(operand);
-        bounds.push(match kind {
-            Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
-            Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
-        });
+        let (ty, bound) = decl.generic(operand, kind)?;
+        bounds.push(bound);
         params.push(ty);
     }
 
     // Each value it writes has a shape: the one stated, else its op's first value operand's.
-    let read: Vec<Ident> = decl.operands.iter().map(|(o, _)| param(o)).collect();
-    let read_bounds: Vec<TokenStream> = (decl.operands.iter())
-        .map(|(operand, kind)| {
-            let ty = param(operand);
-            match kind {
-                Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
-                Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
-            }
-        })
-        .collect();
+    let (read, read_bounds): (Vec<Ident>, Vec<TokenStream>) = (decl.operands.iter())
+        .map(|(operand, kind)| decl.generic(operand, *kind))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
     let shape_ty = |value: &Ident| format_ident!("{ty}{}", param(value));
     // A value operand as a type the shapes can name: a read operand's parameter, or a written
     // value's shape.
