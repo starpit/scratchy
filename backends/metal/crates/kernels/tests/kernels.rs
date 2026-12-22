@@ -11,6 +11,8 @@ use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRowsPartials, AttentionDecodeRowsThen, AttentionDecodeRowsThen3,
     AttentionPrefillNax, AttentionPrefillNaxRoped, AttentionPrefillNaxThen,
     AttentionPrefillNaxThen3, AttentionPrefillNaxThen4, AttentionPrefillNaxThen5,
+    AttentionPrefillSteel, AttentionPrefillSteelRoped, AttentionPrefillSteelThen4,
+    AttentionPrefillSteelThen5,
 };
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
@@ -996,11 +998,118 @@ const _: () = {
     assert!(!<PrefillUse<64, 2, 17> as Kernel>::REQUIRES);
 };
 
-// A chunk of one sequence is the matrix unit's kernel's on a chip with the unit, and not on one
-// without.
+/// The prefill attention of a chip without the matrix unit, at a chunk of `ROWS` rows of one
+/// sequence on the chip `GEN`. Type parameters as the matrix unit's.
+type SteelUse<const ROWS: u64, const GEN: u32> = AttentionPrefillSteel<
+    Rows<ROWS, 576>,
+    Weave<Step<ROWS, 1, 128>>,
+    Rotary,
+    Rows<ROWS, 192>,
+    Weave<Step<ROWS, 1, 128>>,
+    Rows<ROWS, 192>,
+    Weave<Step<ROWS, 1, 128>>,
+    Weave<Step<ROWS, 1, 128>>,
+    Rows<ROWS, 576>,
+    Rows<ROWS, 192>,
+    Rows<ROWS, 576>,
+    Rows<6144, 64>,
+    AppleGpu<GEN, false>,
+>;
+
+/// The same chunk on a chip without the matrix unit, as main's tape for an M1 dispatches a
+/// 64-row chunk: the roping and the attention in the simdgroup body at a head of 64, two tiles
+/// of 32 rows a query head. Main names the body by a symbol that spells its tile
+/// (`attention_steel_paged_bf16_bq32_bk16_bd64_wm4_wn1_bs16`); here the tile is the kernel's
+/// constants, and the body the same instantiation.
+#[test]
+fn a_chunk_is_attended_in_simdgroup_tiles_without_the_matrix_unit() {
+    type M1 = AppleGpu<13, false>;
+    type W = Weave<Step<64, 1, 128>>;
+    type Q = Rows<64, 576>;
+    type K = Rows<64, 192>;
+    type Roped = AttentionPrefillSteelRoped<Q, W, Rotary, K, W, K, W, W>;
+    type RopedOnce = AttentionPrefillSteelThen4<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
+    type Attended = AttentionPrefillSteelThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
+    const { assert!(<SteelUse<64, 13> as Kernel>::REQUIRES) };
+    assert_eq!(<Roped as Value>::ROWS.get(), 128 * 3 * 16);
+    assert_eq!(<Roped as Value>::COLS.get(), 64);
+
+    let paged = [
+        ("ATTN_PAGED_HEAD_DIM", 64),
+        ("ATTN_PAGED_NUM_Q_HEADS", 9),
+        ("ATTN_PAGED_NUM_KV_HEADS", 3),
+        ("ATTN_PAGED_BLOCK_SIZE", 16),
+        ("ATTN_PAGED_MAX_BLOCKS_PER_SEQ", 128),
+        ("ATTN_PAGED_BLOCKS_PER_CHUNK", 128),
+        ("ATTN_PAGED_ROT_DIM", 64),
+        ("ATTN_PAGED_PAIR_OFF", 32),
+        ("ATTN_PAGED_ROPE_ON_READ", 1),
+        ("ATTN_PAGED_DEBUG_MODE", 0),
+    ];
+    baked::<RopedOnce>();
+    assert_eq!(
+        (
+            <RopedOnce as Kernel>::KEY.library,
+            <RopedOnce as Kernel>::KEY.symbol
+        ),
+        ("attention_steel_paged", "rope_once_steel_bf16")
+    );
+    assert_eq!(<RopedOnce as Kernel>::KEY.uints, paged);
+    assert_eq!(<RopedOnce as Kernel>::KEY.ints, [("ATTN_PAGED_WINDOW", 0)]);
+    assert_eq!(
+        <RopedOnce as Kernel>::KEY.floats,
+        [("ATTN_PAGED_SCALE", 0.125)]
+    );
+    assert_eq!(
+        (
+            <RopedOnce as Kernel>::GRID.instances(),
+            <RopedOnce as Kernel>::GRID.lanes()
+        ),
+        ([24, 128, 1], [64, 1, 1])
+    );
+
+    baked::<Attended>();
+    assert_eq!(
+        (
+            <Attended as Kernel>::KEY.library,
+            <Attended as Kernel>::KEY.symbol
+        ),
+        ("attention_steel_paged", "attention_steel_paged_bf16")
+    );
+    assert_eq!(<Attended as Kernel>::KEY.uints[..10], paged);
+    assert_eq!(
+        <Attended as Kernel>::KEY.uints[10..],
+        [
+            ("STEEL_TILE_BQ", 32),
+            ("STEEL_TILE_BK", 16),
+            ("STEEL_TILE_WM", 4),
+            ("STEEL_TILE_WN", 1),
+        ]
+    );
+    assert_eq!(<Attended as Kernel>::KEY.ints, [("ATTN_PAGED_WINDOW", 0)]);
+    assert_eq!(
+        <Attended as Kernel>::KEY.floats,
+        [("ATTN_PAGED_SCALE", 0.125)]
+    );
+    assert_eq!(<Attended as Kernel>::KEY.bools, []);
+    assert_eq!(
+        (
+            <Attended as Kernel>::GRID.instances(),
+            <Attended as Kernel>::GRID.lanes()
+        ),
+        ([2, 9, 1], [128, 1, 1])
+    );
+}
+
+/// A chunk of one sequence is the matrix unit's kernel's or the simdgroup kernel's, by the
+/// chip, never both.
 const _: () = {
-    assert!(!<PrefillUse<512, 1, 16> as Kernel>::REQUIRES);
-    assert!(<PrefillUse<512, 1, 17> as Kernel>::REQUIRES);
+    assert!(
+        <SteelUse<512, 16> as Kernel>::REQUIRES && !<PrefillUse<512, 1, 16> as Kernel>::REQUIRES
+    );
+    assert!(
+        !<SteelUse<512, 17> as Kernel>::REQUIRES && <PrefillUse<512, 1, 17> as Kernel>::REQUIRES
+    );
 };
 
 /// A step's logits: a row a token, `vocab_size` wide.

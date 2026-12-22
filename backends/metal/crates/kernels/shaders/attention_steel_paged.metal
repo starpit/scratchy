@@ -12,31 +12,8 @@
 #include "baked.h"
 #include "mlx_steel_attn/steel_attention_paged_kernel.h"
 
-// Tile shape: BQ=32, BK=16, WM=4, WN=1. BLOCK_SIZE=16 matches the
-// scratchy-target-metal paged-cache block size so one MLX kb iter = one paged
-// block. BD (head_dim) is the only axis that varies across supported
-// arches.
-//
-// Single source of truth for the (dtype, BD) instantiation list
-// lives in `scratchy-target-metal/build.rs::STEEL_PAGED_HEAD_DIMS`.
-// build.rs writes:
-//   - `attention_steel_paged_instantiations.h` (this include) — the
-//     `INST_STEEL_PAGED(tag, type, bd)` expansion lines.
-//   - `steel_paged_kernels_generated.rs` — the Rust dispatcher's
-//     symbol table, mirroring the same list.
-//
-// Add a HEAD_DIM in build.rs and both sides pick it up. Adding it
-// here would link to `steel_paged_symbol()` returning `None` for the
-// new dim and the dispatcher would silently fall through to SDPA;
-// adding it in Rust without here would call `library.get_function()`
-// for an absent symbol and panic at pipeline-build time.
-#define INST_STEEL_PAGED(dt_tag, dt_type, bk, bd) \
-  SCRATCHY_KERNEL(attention_steel_paged_##dt_tag##_bq32_bk##bk##_bd##bd##_wm4_wn1_bs16, attention_paged<dt_type, 32, bk, bd, 4, 1, 16, float>) \
-  SCRATCHY_KERNEL(rope_once_steel_##dt_tag##_bd##bd##_bs16, rope_once_steel_kernel<dt_type, bd, 16>)
-
-#include "attention_steel_paged_instantiations.h"
-
-// The tile from the bake's constants (`SteelTile`).
+// The tile from the bake's constants: Q rows a threadgroup, keys a step, warps along the rows
+// and along the head. The head dim and the page are the bake's constants too.
 #define INST_STEEL_PAGED_TILED(dt_tag, dt_type) \
   SCRATCHY_KERNEL(attention_steel_paged_##dt_tag, attention_paged<dt_type, STEEL_TILE_BQ, STEEL_TILE_BK, ATTN_PAGED_HEAD_DIM, STEEL_TILE_WM, STEEL_TILE_WN, ATTN_PAGED_BLOCK_SIZE, float>) \
   SCRATCHY_KERNEL(rope_once_steel_##dt_tag, rope_once_steel_kernel<dt_type, ATTN_PAGED_HEAD_DIM, ATTN_PAGED_BLOCK_SIZE>)
