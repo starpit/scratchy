@@ -18,7 +18,10 @@
 //!   - `tables`, `embedding`, `norm_gain` and `kv_cache` have their implicit values where a
 //!     preset omits them: dense tables, no embedding, the gain as its offset, no KV cache
 //!     scheme;
-//!   - each `ignore` entry any preset lists is a boolean of every preset.
+//!   - each `ignore` entry any preset lists, a path suffix or a `re:<pattern>`, is a boolean of
+//!     every preset.
+//! - **Dense.** `Dense` is the quant of a checkpoint no preset applies to: it states no scheme,
+//!   so every weight is `storage::Dense` and every implicit value holds.
 //! - **`quantization_config`**, the block a checkpoint states in its own `config.json`: each
 //!   number and boolean is a const of that preset's own type.
 //!
@@ -431,10 +434,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         keyed(&presets, "modules", "SchemeModules", |s| &s.modules).map_err(|e| at(&dir, e))?;
     let mut ignores: BTreeMap<String, Ident> = BTreeMap::new();
     for entry in presets.iter().flat_map(|p| &p.scheme.ignore) {
-        if entry.starts_with("re:") {
+        if words(entry).next().is_none() {
             return Err(at(
                 &dir,
-                format!("`scheme.ignore` entry `{entry}`: a pattern is not generated yet"),
+                format!("`scheme.ignore` entry `{entry}` names nothing"),
             ));
         }
         let ident = format_ident!("SCHEME_IGNORE_{}", screaming(entry));
@@ -491,7 +494,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let override_types = keyed_types(&overrides, "overrides");
     let module_types = keyed_types(&modules, "modules");
     let ignore_consts = ignores.iter().map(|(entry, ident)| {
-        let doc = format!("Whether `scheme.ignore` lists `{entry}`, which keeps it dense.");
+        let doc = match entry.strip_prefix("re:") {
+            Some(pattern) => format!(
+                "Whether `scheme.ignore` lists the pattern `{pattern}`, which keeps the modules \
+                 whose checkpoint path it matches dense."
+            ),
+            None => format!(
+                "Whether `scheme.ignore` lists `{entry}`, which keeps the weights whose path \
+                 ends with it dense."
+            ),
+        };
         quote!(#[doc = #doc] const #ident: bool;)
     });
 
@@ -572,6 +584,23 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     });
 
+    let unstated = |keys: &BTreeMap<String, Ident>| -> Vec<TokenStream> {
+        keys.values()
+            .map(|ident| quote!(type #ident = storage::Unstated;))
+            .collect()
+    };
+    let dense_overrides = unstated(&overrides);
+    let dense_modules = unstated(&modules);
+    let dense_ignores = ignores
+        .values()
+        .map(|ident| quote!(const #ident: bool = false;));
+    if !schemes.contains_key("dense") {
+        return Err(at(
+            &schemes_path,
+            "no `dense` storage, which a dense checkpoint's weights take".into(),
+        ));
+    }
+
     // Every file read is a dependency of the expansion.
     let read_files = std::iter::once(&schemes_path).chain(presets.iter().map(|p| &p.path));
     let tracked = read_files.map(|path| {
@@ -650,6 +679,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub struct Stacked;
             /// Each expert has its own `[N, K]` tensor.
             pub struct PerExpert;
+            /// No scheme lays the experts out: the checkpoint is dense.
+            pub struct Unstated;
         }
 
         /// The values of `scheme.kv_cache`.
@@ -658,6 +689,24 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub struct Absent;
             /// The checkpoint states one.
             pub struct Stated;
+        }
+
+        /// The quant of a checkpoint no preset applies to. It states no scheme: every weight is
+        /// stored dense, as the checkpoint's own element.
+        pub struct Dense;
+
+        impl Quant for Dense {
+            type SchemeDefault = storage::Dense;
+            type SchemeTables = scheme_tables::Dense;
+            const SCHEME_EMBEDDING: bool = false;
+            type SchemeNormGain = scheme_norm_gain::Offset;
+            type SchemeExperts = scheme_experts::Unstated;
+            type SchemeKvCache = scheme_kv_cache::Absent;
+            type SchemeSidecar = storage::Unstated;
+            const SCHEME_MODULES: bool = false;
+            #(#dense_overrides)*
+            #(#dense_modules)*
+            #(#dense_ignores)*
         }
 
         #(#types)*

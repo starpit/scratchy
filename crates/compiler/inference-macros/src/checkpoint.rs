@@ -8,6 +8,12 @@
 //! `configs/<arch>/<stem>.json` becomes a type under `#[cfg(feature = "<stem>")]` implementing
 //! the trait with the values its JSON states, so a field with no default that a JSON omits is
 //! rustc's error at that impl.
+//!
+//! A config is the checkpoint's own `config.json`, verbatim, with `<stem>.overrides.json`
+//! deep-merged onto it where the arch has one (the dense base's drift). It states no quant: a
+//! config with a `scheme`, `quantization` or `quantization_config` fails the build. The
+//! `<stem>-<preset>.overrides.json` files are a (checkpoint, preset) pair's and are not read
+//! here.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +25,22 @@ use syn::{Error, LitStr, Result};
 
 /// The files of `configs/<arch>/` that are not a checkpoint's config.
 const NOT_CONFIGS: [&str; 3] = ["arch.json", "weights.json", "quantizations.json"];
+
+/// The keys that state a quant, which a checkpoint's config does not.
+const QUANT_KEYS: [&str; 3] = ["scheme", "quantization", "quantization_config"];
+
+/// Merge `overlay` onto `base`: where both are objects, key by key; elsewhere the overlay's
+/// value replaces the base's.
+pub(crate) fn deep_merge(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                deep_merge(base.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+        (slot, value) => *slot = value.clone(),
+    }
+}
 
 /// What a trait const holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -111,20 +133,32 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| !NOT_CONFIGS.contains(&n))
+                .is_some_and(|n| !NOT_CONFIGS.contains(&n) && !n.ends_with(".overrides.json"))
         })
         .collect();
     paths.sort();
-    let configs: Vec<Config> = (paths.into_iter())
-        .map(|path| {
-            let stem = (path.file_stem().and_then(|s| s.to_str()))
-                .ok_or_else(|| format!("{}: not a UTF-8 file name", path.display()))?
-                .to_string();
-            let json = normalize(read(&path)?, &aliases);
-            Ok(Config { stem, path, json })
-        })
-        .collect::<std::result::Result<_, String>>()
-        .map_err(&fail)?;
+    let mut drift: Vec<PathBuf> = Vec::new();
+    let mut configs: Vec<Config> = Vec::new();
+    for path in paths {
+        let stem = (path.file_stem().and_then(|s| s.to_str()))
+            .ok_or_else(|| fail(format!("{}: not a UTF-8 file name", path.display())))?
+            .to_string();
+        let mut json = read(&path).map_err(&fail)?;
+        if let Some(quant) = QUANT_KEYS.iter().find(|key| json.get(**key).is_some()) {
+            return Err(fail(format!(
+                "{}: a checkpoint's config states no quant, and this one has `{quant}`; a \
+                 quantized checkpoint is its dense config and a preset",
+                path.display()
+            )));
+        }
+        let overrides = dir.join(format!("{stem}.overrides.json"));
+        if overrides.is_file() {
+            deep_merge(&mut json, &read(&overrides).map_err(&fail)?);
+            drift.push(overrides);
+        }
+        let json = normalize(json, &aliases);
+        configs.push(Config { stem, path, json });
+    }
     if configs.is_empty() {
         return Err(fail(format!("{}: no checkpoint config", dir.display())));
     }
@@ -267,7 +301,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
 
     // Every file read is a dependency of the expansion.
-    let read_files = std::iter::once(&arch_path).chain(configs.iter().map(|c| &c.path));
+    let read_files =
+        (std::iter::once(&arch_path).chain(configs.iter().map(|c| &c.path))).chain(&drift);
     let tracked = read_files.map(|p| {
         let path = p.to_string_lossy();
         quote!(
@@ -408,5 +443,21 @@ mod tests {
         assert_eq!(type_name("smollm2-135m"), "Smollm2_135m");
         assert_eq!(type_name("llama-3.2-1b"), "Llama3_2_1b");
         assert_eq!(type_name("llama-2-13b-parity-tiny"), "Llama2_13bParityTiny");
+    }
+
+    /// gemma-3-12b-it's drift file adds one field to its verbatim config and changes no other.
+    #[test]
+    fn a_drift_file_merges_onto_its_config() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/arch/configs/gemma3");
+        let verbatim = read(&dir.join("gemma-3-12b-it.json")).expect("the config");
+        let mut merged = verbatim.clone();
+        deep_merge(
+            &mut merged,
+            &read(&dir.join("gemma-3-12b-it.overrides.json")).expect("its drift file"),
+        );
+        assert_eq!(merged["decoder_safetensors_prefix"], "language_model");
+        let mut without = merged.clone();
+        (without.as_object_mut().expect("an object")).remove("decoder_safetensors_prefix");
+        assert_eq!(without, verbatim);
     }
 }

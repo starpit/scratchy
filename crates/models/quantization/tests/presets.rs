@@ -9,7 +9,7 @@
 
 use scratchy_quantizations::storage::{Fp8PerTensorDynamic, MlxAffine, Or, Unstated};
 use scratchy_quantizations::{
-    Fp8DynamicPerTensor, MlxAffineB2G64Attn4Router8Qembed, MlxAffineB4G64,
+    Dense, Fp8DynamicPerTensor, MlxAffineB2G64Attn4Router8Qembed, MlxAffineB4G64,
     MlxAffineB4G64Mlp8Router8, Quant, scheme_experts, scheme_norm_gain, scheme_tables,
 };
 
@@ -90,5 +90,23 @@ fn fp8_dynamic_per_tensor_has_the_implicit_values() {
             <Q as Quant>::SCHEME_IGNORE_LM_HEAD
         ],
         [false, true]
+    );
+}
+
+/// A checkpoint no preset applies to: no scheme, so every weight is dense and nothing is
+/// overridden or ignored.
+#[test]
+fn dense_states_no_scheme() {
+    same::<<Dense as Quant>::SchemeDefault, scratchy_quantizations::storage::Dense>();
+    same::<<Dense as Quant>::SchemeTables, scheme_tables::Dense>();
+    same::<<Dense as Quant>::SchemeNormGain, scheme_norm_gain::Offset>();
+    same::<<Dense as Quant>::SchemeExperts, scheme_experts::Unstated>();
+    same::<<Dense as Quant>::SchemeOverridesMlpGateProj, Unstated>();
+    assert_eq!(
+        [
+            <Dense as Quant>::SCHEME_EMBEDDING,
+            <Dense as Quant>::SCHEME_IGNORE_LM_HEAD
+        ],
+        [false, false]
     );
 }
