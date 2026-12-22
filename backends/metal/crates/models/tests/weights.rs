@@ -10,7 +10,7 @@
 use scratchy_inference::Layer;
 use scratchy_inference::kernel::Format;
 use scratchy_inference::state::Bytes;
-use scratchy_inference::weights::{Place, Refused, Source, Tensor};
+use scratchy_inference::weights::{Loaded as _, Place, Refused, Source, Tensor};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
 use scratchy_target_metal_models::llama::{

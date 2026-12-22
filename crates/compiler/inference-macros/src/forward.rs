@@ -423,6 +423,14 @@ fn loader(
             of: ::core::marker::PhantomData<fn() -> (C, Q)>,
         }
 
+        impl<C, Q, B> ::scratchy_inference::weights::Loaded for Weights<C, Q, B> {
+            type Buffer = B;
+
+            fn buffer(&self) -> &B {
+                &self.buffer
+            }
+        }
+
         impl<C, Q, B> Weights<C, Q, B>
         where
             C: #checkpoint,
@@ -437,11 +445,6 @@ fn loader(
                     &Self::WEIGHTS,
                     ::scratchy_inference::color::ALIGN,
                 );
-
-            /// The buffer the weights lie in.
-            pub fn buffer(&self) -> &B {
-                &self.buffer
-            }
 
             /// Load a checkpoint: each tensor that is a layer of a weight is checked against
             /// the weight's type and copied once, to its place. A checkpoint that lacks one,

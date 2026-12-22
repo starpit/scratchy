@@ -70,6 +70,22 @@ pub trait Inference {
     /// that are dead by then.
     const REGION: state::Bytes;
 
+    /// Its forward's weights, loaded into the one buffer `B` a target holds them in.
+    type Weights<B>: weights::Loaded<Buffer = B>;
+
+    /// The size of that buffer.
+    const WEIGHTS: state::Bytes;
+
+    /// Load a checkpoint: the forward's generated loader, the one door its tensors come
+    /// through.
+    fn load<S, P>(
+        source: &S,
+        place: P,
+    ) -> Result<Self::Weights<P::Buffer>, weights::Refused<P::Failed>>
+    where
+        S: weights::Source,
+        P: weights::Place<S::From>;
+
     /// Launch a step: the forward's kernels in order, then the output's.
     fn step<L: kernel::Launch>(launcher: &mut L);
 

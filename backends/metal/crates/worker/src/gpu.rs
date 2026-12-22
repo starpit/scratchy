@@ -16,7 +16,7 @@ use objc2_metal::{
 use scratchy_inference::state::Bytes;
 
 pub(crate) type Device = Retained<ProtocolObject<dyn MTLDevice>>;
-pub(crate) type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub(crate) type Encoder = Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>;
 
 /// What Metal refused: the call that returned nothing.

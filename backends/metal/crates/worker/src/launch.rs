@@ -8,10 +8,11 @@ use objc2_metal::{
 };
 use scratchy_inference::kernel::{Bind, Grid, Index, Kernel, Launch};
 use scratchy_inference::state::{Bytes, Stored};
+use scratchy_inference::weights::Loaded;
 use scratchy_inference::{Inference, Layer};
 use scratchy_target_metal_kernels::table::Table;
 
-use crate::gpu::{Committed, Encoder, Failure, Gpu};
+use crate::gpu::{Buffer, Committed, Encoder, Failure, Gpu};
 use crate::pipelines::{Pipeline, Pipelines};
 use crate::pool::Pool;
 
@@ -20,7 +21,7 @@ use crate::pool::Pool;
 pub fn step<I: Inference, T: Table>(
     gpu: &mut Gpu,
     pipelines: &Pipelines<T>,
-    pool: &Pool,
+    pool: &Pool<I::Weights<Buffer>>,
 ) -> Result<Committed, Failure> {
     let encoder = gpu.begin()?;
     let mut launcher = Launcher {
@@ -33,26 +34,26 @@ pub fn step<I: Inference, T: Table>(
     Ok(gpu.commit(encoder))
 }
 
-struct Launcher<'r, T> {
+struct Launcher<'r, T, W> {
     gpu: &'r Gpu,
     encoder: &'r Encoder,
     pipelines: &'r Pipelines<T>,
-    pool: &'r Pool,
+    pool: &'r Pool<W>,
 }
 
-struct Binding<'l, 'r, T> {
-    launcher: &'l Launcher<'r, T>,
+struct Binding<'l, 'r, T, W> {
+    launcher: &'l Launcher<'r, T, W>,
     pipeline: &'r Pipeline,
     grid: Grid,
 }
 
-impl<'r, T: Table> Launch for Launcher<'r, T> {
+impl<'r, T: Table, W: Loaded<Buffer = Buffer>> Launch for Launcher<'r, T, W> {
     type Bind<'l>
-        = Binding<'l, 'r, T>
+        = Binding<'l, 'r, T, W>
     where
         Self: 'l;
 
-    fn launch<K: Kernel>(&mut self) -> Binding<'_, 'r, T> {
+    fn launch<K: Kernel>(&mut self) -> Binding<'_, 'r, T, W> {
         Binding {
             launcher: self,
             pipeline: self.pipelines.of::<K>(),
@@ -70,7 +71,7 @@ impl<'r, T: Table> Launch for Launcher<'r, T> {
     }
 }
 
-impl<T> Binding<'_, '_, T> {
+impl<T, W> Binding<'_, '_, T, W> {
     fn set(&self, index: Index, address: u64) {
         // SAFETY: `address` is inside a live, wired buffer of the pool, and `index` is a
         // binding of the kernel's signature, below the table's size.
@@ -80,7 +81,7 @@ impl<T> Binding<'_, '_, T> {
     }
 }
 
-impl<T> Bind for Binding<'_, '_, T> {
+impl<T, W: Loaded<Buffer = Buffer>> Bind for Binding<'_, '_, T, W> {
     fn value(&mut self, index: Index, at: Bytes) {
         self.set(index, self.launcher.pool.region() + at.get());
     }

@@ -277,6 +277,25 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     #output_mod::Region::<#(#taken,)* Woven<C, W>, D>::PLACED.region.get(),
                 ));
 
+            type Weights<B> = #forward_mod::Weights<C, Q, B>;
+
+            const WEIGHTS: ::scratchy_inference::state::Bytes =
+                #forward_mod::Weights::<C, Q, ()>::LAID.bytes;
+
+            fn load<S, P>(
+                source: &S,
+                place: P,
+            ) -> ::core::result::Result<
+                Self::Weights<P::Buffer>,
+                ::scratchy_inference::weights::Refused<P::Failed>,
+            >
+            where
+                S: ::scratchy_inference::weights::Source,
+                P: ::scratchy_inference::weights::Place<S::From>,
+            {
+                #forward_mod::Weights::<C, Q, P::Buffer>::load(source, place)
+            }
+
             fn step<L: ::scratchy_inference::kernel::Launch>(launcher: &mut L) {
                 #function::<C, Q, W, D, L>(launcher);
             }

@@ -2,12 +2,13 @@
 //! The buffers of a build's inferences: the one region their values lie in, their weights,
 //! and each buffer the target holds a kind in, found by its type's slot.
 //!
-//! A pool is built from the inferences it serves ([`Building`]): each tells it of its buffers
+//! A pool is built from the inferences it serves ([`building`]): each tells it of its buffers
 //! ([`Inference::held`]), and a buffer is as large as the largest any of them needs.
 
 use objc2_metal::MTLBuffer;
 use scratchy_inference::kernel::{Element, Placed};
 use scratchy_inference::state::{Bytes, Hold, Parts, Stored};
+use scratchy_inference::weights::Loaded;
 use scratchy_inference::{Extent, Inference, Layer};
 
 use crate::gpu::{Buffer, Failure, Gpu};
@@ -43,13 +44,13 @@ impl Building<'_> {
         self
     }
 
-    /// The pool: the buffers told of, a region and `weights` bytes of weights, all wired.
-    pub fn finish(self, weights: Bytes) -> Result<Pool, Failure> {
+    /// The pool: the buffers told of, a region and the loaded `weights`, all wired.
+    pub fn finish<L: Loaded<Buffer = Buffer>>(self, weights: L) -> Result<Pool<L>, Failure> {
         self.failed?;
         let region = self.gpu.buffer(Bytes::new(self.region))?;
-        let weights = self.gpu.buffer(weights)?;
         let held = self.each.iter().flat_map(|held| &held.buffers);
-        self.gpu.wire(held.chain([&region, &weights]), &region);
+        self.gpu
+            .wire(held.chain([&region, weights.buffer()]), &region);
         Ok(Pool {
             region,
             weights,
@@ -130,31 +131,32 @@ impl Hold for Building<'_> {
     }
 }
 
-pub struct Pool {
+/// The buffers of a build's inferences, and their weights `L`.
+pub struct Pool<L> {
     region: Buffer,
-    weights: Buffer,
+    weights: L,
     each: Vec<Held>,
 }
 
-impl Pool {
-    /// A pool on `gpu`, yet to be told what it holds.
-    pub fn building(gpu: &Gpu) -> Building<'_> {
-        Building {
-            gpu,
-            each: Vec::new(),
-            region: 0,
-            next: 0,
-            failed: Ok(()),
-        }
+/// A pool on `gpu`, yet to be told what it holds.
+pub fn building(gpu: &Gpu) -> Building<'_> {
+    Building {
+        gpu,
+        each: Vec::new(),
+        region: 0,
+        next: 0,
+        failed: Ok(()),
     }
+}
 
+impl<L: Loaded<Buffer = Buffer>> Pool<L> {
     /// Where the region starts, and the weights.
     pub(crate) fn region(&self) -> u64 {
         self.region.gpuAddress()
     }
 
     pub(crate) fn weights(&self) -> u64 {
-        self.weights.gpuAddress()
+        self.weights.buffer().gpuAddress()
     }
 
     /// What a kernel binds of `S` at `layer`.
@@ -168,18 +170,6 @@ impl Pool {
         S::Elem: Copy,
     {
         write(&S::SLOT.of(&self.each).buffers[0], values);
-    }
-
-    /// The weights, for the loader to place each tensor's bytes in.
-    pub fn weights_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the buffer is `length` bytes of shared memory, live as long as `self`, and
-        // `&mut self` is the one borrow of it on the host.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.weights.contents().as_ptr().cast(),
-                self.weights.length(),
-            )
-        }
     }
 
     /// A value of the region, read once the step that writes it has ended.

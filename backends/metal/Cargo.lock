@@ -2628,7 +2628,10 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "inventory",
+ "memmap2",
+ "safetensors",
  "scratchy-core-common",
+ "scratchy-inference",
  "serde",
  "serde_json",
  "thiserror",

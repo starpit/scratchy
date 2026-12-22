@@ -14,6 +14,7 @@ pub mod attention_metadata;
 pub mod baked_tokenizer;
 pub mod embedding;
 pub mod lora;
+pub mod shards;
 pub mod tensor;
 pub mod weight;
 

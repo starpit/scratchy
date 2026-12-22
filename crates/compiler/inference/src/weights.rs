@@ -167,6 +167,12 @@ pub trait Source {
     ) -> Result<(), E>;
 }
 
+/// A source whose files are mapped: a tensor's bytes are memory, read where they are copied.
+pub trait Mapped: Source {
+    /// A tensor's bytes, in the file that stores them.
+    fn bytes(&self, from: &Self::From) -> &[u8];
+}
+
 /// Where a target holds a forward's weights: one buffer, filled once from where a source's
 /// tensors are.
 pub trait Place<From> {
@@ -180,6 +186,15 @@ pub trait Place<From> {
 
     /// The buffer, every tensor in its place.
     fn filled(self) -> Self::Buffer;
+}
+
+/// A forward's weights, loaded: the one buffer they lie in. Only a loader makes one.
+pub trait Loaded {
+    /// The buffer a target holds them in.
+    type Buffer;
+
+    /// The buffer, every tensor in its place.
+    fn buffer(&self) -> &Self::Buffer;
 }
 
 /// Why a checkpoint is not the weights of a forward. The loader is the one door: what comes
