@@ -135,30 +135,6 @@ pub(crate) struct Body<'a> {
     pub(crate) carried: Vec<(Name, u32)>,
     /// The uses emitted so far.
     pub(crate) clock: u32,
-    /// The wave each use is in: the uses between two fences, which touch nothing of one
-    /// another's. A value is live over waves, so two that are live in one wave never share
-    /// bytes.
-    pub(crate) waves: Vec<u32>,
-}
-
-/// What a use reads or writes, as far as another use's touching it matters.
-#[derive(Clone, PartialEq)]
-enum Touch {
-    /// A value of the region.
-    Buffer(usize),
-    /// A value an earlier block named.
-    Carried(Name),
-    /// A state, or a step's value, of the kind named.
-    State(String),
-}
-
-impl Touch {
-    fn of(place: &Place) -> Self {
-        match place {
-            Place::Buffer(buffer) => Self::Buffer(*buffer),
-            Place::Carried(name) => Self::Carried(name.clone()),
-        }
-    }
 }
 
 /// The name a claim's pattern gives each name of a kernel's own claim: the two differ only in
@@ -416,16 +392,9 @@ impl<'a> Body<'a> {
         let mut stepped: HashMap<usize, TokenStream> = HashMap::new();
         // Which of the region's values each op's is.
         let mut buffer_of: Vec<Option<usize>> = vec![None; ops.len()];
-        // What the uses since the last fence read and wrote. A block begins behind a fence: it
-        // follows another block, or itself around a loop.
-        let (mut wave_reads, mut wave_writes): (Vec<Touch>, Vec<Touch>) = (Vec::new(), Vec::new());
-        let mut begins = true;
         for alternatives in &uses {
             let now = self.clock;
             self.clock += 1;
-            // What this use touches, whichever of its alternatives claims it.
-            let (mut reads_now, mut writes_now): (Vec<Touch>, Vec<Touch>) =
-                (Vec::new(), Vec::new());
             let first = alternatives[0].used.ops[0];
             let what = match ops[first].line {
                 Some(line) => format!("`{}` at line {line}", ops[first].op),
@@ -445,13 +414,7 @@ impl<'a> Body<'a> {
                 // nothing for a value of the region.
                 let mut of = Vec::new();
                 let mut states: HashMap<String, TokenStream> = HashMap::new();
-                // The kind of each state operand.
-                let mut kinds: HashMap<String, String> = HashMap::new();
                 for (operand, reads) in decl.reads()? {
-                    if let Reads::State { kind, .. } = &reads {
-                        reads_now.push(Touch::State(kind.clone()));
-                        kinds.insert(operand.clone(), kind.clone());
-                    }
                     let src = (names.get(&operand))
                         .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
                         .map(|(_, src)| src)
@@ -488,19 +451,16 @@ impl<'a> Body<'a> {
                         Src::Op(op) => {
                             if let Some(buffer) = buffer_of[*op] {
                                 self.buffers[buffer].reads.push(now);
-                                reads_now.push(Touch::Buffer(buffer));
                                 places.insert(operand, Place::Buffer(buffer));
                             }
                         }
                         Src::Name(name) if earlier.contains_key(name) => {
                             self.carried.push((name.clone(), now));
-                            reads_now.push(Touch::Carried(name.clone()));
                             places.insert(operand, Place::Carried(name.clone()));
                         }
                         Src::Name(name) if self.input(name).is_some() => {
                             let buffer = self.input(name).map_or(0, |(_, _, buffer)| *buffer);
                             self.buffers[buffer].reads.push(now);
-                            reads_now.push(Touch::Buffer(buffer));
                             places.insert(operand, Place::Buffer(buffer));
                         }
                         Src::Name(name) => {
@@ -595,14 +555,6 @@ impl<'a> Body<'a> {
                     own.push((value, self.buffers.len() - 1));
                     args.push(self.value(&ty));
                 }
-                writes_now.extend(own.iter().map(|(_, buffer)| Touch::Buffer(*buffer)));
-                // A state it steps, or writes a buffer of, is written.
-                let stepped_here = decl.steps().into_iter().map(|(_, operand)| operand);
-                for operand in stepped_here.chain(decl.writes_stores()?) {
-                    if let Some(kind) = kinds.get(&operand) {
-                        writes_now.push(Touch::State(kind.clone()));
-                    }
-                }
                 // The state each step of its claim writes is its state operand's layer's.
                 for (next, operand) in decl.steps() {
                     let claimed = decl.claimed();
@@ -637,7 +589,6 @@ impl<'a> Body<'a> {
                             }
                         },
                     };
-                    writes_now.push(Touch::of(&with));
                     self.shared.push(Share {
                         value: *value,
                         with,
@@ -661,26 +612,6 @@ impl<'a> Body<'a> {
                 [only] => format!("`{only}` claims {what}"),
                 several => format!("exactly one of {} claims {what}", several.join(", ")),
             };
-            // It runs with the uses since the last fence unless it reads what one of them
-            // wrote, or writes what one of them read or wrote.
-            let meets = |a: &[Touch], b: &[Touch]| a.iter().any(|touch| b.contains(touch));
-            let fenced = begins
-                || meets(&reads_now, &wave_writes)
-                || meets(&writes_now, &wave_writes)
-                || meets(&writes_now, &wave_reads);
-            begins = false;
-            let wave = match (self.waves.last(), fenced) {
-                (None, _) => 0,
-                (Some(wave), true) => wave + 1,
-                (Some(wave), false) => *wave,
-            };
-            self.waves.push(wave);
-            if fenced {
-                wave_reads.clear();
-                wave_writes.clear();
-            }
-            wave_reads.extend(reads_now);
-            wave_writes.extend(writes_now);
             body.push(quote! {
                 const {
                     assert!(0 #(+ #held as u32)* == 1, #message);
@@ -832,11 +763,9 @@ impl Body<'_> {
                 .chain([held.written, held.until])
                 .max()
                 .unwrap_or(held.written);
-            // Live over waves: the uses of one wave run together.
             let spans = std::iter::once((held.written, until))
                 .chain(held.beyond.iter().copied())
                 .map(|(from, until)| {
-                    let (from, until) = (self.waves[from as usize], self.waves[until as usize]);
                     quote!(::scratchy_inference::color::Span { from: #from, until: #until })
                 });
             let (ty, conditions) = (&held.ty, &held.held);

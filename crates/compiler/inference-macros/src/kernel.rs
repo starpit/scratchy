@@ -972,15 +972,6 @@ impl Decl {
             .collect()
     }
 
-    /// Each state operand a launch of it writes a buffer of.
-    pub(crate) fn writes_stores(&self) -> Result<Vec<String>> {
-        (self.stages.iter())
-            .flat_map(|stage| &stage.binds)
-            .filter(|bind| bind.store.is_some() && matches!(bind.role, Role::Write))
-            .map(|bind| Ok(self.state(&bind.operand)?.operand.to_string()))
-            .collect()
-    }
-
     /// Each state a step on its claim writes, with the state operand it is a step on of.
     pub(crate) fn steps(&self) -> Vec<(String, String)> {
         (self.states.iter())
@@ -1573,7 +1564,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .collect();
     let mut stages = Vec::new();
     let mut earlier: Vec<&Ident> = Vec::new();
-    for (stage, stage_ty) in decl.stages.iter().zip(&stage_types) {
+    for (at, (stage, stage_ty)) in decl.stages.iter().zip(&stage_types).enumerate() {
         let doc = match at {
             0 => format!(
                 "The kernel `{name}` of the library `{}`, at one use. It claims `{claimed}`.",
