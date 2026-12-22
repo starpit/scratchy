@@ -8,12 +8,13 @@ scratchy_inference_macros::kernel! {
         elem(table) = f16 => embed_f16_specialized,
         elem(table) = bf16 => embed_bf16_specialized,
     },
+    state: { ids: crate::state::Tokens },
     claims: { y = embed(ids, table) },
-    shape: { y = [rows(ids), cols(table)] of elem(table) },
+    shape: { y = [ids.ids[0], cols(table)] of elem(table) },
     const: {
-        EMBED_M = rows(ids),
+        EMBED_M = ids.ids[0],
         EMBED_HIDDEN_SIZE = cols(table),
     },
-    bind: { out = write y, table = read table, indices = read ids },
-    grid: [div_ceil(rows(ids), 256), 1, 1] of [256, 1, 1],
+    bind: { out = write y, table = read table, indices = read ids.ids },
+    grid: [div_ceil(ids.ids[0], 256), 1, 1] of [256, 1, 1],
 }

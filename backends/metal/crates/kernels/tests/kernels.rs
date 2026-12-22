@@ -238,12 +238,12 @@ fn a_kernels_function_launches_its_use() {
     );
 }
 
-/// `q_proj`: `[heads * head_dim, hidden_size]`, stored as the checkpoint's element.
+/// `q_proj`, as its arch states it: `[hidden_size, heads * head_dim]`, of the checkpoint's element.
 struct QProj;
 impl Value for QProj {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: Extent = Extent::new(C::NUM_ATTENTION_HEADS * C::HEAD_DIM);
-    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+    const ROWS: Extent = Extent::new(C::HIDDEN_SIZE);
+    const COLS: Extent = Extent::new(C::NUM_ATTENTION_HEADS * C::HEAD_DIM);
 }
 
 /// The residual stream of a 512-token prefill step.
@@ -360,14 +360,6 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
     );
 }
 
-/// One token's id.
-struct Ids;
-impl Value for Ids {
-    type Elem = u32;
-    const ROWS: Extent = Extent::new(1);
-    const COLS: Extent = Extent::new(1);
-}
-
 /// `embed_tokens`: `[vocab_size, hidden_size]`.
 struct Table;
 impl Value for Table {
@@ -384,14 +376,17 @@ impl Value for Mlp {
     const COLS: Extent = Extent::new(C::INTERMEDIATE_SIZE);
 }
 
-/// The embedding gathers a row of 576 a token, of the table's element.
+/// The embedding gathers a row of 576 a token of the step, of the table's element.
 #[test]
 fn embed_gathers_the_tables_rows() {
+    type Ids = Weave<Step<1, 1, 128>>;
     type Y = EmbedY<Ids, Table>;
     assert_eq!(
         (<Y as Value>::ROWS, <Y as Value>::COLS),
         (Extent::new(1), Extent::new(576))
     );
+    type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table>;
+    assert_eq!(<Wide as Value>::ROWS, Extent::new(64));
     type Use = Embed<Ids, Table, Y, D>;
     let key = <Use as Kernel>::KEY;
     assert_eq!(
@@ -406,6 +401,11 @@ fn embed_gathers_the_tables_rows() {
             named("EMBED_HIDDEN_SIZE", Compiled::Uint(576))
         ]
     );
+    // The table is its one value operand; the ids are the step's, bound from its buffer.
+    let places: Vec<(&str, u32)> = (<Use as Kernel>::STORES.iter())
+        .map(|bound| (bound.name, bound.index))
+        .collect();
+    assert_eq!(places, [("indices", 2)]);
 }
 
 /// The SwiGLU activation claims `silu(gate) * up` whole: 1536 elements a token, six
@@ -443,12 +443,12 @@ fn residual_add_writes_in_place() {
     assert_eq!(<Use as Kernel>::GRID.instances, [3, 1, 1]);
 }
 
-/// `mlp.gate_proj` or `mlp.up_proj`: `[intermediate_size, hidden_size]`.
+/// `mlp.gate_proj` or `mlp.up_proj`, as its arch states it: `[hidden_size, intermediate_size]`.
 struct MlpProj;
 impl Value for MlpProj {
     type Elem = <C as Checkpoint>::Elem;
-    const ROWS: Extent = Extent::new(C::INTERMEDIATE_SIZE);
-    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+    const ROWS: Extent = Extent::new(C::HIDDEN_SIZE);
+    const COLS: Extent = Extent::new(C::INTERMEDIATE_SIZE);
 }
 
 /// One token's gated MLP is one kernel: both projections and the activation, 384 threadgroups
@@ -533,6 +533,9 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
 /// What an inference weaves the kinds with at smollm2-135m and a point of the workload: each
 /// fact a kind names is the checkpoint's or the point's.
 struct Weave<W>(std::marker::PhantomData<W>);
+impl<W: Workload> scratchy_target_metal_kernels::state::TokensFacts for Weave<W> {
+    const TOKENS: u64 = W::TOKENS;
+}
 impl<W: Workload> scratchy_target_metal_kernels::state::PositionsFacts for Weave<W> {
     const TOKENS: u64 = W::TOKENS;
 }
