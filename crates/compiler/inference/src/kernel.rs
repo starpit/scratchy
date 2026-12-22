@@ -136,6 +136,41 @@ pub trait Bind {
     fn run(self);
 }
 
+/// A launcher that runs nothing: it hands `each` the kernel of every launch, in order. What an
+/// instantiation compiles is read this way, from the function that launches it.
+pub struct Keys<F>(F);
+
+impl<F: FnMut(Key)> Keys<F> {
+    pub fn new(each: F) -> Self {
+        Self(each)
+    }
+}
+
+impl<F: FnMut(Key)> Launch for Keys<F> {
+    type Bind<'l>
+        = Unbound
+    where
+        Self: 'l;
+
+    fn launch<K: Kernel>(&mut self) -> Unbound {
+        (self.0)(K::KEY);
+        Unbound
+    }
+}
+
+/// A launch [`Keys`] begins: it binds nothing and runs nothing.
+pub struct Unbound;
+
+impl Bind for Unbound {
+    fn value(&mut self, _: Index, _: crate::state::Bytes) {}
+
+    fn weight(&mut self, _: Index, _: crate::state::Bytes) {}
+
+    fn store<S: crate::state::Stored>(&mut self, _: Index, _: crate::Layer) {}
+
+    fn run(self) {}
+}
+
 /// The place a kernel's signature gives a buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Index(u32);

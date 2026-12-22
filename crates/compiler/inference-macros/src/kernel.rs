@@ -1892,91 +1892,28 @@ fn shape_expr(
 
 /// Every `kernel!` declaration written in `source`, a Rust file's text: wherever `kernel! { … }`
 /// stands, under any path and in any module.
+#[cfg(test)]
 pub(crate) fn declared(source: &str) -> Result<Vec<Decl>> {
-    fn walk(tokens: TokenStream, module: &mut Vec<String>, out: &mut Vec<Decl>) -> Result<()> {
-        use proc_macro2::{Delimiter, TokenTree};
-        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-        for (at, token) in tokens.iter().enumerate() {
-            let TokenTree::Group(group) = token else {
-                continue;
-            };
-            let invoked = at >= 2
-                && matches!(&tokens[at - 2], TokenTree::Ident(name) if name == "kernel")
-                && matches!(&tokens[at - 1], TokenTree::Punct(bang) if bang.as_char() == '!');
-            if invoked && group.delimiter() == Delimiter::Brace {
-                let mut decl: Decl = syn::parse2(group.stream())?;
-                decl.module = module.clone();
-                out.push(decl);
-                continue;
-            }
-            // `mod name { … }`: what it declares is in that module.
-            let inner = match (at >= 2).then(|| (&tokens[at - 2], &tokens[at - 1])) {
-                Some((TokenTree::Ident(word), TokenTree::Ident(name))) if word == "mod" => {
-                    Some(name.to_string())
-                }
-                _ => None,
-            };
-            let entered = inner.is_some();
-            module.extend(inner);
-            walk(group.stream(), module, out)?;
-            if entered {
-                module.pop();
-            }
-        }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    walk(source.parse()?, &mut Vec::new(), &mut out)?;
-    Ok(out)
+    (crate::scan::written(source, "kernel")?.into_iter())
+        .map(|(module, tokens)| {
+            let mut decl: Decl = syn::parse2(tokens)?;
+            decl.module = module;
+            Ok(decl)
+        })
+        .collect()
 }
 
 /// The claim inventory: every `kernel!` declaration of the Rust files under `dir`, in the
 /// files' order by path. The declarations are the scan: nothing reads a kernel's source.
-pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>, String> {
-    let mut out = Vec::new();
-    for path in sources(dir)? {
-        let source =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut found = declared(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-        // The file's own module: its path under `dir`, a crate root or a `mod.rs` being its
-        // directory's.
-        let under = path.strip_prefix(dir).unwrap_or(&path).with_extension("");
-        let mut file: Vec<String> = (under.iter())
-            .map(|part| part.to_string_lossy().into_owned())
-            .collect();
-        if matches!(
-            file.last().map(String::as_str),
-            Some("lib" | "main" | "mod")
-        ) {
-            file.pop();
-        }
-        for decl in &mut found {
-            decl.module = [file.clone(), std::mem::take(&mut decl.module)].concat();
-        }
-        out.extend(found);
-    }
-    Ok(out)
-}
-
-/// The Rust files under `dir`, in order by path.
-pub(crate) fn sources(
-    dir: &std::path::Path,
-) -> std::result::Result<Vec<std::path::PathBuf>, String> {
-    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                files(&path, out)?;
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
-    let mut paths = Vec::new();
-    files(dir, &mut paths).map_err(|e| format!("{}: {e}", dir.display()))?;
-    paths.sort();
-    Ok(paths)
+pub(crate) fn inventory(dir: &std::path::Path) -> Result<Vec<Decl>> {
+    (crate::scan::invocations(dir, "kernel")?.into_iter())
+        .map(|written| {
+            let mut decl: Decl =
+                syn::parse2(written.tokens).map_err(|e| crate::scan::within(&written.file, e))?;
+            decl.module = written.module;
+            Ok(decl)
+        })
+        .collect()
 }
 
 #[cfg(test)]

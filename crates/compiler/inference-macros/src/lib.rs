@@ -6,9 +6,11 @@ mod checkpoint;
 mod cover;
 mod device;
 mod forward;
+mod infer;
 mod kernel;
 mod output;
 mod quant;
+mod scan;
 mod state;
 mod workload;
 
@@ -90,6 +92,16 @@ pub fn forward(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 #[proc_macro]
 pub fn output(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match output::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `infer! { Name = forward o Output }`: the forward and then the output, as one generic Rust
+/// function, with what the kinds of both are woven with and the inference's type.
+#[proc_macro]
+pub fn infer(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match infer::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

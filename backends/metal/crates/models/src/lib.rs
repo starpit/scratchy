@@ -2,7 +2,8 @@
 //! The models, compiled for Metal: each arch's forward as generic Rust over Metal's kernels.
 //! `forward!` reads the arch's `.py` and the kernels' declarations, and emits the function
 //! that launches them; `output!` does the same for what an inference returns from a forward's
-//! values.
+//! values; `infer!` composes the two, and weaves their kinds with a checkpoint and a point of
+//! the workload.
 
 /// `dsl/llama.py`.
 pub mod llama {
@@ -22,4 +23,9 @@ pub mod generate {
         kernels: scratchy_target_metal_kernels in "../kernels/src",
         objective: FewestKernels,
     }
+}
+
+/// A text inference: `llama`, then the tokens sampled from its logits.
+pub mod chat {
+    scratchy_inference_macros::infer! { Chat = llama o Generate }
 }

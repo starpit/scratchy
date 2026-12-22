@@ -56,3 +56,19 @@ pub const fn exact_sqrt(n: u64) -> u64 {
     assert!(root * root == n, "not a perfect square");
     root
 }
+
+/// One inference at one checkpoint, quant, point of the workload and device: a forward, then an
+/// output on the values it returns. `infer!` emits a type implementing this per composition.
+pub trait Inference {
+    /// The size of its one region: the forward's values, and the output's among those of them
+    /// that are dead by then.
+    const REGION: state::Bytes;
+
+    /// Launch a step: the forward's kernels in order, then the output's.
+    fn step<L: kernel::Launch>(launcher: &mut L);
+
+    /// The kernel of every launch of a step, in order: what a build compiles for it.
+    fn keys(each: impl FnMut(kernel::Key)) {
+        Self::step(&mut kernel::Keys::new(each));
+    }
+}

@@ -404,13 +404,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let parser = |input: ParseStream| -> Result<TokenStream> {
         match stores(input)? {
             Some(stores) => expand_stores(&stores),
-            None => expand_kind(&input.parse()?),
+            None => Ok(kind(&input.parse()?)?.0),
         }
     };
     syn::parse::Parser::parse2(parser, input)
 }
 
-fn expand_kind(decl: &Decl) -> Result<TokenStream> {
+/// A kind's types, and what it reads of whatever it is woven with.
+fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     let Decl { name, kind, .. } = decl;
     // The names the declaration is written in: what the kind reads of whatever it is woven
     // with.
@@ -531,14 +532,18 @@ fn expand_kind(decl: &Decl) -> Result<TokenStream> {
          an inference by a type that supplies these, from the checkpoint, the quant and the \
          workload it runs at."
     );
-    let fact_consts = reads.iter().map(|fact| {
-        let doc = format!("`{}`.", fact.to_string().to_lowercase());
-        quote!(#[doc = #doc] const #fact: u64;)
-    });
-    let fact_elems = elems.iter().map(|elem| {
-        let doc = format!("The element `{}`.", elem.to_string().to_lowercase());
-        quote!(#[doc = #doc] type #elem;)
-    });
+    let fact_consts: Vec<TokenStream> = (reads.iter())
+        .map(|fact| {
+            let doc = format!("`{}`.", fact.to_string().to_lowercase());
+            quote!(#[doc = #doc] const #fact: u64;)
+        })
+        .collect();
+    let fact_elems: Vec<TokenStream> = (elems.iter())
+        .map(|elem| {
+            let doc = format!("The element `{}`.", elem.to_string().to_lowercase());
+            quote!(#[doc = #doc] type #elem;)
+        })
+        .collect();
     let doc = match decl.state {
         Some(_) => format!(
             "The state `{name}`, at the facts `F` it is woven with. One kind of state: every \
@@ -548,7 +553,7 @@ fn expand_kind(decl: &Decl) -> Result<TokenStream> {
             "`{name}`, a value the host writes each step, at the facts `F` it is woven with."
         ),
     };
-    Ok(quote! {
+    let emitted = quote! {
         #[doc = #facts_doc]
         pub trait #facts {
             #(#fact_consts)*
@@ -569,7 +574,42 @@ fn expand_kind(decl: &Decl) -> Result<TokenStream> {
         }
 
         #(#counts)*
-    })
+    };
+    let reads = Reads {
+        kind: name.to_string(),
+        facts: reads,
+        elems,
+    };
+    Ok((emitted, reads))
+}
+
+/// What a kind reads of whatever it is woven with: each fact by name, and each element.
+pub(crate) struct Reads {
+    pub(crate) kind: String,
+    pub(crate) facts: Vec<Ident>,
+    pub(crate) elems: Vec<Ident>,
+}
+
+/// Every kind declared in the Rust files under `dir`, with what it reads: the declarations are
+/// read as they are written. A target's buffers of a kind (`stores of …`) declare none.
+pub(crate) fn kinds(dir: &std::path::Path) -> Result<Vec<Reads>> {
+    let mut out = Vec::new();
+    for written in crate::scan::invocations(dir, "state")? {
+        let mut leading = written.tokens.clone().into_iter();
+        let stores = matches!(
+            (leading.next(), leading.next()),
+            (Some(proc_macro2::TokenTree::Ident(first)), Some(proc_macro2::TokenTree::Ident(of)))
+                if first == "stores" && of == "of"
+        );
+        if stores {
+            continue;
+        }
+        let (_, reads) = syn::parse2(written.tokens)
+            .and_then(|decl| kind(&decl))
+            .map_err(|e| crate::scan::within(&written.file, e))?;
+        out.push(reads);
+    }
+    Ok(out)
 }
 
 fn expand_stores(stores: &Stores) -> Result<TokenStream> {

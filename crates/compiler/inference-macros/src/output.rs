@@ -49,16 +49,16 @@ use crate::checkpoint::type_name;
 use crate::cover::{self, Name};
 use crate::kernel::{Arg, Op, Statement};
 
-struct Invocation {
-    name: Ident,
+pub(crate) struct Invocation {
+    pub(crate) name: Ident,
     /// The values it takes.
-    takes: Vec<Ident>,
+    pub(crate) takes: Vec<Ident>,
     /// What it returns: each one's type.
-    returns: Vec<Ident>,
-    body: Vec<Statement>,
-    kernels: syn::Path,
-    kernels_dir: LitStr,
-    objective: Ident,
+    pub(crate) returns: Vec<Ident>,
+    pub(crate) body: Vec<Statement>,
+    pub(crate) kernels: syn::Path,
+    pub(crate) kernels_dir: LitStr,
+    pub(crate) objective: Ident,
 }
 
 impl Parse for Invocation {
@@ -121,7 +121,7 @@ impl Parse for Invocation {
 }
 
 /// A type's name in lower case, its words apart: the name of the value that is of it.
-fn lower(name: &str) -> String {
+pub(crate) fn lower(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
         if c.is_uppercase() && !out.is_empty() {
@@ -155,7 +155,17 @@ fn statement(statement: &Statement) -> Stmt {
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
-    let invocation: Invocation = syn::parse2(input)?;
+    Ok(expanded(&syn::parse2(input)?)?.tokens)
+}
+
+/// What a output's declaration expands to, and what composing it needs of it.
+pub(crate) struct Expanded {
+    pub(crate) tokens: TokenStream,
+    /// The traits of what its kinds are woven with.
+    pub(crate) facts: Vec<TokenStream>,
+}
+
+pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let fail = |message: String| Error::new(invocation.name.span(), message);
     let manifest = std::env::var("CARGO_MANIFEST_DIR")
         .map_err(|e| fail(format!("CARGO_MANIFEST_DIR: {e}")))?;
@@ -184,7 +194,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     };
 
     let kernels_dir = manifest.join(invocation.kernels_dir.value());
-    let inventory = crate::kernel::inventory(&kernels_dir).map_err(&fail)?;
+    let inventory = crate::kernel::inventory(&kernels_dir)?;
     let patterns = cover::patterns(&inventory);
     let cover = match invocation.objective.to_string().as_str() {
         "FewestKernels" => cover::choose(&ast, &patterns, &cover::FewestKernels),
@@ -301,7 +311,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let region = body.region(&name, &bounds, &HashMap::new(), &blocks, &HashMap::new())?;
 
     // A change to any file read here is a change to what is emitted.
-    let tracked = (crate::kernel::sources(&kernels_dir).map_err(&fail)?)
+    let tracked = (crate::scan::sources(&kernels_dir)?)
         .into_iter()
         .map(|path| {
             let path = path.to_string_lossy().into_owned();
@@ -316,7 +326,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         "The output `{name}`: its kernels, launched in order after the forward whose values it \
          takes, at one weave and device."
     );
-    Ok(quote! {
+    let tokens = quote! {
         #(#tracked)*
 
         #number
@@ -335,5 +345,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         {
             #(#launches)*
         }
+    };
+    Ok(Expanded {
+        tokens,
+        facts: body.facts,
     })
 }

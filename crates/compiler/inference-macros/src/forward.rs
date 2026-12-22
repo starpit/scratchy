@@ -79,14 +79,14 @@ use crate::body::{Body, Place, Share, Weight};
 use crate::checkpoint::type_name;
 use crate::cover::{self, Name};
 
-struct Invocation {
-    name: Ident,
-    dir: LitStr,
-    checkpoint: syn::Path,
-    quant: syn::Path,
-    kernels: syn::Path,
-    kernels_dir: LitStr,
-    objective: Ident,
+pub(crate) struct Invocation {
+    pub(crate) name: Ident,
+    pub(crate) dir: LitStr,
+    pub(crate) checkpoint: syn::Path,
+    pub(crate) quant: syn::Path,
+    pub(crate) kernels: syn::Path,
+    pub(crate) kernels_dir: LitStr,
+    pub(crate) objective: Ident,
 }
 
 impl Parse for Invocation {
@@ -471,7 +471,17 @@ fn loader(
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
-    let invocation: Invocation = syn::parse2(input)?;
+    Ok(expanded(&syn::parse2(input)?)?.tokens)
+}
+
+/// What a forward's declaration expands to, and what composing it needs of it.
+pub(crate) struct Expanded {
+    pub(crate) tokens: TokenStream,
+    /// The traits of what its kinds are woven with.
+    pub(crate) facts: Vec<TokenStream>,
+}
+
+pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let fail = |message: String| Error::new(invocation.name.span(), message);
     let manifest = std::env::var("CARGO_MANIFEST_DIR")
         .map_err(|e| fail(format!("CARGO_MANIFEST_DIR: {e}")))?;
@@ -495,7 +505,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     };
 
     let kernels_dir = manifest.join(invocation.kernels_dir.value());
-    let inventory = crate::kernel::inventory(&kernels_dir).map_err(&fail)?;
+    let inventory = crate::kernel::inventory(&kernels_dir)?;
     let patterns = cover::patterns(&inventory);
     let cover = match invocation.objective.to_string().as_str() {
         "FewestKernels" => cover::choose(&ast, &patterns, &cover::FewestKernels),
@@ -699,7 +709,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .collect();
     let loaded = loader(
         &forward,
-        &invocation,
+        invocation,
         &arch_json,
         &read,
         layers.as_ref(),
@@ -790,7 +800,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let read = [source.clone(), shapes]
         .into_iter()
         .chain(arch_path.is_file().then_some(arch_path))
-        .chain(crate::kernel::sources(&kernels_dir).map_err(&fail)?);
+        .chain(crate::scan::sources(&kernels_dir)?);
     let tracked = read.map(|path| {
         let path = path.to_string_lossy().into_owned();
         quote!(
@@ -803,7 +813,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         "The forward `{arch}`: its kernels, launched in order, at one checkpoint, quant, \
          weave and device."
     );
-    Ok(quote! {
+    let tokens = quote! {
         #(#tracked)*
 
         #(#weights)*
@@ -831,5 +841,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         {
             #(#body)*
         }
+    };
+    Ok(Expanded {
+        tokens,
+        facts: forward.facts,
     })
 }

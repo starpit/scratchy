@@ -20,41 +20,15 @@ use scratchy_inference::kernel::{Bind, Binding, Index, Kernel, Launch, Role};
 use scratchy_inference::state::{At, Bytes, Stored};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
-use scratchy_target_metal_kernels::state::{
-    BlocksFacts, KvFacts, PositionsFacts, SlotsFacts, TokensFacts,
-};
-use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
+use scratchy_target_metal_kernels::{AppleGpu, Step};
 use scratchy_target_metal_models::llama::{
     InputLayernorm, Logits, MlpGateProj, Norm, Region, SelfAttnQProj, Weights, llama,
 };
 
 type C = Smollm2_135m;
 
-/// What the forward's kinds are woven with at smollm2-135m and a point of the workload: each
-/// fact is the checkpoint's or the point's.
-struct Weave<W>(std::marker::PhantomData<W>);
-impl<W: Workload> TokensFacts for Weave<W> {
-    const TOKENS: u64 = W::TOKENS;
-}
-impl<W: Workload> PositionsFacts for Weave<W> {
-    const TOKENS: u64 = W::TOKENS;
-}
-impl<W: Workload> SlotsFacts for Weave<W> {
-    const TOKENS: u64 = W::TOKENS;
-}
-impl<W: Workload> BlocksFacts for Weave<W> {
-    const SEQUENCES: u64 = W::SEQUENCES;
-    const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
-    const PAGE_ROWS: u64 = W::PAGE_ROWS;
-}
-impl<W: Workload> KvFacts for Weave<W> {
-    const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
-    const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
-    const HEAD_DIM: u64 = C::HEAD_DIM;
-    type Act = <C as Checkpoint>::Elem;
-    const PAGE_ROWS: u64 = W::PAGE_ROWS;
-    const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
-}
+/// What the inference weaves its kinds with at smollm2-135m and a point of the workload.
+type Weave<W> = scratchy_target_metal_models::chat::Woven<C, W>;
 
 /// One launch: its symbol and the instances it runs.
 type Launched = (&'static str, [u64; 3]);

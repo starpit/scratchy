@@ -129,3 +129,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         #(#rungs)*
     })
 }
+
+/// The facts of a point, by name, as the one `workload!` of the Rust files under `dir` states
+/// them.
+pub(crate) fn facts(dir: &std::path::Path) -> Result<Vec<Ident>> {
+    let mut stated = crate::scan::invocations(dir, "workload")?;
+    let (Some(written), true) = (stated.pop(), stated.is_empty()) else {
+        return Err(crate::scan::within(dir, "a target states one `workload!`"));
+    };
+    let decl: Decl =
+        syn::parse2(written.tokens).map_err(|e| crate::scan::within(&written.file, e))?;
+    Ok(decl.facts.into_iter().map(|(fact, _)| fact).collect())
+}
