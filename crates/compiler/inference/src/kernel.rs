@@ -227,6 +227,54 @@ pub struct Key {
     pub unset: &'static [Unset],
 }
 
+impl Key {
+    /// Whether the two name the same compiled kernel: the same symbol of the same library, with
+    /// the same constants set to the same values and the same ones left unset. A const fn: a
+    /// launch finds its kernel among a build's at compile time.
+    pub const fn same(&self, other: &Key) -> bool {
+        if !same_text(self.library, other.library)
+            || !same_text(self.symbol, other.symbol)
+            || self.constants.len() != other.constants.len()
+            || self.unset.len() != other.unset.len()
+        {
+            return false;
+        }
+        let mut at = 0;
+        while at < self.constants.len() {
+            let (ours, theirs) = (&self.constants[at], &other.constants[at]);
+            if !same_text(ours.name, theirs.name) || !ours.value.same(theirs.value) {
+                return false;
+            }
+            at += 1;
+        }
+        let mut at = 0;
+        while at < self.unset.len() {
+            let (ours, theirs) = (&self.unset[at], &other.unset[at]);
+            if !same_text(ours.name, theirs.name) || ours.kind as u8 != theirs.kind as u8 {
+                return false;
+            }
+            at += 1;
+        }
+        true
+    }
+}
+
+/// Whether two names are the same text.
+const fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
 /// One constant compiled into a kernel, under the name its source reads it by.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Constant {
@@ -258,6 +306,19 @@ pub enum Compiled {
     Int(i64),
     Float(f64),
     Bool(bool),
+}
+
+impl Compiled {
+    /// Whether the two compile to the same literal: the same kind, and a float the same bits.
+    pub const fn same(self, other: Compiled) -> bool {
+        match (self, other) {
+            (Self::Uint(a), Self::Uint(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// A launch's grid: how many instances of the kernel run along each axis, and how many lanes

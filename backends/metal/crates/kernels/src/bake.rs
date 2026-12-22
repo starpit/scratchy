@@ -351,6 +351,106 @@ pub fn pack(metallibs: &[&[u8]]) -> Packed {
     Packed { dictionary, frames }
 }
 
+/// Bake `keys` and write under `out` what the build's crate includes: each metallib's frame and
+/// their dictionary (`metal-bake/`), and `kernels.rs`, which declares `Kernels`, the build's
+/// [`Table`](crate::table::Table) from each distinct key to the metallib that holds its kernel.
+/// The crate includes it with `include!(concat!(env!("OUT_DIR"), "/kernels.rs"))`.
+pub fn write(keys: &[Key], out: &Path) {
+    let mut distinct: Vec<Key> = Vec::new();
+    for key in keys {
+        if !distinct.iter().any(|seen| seen.same(key)) {
+            distinct.push(*key);
+        }
+    }
+    let baked = bake(&distinct);
+    let mut metallibs: Vec<&Arc<[u8]>> = Vec::new();
+    for kernel in &baked {
+        if !metallibs.iter().any(|m| Arc::ptr_eq(m, &kernel.metallib)) {
+            metallibs.push(&kernel.metallib);
+        }
+    }
+    let packed = pack(&metallibs.iter().map(|m| &***m).collect::<Vec<_>>());
+    let dir = out.join("metal-bake");
+    // A file named by its bytes, as the expression that includes it.
+    let file = |bytes: &[u8], extension: &str| {
+        let name = format!("{:016x}-{}.{extension}", fnv([bytes]), bytes.len());
+        keep(&dir.join(&name), bytes);
+        format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/metal-bake/{name}\"))")
+    };
+    let (kernel, table) = (
+        "::scratchy_inference::kernel",
+        "::scratchy_target_metal_kernels::table",
+    );
+    let mut source = format!(
+        "// Written by the bake: the kernels this build's instances launch.\n\n\
+         const DICTIONARY: &[u8] = {};\n",
+        file(&packed.dictionary, "dict")
+    );
+    for (i, (metallib, frame)) in metallibs.iter().zip(&packed.frames).enumerate() {
+        source += &format!(
+            "static M{i}: {table}::Metallib = {table}::Metallib {{ frame: {}, dictionary: \
+             DICTIONARY, len: ::scratchy_inference::state::Bytes::new({}) }};\n",
+            file(frame, "metallib.zst"),
+            metallib.len()
+        );
+    }
+    source += &format!(
+        "\n/// The kernels this build compiled.\npub struct Kernels;\n\n\
+         impl {table}::Table for Kernels {{\n    const KERNELS: &'static [{table}::Embedded] = &[\n"
+    );
+    for (key, compiled) in distinct.iter().zip(&baked) {
+        let constants: String = (key.constants.iter())
+            .map(|c| {
+                let value = match c.value {
+                    Compiled::Uint(n) => format!("Uint({n})"),
+                    Compiled::Int(n) => format!("Int({n})"),
+                    Compiled::Float(f) => format!("Float(f64::from_bits({}))", f.to_bits()),
+                    Compiled::Bool(b) => format!("Bool({b})"),
+                };
+                format!(
+                    "{kernel}::Constant {{ name: {:?}, value: {kernel}::Compiled::{value} }}, ",
+                    c.name
+                )
+            })
+            .collect();
+        let unset: String = (key.unset.iter())
+            .map(|u| {
+                format!(
+                    "{kernel}::Unset {{ name: {:?}, kind: {kernel}::Kind::{:?} }}, ",
+                    u.name, u.kind
+                )
+            })
+            .collect();
+        let metallib = (metallibs
+            .iter()
+            .position(|m| Arc::ptr_eq(m, &compiled.metallib)))
+        .expect("each kernel's metallib is one of the build's");
+        source += &format!(
+            "        {table}::Embedded {{ key: {kernel}::Key {{ library: {:?}, symbol: {:?}, \
+             constants: &[{constants}], unset: &[{unset}] }}, metallib: &M{metallib}, entry: {:?} \
+             }},\n",
+            key.library, key.symbol, compiled.entry
+        );
+    }
+    source += "    ];\n}\n";
+    let path = out.join("kernels.rs");
+    if std::fs::read_to_string(&path).is_ok_and(|kept| kept == source) {
+        return;
+    }
+    keep(&path, source.as_bytes());
+}
+
+/// Write `bytes` at `path`, whole: under a name of this process's own first, then renamed, so
+/// another process reads a whole file or none.
+fn keep(path: &Path, bytes: &[u8]) {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+    std::fs::create_dir_all(path.parent().expect("a file's dir"))
+        .and_then(|()| std::fs::write(&tmp, bytes))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .unwrap_or_else(|e| panic!("bake: keep {}: {e}", path.display()));
+}
+
 /// The Metal toolchain's identity — the compiler's `--version` and the SDK version — read once per
 /// process: part of every kept compile's key, so an Xcode or SDK update recompiles.
 fn toolchain() -> &'static str {
@@ -378,12 +478,7 @@ fn kept_compile(hash: u64, library: &str, source: &str, flags: &[&str]) -> Vec<u
     // Not `<library>.metal`: the source includes that file, and would find itself first.
     let bytes = compile_metallib(&format!("{library}-batch"), source, flags);
     if let Some(path) = kept {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-        std::fs::create_dir_all(path.parent().expect("metal-bake dir"))
-            .and_then(|()| std::fs::write(&tmp, &bytes))
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .unwrap_or_else(|e| panic!("bake: keep {}: {e}", path.display()));
+        keep(&path, &bytes);
     }
     bytes
 }

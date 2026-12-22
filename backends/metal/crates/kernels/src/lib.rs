@@ -16,6 +16,7 @@ pub mod row_program;
 pub mod sample_rows;
 pub mod silu_mul;
 pub mod state;
+pub mod table;
 
 scratchy_inference_macros::device! {
     AppleGpu<const GEN: u32, const ULTRA: bool> {
