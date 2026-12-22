@@ -961,6 +961,17 @@ impl Decl {
             .collect()
     }
 
+    /// Each operand it reads directly after another, as one buffer, with that other.
+    pub(crate) fn after(&self) -> Vec<(String, String)> {
+        (self.stages.iter())
+            .flat_map(|stage| &stage.binds)
+            .filter_map(|bind| match &bind.role {
+                Role::ReadAfter(before) => Some((bind.operand.to_string(), before.to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Its type's name.
     pub(crate) fn type_ident(&self) -> Ident {
         format_ident!("{}", type_name(&self.name.to_string()))

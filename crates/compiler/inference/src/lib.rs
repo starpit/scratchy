@@ -5,6 +5,7 @@
 pub mod color;
 pub mod kernel;
 pub mod state;
+pub mod weights;
 
 /// The length of one axis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,6 +26,20 @@ impl Extent {
 pub struct Layers(u64);
 
 impl Layers {
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Which layer of a forward, from its first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layer(u64);
+
+impl Layer {
     pub const fn new(n: u64) -> Self {
         Self(n)
     }
