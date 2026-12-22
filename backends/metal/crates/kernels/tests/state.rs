@@ -2,7 +2,7 @@
 //! The buffers Metal holds each kind in, as `state! { stores of … }` emits them: each table
 //! evaluated at a weave, so every kind's parts are held and every shape is the shaders'.
 
-use scratchy_inference::state::{Bytes, Held, Hold, Part, Parts, Slot, Store, Stored};
+use scratchy_inference::state::{Bound, Bytes, Held, Hold, Part, Parts, Per, Slot, Store, Stored};
 use scratchy_inference::{Extent, Layers};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::state::{
@@ -288,4 +288,14 @@ fn a_kind_says_how_much_of_it_is_held() {
     assert_eq!(<Kv<Two> as Parts>::LAYERS, Layers::new(30));
     assert_eq!(<Blocks<Two> as Parts>::ROWS, Extent::new(1));
     assert_eq!(<Blocks<Two> as Parts>::LAYERS, Layers::new(1));
+    assert_eq!(<Kv<Two> as Parts>::PER, Per::Sequence);
+    assert_eq!(<Blocks<Two> as Parts>::PER, Per::Step);
+}
+
+/// A kernel binds the staged rows as the table of their chunks, and the coded ones as they
+/// lie.
+#[test]
+fn the_staged_rows_are_bound_by_their_chunks() {
+    assert_eq!(<KvKeysStaged<Two> as Stored>::STORE.bound, Bound::Chunks);
+    assert_eq!(<KvKeysCodes<Two> as Stored>::STORE.bound, Bound::Whole);
 }

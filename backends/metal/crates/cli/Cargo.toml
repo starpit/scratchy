@@ -40,10 +40,9 @@ claude = ["scratchy-cli/claude", "serve"]
 otel = ["scratchy-cli/otel"]
 bench = ["scratchy-cli/bench"]
 bench-datasets = ["scratchy-cli/bench-datasets"]
-guided-decoding = ["scratchy-cli/guided-decoding", "scratchy-target-metal-worker/guided-decoding"]
-# The image-decode stack, and the vision towers' runtime the metal worker and its models crate
-# compile under it.
-multimodal = ["scratchy-cli/multimodal", "scratchy-target-metal-worker/vision"]
+guided-decoding = ["scratchy-cli/guided-decoding"]
+# The image-decode stack.
+multimodal = ["scratchy-cli/multimodal"]
 tls = ["scratchy-cli/tls"]
 metrics = ["scratchy-cli/metrics"]
 tool-spans = ["scratchy-cli/tool-spans"]

@@ -8,18 +8,19 @@ pub const CHUNK_PAGES: u64 = 128;
 
 // A KV row is kept coded (`shaders/kv_int8.h`): a head's `head_dim` codes and the one scale
 // they share. A layer's kernels also hold the rows a step reads at the activations' element,
-// which the next layer overwrites.
+// which the next layer overwrites; they bind those as the table of their chunks
+// (`shaders/rope.metal`'s `kv_cache_k`, a `uint64_t` a chunk).
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Kv {
         keys: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
         },
         values: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
         },
     }
 }
@@ -30,12 +31,12 @@ scratchy_inference_macros::state! {
         keys: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
         },
         values: {
             codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
-            scratch staged: [num_key_value_heads, head_dim] of act,
+            scratch staged: [num_key_value_heads, head_dim] of act by chunks,
         },
     }
 }

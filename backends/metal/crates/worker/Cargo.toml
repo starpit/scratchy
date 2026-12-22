@@ -4,37 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The metal worker: the serving `Worker` over the metal target, registered as a `WorkerFactory`"
-
-[features]
-default = []
-# Observability seams: core-common carries the shared half.
-forward-telemetry = ["scratchy-core-common/forward-telemetry"]
-sampler-telemetry = ["scratchy-core-common/sampler-telemetry"]
-# Multimodal capability, forwarded from `scr`'s `multimodal` feature.
-vision = ["scratchy-target-metal-models/vision"]
-guided-decoding = ["scratchy-serving-engine/guided-decoding", "scratchy-serving-worker/guided-decoding"]
+description = "The metal worker: a build's kernels and the buffers of its inferences on the GPU, and a step launched there"
 
 [dependencies]
+# The kernels a build compiled (`table`), the workload a pool is sized at, and the pages of a chunk.
 scratchy-target-metal-kernels = { path = "../kernels" }
-scratchy-serving-worker = { workspace = true }
-scratchy-serving-engine = { workspace = true }
-scratchy-serving-scheduler = { workspace = true }
-scratchy-core-common = { workspace = true }
-scratchy-core-config = { workspace = true }
-scratchy-core-model = { workspace = true }
-scratchy-state-decoder-gdn = { workspace = true }
-# The selected models, compiled for metal: their loaders, tapes and pools, found through the
-# emitted registry rows.
-scratchy-target-metal-models = { path = "../models" }
+# What an inference states of itself: its launches, its buffers, its region.
+scratchy-inference = { path = "../../../../crates/compiler/inference" }
 objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLCommandQueue", "MTLDevice", "MTLResource", "MTL4ArgumentTable"] }
-half = { workspace = true }
-tokenizers = { workspace = true }
-anyhow = { workspace = true }
-tracing = { workspace = true }
-rand = { workspace = true }
-inventory = { workspace = true }
-
-[dev-dependencies]
-safetensors = { workspace = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2",
+    "MTLAllocation", "MTLBuffer", "MTLCommandEncoder", "MTLComputePipeline", "MTLDevice",
+    "MTLEvent", "MTLLibrary", "MTLResource", "MTLTypes",
+    "MTL4ArgumentTable", "MTL4CommandAllocator", "MTL4CommandBuffer", "MTL4CommandEncoder",
+    "MTL4CommandQueue", "MTL4Compiler", "MTL4ComputeCommandEncoder", "MTL4ComputePipeline",
+    "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor", "MTL4PipelineState",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+dispatch2 = "0.3"
+# A build's metallibs are held as zstd frames against one dictionary (`table::Metallib`).
+zstd = { version = "0.14", default-features = false }

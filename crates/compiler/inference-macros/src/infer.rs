@@ -266,6 +266,11 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         where
             #bounds
         {
+            type Checkpoint = C;
+            type Quant = Q;
+            type Point = W;
+            type Device = D;
+
             const REGION: ::scratchy_inference::state::Bytes =
                 ::scratchy_inference::state::Bytes::new(::scratchy_inference::kernel::max(
                     #forward_mod::Region::<C, Q, Woven<C, W>, D>::PLACED.region.get(),

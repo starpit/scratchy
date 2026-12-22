@@ -60,6 +60,12 @@ pub const fn exact_sqrt(n: u64) -> u64 {
 /// One inference at one checkpoint, quant, point of the workload and device: a forward, then an
 /// output on the values it returns. `infer!` emits a type implementing this per composition.
 pub trait Inference {
+    /// The four it is at.
+    type Checkpoint;
+    type Quant;
+    type Point;
+    type Device;
+
     /// The size of its one region: the forward's values, and the output's among those of them
     /// that are dead by then.
     const REGION: state::Bytes;

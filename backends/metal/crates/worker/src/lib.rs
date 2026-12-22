@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright contributors to the vLLM project
+//! The metal worker: a build's kernels and the buffers of its inferences on the GPU, and a
+//! step launched there.
+//!
+//! - [`gpu`]: the device, its queue, and the one argument table every launch rebinds.
+//! - [`pipelines`]: a pipeline per kernel of the build's table ([`table::Table`]).
+//! - [`pool`]: the buffers of the build's inferences, each found by its type's slot.
+//! - [`launch`]: an inference's step, encoded launch by launch as it is generated.
+//!
+//! [`table::Table`]: scratchy_target_metal_kernels::table::Table
 
-//! The metal worker: `GpuWorker` implements the serving `Worker` trait over the metal target,
-//! and `MetalWorkerFactory` registers it in the `WorkerFactory` registry. A binary that serves
-//! on metal links this crate (`scr`'s `metal` feature); the serving crates never name it.
-
-pub mod gpu_worker;
-pub mod gpu_worker_base;
-pub mod metal_info;
-mod snapshot_disk;
+pub mod gpu;
+pub mod launch;
+pub mod pipelines;
+pub mod pool;

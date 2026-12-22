@@ -15,6 +15,17 @@ pub trait Parts {
     /// The most rows a sequence holds of it: a paged state's pages times a page's rows, a
     /// windowed one's window. One for a value held whole: a [`Fixed`] state's, or a step's.
     const ROWS: crate::Extent;
+    /// Whose it is.
+    const PER: Per;
+}
+
+/// Whose a kind's value is: what a pool holds one of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Per {
+    /// A state: each sequence holds its own.
+    Sequence,
+    /// A value the host writes each step: the step holds one.
+    Step,
 }
 
 /// A state's type: what `state!` emits one of per kind of state. A forward takes and returns its
@@ -100,6 +111,16 @@ pub struct Store {
     pub shape: &'static [crate::Extent],
     /// The size of one element.
     pub elem: Bytes,
+    pub bound: Bound,
+}
+
+/// What a kernel binds of a buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bound {
+    /// The buffer itself.
+    Whole,
+    /// The table of its chunks' addresses, the target's pages to a chunk.
+    Chunks,
 }
 
 /// A size in bytes.
