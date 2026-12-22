@@ -29,8 +29,8 @@
 //!   and the norm of its sum, and writes both. A positional operand is a value
 //!   (`scratchy_inference::kernel::Value`), a keyword one a scalar (`…::Scalar`).
 //! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
-//!   whose element it has. A value with none has the shape and element of its op's first
-//!   argument.
+//!   whose element it has; `of f32` (or `u32`, `i8`) states the element itself. A value with
+//!   none has the shape and element of its op's first argument.
 //! - **`symbols`** picks the symbol by the element types named on the left; the types on the
 //!   right are `f16`, `bf16` (`half`'s) or `f32`.
 //! - **`const`** lists the constants of the kernel's shader, each under the name the shader
@@ -43,6 +43,11 @@
 //!   kernel reads two operands from, `b` directly after `a`. A buffer's index is one past the
 //!   buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
+//! - **`scratch`**, optional: `partials = [rows, cols] of f32` is a value of the kernel's own,
+//!   outside the claim, which one of its launches writes and a later one reads.
+//! - **`then`**, optional: `then: { symbols: {…}, const: {…}, bind: {…}, grid: … }` is a second
+//!   launch that completes the claim, run directly after the first: another kernel of the same
+//!   library, with its own symbol, constants, buffers and grid.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
 //!   integers, `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up`,
@@ -58,7 +63,9 @@
 //! - the type `RmsnormY<X, W, Eps>`, the shape of the value it writes as a function of what it
 //!   reads: the caller's value takes its element and extents from it;
 //! - the function `rmsnorm`, generic the same way, which launches that use on a
-//!   `scratchy_inference::kernel::Launch`.
+//!   `scratchy_inference::kernel::Launch`;
+//! - for a kernel with a `then`, the type `<Name>Then` of its second launch, generic the same
+//!   way, which the function launches after the first.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -123,7 +130,13 @@ struct Shape {
     value: Ident,
     rows: Expr,
     cols: Expr,
-    elem: Ident,
+    elem: ElemOf,
+}
+
+/// A stated element: an operand's, or the type itself.
+enum ElemOf {
+    Operand(Ident),
+    Type(Ident),
 }
 
 fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
@@ -138,7 +151,12 @@ fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
         if of != "of" {
             return Err(Error::new(of.span(), "expected `[rows, cols] of elem(x)`"));
         }
-        let elem = elem_of(&input.parse()?)?;
+        let elem = match input.parse::<Expr>()? {
+            Expr::Path(p) if p.path.get_ident().is_some() => {
+                ElemOf::Type(p.path.segments[0].ident.clone())
+            }
+            other => ElemOf::Operand(elem_of(&other)?),
+        };
         shapes.push(Shape {
             value,
             rows,
@@ -152,22 +170,153 @@ fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
     Ok(shapes)
 }
 
+/// One constant of a kernel's shader.
+struct Const {
+    name: Ident,
+    /// The kind it states: `int`, `uint`, `float` or `bool`.
+    kind: Option<Ident>,
+    /// Its value, or none where the kernel leaves it unset.
+    value: Option<Expr>,
+}
+
+/// One launch: a kernel of the library, with its constants, buffers and grid.
+struct Stage {
+    symbols: Symbols,
+    constants: Vec<Const>,
+    binds: Vec<Bind>,
+    groups: Vec<Expr>,
+    threads: Vec<Expr>,
+}
+
 struct Decl {
     name: Ident,
     library: LitStr,
-    symbols: Symbols,
     claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
     operands: Vec<(Ident, Operand)>,
-    /// Each constant: its name, the kind it states (`int`, `uint`, `float`, `bool`), and its
-    /// value, or none where the kernel leaves it unset.
-    constants: Vec<(Ident, Option<Ident>, Option<Expr>)>,
-    binds: Vec<Bind>,
     requires: Option<Expr>,
     /// The shapes it states of the values it writes.
     shapes: Vec<Shape>,
-    groups: Vec<Expr>,
-    threads: Vec<Expr>,
+    /// The values of its own that one launch writes and a later one reads.
+    scratch: Vec<Ident>,
+    /// Its launches, in order: the first, then the `then`.
+    stages: Vec<Stage>,
+}
+
+/// The parts of a launch, as a declaration or its `then` states them.
+#[derive(Default)]
+struct StageParts {
+    symbols: Option<Symbols>,
+    constants: Option<Vec<Const>>,
+    binds: Option<Vec<Bind>>,
+    grid: Option<(Vec<Expr>, Vec<Expr>)>,
+}
+
+impl StageParts {
+    /// Parse `key`'s value if it is a part of a launch; whether it was.
+    fn take(&mut self, key: &Ident, input: ParseStream) -> Result<bool> {
+        let twice = |set: bool| match set {
+            true => Err(Error::new(key.span(), format!("`{key}` is stated twice"))),
+            false => Ok(()),
+        };
+        match key.to_string().as_str() {
+            "symbols" => {
+                twice(self.symbols.is_some())?;
+                let body;
+                braced!(body in input);
+                self.symbols = Some(parse_symbols(&body)?);
+            }
+            "const" => {
+                twice(self.constants.is_some())?;
+                let body;
+                braced!(body in input);
+                self.constants = Some(parse_constants(&body)?);
+            }
+            "bind" => {
+                twice(self.binds.is_some())?;
+                let body;
+                braced!(body in input);
+                self.binds = Some(parse_binds(&body)?);
+            }
+            "grid" => {
+                twice(self.grid.is_some())?;
+                let groups = exprs(input)?;
+                let of: Ident = input.parse()?;
+                if of != "of" {
+                    return Err(Error::new(of.span(), "expected `[groups] of [threads]`"));
+                }
+                self.grid = Some((groups, exprs(input)?));
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn stage(self, at: &Ident) -> Result<Stage> {
+        let need = |what: &str| Error::new(at.span(), format!("`{at}` states no `{what}`"));
+        let (groups, threads) = self.grid.ok_or_else(|| need("grid"))?;
+        if groups.len() != 3 || threads.len() != 3 {
+            return Err(Error::new(at.span(), "a grid is `[x, y, z] of [x, y, z]`"));
+        }
+        Ok(Stage {
+            symbols: self.symbols.ok_or_else(|| need("symbols"))?,
+            constants: self.constants.ok_or_else(|| need("const"))?,
+            binds: self.binds.ok_or_else(|| need("bind"))?,
+            groups,
+            threads,
+        })
+    }
+}
+
+/// A key of a declaration: an identifier, or `const`.
+fn parse_key(input: ParseStream) -> Result<Ident> {
+    let key = match input.peek(Token![const]) {
+        true => {
+            let kw: Token![const] = input.parse()?;
+            Ident::new("const", kw.span)
+        }
+        false => input.parse()?,
+    };
+    input.parse::<Token![:]>()?;
+    Ok(key)
+}
+
+fn parse_constants(body: ParseStream) -> Result<Vec<Const>> {
+    let mut found: Vec<Const> = Vec::new();
+    while !body.is_empty() {
+        let constant: Ident = body.parse()?;
+        if found.iter().any(|seen| seen.name == constant) {
+            return Err(Error::new(
+                constant.span(),
+                format!("`{constant}` is stated twice"),
+            ));
+        }
+        let kind: Option<Ident> = match body.peek(Token![:]) {
+            true => {
+                body.parse::<Token![:]>()?;
+                Some(body.parse()?)
+            }
+            false => None,
+        };
+        body.parse::<Token![=]>()?;
+        let value: Expr = body.parse()?;
+        let unset = matches!(&value, Expr::Path(p) if p.path.is_ident("unset"));
+        if unset && kind.is_none() {
+            return Err(Error::new(
+                constant.span(),
+                format!("`{constant}` is unset: state its kind, `{constant}: uint = unset`"),
+            ));
+        }
+        found.push(Const {
+            name: constant,
+            kind,
+            value: (!unset).then_some(value),
+        });
+        if !body.is_empty() {
+            body.parse::<Token![,]>()?;
+        }
+    }
+    Ok(found)
 }
 
 /// `elem(x)` → `x`.
@@ -404,106 +553,71 @@ impl Parse for Decl {
         let library: LitStr = input.parse()?;
         input.parse::<Token![,]>()?;
 
-        let (mut symbols, mut claim, mut constants, mut binds, mut requires, mut grid) =
-            (None, None, None, None, None, None);
-        let mut shapes = None;
+        let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
+        let mut first = StageParts::default();
+        let mut then: Option<(Ident, StageParts)> = None;
         while !input.is_empty() {
-            let key = match input.peek(Token![const]) {
-                true => {
-                    let kw: Token![const] = input.parse()?;
-                    Ident::new("const", kw.span)
-                }
-                false => input.parse()?,
-            };
-            input.parse::<Token![:]>()?;
+            let key = parse_key(input)?;
             let twice = |set: bool| match set {
                 true => Err(Error::new(key.span(), format!("`{key}` is stated twice"))),
                 false => Ok(()),
             };
-            match key.to_string().as_str() {
-                "symbols" => {
-                    twice(symbols.is_some())?;
-                    let body;
-                    braced!(body in input);
-                    symbols = Some(parse_symbols(&body)?);
-                }
-                "claims" => {
-                    twice(claim.is_some())?;
-                    let body;
-                    braced!(body in input);
-                    claim = Some(parse_claim(&body)?);
-                }
-                "const" => {
-                    twice(constants.is_some())?;
-                    let body;
-                    braced!(body in input);
-                    let mut found: Vec<(Ident, Option<Ident>, Option<Expr>)> = Vec::new();
-                    while !body.is_empty() {
-                        let constant: Ident = body.parse()?;
-                        if found.iter().any(|(seen, ..)| *seen == constant) {
-                            return Err(Error::new(
-                                constant.span(),
-                                format!("`{constant}` is stated twice"),
-                            ));
-                        }
-                        let kind: Option<Ident> = match body.peek(Token![:]) {
-                            true => {
-                                body.parse::<Token![:]>()?;
-                                Some(body.parse()?)
+            if first.take(&key, input)? {
+            } else {
+                match key.to_string().as_str() {
+                    "claims" => {
+                        twice(claim.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        claim = Some(parse_claim(&body)?);
+                    }
+                    "requires" => {
+                        twice(requires.is_some())?;
+                        requires = Some(input.parse()?);
+                    }
+                    "shape" => {
+                        twice(shapes.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        shapes = Some(parse_shapes(&body)?);
+                    }
+                    "scratch" => {
+                        twice(scratch.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        scratch = Some(parse_shapes(&body)?);
+                    }
+                    "then" => {
+                        twice(then.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        let mut parts = StageParts::default();
+                        while !body.is_empty() {
+                            let part = parse_key(&body)?;
+                            if !parts.take(&part, &body)? {
+                                return Err(Error::new(
+                                    part.span(),
+                                    format!(
+                                        "`{part}` is not part of a launch: symbols, const, bind, \
+                                         grid"
+                                    ),
+                                ));
                             }
-                            false => None,
-                        };
-                        body.parse::<Token![=]>()?;
-                        let value: Expr = body.parse()?;
-                        let unset = matches!(&value, Expr::Path(p) if p.path.is_ident("unset"));
-                        if unset && kind.is_none() {
-                            return Err(Error::new(
-                                constant.span(),
-                                format!(
-                                    "`{constant}` is unset: state its kind, `{constant}: uint = unset`"
-                                ),
-                            ));
+                            if !body.is_empty() {
+                                body.parse::<Token![,]>()?;
+                            }
                         }
-                        found.push((constant, kind, (!unset).then_some(value)));
-                        if !body.is_empty() {
-                            body.parse::<Token![,]>()?;
-                        }
+                        then = Some((key.clone(), parts));
                     }
-                    constants = Some(found);
-                }
-                "bind" => {
-                    twice(binds.is_some())?;
-                    let body;
-                    braced!(body in input);
-                    binds = Some(parse_binds(&body)?);
-                }
-                "requires" => {
-                    twice(requires.is_some())?;
-                    requires = Some(input.parse()?);
-                }
-                "shape" => {
-                    twice(shapes.is_some())?;
-                    let body;
-                    braced!(body in input);
-                    shapes = Some(parse_shapes(&body)?);
-                }
-                "grid" => {
-                    twice(grid.is_some())?;
-                    let groups = exprs(input)?;
-                    let of: Ident = input.parse()?;
-                    if of != "of" {
-                        return Err(Error::new(of.span(), "expected `[groups] of [threads]`"));
+                    _ => {
+                        return Err(Error::new(
+                            key.span(),
+                            format!(
+                                "`{key}` is not part of a kernel: symbols, claims, shape, \
+                                 scratch, const, bind, requires, grid, then"
+                            ),
+                        ));
                     }
-                    grid = Some((groups, exprs(input)?));
-                }
-                _ => {
-                    return Err(Error::new(
-                        key.span(),
-                        format!(
-                            "`{key}` is not part of a kernel: symbols, claims, shape, const, bind, \
-                             requires, grid"
-                        ),
-                    ));
                 }
             }
             if !input.is_empty() {
@@ -512,24 +626,33 @@ impl Parse for Decl {
         }
         let need = |what: &str| Error::new(name.span(), format!("`{name}` states no `{what}`"));
         let claim = claim.ok_or_else(|| need("claims"))?;
-        let (groups, threads) = grid.ok_or_else(|| need("grid"))?;
-        if groups.len() != 3 || threads.len() != 3 {
-            return Err(Error::new(
-                name.span(),
-                "a grid is `[x, y, z] of [x, y, z]`",
-            ));
+        let mut stages = vec![first.stage(&name)?];
+        if let Some((at, parts)) = then {
+            stages.push(parts.stage(&at)?);
         }
+        let scratch = scratch.unwrap_or_default();
+        let mut shapes = shapes.unwrap_or_default();
+        let operands = operands(&claim)?;
+        for own in &scratch {
+            let taken = operands.iter().any(|(o, _)| *o == own.value)
+                || claim.iter().any(|s| s.writes == own.value);
+            if taken {
+                return Err(Error::new(
+                    own.value.span(),
+                    format!("`{}` is a value of the claim", own.value),
+                ));
+            }
+        }
+        let names = scratch.iter().map(|own| own.value.clone()).collect();
+        shapes.extend(scratch);
         Ok(Self {
             library,
-            symbols: symbols.ok_or_else(|| need("symbols"))?,
-            operands: operands(&claim)?,
+            operands,
             claim,
-            constants: constants.ok_or_else(|| need("const"))?,
-            binds: binds.ok_or_else(|| need("bind"))?,
             requires,
-            shapes: shapes.unwrap_or_default(),
-            groups,
-            threads,
+            shapes,
+            scratch: names,
+            stages,
             name,
         })
     }
@@ -541,10 +664,16 @@ fn param(operand: &Ident) -> Ident {
 }
 
 impl Decl {
-    /// Every operand, the ones it reads then the values it writes: the type parameters' order.
+    /// Every operand: the ones it reads, the values it writes, then its scratch. The type
+    /// parameters' order.
     fn all(&self) -> impl Iterator<Item = (&Ident, Operand)> {
         let read = self.operands.iter().map(|(name, kind)| (name, *kind));
-        read.chain(self.claim.iter().map(|s| (&s.writes, Operand::Value)))
+        read.chain(self.written().map(|name| (name, Operand::Value)))
+    }
+
+    /// The values it writes: the claim's, then its scratch.
+    fn written(&self) -> impl Iterator<Item = &Ident> {
+        (self.claim.iter().map(|s| &s.writes)).chain(&self.scratch)
     }
 
     fn operand(&self, name: &Ident) -> Option<Operand> {
@@ -571,17 +700,17 @@ impl Decl {
         }
     }
 
-    /// An expression of the claimed values, the device and the earlier constants.
-    fn expr(&self, e: &Expr) -> Result<TokenStream> {
+    /// An expression of the claimed values, the device and the launch's earlier constants.
+    fn expr(&self, stage: &Stage, e: &Expr) -> Result<TokenStream> {
         use syn::BinOp;
         match e {
             Expr::Lit(lit) => Ok(quote!(#lit)),
             Expr::Paren(inner) => {
-                let inner = self.expr(&inner.expr)?;
+                let inner = self.expr(stage, &inner.expr)?;
                 Ok(quote!((#inner)))
             }
             Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
-                let inner = self.expr(&u.expr)?;
+                let inner = self.expr(stage, &u.expr)?;
                 Ok(quote!(!#inner))
             }
             Expr::Binary(b)
@@ -602,15 +731,16 @@ impl Decl {
                         | BinOp::Or(_)
                 ) =>
             {
-                let (lhs, op, rhs) = (self.expr(&b.left)?, &b.op, self.expr(&b.right)?);
+                let (lhs, rhs) = (self.expr(stage, &b.left)?, self.expr(stage, &b.right)?);
+                let op = &b.op;
                 Ok(quote!(#lhs #op #rhs))
             }
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
-                    match self.constants.iter().find(|(c, ..)| c == name) {
-                        Some((_, _, Some(_))) => return Ok(quote!(Self::#name)),
-                        Some((_, _, None)) => {
+                    match stage.constants.iter().find(|c| c.name == *name) {
+                        Some(Const { value: Some(_), .. }) => return Ok(quote!(Self::#name)),
+                        Some(Const { value: None, .. }) => {
                             return Err(Error::new(
                                 name.span(),
                                 format!("`{name}` is unset: it has no value to read"),
@@ -659,7 +789,7 @@ impl Decl {
                     | ("next_power_of_two", [_])
                     | ("clamp", [_, _, _]) => {
                         let args = (args.iter())
-                            .map(|a| self.expr(a))
+                            .map(|a| self.expr(stage, a))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
                     }
@@ -716,26 +846,37 @@ impl Decl {
     }
 }
 
-pub fn expand(input: TokenStream) -> Result<TokenStream> {
-    let decl: Decl = syn::parse2(input)?;
-    let Decl { name, library, .. } = &decl;
-    let ty = format_ident!("{}", type_name(&name.to_string()), span = name.span());
+/// An element type a declaration names.
+fn elem_type(elem: &Ident) -> Result<TokenStream> {
+    match elem.to_string().as_str() {
+        "f16" => Ok(quote!(::half::f16)),
+        "bf16" => Ok(quote!(::half::bf16)),
+        "f32" => Ok(quote!(f32)),
+        "u32" => Ok(quote!(u32)),
+        "i8" => Ok(quote!(i8)),
+        _ => Err(Error::new(
+            elem.span(),
+            "an element is `f16`, `bf16`, `f32`, `u32` or `i8`",
+        )),
+    }
+}
+
+/// One launch's items: its type, its symbol trait, its constants and its `Kernel` impl.
+/// `earlier` are the values the launches before it write.
+fn expand_stage(
+    decl: &Decl,
+    stage: &Stage,
+    ty: &Ident,
+    doc: &str,
+    earlier: &[&Ident],
+) -> Result<TokenStream> {
+    let Decl { name, library, .. } = decl;
     let symbol_trait = format_ident!("{ty}Symbol");
 
     // The symbol, by the element types of the operands `symbols` names.
     let mut symbol_impls = Vec::new();
-    for (elems, symbol) in &decl.symbols.arms {
-        let elems = (elems.iter())
-            .map(|elem| match elem.to_string().as_str() {
-                "f16" => Ok(quote!(::half::f16)),
-                "bf16" => Ok(quote!(::half::bf16)),
-                "f32" => Ok(quote!(f32)),
-                _ => Err(Error::new(
-                    elem.span(),
-                    "an element is `f16`, `bf16` or `f32`",
-                )),
-            })
-            .collect::<Result<Vec<_>>>()?;
+    for (elems, symbol) in &stage.symbols.arms {
+        let elems = elems.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
         let symbol = symbol.to_string();
         symbol_impls.push(quote! {
             impl #symbol_trait for (#(#elems,)*) {
@@ -743,15 +884,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         });
     }
-    let symbol_of = (decl.symbols.of.iter())
+    let symbol_of = (stage.symbols.of.iter())
         .map(|operand| {
             (decl.value(operand))
                 .map(|ty| quote!(<#ty as ::scratchy_inference::kernel::Value>::Elem))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // One type parameter per operand: the ones it reads in the claim's order, then the values
-    // it writes.
+    // One type parameter per operand: the ones it reads in the claim's order, the values it
+    // writes, then its scratch.
     let mut params = Vec::new();
     let mut bounds = Vec::new();
     for (operand, kind) in decl.all() {
@@ -771,7 +912,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut consts = Vec::new();
     let mut compiled = Vec::new();
     let mut unset = Vec::new();
-    for (constant, stated, value) in &decl.constants {
+    for Const {
+        name: constant,
+        kind: stated,
+        value,
+    } in &stage.constants
+    {
         let (const_ty, variant) = decl.constant(stated.as_ref(), value.as_ref())?;
         let shader_name = constant.to_string();
         let Some(value) = value else {
@@ -783,7 +929,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             });
             continue;
         };
-        let expr = decl.expr(value)?;
+        let expr = decl.expr(stage, value)?;
         // An `int` constant is a count the kernel reads signed.
         let expr = match variant == "Int" {
             true => quote!((#expr) as i64),
@@ -801,31 +947,26 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     // Each buffer, in binding order: the operand it holds and its role.
     let mut bindings = Vec::new();
-    let mut bound = Vec::new();
     for Bind {
         buffer,
         index,
         role,
         operand,
-    } in &decl.binds
+    } in &stage.binds
     {
         decl.value(operand)?;
         let at = decl.index(operand)?;
-        let written = decl.claim.iter().any(|s| s.writes == *operand);
+        let written = decl.written().any(|w| w == operand);
+        // A launch reads what the claim reads, and what a launch before it wrote.
+        let readable = !written || earlier.contains(&operand);
         let role = match role {
-            Role::Read if written => {
+            Role::Read | Role::ReadAfter(_) if !readable => {
                 return Err(Error::new(
                     operand.span(),
                     format!("`{buffer}` reads `{operand}`, which the kernel writes"),
                 ));
             }
             Role::Read => quote!(::scratchy_inference::kernel::Role::Read),
-            Role::ReadAfter(_) if written => {
-                return Err(Error::new(
-                    operand.span(),
-                    format!("`{buffer}` reads `{operand}`, which the kernel writes"),
-                ));
-            }
             Role::ReadAfter(before) => {
                 let of = decl.index(before)?;
                 quote!(::scratchy_inference::kernel::Role::ReadAfter { of: #of })
@@ -833,140 +974,34 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             Role::Write | Role::WriteIn(_) if !written => {
                 return Err(Error::new(
                     operand.span(),
-                    format!(
-                        "`{buffer}` writes `{operand}`, which no statement of the claim writes"
-                    ),
+                    format!("`{buffer}` writes `{operand}`, which the kernel does not write"),
                 ));
             }
             Role::Write => quote!(::scratchy_inference::kernel::Role::Write),
             Role::WriteIn(place) => {
                 decl.value(place)?;
                 let of = decl.index(place)?;
-                // The value it overwrites lives in this buffer too.
-                bound.push(place);
                 quote!(::scratchy_inference::kernel::Role::WriteInPlace { of: #of })
             }
         };
         bindings.push(quote! {
             ::scratchy_inference::kernel::Binding { index: #index, operand: #at, role: #role }
         });
-        bound.push(operand);
-    }
-    // Every value of the claim has a buffer.
-    for (operand, kind) in decl.all() {
-        if kind == Operand::Value && !bound.contains(&operand) {
-            return Err(Error::new(
-                operand.span(),
-                format!("no buffer binds `{operand}`"),
-            ));
-        }
     }
 
+    // `requires` is of the use, in the first launch's constants.
     let requires = match &decl.requires {
-        Some(condition) => decl.expr(condition)?,
+        Some(condition) => decl.expr(&decl.stages[0], condition)?,
         None => quote!(true),
     };
-    let groups = decl
-        .groups
-        .iter()
-        .map(|e| decl.expr(e))
+    let groups = (stage.groups.iter())
+        .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
-    let threads = decl
-        .threads
-        .iter()
-        .map(|e| decl.expr(e))
+    let threads = (stage.threads.iter())
+        .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
 
-    let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
-    let claimed = claimed.join("; ");
-    // Each value it writes has a shape: the one stated, else its op's first value operand's.
-    let read: Vec<Ident> = decl.operands.iter().map(|(o, _)| param(o)).collect();
-    let read_bounds: Vec<TokenStream> = (decl.operands.iter())
-        .map(|(operand, kind)| {
-            let ty = param(operand);
-            match kind {
-                Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
-                Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
-            }
-        })
-        .collect();
-    let shape_ty = |value: &Ident| format_ident!("{ty}{}", param(value));
-    // A value operand as a type the shapes can name: a read operand's parameter, or a written
-    // value's shape.
-    let shaped = |operand: &Ident| -> Result<TokenStream> {
-        if decl.claim.iter().any(|s| s.writes == *operand) {
-            let shape = shape_ty(operand);
-            return Ok(quote!(#shape<#(#read),*>));
-        }
-        let ty = decl.value(operand)?;
-        Ok(quote!(#ty))
-    };
-    let mut shapes = Vec::new();
-    for statement in &decl.claim {
-        let written = &statement.writes;
-        let shape = shape_ty(written);
-        let (elem, rows, cols) = match decl.shapes.iter().find(|s| s.value == *written) {
-            Some(stated) => {
-                let of = shaped(&stated.elem)?;
-                let rows = shape_expr(&stated.rows, &shaped)?;
-                let cols = shape_expr(&stated.cols, &shaped)?;
-                (
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
-                    quote!(::scratchy_inference::Extent::new(#rows)),
-                    quote!(::scratchy_inference::Extent::new(#cols)),
-                )
-            }
-            None => {
-                let first = statement.op.args.iter().find_map(|a| match a {
-                    Arg::Named(name) => Some(name),
-                    Arg::Nested(_) => None,
-                });
-                let Some(first) = first else {
-                    return Err(Error::new(
-                        written.span(),
-                        format!(
-                            "`{written}` states no shape, and its op's first argument is no value to take one from"
-                        ),
-                    ));
-                };
-                let of = shaped(first)?;
-                (
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::ROWS),
-                    quote!(<#of as ::scratchy_inference::kernel::Value>::COLS),
-                )
-            }
-        };
-        let doc = format!("The shape of `{written}`, which `{name}` writes, from what it reads.");
-        shapes.push(quote! {
-            #[doc = #doc]
-            pub struct #shape<#(#read),*>(::core::marker::PhantomData<(#(#read,)*)>);
-
-            impl<#(#read),*> ::scratchy_inference::kernel::Value for #shape<#(#read),*>
-            where
-                #(#read_bounds,)*
-            {
-                type Elem = #elem;
-                const ROWS: ::scratchy_inference::Extent = #rows;
-                const COLS: ::scratchy_inference::Extent = #cols;
-            }
-        });
-    }
-    if let Some(stray) =
-        (decl.shapes.iter()).find(|s| !decl.claim.iter().any(|c| c.writes == s.value))
-    {
-        return Err(Error::new(
-            stray.value.span(),
-            format!("`{}` has a shape and no statement writes it", stray.value),
-        ));
-    }
-
-    let doc = format!(
-        "The kernel `{name}` of `{}.metal`, at one use. It claims `{claimed}`.",
-        library.value()
-    );
     let symbol_doc = format!("`{name}`'s symbol, by its operands' element types.");
-    let launch_doc = format!("Launch `{name}` at this use: `{claimed}`.");
     Ok(quote! {
         #[doc = #doc]
         pub struct #ty<#(#params,)* D>(::core::marker::PhantomData<(#(#params,)* D)>);
@@ -1002,16 +1037,183 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const REQUIRES: bool = #requires;
             const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
         }
+    })
+}
+
+pub fn expand(input: TokenStream) -> Result<TokenStream> {
+    let decl: Decl = syn::parse2(input)?;
+    let Decl { name, library, .. } = &decl;
+    let ty = format_ident!("{}", type_name(&name.to_string()), span = name.span());
+
+    let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
+    let claimed = claimed.join("; ");
+
+    // Each launch, in order: the first is the kernel's type, the second its `Then`.
+    let mut stages = Vec::new();
+    let mut stage_types = Vec::new();
+    let mut earlier: Vec<&Ident> = Vec::new();
+    for (at, stage) in decl.stages.iter().enumerate() {
+        let (stage_ty, doc) = match at {
+            0 => (
+                ty.clone(),
+                format!(
+                    "The kernel `{name}` of `{}.metal`, at one use. It claims `{claimed}`.",
+                    library.value()
+                ),
+            ),
+            _ => (
+                format_ident!("{ty}Then"),
+                format!("The launch that completes `{name}`, directly after its first."),
+            ),
+        };
+        stages.push(expand_stage(&decl, stage, &stage_ty, &doc, &earlier)?);
+        stage_types.push(stage_ty);
+        for bind in &stage.binds {
+            if matches!(bind.role, Role::Write | Role::WriteIn(_)) {
+                earlier.push(&bind.operand);
+            }
+        }
+    }
+    // Every value has a buffer in some launch. A value written in place shares its buffer with
+    // the one it overwrites.
+    let bound: Vec<&Ident> = (decl.stages.iter())
+        .flat_map(|stage| &stage.binds)
+        .flat_map(|bind| match &bind.role {
+            Role::WriteIn(place) => vec![&bind.operand, place],
+            _ => vec![&bind.operand],
+        })
+        .collect();
+    for (operand, kind) in decl.all() {
+        if kind == Operand::Value && !bound.contains(&operand) {
+            return Err(Error::new(
+                operand.span(),
+                format!("no buffer binds `{operand}`"),
+            ));
+        }
+    }
+
+    let mut params = Vec::new();
+    let mut bounds = Vec::new();
+    for (operand, kind) in decl.all() {
+        let ty = param(operand);
+        bounds.push(match kind {
+            Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
+            Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
+        });
+        params.push(ty);
+    }
+
+    // Each value it writes has a shape: the one stated, else its op's first value operand's.
+    let read: Vec<Ident> = decl.operands.iter().map(|(o, _)| param(o)).collect();
+    let read_bounds: Vec<TokenStream> = (decl.operands.iter())
+        .map(|(operand, kind)| {
+            let ty = param(operand);
+            match kind {
+                Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
+                Operand::Scalar => quote!(#ty: ::scratchy_inference::kernel::Scalar),
+            }
+        })
+        .collect();
+    let shape_ty = |value: &Ident| format_ident!("{ty}{}", param(value));
+    // A value operand as a type the shapes can name: a read operand's parameter, or a written
+    // value's shape.
+    let shaped = |operand: &Ident| -> Result<TokenStream> {
+        if decl.written().any(|w| w == operand) {
+            let shape = shape_ty(operand);
+            return Ok(quote!(#shape<#(#read),*>));
+        }
+        let ty = decl.value(operand)?;
+        Ok(quote!(#ty))
+    };
+    let mut shapes = Vec::new();
+    for written in decl.written() {
+        let shape = shape_ty(written);
+        let (elem, rows, cols) = match decl.shapes.iter().find(|s| s.value == *written) {
+            Some(stated) => {
+                let elem = match &stated.elem {
+                    ElemOf::Type(elem) => elem_type(elem)?,
+                    ElemOf::Operand(operand) => {
+                        let of = shaped(operand)?;
+                        quote!(<#of as ::scratchy_inference::kernel::Value>::Elem)
+                    }
+                };
+                let rows = shape_expr(&stated.rows, &shaped)?;
+                let cols = shape_expr(&stated.cols, &shaped)?;
+                (
+                    elem,
+                    quote!(::scratchy_inference::Extent::new(#rows)),
+                    quote!(::scratchy_inference::Extent::new(#cols)),
+                )
+            }
+            None => {
+                let statement = decl.claim.iter().find(|s| s.writes == *written);
+                let first = statement.and_then(|statement| {
+                    statement.op.args.iter().find_map(|a| match a {
+                        Arg::Named(name) => Some(name),
+                        Arg::Nested(_) => None,
+                    })
+                });
+                let Some(first) = first else {
+                    return Err(Error::new(
+                        written.span(),
+                        format!(
+                            "`{written}` states no shape, and its op's first argument is no value to take one from"
+                        ),
+                    ));
+                };
+                let of = shaped(first)?;
+                (
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::Elem),
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::ROWS),
+                    quote!(<#of as ::scratchy_inference::kernel::Value>::COLS),
+                )
+            }
+        };
+        let doc = format!("The shape of `{written}`, which `{name}` writes, from what it reads.");
+        shapes.push(quote! {
+            #[doc = #doc]
+            pub struct #shape<#(#read),*>(::core::marker::PhantomData<(#(#read,)*)>);
+
+            impl<#(#read),*> ::scratchy_inference::kernel::Value for #shape<#(#read),*>
+            where
+                #(#read_bounds,)*
+            {
+                type Elem = #elem;
+                const ROWS: ::scratchy_inference::Extent = #rows;
+                const COLS: ::scratchy_inference::Extent = #cols;
+            }
+        });
+    }
+    if let Some(stray) = (decl.shapes.iter()).find(|s| !decl.written().any(|w| *w == s.value)) {
+        return Err(Error::new(
+            stray.value.span(),
+            format!(
+                "`{}` has a shape and the kernel does not write it",
+                stray.value
+            ),
+        ));
+    }
+
+    // The function launches every launch, in order, and is bound as each is.
+    let launch_bounds: Vec<TokenStream> = (stage_types.iter())
+        .map(|stage| quote!(#stage<#(#params,)* D>: ::scratchy_inference::kernel::Kernel))
+        .collect();
+    let launches: Vec<TokenStream> = (stage_types.iter())
+        .map(|stage| quote!(launcher.launch::<#stage<#(#params,)* D>>();))
+        .collect();
+    let launch_doc = format!("Launch `{name}` at this use: `{claimed}`.");
+    Ok(quote! {
+        #(#stages)*
 
         #(#shapes)*
 
         #[doc = #launch_doc]
         pub fn #name<#(#params,)* D, L>(launcher: &mut L)
         where
-            #bounds
+            #(#launch_bounds,)*
             L: ::scratchy_inference::kernel::Launch,
         {
-            launcher.launch::<#ty<#(#params,)* D>>();
+            #(#launches)*
         }
     })
 }
