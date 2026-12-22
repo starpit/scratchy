@@ -90,18 +90,21 @@ struct Symbols {
 }
 
 /// An op of the claimed subtree, over operands and nested ops.
+#[derive(Clone)]
 pub(crate) struct Op {
     pub name: Ident,
     pub args: Vec<Arg>,
     pub kwargs: Vec<(Ident, Arg)>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Arg {
     Named(Ident),
     Nested(Op),
 }
 
 /// One statement of the claim: the value an op writes.
+#[derive(Clone)]
 pub(crate) struct Statement {
     pub writes: Ident,
     pub op: Op,
@@ -188,10 +191,10 @@ struct Stage {
     threads: Vec<Expr>,
 }
 
-struct Decl {
-    name: Ident,
+pub(crate) struct Decl {
+    pub name: Ident,
     library: LitStr,
-    claim: Vec<Statement>,
+    pub claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
     operands: Vec<(Ident, Operand)>,
     requires: Option<Expr>,
@@ -1286,5 +1289,96 @@ fn shape_expr(e: &Expr, shaped: &dyn Fn(&Ident) -> Result<TokenStream>) -> Resul
             other,
             "not an extent a shape is stated in",
         )),
+    }
+}
+
+/// Every `kernel!` declaration written in `source`, a Rust file's text: wherever `kernel! { … }`
+/// stands, under any path and in any module.
+pub(crate) fn declared(source: &str) -> Result<Vec<Decl>> {
+    fn walk(tokens: TokenStream, out: &mut Vec<Decl>) -> Result<()> {
+        use proc_macro2::{Delimiter, TokenTree};
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        for (at, token) in tokens.iter().enumerate() {
+            let TokenTree::Group(group) = token else {
+                continue;
+            };
+            let invoked = at >= 2
+                && matches!(&tokens[at - 2], TokenTree::Ident(name) if name == "kernel")
+                && matches!(&tokens[at - 1], TokenTree::Punct(bang) if bang.as_char() == '!');
+            match invoked && group.delimiter() == Delimiter::Brace {
+                true => out.push(syn::parse2(group.stream())?),
+                false => walk(group.stream(), out)?,
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(source.parse()?, &mut out)?;
+    Ok(out)
+}
+
+/// The claim inventory: every `kernel!` declaration of the Rust files under `dir`, in the
+/// files' order by path. The declarations are the scan: nothing reads a shader.
+pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>, String> {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                files(&path, out)?;
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut paths = Vec::new();
+    files(dir, &mut paths).map_err(|e| format!("{}: {e}", dir.display()))?;
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let source =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        out.extend(declared(&source).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_files_declarations_are_found_wherever_they_stand() {
+        let source = r#"
+            //! A shader's kernels.
+            const ROWS: u64 = 4;
+            scratchy_inference_macros::kernel! {
+                first in "lib",
+                symbols: { elem(x) = bf16 => first_bf16 },
+                claims: { y = gemm(x, w) },
+                shape: { y = [rows(x), rows(w)] of elem(x) },
+                const: { M = rows(x) },
+                bind: { out = write y, input = read x, weight = read w },
+                grid: [rows(x), 1, 1] of [32, 1, 1],
+            }
+            mod inner {
+                kernel! {
+                    second in "lib",
+                    symbols: { elem(x) = bf16 => second_bf16 },
+                    claims: { y = silu(x) },
+                    shape: { y = [rows(x), cols(x)] of elem(x) },
+                    const: {},
+                    bind: { out = write y, input = read x },
+                    grid: [rows(x), 1, 1] of [32, 1, 1],
+                }
+            }
+        "#;
+        let found = declared(source).expect("both parse");
+        let names: Vec<String> = found.iter().map(|d| d.name.to_string()).collect();
+        assert_eq!(names, ["first", "second"]);
+        assert_eq!(
+            spell(&found[1].claim[0].writes, &found[1].claim[0].op),
+            "y = silu(x)"
+        );
     }
 }

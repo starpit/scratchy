@@ -29,6 +29,61 @@ pub(crate) struct Pattern {
     pub claim: Vec<Statement>,
 }
 
+/// The inventory's claims: each claim once, with the kernels that state it. Two claims are one
+/// where they differ only in the names they give their values.
+pub(crate) fn patterns(inventory: &[crate::kernel::Decl]) -> Vec<Pattern> {
+    /// A claim with its values named by where they first appear.
+    fn spelled(claim: &[Statement]) -> String {
+        fn name(of: &syn::Ident, seen: &mut Vec<String>) -> String {
+            let of = of.to_string();
+            let at = seen.iter().position(|s| *s == of).unwrap_or_else(|| {
+                seen.push(of);
+                seen.len() - 1
+            });
+            format!("v{at}")
+        }
+        fn op(op: &Op, seen: &mut Vec<String>) -> String {
+            let mut arg = |a: &Arg| match a {
+                Arg::Named(of) => name(of, seen),
+                Arg::Nested(inner) => op_(inner, seen),
+            };
+            let mut all: Vec<String> = op.args.iter().map(&mut arg).collect();
+            all.extend(
+                op.kwargs
+                    .iter()
+                    .map(|(key, a)| format!("{key} = {}", arg(a))),
+            );
+            format!("{}({})", op.name, all.join(", "))
+        }
+        fn op_(inner: &Op, seen: &mut Vec<String>) -> String {
+            op(inner, seen)
+        }
+        let mut seen = Vec::new();
+        let statements: Vec<String> = (claim.iter())
+            .map(|s| {
+                let call = op(&s.op, &mut seen);
+                format!("{} = {call}", name(&s.writes, &mut seen))
+            })
+            .collect();
+        statements.join("; ")
+    }
+    let mut out: Vec<(String, Pattern)> = Vec::new();
+    for decl in inventory {
+        let claim = spelled(&decl.claim);
+        match out.iter_mut().find(|(seen, _)| *seen == claim) {
+            Some((_, pattern)) => pattern.kernels.push(decl.name.to_string()),
+            None => out.push((
+                claim,
+                Pattern {
+                    kernels: vec![decl.name.to_string()],
+                    claim: decl.claim.clone(),
+                },
+            )),
+        }
+    }
+    out.into_iter().map(|(_, pattern)| pattern).collect()
+}
+
 /// What a forward's cover is chosen by. A use costs what the objective says, a cover costs the
 /// sum of its uses, and the cover of least cost is taken. A forward names its objective: there
 /// is no default.
@@ -691,6 +746,30 @@ mod tests {
         (covered.uses.iter())
             .map(|u| patterns[u.pattern].kernels[0].clone())
             .collect()
+    }
+
+    #[test]
+    fn kernels_that_state_one_claim_are_one_pattern() {
+        let declare = |name: &str, claim: &str| {
+            format!(
+                "kernel! {{ {name} in \"lib\", symbols: {{ elem(x) = bf16 => {name}_bf16 }}, \
+                 claims: {{ {claim} }}, shape: {{ y = [rows(x), rows(x)] of elem(x) }}, \
+                 const: {{}}, bind: {{ out = write y, input = read x }}, \
+                 grid: [1, 1, 1] of [32, 1, 1] }}"
+            )
+        };
+        let source = [
+            declare("row", "y = gemm(x, w)"),
+            declare("gated", "y = silu(gemm(x, w))"),
+            declare("tile", "y = gemm(x, weight)"),
+        ]
+        .join("\n");
+        let inventory = crate::kernel::declared(&source).expect("they parse");
+        let kernels: Vec<Vec<String>> = patterns(&inventory)
+            .into_iter()
+            .map(|p| p.kernels)
+            .collect();
+        assert_eq!(kernels, [vec!["row", "tile"], vec!["gated"]]);
     }
 
     #[test]
