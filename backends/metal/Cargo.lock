@@ -2677,22 +2677,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-layers"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "memmap2",
- "rayon",
- "safetensors",
- "scratchy-core-model",
- "scratchy-quantizations",
- "scratchy-tensors",
- "serde_json",
- "tracing",
-]
-
-[[package]]
 name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
@@ -2827,16 +2811,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-state-decoder-gdn"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "scratchy-core-common",
- "scratchy-tensors",
- "tracing",
-]
-
-[[package]]
 name = "scratchy-target-metal-cli"
 version = "0.1.0"
 dependencies = [
@@ -2871,17 +2845,13 @@ dependencies = [
  "anyhow",
  "half",
  "objc2-metal",
- "proc-macro2",
  "scratchy-core-common",
  "scratchy-core-config",
- "scratchy-core-model",
  "scratchy-golden-hash",
  "scratchy-hf-hub-downloader",
  "scratchy-inference-macros",
- "scratchy-layers",
  "scratchy-models",
  "scratchy-quantizations",
- "scratchy-state-decoder-gdn",
  "scratchy-target-metal-kernels",
  "scratchy-tensors",
  "scratchy-vision",
