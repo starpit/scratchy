@@ -7,9 +7,12 @@ use scratchy_inference::kernel::{
 };
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal::AppleGpu;
+use scratchy_target_metal::kernels::elementwise::ResidualAdd;
+use scratchy_target_metal::kernels::embed::{Embed, EmbedY};
 use scratchy_target_metal::kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
 use scratchy_target_metal::kernels::gemm::{GemmBlocked, GemmNax, GemmTile, Gemv, GemvY};
 use scratchy_target_metal::kernels::rmsnorm::{Rmsnorm, rmsnorm};
+use scratchy_target_metal::kernels::silu_mul::SiluMul;
 
 type C = Smollm2_135m;
 
@@ -233,4 +236,76 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
             threads: [32, 2, 2]
         }
     );
+}
+
+/// One token's id.
+struct Ids;
+impl Value for Ids {
+    type Elem = u32;
+    const ROWS: Extent = Extent::new(1);
+    const COLS: Extent = Extent::new(1);
+}
+
+/// `embed_tokens`: `[vocab_size, hidden_size]`.
+struct Table;
+impl Value for Table {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(C::VOCAB_SIZE);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+/// A SwiGLU's gate or up at one token: `[1, intermediate_size]`.
+struct Mlp;
+impl Value for Mlp {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(1);
+    const COLS: Extent = Extent::new(C::INTERMEDIATE_SIZE);
+}
+
+/// The embedding gathers a row of 576 a token, of the table's element.
+#[test]
+fn embed_gathers_the_tables_rows() {
+    type Y = EmbedY<Ids, Table>;
+    assert_eq!(
+        (<Y as Value>::ROWS, <Y as Value>::COLS),
+        (Extent::new(1), Extent::new(576))
+    );
+    type Use = Embed<Ids, Table, Y, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("embed", "embed_bf16_specialized")
+    );
+    let slot = |slot, value| Constant { slot, value };
+    assert_eq!(
+        key.constants,
+        [slot(0, Compiled::Uint(1)), slot(1, Compiled::Uint(576))]
+    );
+}
+
+/// The SwiGLU activation claims `silu(gate) * up` whole: 1536 elements a token, six
+/// threadgroups of 256.
+#[test]
+fn silu_mul_claims_the_activation_and_the_product() {
+    type Use = SiluMul<Mlp, Mlp, Mlp, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!((key.library, key.symbol), ("silu_mul", "silu_mul_bf16"));
+    assert_eq!(key.constants[0].value, Compiled::Uint(1536));
+    assert_eq!(<Use as Kernel>::GRID.groups, [6, 1, 1]);
+}
+
+/// The residual add takes no constant and writes its sum in the residual's buffer.
+#[test]
+fn residual_add_writes_in_place() {
+    type Use = ResidualAdd<Hidden, Hidden, Hidden, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(key.symbol, "residual_add_bf16_specialized");
+    assert!(key.constants.is_empty());
+    // Type parameters: delta, residual, then y. `residual` holds `y` in `residual`'s buffer.
+    let bound = |operand, role| Binding { operand, role };
+    assert_eq!(
+        <Use as Kernel>::BINDINGS,
+        [bound(2, Role::WriteInPlace { of: 1 }), bound(0, Role::Read)]
+    );
+    assert_eq!(<Use as Kernel>::GRID.groups, [3, 1, 1]);
 }
