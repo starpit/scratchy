@@ -26,6 +26,7 @@ use scratchy_target_metal_kernels::gemm::{
 };
 use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
 use scratchy_target_metal_kernels::rope::RopeAppend;
+use scratchy_target_metal_kernels::row_program::{AddRmsnormRows, add_rmsnorm_rows};
 use scratchy_target_metal_kernels::silu_mul::SiluMul;
 
 type C = Smollm2_135m;
@@ -109,7 +110,79 @@ impl Launch for Launched {
 }
 
 type D = AppleGpu<17, false>;
-type AddNorm = AddRmsnorm<Hidden, Hidden, Gain, Eps, Hidden, Hidden, D>;
+/// The residual stream of a step of `ROWS` tokens.
+struct Stream<const ROWS: u64>;
+impl<const ROWS: u64> Value for Stream<ROWS> {
+    type Elem = <C as Checkpoint>::Elem;
+    const ROWS: Extent = Extent::new(ROWS);
+    const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
+}
+
+type AddNorm = AddRmsnorm<Stream<8>, Stream<8>, Gain, Eps, Stream<8>, Stream<8>, D>;
+type AddNormRows<const ROWS: u64> =
+    AddRmsnormRows<Stream<ROWS>, Stream<ROWS>, Gain, Eps, Stream<ROWS>, Stream<ROWS>, D>;
+
+// An add and the norm of its sum run as a row program up to five rows and as the fused kernel
+// past them: exactly one at every step.
+const _: () = {
+    assert!(<AddNormRows<1> as Kernel>::REQUIRES);
+    assert!(<AddNormRows<5> as Kernel>::REQUIRES);
+    assert!(!<AddNormRows<8> as Kernel>::REQUIRES);
+    assert!(
+        !<AddRmsnorm<Stream<5>, Stream<5>, Gain, Eps, Stream<5>, Stream<5>, D> as Kernel>::REQUIRES
+    );
+    assert!(<AddNorm as Kernel>::REQUIRES);
+};
+
+/// A few rows' add and norm are one program of six instructions: both rows loaded, summed,
+/// normed, the sum stored over the residual and the norm in a buffer of its own.
+#[test]
+fn a_few_rows_add_and_norm_are_a_row_program() {
+    let key = <AddNormRows<1> as Kernel>::KEY;
+    assert_eq!(key.library, "row_program");
+    assert_eq!(key.symbol, "row_program_bf16_s_f16");
+    let named = |name, value| Constant { name, value };
+    assert_eq!(
+        key.constants,
+        [
+            named("RP_WIDTH", Compiled::Uint(576)),
+            named("RP_THREADS", Compiled::Uint(1024)),
+            named("RP_LEN", Compiled::Uint(6)),
+            named("RP_WORD_0", Compiled::Uint(0)),
+            named("RP_WORD_1", Compiled::Uint(272)),
+            named("RP_WORD_2", Compiled::Uint(4129)),
+            named("RP_WORD_3", Compiled::Uint(562)),
+            named("RP_F_3", Compiled::Float(1e-5)),
+            named("RP_WORD_4", Compiled::Uint(517)),
+            named("RP_WORD_5", Compiled::Uint(789)),
+        ]
+    );
+    assert_eq!(
+        <AddNormRows<4> as Kernel>::GRID,
+        Grid {
+            instances: [4, 1, 1],
+            lanes: [1024, 1, 1]
+        }
+    );
+    // Type parameters: a (the delta), b (the residual), w, eps, then r and y. The sum is stored
+    // in the residual's buffer, the norm in one of its own.
+    let bound = |name, index, operand, role| Binding {
+        name,
+        index,
+        operand,
+        role,
+    };
+    assert_eq!(
+        <AddNormRows<1> as Kernel>::BINDINGS,
+        [
+            bound("in0", 0, 0, Role::Read),
+            bound("in1", 1, 1, Role::Read),
+            bound("out0", 4, 4, Role::WriteInPlace { of: 1 }),
+            bound("out1", 5, 5, Role::Write),
+            bound("g0", 7, 2, Role::Read),
+        ]
+    );
+}
 
 /// `fused_add_rmsnorm` claims an add and the norm of its sum. It writes both in place: the sum
 /// in the residual's buffer, the norm in the delta's.
@@ -122,7 +195,7 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     assert_eq!(
         key.constants,
         [
-            named("FUSED_ARN_M", Compiled::Uint(1)),
+            named("FUSED_ARN_M", Compiled::Uint(8)),
             named("FUSED_ARN_HIDDEN_SIZE", Compiled::Uint(576)),
             named("FUSED_ARN_EPS", Compiled::Float(1e-5)),
             named("FUSED_ARN_WEIGHT_OFFSET", Compiled::Float(0.0)),
@@ -130,8 +203,8 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
         ]
     );
     assert_eq!(<AddNorm as Kernel>::GRID.lanes, [1024, 1, 1]);
-    // Type parameters: a, b, w, eps, then r and y. `residual` holds `r` in `a`'s buffer, `delta`
-    // holds `y` in `b`'s, `weight` reads `w`.
+    // Type parameters: a (the delta), b (the residual), w, eps, then r and y. `residual` holds
+    // `r` in `b`'s buffer, `delta` holds `y` in `a`'s, `weight` reads `w`.
     let bound = |name, index, operand, role| Binding {
         name,
         index,
@@ -141,8 +214,8 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     assert_eq!(
         <AddNorm as Kernel>::BINDINGS,
         [
-            bound("residual", 0, 4, Role::WriteInPlace { of: 0 }),
-            bound("delta", 1, 5, Role::WriteInPlace { of: 1 }),
+            bound("residual", 0, 4, Role::WriteInPlace { of: 1 }),
+            bound("delta", 1, 5, Role::WriteInPlace { of: 0 }),
             bound("weight", 2, 2, Role::Read),
         ]
     );
@@ -152,12 +225,14 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
 #[test]
 fn a_kernels_function_launches_its_use() {
     let mut launched = Launched(Vec::new());
-    add_rmsnorm::<Hidden, Hidden, Gain, Eps, Hidden, Hidden, D, _>(&mut launched);
+    add_rmsnorm::<Stream<8>, Stream<8>, Gain, Eps, Stream<8>, Stream<8>, D, _>(&mut launched);
+    add_rmsnorm_rows::<Stream<1>, Stream<1>, Gain, Eps, Stream<1>, Stream<1>, D, _>(&mut launched);
     rmsnorm::<Hidden, Gain, Eps, Hidden, D, _>(&mut launched);
     assert_eq!(
         launched.0,
         [
             "fused_add_rmsnorm_bf16_s_f16_specialized",
+            "row_program_bf16_s_f16",
             "rmsnorm_bf16_s_f16_specialized"
         ]
     );

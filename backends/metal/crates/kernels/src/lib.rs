@@ -10,6 +10,7 @@ pub mod fused_gate_up_silu_mul;
 pub mod gemm;
 pub mod rmsnorm;
 pub mod rope;
+pub mod row_program;
 pub mod silu_mul;
 pub mod state;
 
@@ -30,6 +31,10 @@ scratchy_inference_macros::workload! {
         PAGE_ROWS = 16,
     }
 }
+
+/// The most rows a step's residual add and norm run as one program in registers; past them
+/// the fused kernel runs.
+pub const ROW_PROGRAM_ROWS: u64 = 5;
 
 /// The narrowest and the widest head `shaders/kv_int8.h` codes a row of: its transform runs on
 /// a power of two between them.
