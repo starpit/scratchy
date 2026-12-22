@@ -65,9 +65,10 @@
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **`scratch`**, optional: `partials = [rows, cols] of f32` is a value of the kernel's own,
 //!   outside the claim, which one of its launches writes and a later one reads.
-//! - **`then`**, optional: `then: { symbols: {…}, const: {…}, bind: {…}, grid: … }` is a second
-//!   launch that completes the claim, run directly after the first: another kernel of the same
-//!   library, with its own symbol, constants, buffers and grid.
+//! - **`then`**, optional and repeatable: `then: { symbols: {…}, const: {…}, bind: {…}, grid: … }`
+//!   is a further launch toward the claim, run directly after the one before it: another kernel
+//!   of the same library, or with `then in "attention": {…}` of another, with its own symbol,
+//!   constants, buffers and grid. It reads what the launches before it wrote.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
 //!   integers and floats, `float(n)` (a count as a float), `rsqrt(n)` (a float, one over its
@@ -85,8 +86,9 @@
 //!   reads: the caller's value takes its element and extents from it;
 //! - the function `rmsnorm`, generic the same way, which launches that use on a
 //!   `scratchy_inference::kernel::Launch`;
-//! - for a kernel with a `then`, the type `<Name>Then` of its second launch, generic the same
-//!   way, which the function launches after the first.
+//! - for a kernel with a `then`, the type `<Name>Then` of its second launch (`<Name>Then3` of
+//!   its third, and so on), generic the same way, which the function launches after the one
+//!   before it.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -269,6 +271,7 @@ struct Const {
 
 /// One launch: a kernel of the library, with its constants, buffers and grid.
 struct Stage {
+    library: LitStr,
     symbols: Symbols,
     constants: Vec<Const>,
     binds: Vec<Bind>,
@@ -289,7 +292,7 @@ pub(crate) struct Decl {
     scratch: Vec<Ident>,
     /// Which of its operands are states.
     states: Vec<StateOf>,
-    /// Its launches, in order: the first, then the `then`.
+    /// Its launches, in order: the first, then each `then`.
     stages: Vec<Stage>,
 }
 
@@ -349,10 +352,11 @@ impl StageParts {
         Ok(true)
     }
 
-    fn stage(self, at: &Ident) -> Result<Stage> {
+    fn stage(self, at: &Ident, library: LitStr) -> Result<Stage> {
         let need = |what: &str| Error::new(at.span(), format!("`{at}` states no `{what}`"));
         let (instances, lanes) = self.grid.ok_or_else(|| need("grid"))?;
         Ok(Stage {
+            library,
             symbols: self.symbols.ok_or_else(|| need("symbols"))?,
             constants: self.constants.ok_or_else(|| need("const"))?,
             binds: self.binds.ok_or_else(|| need("bind"))?,
@@ -364,6 +368,18 @@ impl StageParts {
 
 /// A key of a declaration: an identifier, or `const`.
 fn parse_key(input: ParseStream) -> Result<Ident> {
+    let (key, within) = parse_key_in(input)?;
+    match within {
+        Some(library) => Err(Error::new(
+            library.span(),
+            format!("`{key}` is in the kernel's library: only a `then` names another"),
+        )),
+        None => Ok(key),
+    }
+}
+
+/// A key, and the library it names: `then in "attention":`.
+fn parse_key_in(input: ParseStream) -> Result<(Ident, Option<LitStr>)> {
     let key = match input.peek(Token![const]) {
         true => {
             let kw: Token![const] = input.parse()?;
@@ -371,8 +387,15 @@ fn parse_key(input: ParseStream) -> Result<Ident> {
         }
         false => input.parse()?,
     };
+    let within = match input.peek(Token![in]) {
+        true => {
+            input.parse::<Token![in]>()?;
+            Some(input.parse()?)
+        }
+        false => None,
+    };
     input.parse::<Token![:]>()?;
-    Ok(key)
+    Ok((key, within))
 }
 
 fn parse_constants(body: ParseStream) -> Result<Vec<Const>> {
@@ -683,9 +706,15 @@ impl Parse for Decl {
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
         let mut states = None;
         let mut first = StageParts::default();
-        let mut then: Option<(Ident, StageParts)> = None;
+        let mut then: Vec<(Ident, LitStr, StageParts)> = Vec::new();
         while !input.is_empty() {
-            let key = parse_key(input)?;
+            let (key, within) = parse_key_in(input)?;
+            if let Some(library) = within.as_ref().filter(|_| key != "then") {
+                return Err(Error::new(
+                    library.span(),
+                    format!("`{key}` is in the kernel's library: only a `then` names another"),
+                ));
+            }
             let twice = |set: bool| match set {
                 true => Err(Error::new(key.span(), format!("`{key}` is stated twice"))),
                 false => Ok(()),
@@ -722,7 +751,6 @@ impl Parse for Decl {
                         scratch = Some(parse_shapes(&body)?);
                     }
                     "then" => {
-                        twice(then.is_some())?;
                         let body;
                         braced!(body in input);
                         let mut parts = StageParts::default();
@@ -741,7 +769,8 @@ impl Parse for Decl {
                                 body.parse::<Token![,]>()?;
                             }
                         }
-                        then = Some((key.clone(), parts));
+                        let library = within.unwrap_or_else(|| library.clone());
+                        then.push((key.clone(), library, parts));
                     }
                     _ => {
                         return Err(Error::new(
@@ -760,9 +789,9 @@ impl Parse for Decl {
         }
         let need = |what: &str| Error::new(name.span(), format!("`{name}` states no `{what}`"));
         let claim = claim.ok_or_else(|| need("claims"))?;
-        let mut stages = vec![first.stage(&name)?];
-        if let Some((at, parts)) = then {
-            stages.push(parts.stage(&at)?);
+        let mut stages = vec![first.stage(&name, library.clone())?];
+        for (at, library, parts) in then {
+            stages.push(parts.stage(&at, library)?);
         }
         let scratch = scratch.unwrap_or_default();
         let mut shapes = shapes.unwrap_or_default();
@@ -1145,7 +1174,8 @@ fn expand_stage(
     doc: &str,
     earlier: &[&Ident],
 ) -> Result<TokenStream> {
-    let Decl { name, library, .. } = decl;
+    let Decl { name, .. } = decl;
+    let library = &stage.library;
     let symbol_trait = format_ident!("{ty}Symbol");
 
     // The symbol, by the element types of the operands `symbols` names.
@@ -1350,7 +1380,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
     let claimed = claimed.join("; ");
 
-    // Each launch, in order: the first is the kernel's type, the second its `Then`.
+    // Each launch, in order: the first is the kernel's type, the second its `Then`, the third
+    // its `Then3`.
     let mut stages = Vec::new();
     let mut stage_types = Vec::new();
     let mut earlier: Vec<&Ident> = Vec::new();
@@ -1363,9 +1394,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     library.value()
                 ),
             ),
-            _ => (
+            1 => (
                 format_ident!("{ty}Then"),
-                format!("The launch that completes `{name}`, directly after its first."),
+                format!("The second launch of `{name}`, directly after its first."),
+            ),
+            _ => (
+                format_ident!("{ty}Then{}", at + 1),
+                format!(
+                    "Launch {} of `{name}`, directly after the one before it.",
+                    at + 1
+                ),
             ),
         };
         stages.push(expand_stage(&decl, stage, &stage_ty, &doc, &earlier)?);

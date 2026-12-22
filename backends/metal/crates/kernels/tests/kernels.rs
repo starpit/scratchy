@@ -11,7 +11,8 @@ use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::AppleGpu;
 use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
-    AttentionDecodeRopedThen,
+    AttentionDecodeRopedThen, AttentionDecodeRows, AttentionDecodeRowsAttn,
+    AttentionDecodeRowsPartials, AttentionDecodeRowsThen, AttentionDecodeRowsThen3,
 };
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
@@ -479,8 +480,6 @@ impl Value for Rotary {
 
 /// Eight rows roped and appended, as main's eight-row tape dispatches it: nine query heads of
 /// 64 threads a row, pages of 16 in chunks of 128, and every buffer of the state it writes.
-/// Main also sets `ROPE_ROPE_ON_READ`, for span blocks; `llama.py` ropes its keys where they
-/// are written, so this declaration leaves it unset.
 #[test]
 fn eight_rows_roped_and_appended() {
     type Q = Rows8<576, Act>;
@@ -506,6 +505,7 @@ fn eight_rows_roped_and_appended() {
             named("ROPE_BLOCK_SIZE", 16),
             named("ROPE_BLOCKS_PER_CHUNK", 128),
             named("ROPE_PAIR_OFF", 32),
+            named("ROPE_ROPE_ON_READ", 1),
             named("ROPE_KV_INT8", 1),
         ]
     );
@@ -571,8 +571,7 @@ impl<const COLS: u64> Value for Row<COLS> {
 
 /// One row a sequence, as main's one-row tape dispatches it at 128 pages a sequence, read
 /// directly: the coded decode attention with the row's writer folded in, eight splits and the
-/// threadgroup that writes, then the combine. Main also sets the rope-on-read constants, for
-/// span blocks; `llama.py` ropes its keys where they are written, so they stay unset here.
+/// threadgroup that writes, then the combine.
 #[test]
 fn one_row_is_roped_written_and_attended_in_two_launches() {
     // Type parameters: the state, the raw keys, the positions, the rope table, the raw values,
@@ -610,6 +609,10 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
                 name: "ATTN_WINDOW",
                 value: Compiled::Int(0)
             },
+            named("ATTN_ROT_DIM", 64),
+            named("ATTN_PAIR_OFF", 32),
+            named("ATTN_ROPE_ON_READ", 1),
+            named("ATTN_PAIR_CORESIDENT", 1),
             named("ATTN_KV_INT8", 1),
             named("ATTN_SPLITS_FC", 8),
             named("ATTN_COMBINE_GROUPS_FC", 2),
@@ -629,8 +632,9 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
     const { assert!(<Use as Kernel>::REQUIRES) };
     // A head's maximum, sum and 64 outputs from each of 8 splits, for 9 heads, as `f32`.
     assert_eq!(<Partials as Value>::COLS, Extent::new(9 * 8 * 66));
-    // The values it binds: the query at 1, the partials at 16, the raw keys and values at 17
-    // and 18, the rope table at 21.
+    // The values it binds: the query at 1, the rope table at 6 for the keys stored unrotated,
+    // the partials at 16, the raw keys and values at 17 and 18, the rope table at 21 for the
+    // row's own.
     let places: Vec<(&str, u32)> = (<Use as Kernel>::BINDINGS.iter())
         .map(|bound| (bound.name, bound.index))
         .collect();
@@ -638,6 +642,7 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         places,
         [
             ("q", 1),
+            ("cos_sin", 6),
             ("attn_partials", 16),
             ("fold_k", 17),
             ("fold_v", 18),
@@ -670,7 +675,7 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         key.symbol,
         "attention_via_cache_v2_combine_bf16_specialized"
     );
-    assert_eq!(key.constants.len(), 11);
+    assert_eq!(key.constants.len(), 15);
     assert_eq!(
         <Then as Kernel>::GRID,
         Grid {
@@ -689,3 +694,231 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         ]
     );
 }
+
+/// A step of `ROWS` rows: a projection's output.
+struct Rows<const ROWS: u64, const COLS: u64>;
+impl<const ROWS: u64, const COLS: u64> Value for Rows<ROWS, COLS> {
+    type Elem = Act;
+    const ROWS: Extent = Extent::new(ROWS);
+    const COLS: Extent = Extent::new(COLS);
+}
+
+/// What an inference weaves the step's kinds with at a step of `TOKENS` rows over `SEQUENCES`
+/// sequences.
+struct Step<const TOKENS: u64, const SEQUENCES: u64>;
+impl<const TOKENS: u64, const SEQUENCES: u64>
+    scratchy_target_metal_kernels::state::PositionsFacts for Step<TOKENS, SEQUENCES>
+{
+    const TOKENS: u64 = TOKENS;
+}
+impl<const TOKENS: u64, const SEQUENCES: u64> scratchy_target_metal_kernels::state::SlotsFacts
+    for Step<TOKENS, SEQUENCES>
+{
+    const TOKENS: u64 = TOKENS;
+}
+impl<const TOKENS: u64, const SEQUENCES: u64> scratchy_target_metal_kernels::state::BlocksFacts
+    for Step<TOKENS, SEQUENCES>
+{
+    const SEQUENCES: u64 = SEQUENCES;
+    const SEQUENCE_PAGES: u64 = 128;
+}
+
+/// The rows attention at a step of `ROWS` rows over `SEQUENCES` sequences. Type parameters:
+/// the queries, the positions, the rope table, the keys, the state, the values, the slots and
+/// the blocks; then the roped queries and keys, the output and the partials.
+type RowsUse<const ROWS: u64, const SEQUENCES: u64> = AttentionDecodeRows<
+    Rows<ROWS, 576>,
+    Step<ROWS, SEQUENCES>,
+    Rotary,
+    Rows<ROWS, 192>,
+    Woven,
+    Rows<ROWS, 192>,
+    Step<ROWS, SEQUENCES>,
+    Step<ROWS, SEQUENCES>,
+    Rows<ROWS, 576>,
+    Rows<ROWS, 192>,
+    Rows<ROWS, 576>,
+    Rows<ROWS, 4752>,
+    D,
+>;
+
+/// Eight rows, as main's eight-row tape dispatches them at 128 pages a sequence, read directly:
+/// the rows roped and appended, each scored over its sequence's coded keys in eight splits, and
+/// the splits combined.
+#[test]
+fn eight_rows_are_appended_then_attended_in_three_launches() {
+    type Q = Rows8<576, Act>;
+    type K = Rows8<192, Act>;
+    type Attn = AttentionDecodeRowsAttn<Q, Woven, Rotary, K, Woven, K, Woven, Woven>;
+    type Partials = AttentionDecodeRowsPartials<Q, Woven, Rotary, K, Woven, K, Woven, Woven>;
+    type Use =
+        AttentionDecodeRows<Q, Woven, Rotary, K, Woven, K, Woven, Woven, Q, K, Attn, Partials, D>;
+    type Scored = AttentionDecodeRowsThen<
+        Q,
+        Woven,
+        Rotary,
+        K,
+        Woven,
+        K,
+        Woven,
+        Woven,
+        Q,
+        K,
+        Attn,
+        Partials,
+        D,
+    >;
+    type Combined = AttentionDecodeRowsThen3<
+        Q,
+        Woven,
+        Rotary,
+        K,
+        Woven,
+        K,
+        Woven,
+        Woven,
+        Q,
+        K,
+        Attn,
+        Partials,
+        D,
+    >;
+    let named = |name, value| Constant {
+        name,
+        value: Compiled::Uint(value),
+    };
+
+    // The first launch is `rope_append`'s own.
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("rope", "rope_append_bf16_specialized")
+    );
+    assert_eq!(
+        key.constants,
+        [
+            named("ROPE_HEAD_DIM", 64),
+            named("ROPE_NUM_Q_HEADS", 9),
+            named("ROPE_NUM_KV_HEADS", 3),
+            named("ROPE_ROT_DIM", 64),
+            named("ROPE_BLOCK_SIZE", 16),
+            named("ROPE_BLOCKS_PER_CHUNK", 128),
+            named("ROPE_PAIR_OFF", 32),
+            named("ROPE_ROPE_ON_READ", 1),
+            named("ROPE_KV_INT8", 1),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            instances: [8, 9, 1],
+            lanes: [64, 1, 1]
+        }
+    );
+    const { assert!(<Use as Kernel>::REQUIRES) };
+
+    // The second is of another library: it reads the roped queries, the rows the first staged
+    // and coded, and each sequence's bounds in the step.
+    let key = <Scored as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("attention", "attention_decode_gqa_int8_bf16_specialized")
+    );
+    assert_eq!(
+        key.constants,
+        [
+            named("ATTN_HEAD_DIM", 64),
+            named("ATTN_NUM_Q_HEADS", 9),
+            named("ATTN_NUM_KV_HEADS", 3),
+            Constant {
+                name: "ATTN_SCALE_FC",
+                value: Compiled::Float(0.125)
+            },
+            named("ATTN_BLOCK_SIZE", 16),
+            named("ATTN_MAX_BLOCKS_PER_SEQ", 128),
+            named("ATTN_BLOCKS_PER_CHUNK", 0),
+            Constant {
+                name: "ATTN_WINDOW",
+                value: Compiled::Int(0)
+            },
+            named("ATTN_ROT_DIM", 64),
+            named("ATTN_PAIR_OFF", 32),
+            named("ATTN_ROPE_ON_READ", 1),
+            named("ATTN_PAIR_CORESIDENT", 1),
+            named("ATTN_ROW_QUERIES", 1),
+            named("ATTN_KV_INT8", 1),
+            named("ATTN_SPLITS_FC", 8),
+            named("ATTN_COMBINE_GROUPS_FC", 2),
+            named("ATTN_DECODE_HEADS_FC", 3),
+            named("ATTN_DECODE_SG", 1),
+        ]
+    );
+    assert_eq!(
+        <Scored as Kernel>::GRID,
+        Grid {
+            instances: [8, 3, 8],
+            lanes: [64, 1, 1]
+        }
+    );
+    // The roped queries are the ninth type parameter, in the buffer the first launch wrote.
+    let places: Vec<(&str, u32, usize, Role)> = (<Scored as Kernel>::BINDINGS.iter())
+        .map(|bound| (bound.name, bound.index, bound.operand, bound.role))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("q", 1, 8, Role::Read),
+            ("cos_sin", 6, 2, Role::Read),
+            ("attn_partials", 16, 11, Role::Write),
+        ]
+    );
+    let places: Vec<(&str, u32, Role)> = (<Scored as Kernel>::STORES.iter())
+        .map(|bound| (bound.name, bound.index, bound.role))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("seq_used_k", 2, Role::Read),
+            ("block_table", 3, Role::Read),
+            ("k_cache", 4, Role::Read),
+            ("v_cache", 5, Role::Read),
+            ("kv_codes_k", 7, Role::Read),
+            ("kv_codes_v", 8, Role::Read),
+            ("kv_scales_k", 9, Role::Read),
+            ("kv_scales_v", 10, Role::Read),
+            ("slot_mapping", 13, Role::Read),
+            ("cu_seqlens_q", 23, Role::Read),
+        ]
+    );
+
+    // The third combines.
+    let key = <Combined as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        (
+            "attention",
+            "attention_via_cache_v2_combine_bf16_specialized"
+        )
+    );
+    assert_eq!(key.constants.len(), 16);
+    assert_eq!(
+        <Combined as Kernel>::GRID,
+        Grid {
+            instances: [8, 9, 1],
+            lanes: [64, 1, 1]
+        }
+    );
+    assert_eq!(<Partials as Value>::ROWS, Extent::new(8));
+    assert_eq!(<Partials as Value>::COLS, Extent::new(9 * 8 * 66));
+}
+
+/// Which steps the rows attention claims: more than one row, and either few enough rows or one
+/// row a sequence. One row is the folded kernel's, and a longer step of fewer sequences than
+/// rows is a prefill.
+const _: () = {
+    assert!(!<RowsUse<1, 1> as Kernel>::REQUIRES);
+    assert!(<RowsUse<2, 1> as Kernel>::REQUIRES);
+    assert!(<RowsUse<32, 1> as Kernel>::REQUIRES);
+    assert!(!<RowsUse<64, 1> as Kernel>::REQUIRES);
+    assert!(<RowsUse<64, 64> as Kernel>::REQUIRES);
+};

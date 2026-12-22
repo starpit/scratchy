@@ -6,7 +6,8 @@ use crate::{CODED_HEAD_MAX, CODED_HEAD_MIN};
 
 // A step's rows roped and appended: the queries and keys rotated in place at each row's
 // position, then each row's keys and values written to its slot, at the activations' element
-// for this layer's kernels and coded for the steps to come.
+// for this layer's kernels and coded for the steps to come. A key whose slot the scheduler
+// marks is stored unrotated, for the attention to rope where it reads it.
 scratchy_inference_macros::kernel! {
     rope_append in "rope",
     symbols: {
@@ -31,6 +32,7 @@ scratchy_inference_macros::kernel! {
         ROPE_BLOCK_SIZE = kv.page,
         ROPE_BLOCKS_PER_CHUNK = CHUNK_PAGES,
         ROPE_PAIR_OFF = cols(table) / 2,
+        ROPE_ROPE_ON_READ = 1,
         ROPE_KV_INT8 = 1,
     },
     bind: {
