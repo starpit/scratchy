@@ -119,6 +119,14 @@ scratchy_inference_macros::state! {
     }
 }
 
+// The sampled rows, each as its row of the step, and their count.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Sampling {
+        rows: { indices: [sequences] of u32 },
+        count: { rows: [1] of u32 },
+    }
+}
+
 // A sequence's seat, what it starts from and what it saves are one record of six
 // (`shaders/gdn_state.h`'s `GdnSeqSlots`), beside the step's code for it.
 scratchy_inference_macros::state! {

@@ -9,6 +9,7 @@ use scratchy_inference::kernel::{
 use scratchy_inference::state::{At, Bytes, Life, Stored};
 use scratchy_inference::{Extent, Layer};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
+use scratchy_target_metal_kernels::argmax::{Argmax, ArgmaxTokens, argmax};
 use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
     AttentionDecodeRopedThen, AttentionDecodeRows, AttentionDecodeRowsAttn,
@@ -27,6 +28,10 @@ use scratchy_target_metal_kernels::gemm::{
 use scratchy_target_metal_kernels::rmsnorm::{Rmsnorm, rmsnorm};
 use scratchy_target_metal_kernels::rope::RopeAppend;
 use scratchy_target_metal_kernels::row_program::{AddRmsnormRows, add_rmsnorm_rows};
+use scratchy_target_metal_kernels::sample_rows::{
+    ArgmaxSampledRows, ArgmaxSampledRowsGathered, ArgmaxSampledRowsThen, ArgmaxSampledRowsTokens,
+    argmax_sampled_rows,
+};
 use scratchy_target_metal_kernels::silu_mul::SiluMul;
 use scratchy_target_metal_kernels::{AppleGpu, Step, Workload};
 
@@ -669,6 +674,9 @@ impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W>
     const SEQUENCES: u64 = W::SEQUENCES;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
     const PAGE_ROWS: u64 = W::PAGE_ROWS;
+}
+impl<W: Workload> scratchy_target_metal_kernels::state::SamplingFacts for Weave<W> {
+    const SEQUENCES: u64 = W::SEQUENCES;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
@@ -1406,3 +1414,146 @@ const _: () = {
     assert!(<Steel<16> as Kernel>::REQUIRES && !<PrefillUse<512, 1, 16> as Kernel>::REQUIRES);
     assert!(!<Steel<17> as Kernel>::REQUIRES && <PrefillUse<512, 1, 17> as Kernel>::REQUIRES);
 };
+
+/// A step's logits: a row a token, `vocab_size` wide.
+struct Logits<const ROWS: u64>;
+impl<const ROWS: u64> Value for Logits<ROWS> {
+    type Elem = Act;
+    const ROWS: Extent = Extent::new(ROWS);
+    const COLS: Extent = Extent::new(C::VOCAB_SIZE);
+}
+
+/// A step of one row a sequence samples every row: the greedy sample is `argmax` alone, a
+/// group of 1024 threads a row, as main encodes it after the forward.
+#[test]
+fn a_step_that_samples_every_row_is_one_argmax() {
+    type Sampled = Weave<Step<1, 1, 128>>;
+    type Tokens = ArgmaxTokens<Logits<1>, Sampled>;
+    type Use = Argmax<Logits<1>, Sampled, Tokens, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!((key.library, key.symbol), ("argmax", "argmax_bf16"));
+    assert_eq!(
+        key.constants,
+        [Constant {
+            name: "ARGMAX_VOCAB",
+            value: Compiled::Uint(49152)
+        }]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            instances: [1, 1, 1],
+            lanes: [1024, 1, 1]
+        }
+    );
+    // A token a sequence, each a `u32`.
+    assert_eq!(scratchy_inference::kernel::bytes::<Tokens>(), Bytes::new(4));
+    const {
+        assert!(<Use as Kernel>::REQUIRES);
+        // Four sequences of a row each sample every row too; eight rows of one do not.
+        type Four = Weave<Step<4, 4, 128>>;
+        type FourTokens = ArgmaxTokens<Logits<4>, Four>;
+        assert!(<Argmax<Logits<4>, Four, FourTokens, D> as Kernel>::REQUIRES);
+        assert!(
+            !<ArgmaxSampledRows<Logits<4>, Four, FourTokens, Logits<4>, D> as Kernel>::REQUIRES
+        );
+        type EightTokens = ArgmaxTokens<Logits<8>, Woven>;
+        assert!(!<Argmax<Logits<8>, Woven, EightTokens, D> as Kernel>::REQUIRES);
+    };
+
+    let mut launched = Launched::default();
+    argmax::<Lies<26_304, Logits<1>>, Sampled, Lies<0, Tokens>, D, _>(
+        &mut launched,
+        ((), Layer::new(0)),
+    );
+    let (rows, count) = (
+        <scratchy_target_metal_kernels::state::SamplingRows<Sampled> as Stored>::AT,
+        <scratchy_target_metal_kernels::state::SamplingCount<Sampled> as Stored>::AT,
+    );
+    assert_ne!(rows, count);
+    assert_eq!(
+        launched.launches,
+        [(
+            "argmax_bf16",
+            vec![
+                (0, Bound::Value(26_304)),
+                (1, Bound::Value(0)),
+                (2, Bound::Store(count, 0))
+            ]
+        )]
+    );
+}
+
+/// A step with rows it does not sample, as main's eight-row tape ends: the sampled rows'
+/// logits are swapped to the front, a thread a column in groups of 256, and `argmax` then
+/// reads them there.
+#[test]
+fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
+    type Gathered = ArgmaxSampledRowsGathered<Logits<8>, Woven>;
+    type Tokens = ArgmaxSampledRowsTokens<Logits<8>, Woven>;
+    type Use = ArgmaxSampledRows<Logits<8>, Woven, Tokens, Gathered, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("sample_rows", "gather_sampled_rows_bf16_specialized")
+    );
+    assert_eq!(
+        key.constants,
+        [Constant {
+            name: "GATHER_ROW_STRIDE",
+            value: Compiled::Uint(49152)
+        }]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            instances: [192, 1, 1],
+            lanes: [256, 1, 1]
+        }
+    );
+    type Then = ArgmaxSampledRowsThen<Logits<8>, Woven, Tokens, Gathered, D>;
+    let then = <Then as Kernel>::KEY;
+    assert_eq!((then.library, then.symbol), ("argmax", "argmax_bf16"));
+    assert_eq!(
+        then.constants,
+        <Argmax<Logits<1>, Weave<Step<1, 1, 128>>, Tokens, D> as Kernel>::KEY.constants
+    );
+    // One sequence: one row is sampled, and one group scans it.
+    assert_eq!(<Then as Kernel>::GRID.instances, [1, 1, 1]);
+    assert_eq!(scratchy_inference::kernel::bytes::<Tokens>(), Bytes::new(4));
+    const { assert!(<Use as Kernel>::REQUIRES) };
+
+    // The logits lie 26,304 bytes in: the gather writes them there, and `argmax` reads them
+    // there.
+    type At<V> = Lies<26_304, V>;
+    let mut launched = Launched::default();
+    argmax_sampled_rows::<At<Logits<8>>, Woven, Lies<0, Tokens>, At<Gathered>, D, _>(
+        &mut launched,
+        ((), Layer::new(0)),
+    );
+    let (rows, count) = (
+        <scratchy_target_metal_kernels::state::SamplingRows<Woven> as Stored>::AT,
+        <scratchy_target_metal_kernels::state::SamplingCount<Woven> as Stored>::AT,
+    );
+    assert_eq!(
+        launched.launches,
+        [
+            (
+                "gather_sampled_rows_bf16_specialized",
+                vec![
+                    (0, Bound::Value(26_304)),
+                    (1, Bound::Store(rows, 0)),
+                    (2, Bound::Store(count, 0))
+                ]
+            ),
+            (
+                "argmax_bf16",
+                vec![
+                    (0, Bound::Value(26_304)),
+                    (1, Bound::Value(0)),
+                    (2, Bound::Store(count, 0))
+                ]
+            )
+        ]
+    );
+}

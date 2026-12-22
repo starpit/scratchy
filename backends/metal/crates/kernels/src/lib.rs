@@ -2,6 +2,7 @@
 //! Metal's kernels: the device they run on, and each kernel of `shaders/` as a `kernel!`
 //! declaration, one module per shader.
 
+pub mod argmax;
 pub mod attention;
 pub mod elementwise;
 pub mod embed;
@@ -11,6 +12,7 @@ pub mod gemm;
 pub mod rmsnorm;
 pub mod rope;
 pub mod row_program;
+pub mod sample_rows;
 pub mod silu_mul;
 pub mod state;
 

@@ -40,6 +40,17 @@ pub mod state {
         Slots: Step { parts: { rows: [tokens] } }
     }
 
+    // Which rows of the step are sampled, one a sequence and in order, and how many: each
+    // sequence's last row.
+    scratchy_inference_macros::state! {
+        Sampling: Step {
+            parts: {
+                rows: [sequences],
+                count: [1],
+            },
+        }
+    }
+
     // Where each sequence of the step keeps what is its own and unpaged, a `Fixed` state or a
     // ring: its seat, what it starts the step from (its seat as it stands, nothing, or one of
     // its checkpoints), and the two checkpoints the step saves.
