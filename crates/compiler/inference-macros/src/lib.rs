@@ -2,12 +2,23 @@
 //! The inference macros. Each one turns the declaration of one axis into Rust types.
 
 mod checkpoint;
+mod state;
 
 /// `checkpoint!("<arch>")`: the arch's `Checkpoint` trait, and one type per
 /// `configs/<arch>/<stem>.json` of the invoking crate, each under its `<stem>` feature.
 #[proc_macro]
 pub fn checkpoint(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     match checkpoint::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `state! { Name: Kind { layers, parts, storage, retention, rollback } }`: the state type
+/// `Name<C>` over the arch's `Checkpoint` trait in scope.
+#[proc_macro]
+pub fn state(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match state::expand(input.into()) {
         Ok(tokens) => tokens.into(),
         Err(e) => e.to_compile_error().into(),
     }

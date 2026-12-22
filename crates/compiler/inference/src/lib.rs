@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The types the inference macros' output names. A proc-macro crate exports no types, so the
+//! vocabulary its declarations are written in lives here.
+
+pub mod state;
+
+/// The length of one axis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extent(u64);
+
+impl Extent {
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A count of layers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layers(u64);
+
+impl Layers {
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}

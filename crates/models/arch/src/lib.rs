@@ -7,4 +7,17 @@
 /// The llama arch.
 pub mod llama {
     scratchy_inference_macros::checkpoint!("llama");
+
+    scratchy_inference_macros::state! {
+        Kv: Rows {
+            layers: num_hidden_layers,
+            parts: {
+                keys: [num_key_value_heads, head_dim],
+                values: [num_key_value_heads, head_dim],
+            },
+            storage: Narrowest,
+            retention: All,
+            rollback: Truncate,
+        }
+    }
 }

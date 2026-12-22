@@ -3020,6 +3020,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-inference"
+version = "0.1.0"
+
+[[package]]
 name = "scratchy-inference-macros"
 version = "0.1.0"
 dependencies = [
@@ -3050,6 +3054,7 @@ name = "scratchy-models"
 version = "0.1.0"
 dependencies = [
  "half",
+ "scratchy-inference",
  "scratchy-inference-macros",
  "scratchy-quantizations",
 ]

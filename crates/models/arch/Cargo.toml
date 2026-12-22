@@ -712,7 +712,9 @@ hf-completions = []
 [dependencies]
 # The quant presets the scope names.
 scratchy-quantizations = { workspace = true }
-# `checkpoint!`: each arch's configs as Rust types.
+# `checkpoint!` and `state!`: each arch's configs and states as Rust types.
 scratchy-inference-macros = { path = "../../compiler/inference-macros" }
+# The types those macros' output names.
+scratchy-inference = { path = "../../compiler/inference" }
 # The element types a checkpoint's `Elem` names (`bf16`, `f16`).
 half = { workspace = true }
