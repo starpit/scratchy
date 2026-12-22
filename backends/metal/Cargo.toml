@@ -51,9 +51,7 @@ scratchy-cli = { path = "../../crates/cli/scr", default-features = false }
 scratchy-core-common = { path = "../../crates/core/common" }
 scratchy-core-config = { path = "../../crates/core/config" }
 scratchy-core-model = { path = "../../crates/core/model" }
-scratchy-forward-compiler = { path = "../../crates/compiler" }
 scratchy-forward-compiler-frontend = { path = "../../crates/compiler/frontend" }
-scratchy-ir = { path = "../../crates/compiler/ir" }
 scratchy-layers = { path = "../../crates/layers" }
 scratchy-quantizations = { path = "../../crates/models/quantization" }
 scratchy-serving-api = { path = "../../crates/serving/api" }

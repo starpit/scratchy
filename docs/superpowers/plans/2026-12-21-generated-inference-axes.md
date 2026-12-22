@@ -366,6 +366,10 @@ hand.
     - from `crates/compiler/frontend/src/`, everything except `parse_python.rs`, `ast.rs` and
       `lib.rs`, which keeps only its `ast` and `parse_python` lines.
 
+    Also gone with those crates, as found on this Mac's redo (2026-12-22): `crates/compiler/tests/`
+    (the deleted crate's own two end-to-end tests) and the `scratchy-forward-compiler` and
+    `scratchy-ir` workspace-dependency entries in the root and Metal manifests.
+
     Kept: the parser, the AST, `backends/metal/crates/metal/shaders/` and the metal crate's
     `build.rs`, which writes the headers the shaders include. `gpu_worker.rs`'s model half goes
     in commit 7, where the worker is rebuilt.

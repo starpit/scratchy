@@ -21,15 +21,11 @@ members = [
     "crates/tensors",
     "crates/layers",
     "crates/state/decoder/gdn",
-    "crates/compiler/ir",
     "crates/models/arch",
-    "crates/models/build",
     "crates/models/vision",
     "crates/models/quantization",
     "crates/models/spec",
-    "crates/compiler",
     "crates/compiler/frontend",
-    "crates/compiler/const-tokens",
 ]
 # backends/spyre-hw is its own workspace by design (the card side, compiled
 # against the senlib-rs checkout that sits beside this tree — a path CI
@@ -231,13 +227,11 @@ scratchy-core-hub = { version = "0.1.0", path = "crates/core/hub" }
 hf-hub-downloader = { package = "scratchy-hf-hub-downloader", version = "0.1.0", path = "crates/core/hf-hub-downloader" }
 scratchy-quantizations = { version = "0.1.0", path = "crates/models/quantization" }
 scratchy-vision = { version = "0.1.0", path = "crates/models/vision" }
-scratchy-forward-compiler = { version = "0.1.0", path = "crates/compiler" }
 scratchy-serving-transport = { version = "0.1.0", path = "crates/serving/transport" }
 scratchy-tensors = { version = "0.1.0", path = "crates/tensors" }
 scratchy-tp-world = { version = "0.1.0", path = "crates/core/tp-world" }
 scratchy-layers = { version = "0.1.0", path = "crates/layers" }
 scratchy-state-decoder-gdn = { version = "0.1.0", path = "crates/state/decoder/gdn" }
-scratchy-ir = { version = "0.1.0", path = "crates/compiler/ir" }
 scratchy-forward-compiler-frontend = { version = "0.1.0", path = "crates/compiler/frontend" }
 scratchy-bench = { path = "crates/benches" }
 scratchy-cli = { path = "crates/cli/scr", default-features = false }
