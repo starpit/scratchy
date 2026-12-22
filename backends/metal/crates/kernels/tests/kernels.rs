@@ -9,6 +9,10 @@ use scratchy_inference::kernel::{
 use scratchy_inference::state::{At, Life};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::AppleGpu;
+use scratchy_target_metal_kernels::attention::{
+    AttentionDecodeRoped, AttentionDecodeRopedAttn, AttentionDecodeRopedPartials,
+    AttentionDecodeRopedThen,
+};
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
 use scratchy_target_metal_kernels::fused_add_rmsnorm::{AddRmsnorm, add_rmsnorm};
@@ -443,6 +447,10 @@ impl scratchy_target_metal_kernels::state::PositionsFacts for Woven {
 impl scratchy_target_metal_kernels::state::SlotsFacts for Woven {
     const TOKENS: u64 = 8;
 }
+impl scratchy_target_metal_kernels::state::BlocksFacts for Woven {
+    const SEQUENCES: u64 = 1;
+    const SEQUENCE_PAGES: u64 = 128;
+}
 impl scratchy_target_metal_kernels::state::KvFacts for Woven {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
@@ -549,6 +557,135 @@ fn eight_rows_roped_and_appended() {
                 operand: 8,
                 role: Role::WriteInPlace { of: 3 }
             },
+        ]
+    );
+}
+
+/// One row of a projection's output.
+struct Row<const COLS: u64>;
+impl<const COLS: u64> Value for Row<COLS> {
+    type Elem = Act;
+    const ROWS: Extent = Extent::new(1);
+    const COLS: Extent = Extent::new(COLS);
+}
+
+/// One row a sequence, as main's one-row tape dispatches it at 128 pages a sequence, read
+/// directly: the coded decode attention with the row's writer folded in, eight splits and the
+/// threadgroup that writes, then the combine. Main also sets the rope-on-read constants, for
+/// span blocks; `llama.py` ropes its keys where they are written, so they stay unset here.
+#[test]
+fn one_row_is_roped_written_and_attended_in_two_launches() {
+    // Type parameters: the state, the raw keys, the positions, the rope table, the raw values,
+    // the slots, the queries and the blocks; then the output and the partials.
+    type Q = Row<576>;
+    type K = Row<192>;
+    type Attn = AttentionDecodeRopedAttn<Woven, K, Woven, Rotary, K, Woven, Q, Woven>;
+    type Partials = AttentionDecodeRopedPartials<Woven, K, Woven, Rotary, K, Woven, Q, Woven>;
+    type Use = AttentionDecodeRoped<Woven, K, Woven, Rotary, K, Woven, Q, Woven, Attn, Partials, D>;
+    type Then =
+        AttentionDecodeRopedThen<Woven, K, Woven, Rotary, K, Woven, Q, Woven, Attn, Partials, D>;
+    let key = <Use as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("attention", "attention_decode_gqa_int8_bf16_specialized")
+    );
+    let named = |name, value| Constant {
+        name,
+        value: Compiled::Uint(value),
+    };
+    assert_eq!(
+        key.constants,
+        [
+            named("ATTN_HEAD_DIM", 64),
+            named("ATTN_NUM_Q_HEADS", 9),
+            named("ATTN_NUM_KV_HEADS", 3),
+            Constant {
+                name: "ATTN_SCALE_FC",
+                value: Compiled::Float(0.125)
+            },
+            named("ATTN_BLOCK_SIZE", 16),
+            named("ATTN_MAX_BLOCKS_PER_SEQ", 128),
+            named("ATTN_BLOCKS_PER_CHUNK", 0),
+            Constant {
+                name: "ATTN_WINDOW",
+                value: Compiled::Int(0)
+            },
+            named("ATTN_KV_INT8", 1),
+            named("ATTN_SPLITS_FC", 8),
+            named("ATTN_COMBINE_GROUPS_FC", 2),
+            named("ATTN_DECODE_HEADS_FC", 3),
+            named("ATTN_DECODE_SG", 1),
+            named("ATTN_FOLD_ROT_DIM", 64),
+            named("ATTN_FOLD_PAIR_OFF", 32),
+        ]
+    );
+    assert_eq!(
+        <Use as Kernel>::GRID,
+        Grid {
+            instances: [1, 3, 9],
+            lanes: [64, 1, 1]
+        }
+    );
+    const { assert!(<Use as Kernel>::REQUIRES) };
+    // A head's maximum, sum and 64 outputs from each of 8 splits, for 9 heads, as `f32`.
+    assert_eq!(<Partials as Value>::COLS, Extent::new(9 * 8 * 66));
+    // The values it binds: the query at 1, the partials at 16, the raw keys and values at 17
+    // and 18, the rope table at 21.
+    let places: Vec<(&str, u32)> = (<Use as Kernel>::BINDINGS.iter())
+        .map(|bound| (bound.name, bound.index))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("q", 1),
+            ("attn_partials", 16),
+            ("fold_k", 17),
+            ("fold_v", 18),
+            ("fold_cos_sin", 21)
+        ]
+    );
+    // What it binds of the state and of the host's values.
+    let places: Vec<(&str, u32, Role)> = (<Use as Kernel>::STORES.iter())
+        .map(|bound| (bound.name, bound.index, bound.role))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("seq_used_k", 2, Role::Read),
+            ("block_table", 3, Role::Read),
+            ("k_cache", 4, Role::Write),
+            ("v_cache", 5, Role::Write),
+            ("kv_codes_k", 7, Role::Write),
+            ("kv_codes_v", 8, Role::Write),
+            ("kv_scales_k", 9, Role::Write),
+            ("kv_scales_v", 10, Role::Write),
+            ("slot_mapping", 13, Role::Read),
+            ("positions", 19, Role::Read),
+        ]
+    );
+
+    // The combine: one threadgroup a query head, which writes the output from the partials.
+    let key = <Then as Kernel>::KEY;
+    assert_eq!(
+        key.symbol,
+        "attention_via_cache_v2_combine_bf16_specialized"
+    );
+    assert_eq!(key.constants.len(), 11);
+    assert_eq!(
+        <Then as Kernel>::GRID,
+        Grid {
+            instances: [1, 9, 1],
+            lanes: [64, 1, 1]
+        }
+    );
+    let places: Vec<(&str, u32, Role)> = (<Then as Kernel>::BINDINGS.iter())
+        .map(|bound| (bound.name, bound.index, bound.role))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("output", 0, Role::Write),
+            ("attn_partials", 16, Role::Read)
         ]
     );
 }

@@ -70,9 +70,10 @@
 //!   library, with its own symbol, constants, buffers and grid.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
-//!   integers and floats, `float(n)` (a count as a float), `+ - * / %`, comparisons with `&&`
-//!   and `||`, `min`, `max`, `round_up`, `div_ceil`, `next_power_of_two` and `clamp`, and a
-//!   name in capitals, a const of the declaration's own file.
+//!   integers and floats, `float(n)` (a count as a float), `rsqrt(n)` (a float, one over its
+//!   root), `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up`, `div_ceil`,
+//!   `next_power_of_two` and `clamp`, a name in capitals (a const of the declaration's own
+//!   file), and any other function, a `const fn` of that file.
 //!
 //! It emits, for `rmsnorm`:
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
@@ -335,10 +336,7 @@ impl StageParts {
                     true => {
                         let of: Ident = input.parse()?;
                         if of != "of" {
-                            return Err(Error::new(
-                                of.span(),
-                                "expected `[instances] of [lanes]`",
-                            ));
+                            return Err(Error::new(of.span(), "expected `[instances] of [lanes]`"));
                         }
                         exprs(input)?
                     }
@@ -884,41 +882,10 @@ impl Decl {
         }
     }
 
-    /// An expression of the claimed values, the device and the launch's earlier constants.
-    fn expr(&self, stage: &Stage, e: &Expr) -> Result<TokenStream> {
-        use syn::BinOp;
+    /// An extent read off a state operand: `kv.page`, a unit of its paging, or `kv.keys[1]`, an
+    /// extent of one of its parts.
+    fn of_state(&self, e: &Expr) -> Result<TokenStream> {
         match e {
-            Expr::Lit(lit) => Ok(quote!(#lit)),
-            Expr::Paren(inner) => {
-                let inner = self.expr(stage, &inner.expr)?;
-                Ok(quote!((#inner)))
-            }
-            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
-                let inner = self.expr(stage, &u.expr)?;
-                Ok(quote!(!#inner))
-            }
-            Expr::Binary(b)
-                if matches!(
-                    b.op,
-                    BinOp::Add(_)
-                        | BinOp::Sub(_)
-                        | BinOp::Mul(_)
-                        | BinOp::Div(_)
-                        | BinOp::Rem(_)
-                        | BinOp::Eq(_)
-                        | BinOp::Ne(_)
-                        | BinOp::Lt(_)
-                        | BinOp::Le(_)
-                        | BinOp::Gt(_)
-                        | BinOp::Ge(_)
-                        | BinOp::And(_)
-                        | BinOp::Or(_)
-                ) =>
-            {
-                let (lhs, rhs) = (self.expr(stage, &b.left)?, self.expr(stage, &b.right)?);
-                let op = &b.op;
-                Ok(quote!(#lhs #op #rhs))
-            }
             // `kv.page`: a unit of a state's paging.
             Expr::Field(field) => {
                 let (Expr::Path(base), syn::Member::Named(unit)) = (&*field.base, &field.member)
@@ -962,6 +929,49 @@ impl Decl {
                 let index = &at.index;
                 Ok(quote!(<#kind<#ty>>::#part[#index].get()))
             }
+            other => Err(Error::new_spanned(
+                other,
+                "expected `s.unit` or `s.part[n]`",
+            )),
+        }
+    }
+
+    /// An expression of the claimed values, the device and the launch's earlier constants.
+    fn expr(&self, stage: &Stage, e: &Expr) -> Result<TokenStream> {
+        use syn::BinOp;
+        match e {
+            Expr::Lit(lit) => Ok(quote!(#lit)),
+            Expr::Paren(inner) => {
+                let inner = self.expr(stage, &inner.expr)?;
+                Ok(quote!((#inner)))
+            }
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                let inner = self.expr(stage, &u.expr)?;
+                Ok(quote!(!#inner))
+            }
+            Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    BinOp::Add(_)
+                        | BinOp::Sub(_)
+                        | BinOp::Mul(_)
+                        | BinOp::Div(_)
+                        | BinOp::Rem(_)
+                        | BinOp::Eq(_)
+                        | BinOp::Ne(_)
+                        | BinOp::Lt(_)
+                        | BinOp::Le(_)
+                        | BinOp::Gt(_)
+                        | BinOp::Ge(_)
+                        | BinOp::And(_)
+                        | BinOp::Or(_)
+                ) =>
+            {
+                let (lhs, rhs) = (self.expr(stage, &b.left)?, self.expr(stage, &b.right)?);
+                let op = &b.op;
+                Ok(quote!(#lhs #op #rhs))
+            }
+            Expr::Field(_) | Expr::Index(_) => self.of_state(e),
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
@@ -1018,19 +1028,28 @@ impl Decl {
                         Ok(quote!(((#n) as f64)))
                     }
                     ("min" | "max" | "round_up" | "div_ceil", [_, _])
-                    | ("next_power_of_two", [_])
+                    | ("next_power_of_two" | "rsqrt", [_])
                     | ("clamp", [_, _, _]) => {
                         let args = (args.iter())
                             .map(|a| self.expr(stage, a))
                             .collect::<Result<Vec<_>>>()?;
                         Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
                     }
-                    _ => Err(Error::new_spanned(
+                    ("rows" | "cols" | "float" | "min" | "max" | "round_up" | "div_ceil", _)
+                    | ("next_power_of_two" | "rsqrt" | "clamp", _) => Err(Error::new_spanned(
                         call,
-                        "expected `rows(v)`, `cols(v)`, `float(n)`, `min(a, b)`, `max(a, b)`, \
-                         `round_up(n, to)`, `div_ceil(n, by)`, `next_power_of_two(n)` or \
-                         `clamp(n, low, high)`",
+                        "expected `rows(v)`, `cols(v)`, `float(n)`, `rsqrt(n)`, `min(a, b)`, \
+                         `max(a, b)`, `round_up(n, to)`, `div_ceil(n, by)`, \
+                         `next_power_of_two(n)` or `clamp(n, low, high)`",
                     )),
+                    // Any other function is a `const fn` of the declaration's own file: a law
+                    // of the target's that no expression here states.
+                    _ => {
+                        let args = (args.iter())
+                            .map(|a| self.expr(stage, a))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(quote!(#func(#(#args),*)))
+                    }
                 }
             }
             other => Err(Error::new_spanned(
@@ -1075,7 +1094,10 @@ impl Decl {
                 ("f64", "Float")
             }
             Expr::Call(call)
-                if matches!(&*call.func, Expr::Path(f) if f.path.is_ident("float")) =>
+                if matches!(
+                    &*call.func,
+                    Expr::Path(f) if f.path.is_ident("float") || f.path.is_ident("rsqrt")
+                ) =>
             {
                 ("f64", "Float")
             }
@@ -1410,8 +1432,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                         quote!(<#of as ::scratchy_inference::kernel::Value>::Elem)
                     }
                 };
-                let rows = shape_expr(&stated.rows, &shaped)?;
-                let cols = shape_expr(&stated.cols, &shaped)?;
+                let rows = shape_expr(&decl, &stated.rows, &shaped)?;
+                let cols = shape_expr(&decl, &stated.cols, &shaped)?;
                 (
                     elem,
                     quote!(::scratchy_inference::Extent::new(#rows)),
@@ -1512,13 +1534,25 @@ fn spell(writes: &Ident, op: &Op) -> String {
 }
 
 /// A shape's extent: integers, `+ - * /`, parentheses, `rows(v)` and `cols(v)` of a value the
-/// kernel reads or writes, and `min`, `max`, `round_up`.
-fn shape_expr(e: &Expr, shaped: &dyn Fn(&Ident) -> Result<TokenStream>) -> Result<TokenStream> {
+/// kernel reads or writes, an extent of a state (`s.page`, `s.part[n]`), a const of the
+/// declaration's file, and `min`, `max`, `round_up`, `div_ceil`, `clamp`.
+fn shape_expr(
+    decl: &Decl,
+    e: &Expr,
+    shaped: &dyn Fn(&Ident) -> Result<TokenStream>,
+) -> Result<TokenStream> {
     use syn::BinOp;
     match e {
+        Expr::Field(_) | Expr::Index(_) => decl.of_state(e),
+        Expr::Path(p)
+            if (p.path.get_ident())
+                .is_some_and(|name| *name == name.to_string().to_uppercase()) =>
+        {
+            Ok(quote!(#p))
+        }
         Expr::Lit(lit) if matches!(lit.lit, Lit::Int(_)) => Ok(quote!(#lit)),
         Expr::Paren(inner) => {
-            let inner = shape_expr(&inner.expr, shaped)?;
+            let inner = shape_expr(decl, &inner.expr, shaped)?;
             Ok(quote!((#inner)))
         }
         Expr::Binary(b)
@@ -1527,7 +1561,10 @@ fn shape_expr(e: &Expr, shaped: &dyn Fn(&Ident) -> Result<TokenStream>) -> Resul
                 BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_)
             ) =>
         {
-            let (lhs, rhs) = (shape_expr(&b.left, shaped)?, shape_expr(&b.right, shaped)?);
+            let (lhs, rhs) = (
+                shape_expr(decl, &b.left, shaped)?,
+                shape_expr(decl, &b.right, shaped)?,
+            );
             let op = &b.op;
             Ok(quote!(#lhs #op #rhs))
         }
@@ -1545,13 +1582,17 @@ fn shape_expr(e: &Expr, shaped: &dyn Fn(&Ident) -> Result<TokenStream>) -> Resul
                     let extent = format_ident!("{}", extent.to_uppercase());
                     Ok(quote!(<#of as ::scratchy_inference::kernel::Value>::#extent.get()))
                 }
-                (Some("min" | "max" | "round_up"), [a, b]) => {
-                    let (func, a, b) = (func, shape_expr(a, shaped)?, shape_expr(b, shaped)?);
-                    Ok(quote!(::scratchy_inference::kernel::#func(#a, #b)))
+                (Some("min" | "max" | "round_up" | "div_ceil"), [_, _])
+                | (Some("clamp"), [_, _, _]) => {
+                    let args = (args.iter())
+                        .map(|a| shape_expr(decl, a, shaped))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
                 }
                 _ => Err(Error::new_spanned(
                     call,
-                    "expected `rows(v)`, `cols(v)`, `min`, `max` or `round_up`",
+                    "expected `rows(v)`, `cols(v)`, `min`, `max`, `round_up`, `div_ceil` or \
+                     `clamp`",
                 )),
             }
         }

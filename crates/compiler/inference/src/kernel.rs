@@ -161,3 +161,31 @@ pub const fn next_power_of_two(n: u64) -> u64 {
 pub const fn clamp(n: u64, low: u64, high: u64) -> u64 {
     max(low, min(n, high))
 }
+
+/// One over the square root of `n`, in single precision: an attention's scale from its head's
+/// width, as a kernel compiles it in.
+pub const fn rsqrt(n: u64) -> f64 {
+    assert!(n > 0, "no root of zero");
+    // The root to 30 binary places, its last bit set where places were dropped, so the
+    // conversion rounds it as the exact root would round.
+    let wide = (n as u128) << 60;
+    let root = wide.isqrt();
+    let sticky = (root * root != wide) as u128;
+    let root = (root | sticky) as f32 / (1u64 << 30) as f32;
+    (1.0 / root) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rsqrt;
+
+    /// The const root is the single-precision one, at every head width a config states and
+    /// between.
+    #[test]
+    fn rsqrt_is_the_single_precision_root() {
+        for n in 1..=4096u64 {
+            assert_eq!(rsqrt(n), f64::from(1.0 / (n as f32).sqrt()), "at {n}");
+        }
+        assert_eq!(rsqrt(64), 0.125);
+    }
+}
