@@ -48,6 +48,10 @@ pub struct Store {
 pub struct Bytes(u64);
 
 impl Bytes {
+    pub const fn new(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
     /// The size of one `T`.
     pub const fn of<T>() -> Self {
         Self(core::mem::size_of::<T>() as u64)
