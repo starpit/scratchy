@@ -2,13 +2,15 @@
 //! The buffers Metal holds each kind in, as `state! { stores of … }` emits them: each table
 //! evaluated at a weave, so every kind's parts are held and every shape is the shaders'.
 
-use scratchy_inference::state::{Bytes, Held, Part, Store, Stored};
+use scratchy_inference::state::{Bytes, Held, Hold, Part, Parts, Slot, Store, Stored};
+use scratchy_inference::{Extent, Layers};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_target_metal_kernels::state::{
-    BlocksFacts, BlocksPages, BlocksStores, ContextFacts, ContextStores, KvFacts, KvKeysCodes,
-    KvKeysScales, KvKeysStaged, KvRingFacts, KvRingStores, KvStores, KvWindowFacts, KvWindowStores,
-    LatentFacts, LatentRowLow, LatentStores, PositionsAt, PositionsFacts, RecurrentFacts,
-    RecurrentStores, SeatsFacts, SeatsStores, SlotsFacts, SlotsStores, TokensFacts, TokensStores,
+    Blocks, BlocksFacts, BlocksPages, BlocksStores, ContextFacts, ContextStores, Kv, KvFacts,
+    KvKeysCodes, KvKeysScales, KvKeysStaged, KvRingFacts, KvRingStores, KvStores, KvValuesCodes,
+    KvWindowFacts, KvWindowStores, LatentFacts, LatentRowLow, LatentStores, PositionsAt,
+    PositionsFacts, RecurrentFacts, RecurrentStores, SeatsFacts, SeatsStores, SlotsFacts,
+    SlotsStores, TokensFacts, TokensStores,
 };
 
 type C = Smollm2_135m;
@@ -38,6 +40,7 @@ fn held(parts: &[Part]) -> Vec<(Vec<Buffer>, Vec<Buffer>)> {
 /// smollm2-135m in a step of 8 rows over 2 sequences, paged as main runs it.
 struct Llama;
 impl KvFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
@@ -46,20 +49,25 @@ impl KvFacts for Llama {
     const SEQUENCE_PAGES: u64 = 128;
 }
 impl TokensFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl PositionsFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl SlotsFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl BlocksFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;
 }
 impl SeatsFacts for Llama {
+    const HELD: Slot = Slot::FIRST;
     const SEQUENCES: u64 = 2;
 }
 
@@ -116,6 +124,7 @@ fn a_steps_values_are_u32_rows() {
 /// gemma-3-1b-it's windowed layers: one KV head of 256, held as `Kv` is.
 struct Gemma;
 impl KvWindowFacts for Gemma {
+    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = 26;
     const NUM_KEY_VALUE_HEADS: u64 = 1;
     const HEAD_DIM: u64 = 256;
@@ -140,10 +149,13 @@ fn a_windowed_kv_is_held_as_kv_is() {
 /// glm-4.7-flash: a row of 512 latent lanes and a 64-lane rope key.
 struct Glm;
 impl LatentFacts for Glm {
+    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = 47;
     const KV_LORA_RANK: u64 = 512;
     const QK_ROPE_HEAD_DIM: u64 = 64;
     type Act = half::bf16;
+    const PAGE_ROWS: u64 = 16;
+    const SEQUENCE_PAGES: u64 = 128;
 }
 
 /// The two parts of a latent row are held together, as the row's two halves of 288.
@@ -160,6 +172,7 @@ fn a_latent_row_is_held_as_its_halves() {
 /// qwen3.5-35b-a3b's linear layers, beside a head of two drafts.
 struct Qwen;
 impl RecurrentFacts for Qwen {
+    const HELD: Slot = Slot::FIRST;
     const LINEAR_LAYERS: u64 = 30;
     const GDN_CONV_DIM: u64 = 8192;
     const LINEAR_CONV_KERNEL_DIM: u64 = 4;
@@ -192,6 +205,7 @@ fn a_recurrent_state_is_f32_with_its_lanes() {
 /// A DFlash2 drafter: 8 KV heads of 128 over rows of 2048 hidden values.
 struct Drafter;
 impl KvRingFacts for Drafter {
+    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = 6;
     const NUM_KEY_VALUE_HEADS: u64 = 8;
     const HEAD_DIM: u64 = 128;
@@ -199,6 +213,7 @@ impl KvRingFacts for Drafter {
     type Act = half::bf16;
 }
 impl ContextFacts for Drafter {
+    const HELD: Slot = Slot::FIRST;
     const HIDDEN_SIZE: u64 = 2048;
     const SLIDING_WINDOW: u64 = 2048;
     type Act = half::bf16;
@@ -220,4 +235,57 @@ fn a_drafters_rings_and_context() {
             vec![]
         )]
     );
+}
+
+/// Two kinds woven as an inference weaves them: `Kv`'s buffers, then `Blocks`'s after them.
+struct Two;
+impl KvFacts for Two {
+    const HELD: Slot = Slot::FIRST;
+    const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+    const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+    const HEAD_DIM: u64 = C::HEAD_DIM;
+    type Act = <C as Checkpoint>::Elem;
+    const PAGE_ROWS: u64 = 16;
+    const SEQUENCE_PAGES: u64 = 128;
+}
+impl BlocksFacts for Two {
+    const HELD: Slot = Slot::FIRST.past(<KvStores<Two> as Held>::PARTS);
+    const SEQUENCES: u64 = 2;
+    const SEQUENCE_PAGES: u64 = 128;
+    const PAGE_ROWS: u64 = 16;
+}
+
+/// The slot of each buffer a pool is told of, in the order it is told.
+struct Told(Vec<u8>);
+impl Hold for Told {
+    fn store<S: Stored>(&mut self) {
+        const EACH: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        self.0.push(*S::SLOT.of(&EACH));
+    }
+}
+
+/// A buffer's slot is its place among the inference's: a kind's follow the kinds woven before
+/// it, part by part, a part's kept buffers before its scratch one. A pool is told of them in
+/// that order.
+#[test]
+fn a_buffer_has_one_slot_among_its_inferences() {
+    const EACH: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(*<KvKeysCodes<Two> as Stored>::SLOT.of(&EACH), 0);
+    assert_eq!(*<KvKeysStaged<Two> as Stored>::SLOT.of(&EACH), 2);
+    assert_eq!(*<KvValuesCodes<Two> as Stored>::SLOT.of(&EACH), 3);
+    assert_eq!(*<BlocksPages<Two> as Stored>::SLOT.of(&EACH), 6);
+    let mut told = Told(Vec::new());
+    <KvStores<Two> as Held>::each(&mut told);
+    <BlocksStores<Two> as Held>::each(&mut told);
+    assert_eq!(told.0, EACH);
+}
+
+/// A paged state's sequence holds its pages' rows, each layer its own; a step's value is held
+/// once, whole.
+#[test]
+fn a_kind_says_how_much_of_it_is_held() {
+    assert_eq!(<Kv<Two> as Parts>::ROWS, Extent::new(128 * 16));
+    assert_eq!(<Kv<Two> as Parts>::LAYERS, Layers::new(30));
+    assert_eq!(<Blocks<Two> as Parts>::ROWS, Extent::new(1));
+    assert_eq!(<Blocks<Two> as Parts>::LAYERS, Layers::new(1));
 }

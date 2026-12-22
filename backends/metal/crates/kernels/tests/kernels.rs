@@ -671,23 +671,29 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
 /// fact a kind names is the checkpoint's or the point's.
 struct Weave<W>(std::marker::PhantomData<W>);
 impl<W: Workload> scratchy_target_metal_kernels::state::TokensFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const TOKENS: u64 = W::TOKENS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::PositionsFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const TOKENS: u64 = W::TOKENS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::SlotsFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const TOKENS: u64 = W::TOKENS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const SEQUENCES: u64 = W::SEQUENCES;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
     const PAGE_ROWS: u64 = W::PAGE_ROWS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::SamplingFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const SEQUENCES: u64 = W::SEQUENCES;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
+    const HELD: scratchy_inference::state::Slot = scratchy_inference::state::Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;

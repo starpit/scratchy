@@ -437,8 +437,11 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     let mut elems: Vec<Ident> = Vec::new();
     let mut counts = Vec::new();
     let mut state_impl = quote!();
+    // A step's value is held once, whole.
+    let (mut held_layers, mut held_rows) = (quote!(1), quote!(1));
     if let Some(state) = &decl.state {
         let layers = of_facts(&state.layers, &quote!(F), &mut reads)?;
+        held_layers = layers.clone();
         elems.push(Ident::new(
             &type_name(&state.elem.to_string()),
             state.elem.span(),
@@ -514,6 +517,27 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 quote!(::scratchy_inference::state::#word<#kept<F>>)
             }
         };
+        // The most rows a sequence holds: its pages' where it is paged, else its window.
+        if kind == "Rows" {
+            held_rows = match (state.paging.is_empty(), &state.retention) {
+                (false, _) => quote!(Self::PAGE.get() * Self::SEQUENCE.get()),
+                (
+                    true,
+                    Some(Counted {
+                        count: Some(rows), ..
+                    }),
+                ) => of_facts(rows, &quote!(F), &mut reads)?,
+                (true, _) => {
+                    return Err(Error::new(
+                        name.span(),
+                        format!(
+                            "`{name}` keeps every row and states no `paging`: nothing bounds \
+                             the rows a sequence holds"
+                        ),
+                    ));
+                }
+            };
+        }
         let storage = &state.storage;
         state_impl = quote! {
             impl<F: #facts> ::scratchy_inference::state::State for #name<F> {
@@ -521,8 +545,6 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 type Storage = ::scratchy_inference::state::#storage;
                 type Retention = #retention;
                 type Rollback = #rollback;
-                const LAYERS: ::scratchy_inference::Layers =
-                    ::scratchy_inference::Layers::new(#layers);
             }
         };
     }
@@ -558,6 +580,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         pub trait #facts {
             #(#fact_consts)*
             #(#fact_elems)*
+            /// Where a target's buffers of this kind start among the inference's.
+            const HELD: ::scratchy_inference::state::Slot;
         }
 
         #[doc = #doc]
@@ -565,6 +589,10 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
 
         impl<F: #facts> ::scratchy_inference::state::Parts for #name<F> {
             const PARTS: &'static [&'static [::scratchy_inference::Extent]] = &[#(#table),*];
+            const LAYERS: ::scratchy_inference::Layers =
+                ::scratchy_inference::Layers::new(#held_layers);
+            const ROWS: ::scratchy_inference::Extent =
+                ::scratchy_inference::Extent::new(#held_rows);
         }
 
         #state_impl
@@ -631,6 +659,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let woven = quote!(<F as #facts>);
 
     let (mut stored, mut table, mut held) = (Vec::new(), Vec::new(), Vec::new());
+    let mut each: Vec<TokenStream> = Vec::new();
+    let holds = format_ident!("{name}Stores");
     for (part_at, group) in stores.groups.iter().enumerate() {
         let (part, buffers) = (&group.name, &group.stores);
         for held_part in &group.parts {
@@ -642,6 +672,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
             held.push(quote!(<#name<F>>::#ident));
         }
         let (mut kept, mut scratch) = (Vec::new(), Vec::new());
+        let (mut each_kept, mut each_scratch) = (Vec::new(), Vec::new());
         for store in buffers {
             let ty = Ident::new(
                 &format!(
@@ -676,6 +707,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 #[doc = #doc]
                 pub struct #ty<F>(::core::marker::PhantomData<F>);
                 impl<F: #facts> ::scratchy_inference::state::Stored for #ty<F> {
+                    type Of = #name<F>;
                     type Elem = #elem;
                     const STORE: ::scratchy_inference::state::Store =
                         ::scratchy_inference::state::Store {
@@ -687,6 +719,10 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         life: ::scratchy_inference::state::Life::#life,
                         store: #store_at,
                     };
+                    const SLOT: ::scratchy_inference::state::Slot = #woven::HELD.at(
+                        <#holds<F> as ::scratchy_inference::state::Held>::PARTS,
+                        Self::AT,
+                    );
                 }
             });
             // A part held in one buffer is that buffer, by the part's name alone.
@@ -699,18 +735,27 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 stored.push(quote!(#[doc = #doc] pub type #alone<F> = #ty<F>;));
             }
             let entry = quote!(<#ty<F> as ::scratchy_inference::state::Stored>::STORE);
+            let told = quote!(hold.store::<#ty<F>>(););
             match store.scratch {
-                true => scratch.push(entry),
-                false => kept.push(entry),
+                true => {
+                    scratch.push(entry);
+                    each_scratch.push(told);
+                }
+                false => {
+                    kept.push(entry);
+                    each_kept.push(told);
+                }
             }
         }
+        // A part's kept buffers and then its scratch ones: the order of their slots.
+        each.extend(each_kept);
+        each.extend(each_scratch);
         table.push(quote!(::scratchy_inference::state::Part {
             kept: &[#(#kept),*],
             scratch: &[#(#scratch),*],
         }));
     }
 
-    let holds = format_ident!("{name}Stores");
     let count = held.len();
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
@@ -732,6 +777,10 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 );
                 &[#(#table),*]
             };
+
+            fn each<H: ::scratchy_inference::state::Hold>(hold: &mut H) {
+                #(#each)*
+            }
         }
     })
 }

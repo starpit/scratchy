@@ -123,6 +123,7 @@ pub mod state {
                 latent: [kv_lora_rank],
                 rope: [qk_rope_head_dim],
             },
+            paging: { page: page_rows, sequence: sequence_pages },
             storage: Narrowest,
             retention: All,
             rollback: Truncate,

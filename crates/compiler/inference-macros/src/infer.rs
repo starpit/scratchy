@@ -20,8 +20,9 @@
 //!   forward returns under the names the output takes. An output that takes a value its
 //!   forward does not return does not compile;
 //! - **the type `Chat<C, Q, W, D>`**, implementing `scratchy_inference::Inference`: its step,
-//!   and its region's size, the larger of where the forward's values end and where the
-//!   output's do among them.
+//!   its region's size (the larger of where the forward's values end and where the output's do
+//!   among them), and the buffers the target holds its kinds in, each kind's after the ones
+//!   woven before it: a buffer's place among them is a const of its type (`Stored::SLOT`).
 
 use std::path::PathBuf;
 
@@ -142,6 +143,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let kinds = crate::state::kinds(&models)?;
     let of_point = crate::workload::facts(&kernels_dir)?;
     let mut weaves = Vec::new();
+    // The buffers the target holds each kind in, in the weave's order: the order of their
+    // slots.
+    let mut held: Vec<TokenStream> = Vec::new();
     for facts in &woven {
         let path: syn::Path = syn::parse2(facts.clone())?;
         let last = path.segments.last().map(|last| last.ident.to_string());
@@ -171,12 +175,22 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
             elems.push(quote!(type #elem = <C as #checkpoint>::Elem;));
         }
+        let stores = {
+            let mut stores = path.clone();
+            let last = stores.segments.last_mut().expect("a path has a segment");
+            last.ident = format_ident!("{}Stores", reads.kind);
+            quote!(#stores<Woven<C, W>>)
+        };
         weaves.push(quote! {
             impl<C: #checkpoint, W: #kernels::Workload> #facts for Woven<C, W> {
                 #(#consts)*
                 #(#elems)*
+                const HELD: ::scratchy_inference::state::Slot =
+                    ::scratchy_inference::state::Slot::FIRST
+                        #(.past(<#held as ::scratchy_inference::state::Held>::PARTS))*;
             }
         });
+        held.push(stores);
     }
 
     let module = |within: &[String]| {
@@ -260,6 +274,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
             fn step<L: ::scratchy_inference::kernel::Launch>(launcher: &mut L) {
                 #function::<C, Q, W, D, L>(launcher);
+            }
+
+            fn held<H: ::scratchy_inference::state::Hold>(hold: &mut H) {
+                #(<#held as ::scratchy_inference::state::Held>::each(hold);)*
             }
         }
     })

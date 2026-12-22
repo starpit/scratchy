@@ -2,7 +2,7 @@
 //! `state!`: the `Kv` kind of state, woven with llama's real configs.
 #![cfg(feature = "smollm2-135m")]
 
-use scratchy_inference::state::{All, Narrowest, Parts, Rows, State, Truncate};
+use scratchy_inference::state::{All, Narrowest, Parts, Rows, Slot, State, Truncate};
 use scratchy_inference::{Extent, Layers};
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_models::state::{
@@ -14,6 +14,7 @@ use scratchy_models::state::{
 /// checkpoint.
 struct At<C>(std::marker::PhantomData<C>);
 impl<C: Checkpoint> KvFacts for At<C> {
+    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
@@ -25,15 +26,19 @@ impl<C: Checkpoint> KvFacts for At<C> {
 
 /// A step of 8 rows over 2 sequences.
 impl<C> TokensFacts for At<C> {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl<C> PositionsFacts for At<C> {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl<C> SlotsFacts for At<C> {
+    const HELD: Slot = Slot::FIRST;
     const TOKENS: u64 = 8;
 }
 impl<C> BlocksFacts for At<C> {
+    const HELD: Slot = Slot::FIRST;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;
@@ -47,7 +52,7 @@ const ROW: [Extent; 2] = [Extent::new(3), Extent::new(64)];
 /// smollm2-135m has 30 layers, 3 KV heads and a head of 64.
 #[test]
 fn kv_takes_its_extents_from_what_it_is_woven_with() {
-    assert_eq!(<Woven as State>::LAYERS, Layers::new(30));
+    assert_eq!(<Woven as Parts>::LAYERS, Layers::new(30));
     assert_eq!(Woven::KEYS, ROW);
     assert_eq!(Woven::VALUES, ROW);
     // Its two parts, in order.

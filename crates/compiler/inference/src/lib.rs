@@ -67,6 +67,10 @@ pub trait Inference {
     /// Launch a step: the forward's kernels in order, then the output's.
     fn step<L: kernel::Launch>(launcher: &mut L);
 
+    /// Tell `hold` of every buffer the target holds its kinds in, in the order of their
+    /// [`state::Slot`]s: what a pool is built from.
+    fn held<H: state::Hold>(hold: &mut H);
+
     /// The kernel of every launch of a step, in order: what a build compiles for it.
     fn keys(each: impl FnMut(kernel::Key)) {
         Self::step(&mut kernel::Keys::new(each));
