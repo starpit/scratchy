@@ -15,6 +15,7 @@ use scratchy_target_metal_kernels::attention::{
     AttentionDecodeRowsPartials, AttentionDecodeRowsThen, AttentionDecodeRowsThen3,
     AttentionPrefillNax, AttentionPrefillNaxRoped, AttentionPrefillNaxThen,
     AttentionPrefillNaxThen3, AttentionPrefillNaxThen4, AttentionPrefillNaxThen5,
+    AttentionPrefillSteel, AttentionPrefillSteelThen4, AttentionPrefillSteelThen5,
 };
 use scratchy_target_metal_kernels::elementwise::ResidualAdd;
 use scratchy_target_metal_kernels::embed::{Embed, EmbedY};
@@ -1124,4 +1125,80 @@ const _: () = {
     assert!(!<PrefillUse<64, 64, 17> as Kernel>::REQUIRES);
     assert!(!<RowsUse<64, 1> as Kernel>::REQUIRES);
     assert!(!<PrefillUse<64, 2, 17> as Kernel>::REQUIRES);
+};
+
+/// The same chunk on a chip without the matrix unit, as main's tape for an M1 dispatches a
+/// 64-row chunk: the roping and the attention in the simdgroup body built at a head of 64, two
+/// tiles of 32 rows a query head.
+#[test]
+fn a_chunk_is_attended_in_simdgroup_tiles_without_the_matrix_unit() {
+    type M1 = AppleGpu<13, false>;
+    type W = Weave<Step<64, 1, 128>>;
+    type Q = Rows<64, 576>;
+    type K = Rows<64, 192>;
+    type Roped = Rows<6144, 64>;
+    type Use = AttentionPrefillSteel<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
+    type RopedOnce = AttentionPrefillSteelThen4<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
+    type Attended = AttentionPrefillSteelThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped, M1>;
+    const { assert!(<Use as Kernel>::REQUIRES) };
+    let key = <RopedOnce as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        ("attention_steel_paged", "rope_once_steel_bf16_bd64_bs16")
+    );
+    let key = <Attended as Kernel>::KEY;
+    assert_eq!(
+        (key.library, key.symbol),
+        (
+            "attention_steel_paged",
+            "attention_steel_paged_bf16_bq32_bk16_bd64_wm4_wn1_bs16"
+        )
+    );
+    let names: Vec<&str> = key.constants.iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        [
+            "ATTN_PAGED_HEAD_DIM",
+            "ATTN_PAGED_NUM_Q_HEADS",
+            "ATTN_PAGED_NUM_KV_HEADS",
+            "ATTN_PAGED_SCALE",
+            "ATTN_PAGED_BLOCK_SIZE",
+            "ATTN_PAGED_MAX_BLOCKS_PER_SEQ",
+            "ATTN_PAGED_BLOCKS_PER_CHUNK",
+            "ATTN_PAGED_WINDOW",
+            "ATTN_PAGED_ROT_DIM",
+            "ATTN_PAGED_PAIR_OFF",
+            "ATTN_PAGED_ROPE_ON_READ",
+            "ATTN_PAGED_DEBUG_MODE",
+        ]
+    );
+    assert_eq!(
+        <Attended as Kernel>::GRID,
+        Grid {
+            instances: [2, 9, 1],
+            lanes: [128, 1, 1]
+        }
+    );
+}
+
+/// A chunk of one sequence is the matrix unit's kernel's or the simdgroup kernel's, by the
+/// chip, never both.
+const _: () = {
+    type Steel<const GEN: u32> = AttentionPrefillSteel<
+        Rows<512, 576>,
+        Weave<Step<512, 1, 128>>,
+        Rotary,
+        Rows<512, 192>,
+        Weave<Step<512, 1, 128>>,
+        Rows<512, 192>,
+        Weave<Step<512, 1, 128>>,
+        Weave<Step<512, 1, 128>>,
+        Rows<512, 576>,
+        Rows<512, 192>,
+        Rows<512, 576>,
+        Rows<6144, 64>,
+        AppleGpu<GEN, false>,
+    >;
+    assert!(<Steel<16> as Kernel>::REQUIRES && !<PrefillUse<512, 1, 16> as Kernel>::REQUIRES);
+    assert!(!<Steel<17> as Kernel>::REQUIRES && <PrefillUse<512, 1, 17> as Kernel>::REQUIRES);
 };

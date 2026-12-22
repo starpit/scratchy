@@ -36,7 +36,9 @@
 //!   none has the shape and element of its op's first argument.
 //! - **`symbols`** picks the symbol by the elements of the operands named on the left; the
 //!   elements on the right are `f16`, `bf16` (`half`'s), `f32`, `u32`, `i32`, `i8` or `u8`. A
-//!   use whose elements no line states has no symbol, and the kernel does not claim it.
+//!   source that states a symbol per count picks by it too: `(elem(q), kv.keys[1]) = (bf16, 64)
+//!   => …_bd64` is the symbol at a head of 64. A use no line states has no symbol, and the
+//!   kernel does not claim it.
 //! - **`const`** lists the constants of the kernel's source, each under the name the source
 //!   reads it by. A float literal, a scalar operand, `float(n)` or arithmetic on one of them is
 //!   a float constant; `true` or `false` is a boolean; anything else is an unsigned integer.
@@ -170,10 +172,24 @@ fn parse_states(input: ParseStream) -> Result<Vec<StateOf>> {
 }
 
 struct Symbols {
-    /// The operands whose element types pick the symbol.
-    of: Vec<Ident>,
-    /// Each arm: the element types, then the symbol.
-    arms: Vec<(Vec<Ident>, Ident)>,
+    /// What picks the symbol: each an operand's element, or a count of the use.
+    of: Vec<Picked>,
+    /// Each arm: an element's name or a count for each, then the symbol.
+    arms: Vec<(Vec<Pick>, Ident)>,
+}
+
+/// What a symbol is picked by.
+enum Picked {
+    /// `elem(x)`: an operand's element.
+    Elem(Ident),
+    /// Any other expression: a count of the use.
+    Count(Expr),
+}
+
+/// One arm's value of a [`Picked`].
+enum Pick {
+    Elem(Ident),
+    Count(syn::LitInt),
 }
 
 /// An op of the claimed subtree, over operands and nested ops.
@@ -440,6 +456,13 @@ fn parse_constants(body: ParseStream) -> Result<Vec<Const>> {
 
 /// `elem(x)` → `x`.
 fn elem_of(e: &Expr) -> Result<Ident> {
+    match picked(e) {
+        Picked::Elem(operand) => Ok(operand),
+        Picked::Count(_) => Err(Error::new_spanned(e, "expected `elem(<operand>)`")),
+    }
+}
+
+fn picked(e: &Expr) -> Picked {
     if let Expr::Call(call) = e
         && let Expr::Path(func) = &*call.func
         && func.path.is_ident("elem")
@@ -447,9 +470,9 @@ fn elem_of(e: &Expr) -> Result<Ident> {
         && call.args.len() == 1
         && let Some(operand) = arg.path.get_ident()
     {
-        return Ok(operand.clone());
+        return Picked::Elem(operand.clone());
     }
-    Err(Error::new_spanned(e, "expected `elem(<operand>)`"))
+    Picked::Count(e.clone())
 }
 
 fn parse_symbols(input: ParseStream) -> Result<Symbols> {
@@ -457,35 +480,58 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
         of: Vec::new(),
         arms: Vec::new(),
     };
+    let mut stated: Option<String> = None;
     while !input.is_empty() {
         let lhs: Expr = input.parse()?;
-        let of = match &lhs {
-            Expr::Tuple(t) => t.elems.iter().map(elem_of).collect::<Result<Vec<_>>>()?,
-            other => vec![elem_of(other)?],
+        let of: Vec<Picked> = match &lhs {
+            Expr::Tuple(t) => t.elems.iter().map(picked).collect(),
+            other => vec![picked(other)],
         };
-        if symbols.arms.is_empty() {
-            symbols.of = of;
-        } else if symbols.of != of {
-            return Err(Error::new_spanned(
-                &lhs,
-                "every arm picks by the same operands",
-            ));
+        let spelled = quote!(#lhs).to_string();
+        match &stated {
+            None => {
+                symbols.of = of;
+                stated = Some(spelled);
+            }
+            Some(first) if *first != spelled => {
+                return Err(Error::new_spanned(
+                    &lhs,
+                    "every arm picks by the same elements and counts",
+                ));
+            }
+            Some(_) => {}
         }
         input.parse::<Token![=]>()?;
-        let elems: Vec<Ident> = if input.peek(syn::token::Paren) {
+        let pick = |input: ParseStream| -> Result<Pick> {
+            match input.peek(syn::LitInt) {
+                true => Ok(Pick::Count(input.parse()?)),
+                false => Ok(Pick::Elem(input.parse()?)),
+            }
+        };
+        let picks: Vec<Pick> = if input.peek(syn::token::Paren) {
             let inner;
             parenthesized!(inner in input);
-            Punctuated::<Ident, Token![,]>::parse_terminated(&inner)?
+            Punctuated::<Pick, Token![,]>::parse_terminated_with(&inner, pick)?
                 .into_iter()
                 .collect()
         } else {
-            vec![input.parse()?]
+            vec![pick(input)?]
         };
-        if elems.len() != symbols.of.len() {
-            return Err(Error::new_spanned(&lhs, "one element type per operand"));
+        let fits = picks.len() == symbols.of.len()
+            && (picks.iter().zip(&symbols.of)).all(|pair| {
+                matches!(
+                    pair,
+                    (Pick::Elem(_), Picked::Elem(_)) | (Pick::Count(_), Picked::Count(_))
+                )
+            });
+        if !fits {
+            return Err(Error::new_spanned(
+                &lhs,
+                "an arm states an element for each `elem(..)` and a count for each other",
+            ));
         }
         input.parse::<Token![=>]>()?;
-        symbols.arms.push((elems, input.parse()?));
+        symbols.arms.push((picks, input.parse()?));
         if !input.is_empty() {
             input.parse::<Token![,]>()?;
         }
@@ -1203,19 +1249,28 @@ fn expand_stage(
     // The symbol, by the formats of the operands `symbols` names: the one stated for them, or
     // none.
     let mut symbol_arms = Vec::new();
-    for (elems, symbol) in &stage.symbols.arms {
-        let formats = elems.iter().map(format_of).collect::<Result<Vec<_>>>()?;
+    for (picks, symbol) in &stage.symbols.arms {
+        let picks = (picks.iter())
+            .map(|pick| match pick {
+                Pick::Elem(elem) => format_of(elem),
+                Pick::Count(count) => {
+                    let count: u64 = count.base10_parse()?;
+                    Ok(quote!(#count))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
         let symbol = symbol.to_string();
-        symbol_arms.push(quote!((#(#formats,)*) => (#symbol, true),));
+        symbol_arms.push(quote!((#(#picks,)*) => (#symbol, true),));
     }
     let symbol_of = (stage.symbols.of.iter())
-        .map(|operand| {
-            (decl.value(operand)).map(|ty| {
+        .map(|picked| match picked {
+            Picked::Elem(operand) => (decl.value(operand)).map(|ty| {
                 quote! {
                     <<#ty as ::scratchy_inference::kernel::Value>::Elem
                         as ::scratchy_inference::kernel::Element>::FORMAT
                 }
-            })
+            }),
+            Picked::Count(count) => decl.expr(stage, count),
         })
         .collect::<Result<Vec<_>>>()?;
 

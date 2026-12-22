@@ -456,3 +456,190 @@ scratchy_inference_macros::kernel! {
             of [NAX_TILE_ROW_WARPS * 32, 1, 1],
     },
 }
+
+/// The simdgroup tile: 32 query rows a threadgroup, four warps along them.
+const STEEL_TILE_ROWS: u64 = 32;
+const STEEL_TILE_ROW_WARPS: u64 = 4;
+
+// A prompt's chunk, one sequence's rows, attended in simdgroup tiles on a chip without the
+// matrix unit: the launches of `attention_prefill_nax`, the last two in the tiled body, which
+// the source states a symbol of for each head it is built at.
+scratchy_inference_macros::kernel! {
+    attention_prefill_steel in "rope",
+    symbols: {
+        elem(q) = f16 => rope_append_f16_specialized,
+        elem(q) = bf16 => rope_append_bf16_specialized,
+    },
+    state: {
+        kv: crate::state::Kv => next,
+        positions: crate::state::Positions,
+        slots: crate::state::Slots,
+        blocks: crate::state::Blocks,
+    },
+    claims: {
+        qr = rope(q, positions, table);
+        kr = rope(k, positions, table);
+        next = append(kv, kr, v, slots);
+        attn = attention(qr, next, blocks)
+    },
+    shape: { attn = [rows(q), cols(q)] of elem(q) },
+    scratch: {
+        roped = [
+            max(kv.sequence, div_ceil(rows(q), kv.page)) * kv.keys[0] * kv.page,
+            kv.keys[1]
+        ] of elem(q),
+    },
+    const: {
+        ROPE_HEAD_DIM = kv.keys[1],
+        ROPE_NUM_Q_HEADS = cols(q) / kv.keys[1],
+        ROPE_NUM_KV_HEADS = kv.keys[0],
+        ROPE_ROT_DIM = cols(table),
+        ROPE_BLOCK_SIZE = kv.page,
+        ROPE_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+        ROPE_PAIR_OFF = cols(table) / 2,
+        ROPE_ROPE_ON_READ = 1,
+        ROPE_KV_INT8 = 1,
+    },
+    bind: {
+        q_inout = write qr in q,
+        k_inout = write kr in k,
+        v_inout = read v,
+        cos_sin = read table,
+        positions = read positions.at,
+        slot_mapping = read slots.rows,
+        kv_cache_k = write next.keys.staged,
+        kv_cache_v = write next.values.staged,
+        kv_codes_k @ 16 = write next.keys.codes,
+        kv_scales_k = write next.keys.scales,
+        kv_codes_v = write next.values.codes,
+        kv_scales_v = write next.values.scales,
+    },
+    requires: rows(q) > VERIFY_ROWS
+        && blocks.used[0] == 1
+        && !D::NAX
+        && kv.keys[1] >= CODED_HEAD_MIN
+        && kv.keys[1] <= CODED_HEAD_MAX
+        && next_power_of_two(kv.keys[1]) == kv.keys[1]
+        && kv.page == 16,
+    grid: [rows(q), cols(q) / kv.keys[1], 1] of [kv.keys[1], 1, 1],
+    then in "attention": {
+        symbols: {
+            elem(q) = f16 => kv_stage_f16,
+            elem(q) = bf16 => kv_stage_bf16,
+        },
+        const: {
+            ATTN_HEAD_DIM = kv.keys[1],
+            ATTN_NUM_KV_HEADS = kv.keys[0],
+            ATTN_BLOCK_SIZE = kv.page,
+            ATTN_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_WINDOW: int = 0,
+            ATTN_KV_INT8 = 1,
+        },
+        bind: {
+            cache = write next.keys.staged,
+            block_table = read blocks.pages,
+            seq_used_k = read blocks.used,
+            cu_seqlens_q = read blocks.bounds,
+            slot_mapping = read slots.rows,
+            codes = read next.keys.codes,
+            scales = read next.keys.scales,
+        },
+        grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+    },
+    then in "attention": {
+        symbols: {
+            elem(q) = f16 => kv_stage_f16,
+            elem(q) = bf16 => kv_stage_bf16,
+        },
+        const: {
+            ATTN_HEAD_DIM = kv.keys[1],
+            ATTN_NUM_KV_HEADS = kv.keys[0],
+            ATTN_BLOCK_SIZE = kv.page,
+            ATTN_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_WINDOW: int = 0,
+            ATTN_KV_INT8 = 1,
+        },
+        bind: {
+            cache = write next.values.staged,
+            block_table = read blocks.pages,
+            seq_used_k = read blocks.used,
+            cu_seqlens_q = read blocks.bounds,
+            slot_mapping = read slots.rows,
+            codes = read next.values.codes,
+            scales = read next.values.scales,
+        },
+        grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+    },
+    then in "attention_steel_paged": {
+        symbols: {
+            (elem(q), kv.keys[1]) = (f16, 64) => rope_once_steel_f16_bd64_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 64) => rope_once_steel_bf16_bd64_bs16,
+            (elem(q), kv.keys[1]) = (f16, 128) => rope_once_steel_f16_bd128_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 128) => rope_once_steel_bf16_bd128_bs16,
+            (elem(q), kv.keys[1]) = (f16, 256) => rope_once_steel_f16_bd256_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 256) => rope_once_steel_bf16_bd256_bs16,
+        },
+        const: {
+            ATTN_PAGED_HEAD_DIM = kv.keys[1],
+            ATTN_PAGED_NUM_Q_HEADS = cols(q) / kv.keys[1],
+            ATTN_PAGED_NUM_KV_HEADS = kv.keys[0],
+            ATTN_PAGED_SCALE = rsqrt(kv.keys[1]),
+            ATTN_PAGED_BLOCK_SIZE = kv.page,
+            ATTN_PAGED_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_PAGED_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_PAGED_WINDOW: int = 0,
+            ATTN_PAGED_ROT_DIM = cols(table),
+            ATTN_PAGED_PAIR_OFF = cols(table) / 2,
+            ATTN_PAGED_ROPE_ON_READ = 1,
+            ATTN_PAGED_DEBUG_MODE = 0,
+        },
+        bind: {
+            k_scratch = write roped,
+            block_table = read blocks.pages,
+            k_cache = read next.keys.staged,
+            seq_used_k = read blocks.used,
+            cos_sin = read table,
+        },
+        grid: [div_ceil(kv.keys[0] * kv.page * max(cols(table) / 2, 1), 64), kv.sequence, 1]
+            of [64, 1, 1],
+    },
+    then in "attention_steel_paged": {
+        symbols: {
+            (elem(q), kv.keys[1]) = (f16, 64) => attention_steel_paged_f16_bq32_bk16_bd64_wm4_wn1_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 64) => attention_steel_paged_bf16_bq32_bk16_bd64_wm4_wn1_bs16,
+            (elem(q), kv.keys[1]) = (f16, 128) => attention_steel_paged_f16_bq32_bk32_bd128_wm4_wn1_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 128) => attention_steel_paged_bf16_bq32_bk32_bd128_wm4_wn1_bs16,
+            (elem(q), kv.keys[1]) = (f16, 256) => attention_steel_paged_f16_bq32_bk16_bd256_wm4_wn1_bs16,
+            (elem(q), kv.keys[1]) = (bf16, 256) => attention_steel_paged_bf16_bq32_bk16_bd256_wm4_wn1_bs16,
+        },
+        const: {
+            ATTN_PAGED_HEAD_DIM = kv.keys[1],
+            ATTN_PAGED_NUM_Q_HEADS = cols(q) / kv.keys[1],
+            ATTN_PAGED_NUM_KV_HEADS = kv.keys[0],
+            ATTN_PAGED_SCALE = rsqrt(kv.keys[1]),
+            ATTN_PAGED_BLOCK_SIZE = kv.page,
+            ATTN_PAGED_MAX_BLOCKS_PER_SEQ = kv.sequence,
+            ATTN_PAGED_BLOCKS_PER_CHUNK = CHUNK_PAGES,
+            ATTN_PAGED_WINDOW: int = 0,
+            ATTN_PAGED_ROT_DIM = cols(table),
+            ATTN_PAGED_PAIR_OFF = cols(table) / 2,
+            ATTN_PAGED_ROPE_ON_READ = 1,
+            ATTN_PAGED_DEBUG_MODE = 0,
+        },
+        bind: {
+            O = write attn,
+            Q = read qr,
+            cu_seqlens_q = read blocks.bounds,
+            seq_used_k = read blocks.used,
+            block_table = read blocks.pages,
+            k_cache = read next.keys.staged,
+            v_cache = read next.values.staged,
+            k_scratch = read roped,
+            span_ids = read blocks.spans,
+        },
+        grid: [div_ceil(rows(q), STEEL_TILE_ROWS), cols(q) / kv.keys[1], blocks.used[0]]
+            of [STEEL_TILE_ROW_WARPS * 32, 1, 1],
+    },
+}
