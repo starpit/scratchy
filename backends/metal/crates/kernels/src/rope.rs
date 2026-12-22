@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The kernels of `shaders/rope.metal`.
 
+use crate::state::CHUNK_PAGES;
 use crate::{CODED_HEAD_MAX, CODED_HEAD_MIN};
 
 // A step's rows roped and appended: the queries and keys rotated in place at each row's
@@ -12,7 +13,11 @@ scratchy_inference_macros::kernel! {
         elem(q) = f16 => rope_append_f16_specialized,
         elem(q) = bf16 => rope_append_bf16_specialized,
     },
-    state: { kv: scratchy_models::state::Kv => next },
+    state: {
+        kv: crate::state::Kv => next,
+        positions: crate::state::Positions,
+        slots: crate::state::Slots,
+    },
     claims: {
         qr = rope(q, positions, table);
         kr = rope(k, positions, table);
@@ -24,7 +29,7 @@ scratchy_inference_macros::kernel! {
         ROPE_NUM_KV_HEADS = kv.keys[0],
         ROPE_ROT_DIM = cols(table),
         ROPE_BLOCK_SIZE = kv.page,
-        ROPE_BLOCKS_PER_CHUNK = kv.chunk,
+        ROPE_BLOCKS_PER_CHUNK = CHUNK_PAGES,
         ROPE_PAIR_OFF = cols(table) / 2,
         ROPE_KV_INT8 = 1,
     },
@@ -33,8 +38,8 @@ scratchy_inference_macros::kernel! {
         k_inout = write kr in k,
         v_inout = read v,
         cos_sin = read table,
-        positions = read positions,
-        slot_mapping = read slots,
+        positions = read positions.at,
+        slot_mapping = read slots.rows,
         kv_cache_k = write next.keys.staged,
         kv_cache_v = write next.values.staged,
         kv_codes_k @ 16 = write next.keys.codes,

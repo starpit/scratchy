@@ -10,6 +10,7 @@ pub mod gemm;
 pub mod rmsnorm;
 pub mod rope;
 pub mod silu_mul;
+pub mod state;
 
 scratchy_inference_macros::device! {
     AppleGpu<const GEN: u32, const ULTRA: bool> {

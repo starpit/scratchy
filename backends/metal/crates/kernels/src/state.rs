@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The buffers Metal's kernels hold each kind of state in, and each value the host writes a
+//! step: one `state!` per kind, which also names the kind here. The layouts are the shaders'
+//! own, so they are stated beside the kernels that read them.
+
+/// The pages of one chunk of a paged store: a paged buffer is bound as the table of its chunks.
+pub const CHUNK_PAGES: u64 = 128;
+
+// A KV row is kept coded (`shaders/kv_int8.h`): a head's `head_dim` codes and the one scale
+// they share. A layer's kernels also hold the rows a step reads at the activations' element,
+// which the next layer overwrites.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Kv {
+        keys: {
+            codes: [num_key_value_heads, head_dim] of i8,
+            scales: [num_key_value_heads] of f32,
+            scratch staged: [num_key_value_heads, head_dim] of act,
+        },
+        values: {
+            codes: [num_key_value_heads, head_dim] of i8,
+            scales: [num_key_value_heads] of f32,
+            scratch staged: [num_key_value_heads, head_dim] of act,
+        },
+    }
+}
+
+// A windowed KV cache is held as `Kv` is: the same pages of the same coded rows.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::KvWindow {
+        keys: {
+            codes: [num_key_value_heads, head_dim] of i8,
+            scales: [num_key_value_heads] of f32,
+            scratch staged: [num_key_value_heads, head_dim] of act,
+        },
+        values: {
+            codes: [num_key_value_heads, head_dim] of i8,
+            scales: [num_key_value_heads] of f32,
+            scratch staged: [num_key_value_heads, head_dim] of act,
+        },
+    }
+}
+
+// A latent row is the latent then the rope key, never coded, held as its two halves
+// (`shaders/mla.metal`: lane `e` of a row is in the low half when `e < HALF`).
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Latent {
+        row = latent + rope: {
+            low: [(kv_lora_rank + qk_rope_head_dim) / 2] of act,
+            high: [(kv_lora_rank + qk_rope_head_dim) / 2] of act,
+        },
+    }
+}
+
+// A recurrent state is `f32` (`shaders/gdn_state.h`): a sequence's conv ring and its matrix,
+// each at its seat. A draft lane keeps a conv ring for each of a step's drafts and the one
+// before them, and the two areas of records a later step replays the matrix from, one record a
+// row: its conv output and each value head's two gates.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Recurrent {
+        conv: {
+            ring: [gdn_conv_dim, linear_conv_kernel_dim - 1] of f32,
+            checkpoints: [spec_drafts + 1, gdn_conv_dim, linear_conv_kernel_dim - 1] of f32,
+        },
+        ssm: {
+            matrix: [linear_num_value_heads, linear_value_head_dim, linear_key_head_dim] of f32,
+            records: [2 * (spec_drafts + 1), gdn_conv_dim + 2 * linear_num_value_heads] of f32,
+        },
+    }
+}
+
+// A drafter's rings (`shaders/dflash2.metal`), at the activations' element: a sequence's
+// `sliding_window` rows of each, the keys head by head and the values a head's lanes by row.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::KvRing {
+        keys: { ring: [num_key_value_heads, head_dim] of act },
+        values: { ring: [num_key_value_heads, head_dim] of act },
+    }
+}
+
+// A drafter's context rows, coded: a row's values at four bits each, and a scale and a minimum
+// for every 64 of them.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Context {
+        rows: {
+            codes: [hidden_size / 2] of u8,
+            groups: [hidden_size / 64, 2] of f16,
+        },
+    }
+}
+
+// What the host writes each step.
+
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Tokens {
+        ids: { ids: [tokens] of u32 },
+    }
+}
+
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Positions {
+        at: { rows: [tokens] of u32 },
+    }
+}
+
+// A row's slot is its page times the page's rows, plus its place in the page.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Slots {
+        rows: { mapping: [tokens] of u32 },
+    }
+}
+
+// A sequence's pages, `sequence_pages` to each; its rows used; and the step's bounds.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Blocks {
+        pages: { table: [sequences, sequence_pages] of u32 },
+        used: { rows: [sequences] of u32 },
+        bounds: { rows: [sequences + 1] of u32 },
+    }
+}
+
+// A sequence's seat, what it starts from and what it saves are one record of six
+// (`shaders/gdn_state.h`'s `GdnSeqSlots`), beside the step's code for it.
+scratchy_inference_macros::state! {
+    stores of scratchy_models::state::Seats {
+        record = seat + from + saves: {
+            indices: [sequences, 6] of i32,
+            step: [sequences] of u32,
+        },
+    }
+}

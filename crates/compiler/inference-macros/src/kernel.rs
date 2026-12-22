@@ -51,14 +51,17 @@
 //!   and after `of` the lanes each instance runs (`[rows(x), 1, 1] of [THREADS, 1, 1]`: one
 //!   group of `THREADS` threads a row). An axis left out is 1, and a kernel whose instance is
 //!   one program states no lanes: `grid: [1]`.
-//! - **`state`**, optional: `kv: path::Kv` says the operand `kv` is a state of the kind `Kv`, as
-//!   `state!` emits it; `kv: path::Kv => next` also says the claim's `next` is that state a
-//!   step on, in the same buffers. The kernel binds the state's buffers by the names its
-//!   declaration gives them, `read kv.keys.codes` or `write next.keys.codes`, each the type
-//!   `state!` emits for it (`KvKeysCodes`): a state with no such buffer does not compile here.
-//!   In an expression `kv.keys[1]` is an extent of a part and `kv.page` a unit of its paging.
-//!   The kernel's type takes what the state is woven with (`KvAt: KvFacts`) where a value
-//!   operand's type would stand, and its `STORES` lists each buffer it binds.
+//! - **`state`**, optional: `kv: path::Kv` says the operand `kv` is of the kind `Kv`, as
+//!   `state!` declares it: a state, or a value the host writes each step (`positions:
+//!   path::Positions`). `kv: path::Kv => next` also says the claim's `next` is that state a step
+//!   on, in the same buffers. The path is the target's own, where it states the buffers it
+//!   holds the kind in (`state! { stores of … }`). The kernel binds those buffers by the names
+//!   that declaration gives them, `read kv.keys.codes` or `write next.keys.codes`, each the
+//!   type `state!` emits for it (`KvKeysCodes`), and a part held in one buffer by the part
+//!   alone, `read positions.at`: a kind with no such buffer does not compile here. In an
+//!   expression `kv.keys[1]` is an extent of a part and `kv.page` a unit of its paging. The
+//!   kernel's type takes what the kind is woven with (`KvAt: KvFacts`) where a value operand's
+//!   type would stand, and its `STORES` lists each buffer it binds.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **`scratch`**, optional: `partials = [rows, cols] of f32` is a value of the kernel's own,
 //!   outside the claim, which one of its launches writes and a later one reads.
@@ -128,9 +131,10 @@ impl StateOf {
         self.beside(&format!("{}Facts", self.kind_name()))
     }
 
-    /// A buffer's type, as `state!` names it.
-    fn store(&self, part: &Ident, store: &Ident) -> syn::Path {
-        let (part, store) = (type_name(&part.to_string()), type_name(&store.to_string()));
+    /// A buffer's type, as `state!` names it. A part held in one buffer is named alone.
+    fn store(&self, part: &Ident, store: Option<&Ident>) -> syn::Path {
+        let part = type_name(&part.to_string());
+        let store = store.map_or(String::new(), |store| type_name(&store.to_string()));
         self.beside(&format!("{}{part}{store}", self.kind_name()))
     }
 }
@@ -205,7 +209,7 @@ struct Bind {
     role: Role,
     operand: Ident,
     /// `operand.part.store`: the buffer of a state it binds, where the operand is one.
-    store: Option<(Ident, Ident)>,
+    store: Option<(Ident, Option<Ident>)>,
 }
 
 /// `y = [rows, cols] of elem(x)`: a written value's extents and whose element it has.
@@ -602,15 +606,22 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
             true => {
                 input.parse::<Token![.]>()?;
                 let part: Ident = input.parse()?;
-                input.parse::<Token![.]>()?;
-                Some((part, input.parse()?))
+                let buffer = match input.peek(Token![.]) {
+                    true => {
+                        input.parse::<Token![.]>()?;
+                        Some(input.parse()?)
+                    }
+                    false => None,
+                };
+                Some((part, buffer))
             }
             false => None,
         };
         if store.is_some() && (input.peek(Token![in]) || input.peek(Token![+])) {
             return Err(Error::new(
                 operand.span(),
-                "a state's buffer is bound `read s.part.buffer` or `write s.part.buffer`",
+                "a state's buffer is bound `read s.part.buffer` or `write s.part.buffer`, or by \
+                 `s.part` alone where the part is held in one",
             ));
         }
         let role = match (role.to_string().as_str(), input.peek(Token![in])) {
@@ -1093,10 +1104,12 @@ pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
         "bf16" => Ok(quote!(::half::bf16)),
         "f32" => Ok(quote!(f32)),
         "u32" => Ok(quote!(u32)),
+        "i32" => Ok(quote!(i32)),
         "i8" => Ok(quote!(i8)),
+        "u8" => Ok(quote!(u8)),
         _ => Err(Error::new(
             elem.span(),
-            "an element is `f16`, `bf16`, `f32`, `u32` or `i8`",
+            "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`",
         )),
     }
 }
@@ -1197,7 +1210,7 @@ fn expand_stage(
             let state = decl.state(operand)?;
             let at = decl.index(&state.operand)?;
             let (woven, _) = decl.generic(&state.operand, Operand::State)?;
-            let ty = state.store(part, store);
+            let ty = state.store(part, store.as_ref());
             let role = match role {
                 Role::Read => quote!(Read),
                 _ => quote!(Write),

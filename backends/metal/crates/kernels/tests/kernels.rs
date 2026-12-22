@@ -435,19 +435,24 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
 }
 
 /// What an inference weaves `Kv` with at smollm2-135m, paged as main runs it: pages of 16 rows,
-/// chunks of 128 pages, 128 pages a sequence.
+/// 128 pages a sequence, in a step of eight rows.
 struct Woven;
-impl scratchy_models::state::KvFacts for Woven {
+impl scratchy_target_metal_kernels::state::PositionsFacts for Woven {
+    const TOKENS: u64 = 8;
+}
+impl scratchy_target_metal_kernels::state::SlotsFacts for Woven {
+    const TOKENS: u64 = 8;
+}
+impl scratchy_target_metal_kernels::state::KvFacts for Woven {
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     type Act = <C as Checkpoint>::Elem;
     const PAGE_ROWS: u64 = 16;
-    const CHUNK_PAGES: u64 = 128;
     const SEQUENCE_PAGES: u64 = 128;
 }
 
-/// A step of eight rows: each projection's output, and what the host states of each row.
+/// A step of eight rows: each projection's output.
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
 impl<const COLS: u64, E> Value for Rows8<COLS, E> {
     type Elem = E;
@@ -472,8 +477,8 @@ impl Value for Rotary {
 fn eight_rows_roped_and_appended() {
     type Q = Rows8<576, Act>;
     type K = Rows8<192, Act>;
-    type Ids = Rows8<1, u32>;
-    type Use = RopeAppend<Q, Ids, Rotary, K, Woven, K, Ids, Q, K, D>;
+    // The positions, the state and the slots are kinds: each takes what it is woven with.
+    type Use = RopeAppend<Q, Woven, Rotary, K, Woven, K, Woven, Q, K, D>;
     let key = <Use as Kernel>::KEY;
     assert_eq!(
         (key.library, key.symbol),
@@ -505,24 +510,27 @@ fn eight_rows_roped_and_appended() {
     );
     // A head of 64 is one the int8 store codes.
     const { assert!(<Use as Kernel>::REQUIRES) };
-    // The state is the fifth operand. Its staged rows at 6 and 7, then from 16 the keys' codes
+    // The positions are the second operand and the slots the seventh, each read in its one
+    // buffer. The state is the fifth: its staged rows at 6 and 7, then from 16 the keys' codes
     // and scales and the values'.
-    let store = |name, index, part, life, store| StoreBinding {
+    let store = |name, index, operand, part, life, store, role| StoreBinding {
         name,
         index,
-        operand: 4,
+        operand,
         at: At { part, life, store },
-        role: Role::Write,
+        role,
     };
     assert_eq!(
         <Use as Kernel>::STORES,
         [
-            store("kv_cache_k", 6, 0, Life::Scratch, 0),
-            store("kv_cache_v", 7, 1, Life::Scratch, 0),
-            store("kv_codes_k", 16, 0, Life::Kept, 0),
-            store("kv_scales_k", 17, 0, Life::Kept, 1),
-            store("kv_codes_v", 18, 1, Life::Kept, 0),
-            store("kv_scales_v", 19, 1, Life::Kept, 1),
+            store("positions", 4, 1, 0, Life::Kept, 0, Role::Read),
+            store("slot_mapping", 5, 6, 0, Life::Kept, 0, Role::Read),
+            store("kv_cache_k", 6, 4, 0, Life::Scratch, 0, Role::Write),
+            store("kv_cache_v", 7, 4, 1, Life::Scratch, 0, Role::Write),
+            store("kv_codes_k", 16, 4, 0, Life::Kept, 0, Role::Write),
+            store("kv_scales_k", 17, 4, 0, Life::Kept, 1, Role::Write),
+            store("kv_codes_v", 18, 4, 1, Life::Kept, 0, Role::Write),
+            store("kv_scales_v", 19, 4, 1, Life::Kept, 1, Role::Write),
         ]
     );
     // The queries and the keys are rotated where they lie.

@@ -3,10 +3,18 @@
 
 use crate::Layers;
 
+/// What a forward takes beside its weights, as `state!` emits it: a state, or a value the host
+/// writes each step. Its parts, by shape. It says nothing of the buffers that hold them: those
+/// are each target's own ([`Held`]).
+pub trait Parts {
+    /// Each part's shape, in the declaration's order: one row's for [`Rows`], the whole value's
+    /// for [`Fixed`] and for a step's value.
+    const PARTS: &'static [&'static [crate::Extent]];
+}
+
 /// A state's type: what `state!` emits one of per kind of state. A forward takes and returns its
-/// states; the pool is sized from these tables, and the scheduler reads their retention and
-/// rollback.
-pub trait State {
+/// states, and the scheduler reads their retention and rollback.
+pub trait State: Parts {
     /// Whether it grows by rows or is one fixed value per sequence.
     type Kind: Kind;
     /// How its elements are stored.
@@ -17,15 +25,18 @@ pub trait State {
     type Rollback: Rollback;
     /// How many layers each hold one.
     const LAYERS: Layers;
-    /// Its parts, in the declaration's order.
+}
+
+/// The buffers one target holds a kind in: what `state!` emits for a target's `stores of` that
+/// kind. The pool is sized from this table.
+pub trait Held {
+    /// The buffers of each part, in this declaration's order.
     const PARTS: &'static [Part];
 }
 
-/// One part of a state: one row's shape for [`Rows`], the whole value's for [`Fixed`], and the
-/// buffers it is held in.
+/// The buffers one part is held in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Part {
-    pub shape: &'static [crate::Extent],
     /// The buffers that keep it from one step to the next, each layer its own: what the pool is
     /// sized from.
     pub kept: &'static [Store],
@@ -62,8 +73,8 @@ impl Bytes {
     }
 }
 
-/// One buffer of a state's part, as a type: `state!` emits one per buffer a part states, and a
-/// kernel that binds the buffer names it.
+/// One buffer of a part, as a type: `state!` emits one per buffer a target states, and a kernel
+/// that binds the buffer names it.
 pub trait Stored {
     /// What one element is stored as.
     type Elem;
@@ -72,7 +83,7 @@ pub trait Stored {
     const AT: At;
 }
 
-/// Which buffer of a state: its part's place in [`State::PARTS`], and its own among that part's
+/// Which buffer of a kind: its part's place in [`Held::PARTS`], and its own among that part's
 /// [`Part::kept`] or [`Part::scratch`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct At {

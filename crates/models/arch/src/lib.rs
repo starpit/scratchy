@@ -10,33 +10,86 @@ pub mod state {
     scratchy_inference_macros::state! {
         Kv: Rows {
             layers: num_hidden_layers,
-            // A row is kept coded: a head's `head_dim` codes and the one scale they share. A
-            // layer's kernels also hold the rows a step reads at the activations' element,
-            // which the next layer overwrites.
+            elem: act,
             parts: {
-                keys: [num_key_value_heads, head_dim] {
-                    codes: [num_key_value_heads, head_dim] of i8,
-                    scales: [num_key_value_heads] of f32,
-                    scratch staged: [num_key_value_heads, head_dim] of act,
-                },
-                values: [num_key_value_heads, head_dim] {
-                    codes: [num_key_value_heads, head_dim] of i8,
-                    scales: [num_key_value_heads] of f32,
-                    scratch staged: [num_key_value_heads, head_dim] of act,
-                },
+                keys: [num_key_value_heads, head_dim],
+                values: [num_key_value_heads, head_dim],
             },
-            paging: { page: page_rows, chunk: chunk_pages, sequence: sequence_pages },
+            paging: { page: page_rows, sequence: sequence_pages },
             storage: Narrowest,
             retention: All,
             rollback: Truncate,
         }
     }
 
-    // A sliding-window KV cache: `Kv`'s rows, of which a layer attends to the last
-    // `sliding_window`.
+    // What the host writes each step. A kind states its parts' shapes; the buffers a target's
+    // kernels read them in are that target's.
+
+    // The step's token ids, one a row: what a text forward takes, and what sampling returns.
+    scratchy_inference_macros::state! {
+        Tokens: Step { parts: { ids: [tokens] } }
+    }
+
+    // Each row's position in its sequence.
+    scratchy_inference_macros::state! {
+        Positions: Step { parts: { at: [tokens] } }
+    }
+
+    // Where a `Rows` state takes each row of the step: its row among the state's own.
+    scratchy_inference_macros::state! {
+        Slots: Step { parts: { rows: [tokens] } }
+    }
+
+    // Where each sequence of the step keeps what is its own and unpaged, a `Fixed` state or a
+    // ring: its seat, what it starts the step from (its seat as it stands, nothing, or one of
+    // its checkpoints), and the two checkpoints the step saves.
+    scratchy_inference_macros::state! {
+        Seats: Step {
+            parts: {
+                seat: [sequences],
+                from: [sequences],
+                saves: [sequences, 2],
+            },
+        }
+    }
+
+    // What each sequence of the step holds of a `Rows` state: its pages in order, how many rows
+    // of them it has written, and which rows of the step are its own (sequence `s` has the
+    // rows from `bounds[s]` to `bounds[s + 1]`).
+    scratchy_inference_macros::state! {
+        Blocks: Step {
+            parts: {
+                pages: [sequences, sequence_pages],
+                used: [sequences],
+                bounds: [sequences + 1],
+            },
+        }
+    }
+
+    // A sliding-window KV cache: `Kv`'s rows and pages, of which a layer attends to the last
+    // `sliding_window`. A page wholly behind the window is given back and its place in the
+    // sequence's pages left empty.
     scratchy_inference_macros::state! {
         KvWindow: Rows {
             layers: num_hidden_layers,
+            elem: act,
+            parts: {
+                keys: [num_key_value_heads, head_dim],
+                values: [num_key_value_heads, head_dim],
+            },
+            paging: { page: page_rows, sequence: sequence_pages },
+            storage: Narrowest,
+            retention: Last(sliding_window),
+            rollback: Truncate,
+        }
+    }
+
+    // A ring of the last `sliding_window` rows, a sequence's own and unpaged: the row of position
+    // `p` lies at `p % sliding_window`. A DFlash2 drafter's keys and values.
+    scratchy_inference_macros::state! {
+        KvRing: Rows {
+            layers: num_hidden_layers,
+            elem: act,
             parts: {
                 keys: [num_key_value_heads, head_dim],
                 values: [num_key_value_heads, head_dim],
@@ -52,6 +105,7 @@ pub mod state {
     scratchy_inference_macros::state! {
         Latent: Rows {
             layers: num_hidden_layers,
+            elem: act,
             parts: {
                 latent: [kv_lora_rank],
                 rope: [qk_rope_head_dim],
@@ -68,6 +122,7 @@ pub mod state {
     scratchy_inference_macros::state! {
         Context: Rows {
             layers: 1,
+            elem: act,
             parts: {
                 rows: [hidden_size],
             },
@@ -84,6 +139,7 @@ pub mod state {
     scratchy_inference_macros::state! {
         Recurrent: Fixed {
             layers: linear_layers,
+            elem: act,
             parts: {
                 conv: [gdn_conv_dim, linear_conv_kernel_dim - 1],
                 ssm: [linear_num_value_heads, linear_value_head_dim, linear_key_head_dim],

@@ -10,12 +10,13 @@
 ))]
 
 use scratchy_inference::state::{
-    All, Checkpoints, Count, Fixed, Last, Narrowest, Part, Rows, State, Truncate, Whole, Window,
+    All, Checkpoints, Count, Fixed, Last, Narrowest, Parts, Rows, State, Truncate, Whole, Window,
 };
 use scratchy_inference::{Extent, Layers};
 use scratchy_models::state::{
-    Context, ContextFacts, ContextWindow, Kv, KvFacts, KvWindow, KvWindowFacts, KvWindowWindow,
-    Latent, LatentFacts, Recurrent, RecurrentCheckpoints, RecurrentFacts,
+    Context, ContextFacts, ContextWindow, Kv, KvFacts, KvRing, KvRingFacts, KvRingWindow, KvWindow,
+    KvWindowFacts, KvWindowWindow, Latent, LatentFacts, Recurrent, RecurrentCheckpoints,
+    RecurrentFacts,
 };
 
 mod gemma3 {
@@ -42,10 +43,14 @@ impl<T> Is<T> for T {}
 struct At<C>(std::marker::PhantomData<C>);
 
 impl<C: gemma3::Checkpoint> KvWindowFacts for At<C> {
+    type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
+    // The paging main runs it at: pages of 16 rows, 128 pages a sequence.
+    const PAGE_ROWS: u64 = 16;
+    const SEQUENCE_PAGES: u64 = 128;
 }
 
 /// gemma-3-1b-it: 26 layers, 1 KV head of 256, a window of 512 rows.
@@ -64,6 +69,7 @@ fn a_windowed_kv_keeps_its_last_rows() {
 }
 
 impl<C: glm4_moe_lite::Checkpoint> LatentFacts for At<C> {
+    type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const KV_LORA_RANK: u64 = C::KV_LORA_RANK;
     const QK_ROPE_HEAD_DIM: u64 = C::QK_ROPE_HEAD_DIM;
@@ -76,27 +82,13 @@ fn a_latent_cache_is_one_row_of_two_parts() {
     assert_eq!(<S as State>::LAYERS, Layers::new(47));
     const LATENT: [Extent; 1] = [Extent::new(512)];
     const ROPE: [Extent; 1] = [Extent::new(64)];
-    assert_eq!(
-        <S as State>::PARTS,
-        [
-            // The latent state's buffers are not stated yet: its carrier is not rebuilt.
-            Part {
-                shape: &LATENT,
-                kept: &[],
-                scratch: &[],
-            },
-            Part {
-                shape: &ROPE,
-                kept: &[],
-                scratch: &[],
-            }
-        ]
-    );
+    assert_eq!(<S as Parts>::PARTS, [&LATENT[..], &ROPE[..]]);
     same::<<S as State>::Retention, All>();
     same::<<S as State>::Storage, Narrowest>();
 }
 
 impl<C: qwen3_5_moe::Checkpoint> RecurrentFacts for At<C> {
+    type Act = C::Elem;
     // Every `full_attention_interval`-th layer attends; the rest are linear.
     const LINEAR_LAYERS: u64 =
         C::NUM_HIDDEN_LAYERS - C::NUM_HIDDEN_LAYERS / C::FULL_ATTENTION_INTERVAL;
@@ -136,9 +128,8 @@ impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
     type Act = C::Elem;
-    // The paging main runs it at: pages of 16 rows, chunks of 128 pages, 128 pages a sequence.
+    // The paging main runs it at: pages of 16 rows, 128 pages a sequence.
     const PAGE_ROWS: u64 = 16;
-    const CHUNK_PAGES: u64 = 128;
     const SEQUENCE_PAGES: u64 = 128;
 }
 
@@ -154,7 +145,8 @@ fn an_mtp_heads_kv_is_the_kv_kind() {
 
 struct Dflash<C>(std::marker::PhantomData<C>);
 
-impl<C: dflash2::Checkpoint> KvWindowFacts for Dflash<C> {
+impl<C: dflash2::Checkpoint> KvRingFacts for Dflash<C> {
+    type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
@@ -162,6 +154,7 @@ impl<C: dflash2::Checkpoint> KvWindowFacts for Dflash<C> {
 }
 
 impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
+    type Act = C::Elem;
     const HIDDEN_SIZE: u64 = C::HIDDEN_SIZE;
     const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
 }
@@ -172,9 +165,9 @@ impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
 #[test]
 fn a_dflash2_drafter_keeps_rings_and_a_context_window() {
     type F = Dflash<dflash2::Qwen3_6_35bA3bDflash2>;
-    assert_eq!(<KvWindow<F> as State>::LAYERS, Layers::new(6));
-    assert_eq!(KvWindow::<F>::KEYS, [Extent::new(8), Extent::new(128)]);
-    assert_eq!(<KvWindowWindow<F> as Window>::ROWS, Extent::new(2048));
+    assert_eq!(<KvRing<F> as State>::LAYERS, Layers::new(6));
+    assert_eq!(KvRing::<F>::KEYS, [Extent::new(8), Extent::new(128)]);
+    assert_eq!(<KvRingWindow<F> as Window>::ROWS, Extent::new(2048));
 
     assert_eq!(<Context<F> as State>::LAYERS, Layers::new(1));
     assert_eq!(Context::<F>::ROWS, [Extent::new(2048)]);
