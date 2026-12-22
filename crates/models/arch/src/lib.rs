@@ -4,10 +4,9 @@
 //! features. Each arch's configs are Rust types here (`checkpoint!`), one per config, under its
 //! feature.
 
-/// The llama arch.
-pub mod llama {
-    scratchy_inference_macros::checkpoint!("llama");
-
+/// The kinds of state a forward takes and returns, one `state!` each. A kind is no arch's: the
+/// inference that takes one weaves it in with its checkpoint, quant and workload.
+pub mod state {
     scratchy_inference_macros::state! {
         Kv: Rows {
             layers: num_hidden_layers,
@@ -20,4 +19,9 @@ pub mod llama {
             rollback: Truncate,
         }
     }
+}
+
+/// The llama arch.
+pub mod llama {
+    scratchy_inference_macros::checkpoint!("llama");
 }

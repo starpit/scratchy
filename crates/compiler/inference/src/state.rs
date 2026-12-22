@@ -3,8 +3,9 @@
 
 use crate::Layers;
 
-/// A state's type: what `state!` emits one of per declaration. A forward takes and returns its
-/// states; the pool is sized from these, and the scheduler reads their retention and rollback.
+/// A state's type: what `state!` emits one of per kind of state. A forward takes and returns its
+/// states; the pool is sized from these tables, and the scheduler reads their retention and
+/// rollback.
 pub trait State {
     /// Whether it grows by rows or is one fixed value per sequence.
     type Kind: Kind;
@@ -16,6 +17,14 @@ pub trait State {
     type Rollback: Rollback;
     /// How many layers each hold one.
     const LAYERS: Layers;
+    /// Its parts, in the declaration's order.
+    const PARTS: &'static [Part];
+}
+
+/// One part of a state: one row's shape for [`Rows`], the whole value's for [`Fixed`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    pub shape: &'static [crate::Extent],
 }
 
 /// [`State::Kind`]: [`Rows`] or [`Fixed`].

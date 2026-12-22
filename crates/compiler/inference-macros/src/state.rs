@@ -16,11 +16,17 @@
 //! }
 //! ```
 //!
-//! `Kv` becomes `Kv<C>`, a type over the arch's `Checkpoint` (the trait in scope where the macro
-//! is invoked) implementing `scratchy_inference::state::State`. Its kind, storage, retention
-//! and rollback are the vocabulary types of that module. Each part's shape (one row's for
-//! `Rows`, the whole value's for `Fixed`) is a const named after the part. In `layers` and in a
-//! shape, a bare name is a const of the checkpoint, `C::NAME`.
+//! One invocation per KIND of state, not per arch: every forward that takes a KV cache takes
+//! the one `Kv`.
+//!
+//! It emits what an inference weaves in, independent of any arch:
+//! - `KvFacts`, a trait with one const per bare name the declaration is written in
+//!   (`NUM_HIDDEN_LAYERS`, `NUM_KEY_VALUE_HEADS`, `HEAD_DIM`). The type that weaves the state
+//!   into an inference supplies them, from the checkpoint, the quant and the workload;
+//! - `Kv<F: KvFacts>`, implementing `scratchy_inference::state::State`: its kind, storage,
+//!   retention and rollback as the vocabulary types of that module, its layers, and the table
+//!   of its parts' shapes (one row's for `Rows`, the whole value's for `Fixed`), which the pool
+//!   is sized from. Each part's shape is also a const named after the part.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -133,55 +139,80 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         rollback,
         ..
     } = &decl;
-    let layers = of_checkpoint(&decl.layers)?;
-    let doc = format!("The state `{name}`, of a checkpoint `C`.");
+    // The names the declaration is written in: what the state reads of whatever it is woven
+    // with.
+    let mut reads: Vec<Ident> = Vec::new();
+    let layers = of_facts(&decl.layers, &mut reads)?;
 
-    let mut parts = Vec::new();
+    let (mut named, mut table) = (Vec::new(), Vec::new());
     for (part, shape) in &decl.parts {
         let ident = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
-        let dims = shape
-            .iter()
-            .map(of_checkpoint)
+        let dims = (shape.iter())
+            .map(|dim| of_facts(dim, &mut reads))
             .collect::<Result<Vec<_>>>()?;
         let rank = dims.len();
         let doc = format!("Part `{part}`'s shape.");
-        parts.push(quote! {
+        named.push(quote! {
             #[doc = #doc]
             pub const #ident: [::scratchy_inference::Extent; #rank] =
                 [#(::scratchy_inference::Extent::new(#dims)),*];
         });
+        table.push(quote!(::scratchy_inference::state::Part { shape: &Self::#ident }));
     }
 
+    let facts = format_ident!("{name}Facts");
+    let facts_doc = format!(
+        "What the state `{name}` reads: one const per name its declaration is written in. A \
+         state is woven into an inference by a type that supplies these, from the checkpoint, \
+         the quant and the workload it runs at."
+    );
+    let fact_consts = reads.iter().map(|fact| {
+        let doc = format!("`{}`.", fact.to_string().to_lowercase());
+        quote!(#[doc = #doc] const #fact: u64;)
+    });
+    let doc = format!(
+        "The state `{name}`, at the facts `F` it is woven with. One kind of state: every forward \
+         that takes one takes this type."
+    );
     Ok(quote! {
-        #[doc = #doc]
-        pub struct #name<C>(::core::marker::PhantomData<C>);
+        #[doc = #facts_doc]
+        pub trait #facts {
+            #(#fact_consts)*
+        }
 
-        impl<C: Checkpoint> ::scratchy_inference::state::State for #name<C> {
+        #[doc = #doc]
+        pub struct #name<F>(::core::marker::PhantomData<F>);
+
+        impl<F: #facts> ::scratchy_inference::state::State for #name<F> {
             type Kind = ::scratchy_inference::state::#kind;
             type Storage = ::scratchy_inference::state::#storage;
             type Retention = ::scratchy_inference::state::#retention;
             type Rollback = ::scratchy_inference::state::#rollback;
             const LAYERS: ::scratchy_inference::Layers = ::scratchy_inference::Layers::new(#layers);
+            const PARTS: &'static [::scratchy_inference::state::Part] = &[#(#table),*];
         }
 
-        impl<C: Checkpoint> #name<C> {
-            #(#parts)*
+        impl<F: #facts> #name<F> {
+            #(#named)*
         }
     })
 }
 
-/// An expression of the checkpoint: a bare name is `C::NAME`; integer literals, `+ - * /` and
-/// parentheses pass through.
-fn of_checkpoint(e: &Expr) -> Result<TokenStream> {
+/// An expression of the state's facts: a bare name is `F::NAME`, recorded in `reads`; integer
+/// literals, `+ - * /` and parentheses pass through.
+fn of_facts(e: &Expr, reads: &mut Vec<Ident>) -> Result<TokenStream> {
     match e {
         Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some() => {
             let name = &p.path.segments[0].ident;
-            let konst = Ident::new(&name.to_string().to_uppercase(), name.span());
-            Ok(quote!(C::#konst))
+            let fact = Ident::new(&name.to_string().to_uppercase(), name.span());
+            if !reads.contains(&fact) {
+                reads.push(fact.clone());
+            }
+            Ok(quote!(F::#fact))
         }
         Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_)) => Ok(quote!(#lit)),
         Expr::Paren(inner) => {
-            let inner = of_checkpoint(&inner.expr)?;
+            let inner = of_facts(&inner.expr, reads)?;
             Ok(quote!((#inner)))
         }
         Expr::Binary(b)
@@ -190,12 +221,13 @@ fn of_checkpoint(e: &Expr) -> Result<TokenStream> {
                 syn::BinOp::Add(_) | syn::BinOp::Sub(_) | syn::BinOp::Mul(_) | syn::BinOp::Div(_)
             ) =>
         {
-            let (lhs, op, rhs) = (of_checkpoint(&b.left)?, &b.op, of_checkpoint(&b.right)?);
+            let (lhs, rhs) = (of_facts(&b.left, reads)?, of_facts(&b.right, reads)?);
+            let op = &b.op;
             Ok(quote!(#lhs #op #rhs))
         }
         other => Err(Error::new_spanned(
             other,
-            "a state's extent is a checkpoint name, an integer, or `+ - * /` over them",
+            "a state's extent is a name, an integer, or `+ - * /` over them",
         )),
     }
 }
