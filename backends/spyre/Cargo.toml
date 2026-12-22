@@ -9,6 +9,8 @@
 [workspace]
 resolver = "2"
 members = [
+    # The chip and each Triton kernel's `kernel!` declaration.
+    "crates/kernels",
     "crates/spyre",
     "crates/bundle",
     "crates/compiler",

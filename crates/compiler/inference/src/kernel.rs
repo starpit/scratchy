@@ -17,9 +17,9 @@ pub trait Scalar {
 /// One kernel at one use: `kernel!` emits a type implementing this per declaration, generic over
 /// the types of the values it claims. Every item is a const of those types.
 pub trait Kernel {
-    /// The kernel to compile: its shader, its symbol and its constants.
+    /// The kernel to compile: its library, its symbol and its constants.
     const KEY: Key;
-    /// The threadgroups it runs and the threads of each.
+    /// The instances of it a launch runs, and the lanes of each.
     const GRID: Grid;
     /// Whether this use meets the kernel's `requires`. Where two kernels claim the same subtree,
     /// the one whose condition holds runs.
@@ -34,7 +34,9 @@ pub trait Kernel {
 /// One buffer of a state a kernel binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StoreBinding {
-    /// The buffer index the kernel's signature gives it.
+    /// The name the kernel's signature gives the buffer.
+    pub name: &'static str,
+    /// The place the kernel's signature gives it.
     pub index: u32,
     /// Which operand the state is: its place among the kernel's type parameters.
     pub operand: usize,
@@ -52,35 +54,37 @@ pub trait Launch {
 /// One buffer a kernel binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {
-    /// The buffer index the kernel's signature gives it.
+    /// The name the kernel's signature gives the buffer.
+    pub name: &'static str,
+    /// The place the kernel's signature gives it.
     pub index: u32,
     /// Which operand it holds: its place among the kernel's type parameters.
     pub operand: usize,
     pub role: Role,
 }
 
-/// What identifies one compiled kernel: the shader library, the kernel's symbol in it, and the
-/// constants compiled in. The library, the symbol and the constants' names are the strings an
-/// external API takes: the shader source the bake compiles and the Metal function a pipeline is
-/// built from.
+/// What identifies one compiled kernel: the library it is in (a source file of its target's
+/// kernels), its symbol there, and the constants compiled in. The library, the symbol and the
+/// names of the constants and the buffers are the strings the target's own compiler takes: the
+/// source it compiles and the function it builds from it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Key {
     pub library: &'static str,
     pub symbol: &'static str,
     /// The constants this use sets, in the declaration's order.
     pub constants: &'static [Constant],
-    /// The constants of the kernel's shader this kernel leaves unset.
+    /// The constants of the kernel's source this kernel leaves unset.
     pub unset: &'static [Unset],
 }
 
-/// One constant compiled into a kernel, under the name its shader reads it by.
+/// One constant compiled into a kernel, under the name its source reads it by.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Constant {
     pub name: &'static str,
     pub value: Compiled,
 }
 
-/// A constant of the kernel's shader that this kernel leaves unset: the shader reads it as its
+/// A constant of the kernel's source that this kernel leaves unset: the source reads it as its
 /// type's zero, and its `<name>_SET` as false.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unset {
@@ -106,11 +110,12 @@ pub enum Compiled {
     Bool(bool),
 }
 
-/// A launch's grid.
+/// A launch's grid: how many instances of the kernel run along each axis, and how many lanes
+/// each instance runs. A kernel whose instance is one program states one lane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Grid {
-    pub groups: [u64; 3],
-    pub threads: [u64; 3],
+    pub instances: [u64; 3],
+    pub lanes: [u64; 3],
 }
 
 /// What a kernel does with a buffer it binds.

@@ -1,0 +1,14 @@
+[package]
+name = "scratchy-target-spyre-kernels"
+version = "0.1.0"
+publish = false
+edition = "2024"
+description = "Spyre's kernels: the chip they run on, and each Triton kernel's `kernel!` declaration"
+
+[dependencies]
+# `device!` and `kernel!`: the chip and the kernels as Rust types.
+scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
+# The types those macros' output names.
+scratchy-inference = { path = "../../../../crates/compiler/inference" }
+# The elements a kernel's entry is picked by.
+half = "2.3"

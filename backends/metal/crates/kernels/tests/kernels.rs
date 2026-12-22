@@ -66,13 +66,14 @@ fn rmsnorm_at_smollm2_135m() {
     assert_eq!(
         <Norm as Kernel>::GRID,
         Grid {
-            groups: [1, 1, 1],
-            threads: [1024, 1, 1]
+            instances: [1, 1, 1],
+            lanes: [1024, 1, 1]
         }
     );
     // Buffers 0 to 2: `output` writes `y` (the fourth type parameter), `input` reads `x`,
     // `weight` reads `w`.
-    let bound = |index, operand, role| Binding {
+    let bound = |name, index, operand, role| Binding {
+        name,
         index,
         operand,
         role,
@@ -80,9 +81,9 @@ fn rmsnorm_at_smollm2_135m() {
     assert_eq!(
         <Norm as Kernel>::BINDINGS,
         [
-            bound(0, 3, Role::Write),
-            bound(1, 0, Role::Read),
-            bound(2, 1, Role::Read)
+            bound("output", 0, 3, Role::Write),
+            bound("input", 1, 0, Role::Read),
+            bound("weight", 2, 1, Role::Read)
         ]
     );
     // It states no `requires`: every use meets it.
@@ -118,10 +119,11 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
             named("FUSED_ARN_THREADS", Compiled::Uint(1024)),
         ]
     );
-    assert_eq!(<AddNorm as Kernel>::GRID.threads, [1024, 1, 1]);
+    assert_eq!(<AddNorm as Kernel>::GRID.lanes, [1024, 1, 1]);
     // Type parameters: a, b, w, eps, then r and y. `residual` holds `r` in `a`'s buffer, `delta`
     // holds `y` in `b`'s, `weight` reads `w`.
-    let bound = |index, operand, role| Binding {
+    let bound = |name, index, operand, role| Binding {
+        name,
         index,
         operand,
         role,
@@ -129,9 +131,9 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     assert_eq!(
         <AddNorm as Kernel>::BINDINGS,
         [
-            bound(0, 4, Role::WriteInPlace { of: 0 }),
-            bound(1, 5, Role::WriteInPlace { of: 1 }),
-            bound(2, 2, Role::Read),
+            bound("residual", 0, 4, Role::WriteInPlace { of: 0 }),
+            bound("delta", 1, 5, Role::WriteInPlace { of: 1 }),
+            bound("weight", 2, 2, Role::Read),
         ]
     );
 }
@@ -194,8 +196,8 @@ fn one_row_runs_the_gemv() {
     assert_eq!(
         <Use as Kernel>::GRID,
         Grid {
-            groups: [144, 1, 1],
-            threads: [256, 1, 1]
+            instances: [144, 1, 1],
+            lanes: [256, 1, 1]
         }
     );
 }
@@ -256,8 +258,8 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
     assert_eq!(
         <Use as Kernel>::GRID,
         Grid {
-            groups: [9, 8, 1],
-            threads: [32, 2, 2]
+            instances: [9, 8, 1],
+            lanes: [32, 2, 2]
         }
     );
 }
@@ -318,7 +320,7 @@ fn silu_mul_claims_the_activation_and_the_product() {
     let key = <Use as Kernel>::KEY;
     assert_eq!((key.library, key.symbol), ("silu_mul", "silu_mul_bf16"));
     assert_eq!(key.constants[0].value, Compiled::Uint(1536));
-    assert_eq!(<Use as Kernel>::GRID.groups, [6, 1, 1]);
+    assert_eq!(<Use as Kernel>::GRID.instances, [6, 1, 1]);
 }
 
 /// The residual add takes no constant and writes its sum in the residual's buffer.
@@ -329,7 +331,8 @@ fn residual_add_writes_in_place() {
     assert_eq!(key.symbol, "residual_add_bf16_specialized");
     assert!(key.constants.is_empty());
     // Type parameters: delta, residual, then y. `residual` holds `y` in `residual`'s buffer.
-    let bound = |index, operand, role| Binding {
+    let bound = |name, index, operand, role| Binding {
+        name,
         index,
         operand,
         role,
@@ -337,11 +340,11 @@ fn residual_add_writes_in_place() {
     assert_eq!(
         <Use as Kernel>::BINDINGS,
         [
-            bound(0, 2, Role::WriteInPlace { of: 1 }),
-            bound(1, 0, Role::Read)
+            bound("residual", 0, 2, Role::WriteInPlace { of: 1 }),
+            bound("delta", 1, 0, Role::Read)
         ]
     );
-    assert_eq!(<Use as Kernel>::GRID.groups, [3, 1, 1]);
+    assert_eq!(<Use as Kernel>::GRID.instances, [3, 1, 1]);
 }
 
 /// `mlp.gate_proj` or `mlp.up_proj`: `[intermediate_size, hidden_size]`.
@@ -383,12 +386,13 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
     assert_eq!(
         <Use as Kernel>::GRID,
         Grid {
-            groups: [384, 1, 1],
-            threads: [256, 1, 1]
+            instances: [384, 1, 1],
+            lanes: [256, 1, 1]
         }
     );
     // Type parameters: x, gate, up, then y. Buffer 2 holds `gate`, then `up` directly after it.
-    let bound = |index, operand, role| Binding {
+    let bound = |name, index, operand, role| Binding {
+        name,
         index,
         operand,
         role,
@@ -396,10 +400,10 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
     assert_eq!(
         <Use as Kernel>::BINDINGS,
         [
-            bound(0, 3, Role::Write),
-            bound(1, 0, Role::Read),
-            bound(2, 1, Role::Read),
-            bound(2, 2, Role::ReadAfter { of: 1 }),
+            bound("output", 0, 3, Role::Write),
+            bound("input", 1, 0, Role::Read),
+            bound("weight", 2, 1, Role::Read),
+            bound("weight", 2, 2, Role::ReadAfter { of: 1 }),
         ]
     );
 }
@@ -417,8 +421,8 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
     assert_eq!(
         <Use as Kernel>::GRID,
         Grid {
-            groups: [48, 16, 1],
-            threads: [128, 1, 1]
+            instances: [48, 16, 1],
+            lanes: [128, 1, 1]
         }
     );
     const {
@@ -495,15 +499,16 @@ fn eight_rows_roped_and_appended() {
     assert_eq!(
         <Use as Kernel>::GRID,
         Grid {
-            groups: [8, 9, 1],
-            threads: [64, 1, 1]
+            instances: [8, 9, 1],
+            lanes: [64, 1, 1]
         }
     );
     // A head of 64 is one the int8 store codes.
     const { assert!(<Use as Kernel>::REQUIRES) };
     // The state is the fifth operand. Its staged rows at 6 and 7, then from 16 the keys' codes
     // and scales and the values'.
-    let store = |index, part, life, store| StoreBinding {
+    let store = |name, index, part, life, store| StoreBinding {
+        name,
         index,
         operand: 4,
         at: At { part, life, store },
@@ -512,12 +517,12 @@ fn eight_rows_roped_and_appended() {
     assert_eq!(
         <Use as Kernel>::STORES,
         [
-            store(6, 0, Life::Scratch, 0),
-            store(7, 1, Life::Scratch, 0),
-            store(16, 0, Life::Kept, 0),
-            store(17, 0, Life::Kept, 1),
-            store(18, 1, Life::Kept, 0),
-            store(19, 1, Life::Kept, 1),
+            store("kv_cache_k", 6, 0, Life::Scratch, 0),
+            store("kv_cache_v", 7, 1, Life::Scratch, 0),
+            store("kv_codes_k", 16, 0, Life::Kept, 0),
+            store("kv_scales_k", 17, 0, Life::Kept, 1),
+            store("kv_codes_v", 18, 1, Life::Kept, 0),
+            store("kv_scales_v", 19, 1, Life::Kept, 1),
         ]
     );
     // The queries and the keys are rotated where they lie.
@@ -525,11 +530,13 @@ fn eight_rows_roped_and_appended() {
         <Use as Kernel>::BINDINGS[..2],
         [
             Binding {
+                name: "q_inout",
                 index: 0,
                 operand: 7,
                 role: Role::WriteInPlace { of: 0 }
             },
             Binding {
+                name: "k_inout",
                 index: 1,
                 operand: 8,
                 role: Role::WriteInPlace { of: 3 }

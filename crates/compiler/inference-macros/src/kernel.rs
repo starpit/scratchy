@@ -21,7 +21,10 @@
 //! }
 //! ```
 //!
-//! Nothing parses a shader: the declaration is the kernel's facts.
+//! Nothing parses a kernel's source: the declaration is the kernel's facts. The grammar is no
+//! target's. `in "rmsnorm"` names the library the kernel is in, a source file of its target's
+//! kernels (a Metal shader, a Triton module), and each name of a symbol, a constant or a buffer
+//! is the one that source gives it.
 //!
 //! - **`claims`** is the subtree it claims: one or more statements `out = op(…)`, `;` between
 //!   them. An argument is an operand's name or a nested `op(…)`; a later statement may read a
@@ -33,15 +36,21 @@
 //!   none has the shape and element of its op's first argument.
 //! - **`symbols`** picks the symbol by the element types named on the left; the types on the
 //!   right are `f16`, `bf16` (`half`'s) or `f32`.
-//! - **`const`** lists the constants of the kernel's shader, each under the name the shader
-//!   reads it by. A float literal or a scalar operand is a float constant; `true` or `false` is
-//!   a boolean; anything else is an unsigned integer. `NAME: int = …` states the kind where the
-//!   shader reads another (`int`, `uint`, `float`, `bool`). `NAME: uint = unset` is a constant
-//!   of the shader this kernel leaves unset: the shader reads its `NAME_SET` as false.
+//! - **`const`** lists the constants of the kernel's source, each under the name the source
+//!   reads it by. A float literal, a scalar operand, `float(n)` or arithmetic on one of them is
+//!   a float constant; `true` or `false` is a boolean; anything else is an unsigned integer.
+//!   `NAME: int = …` states the kind where the source reads another (`int`, `uint`, `float`,
+//!   `bool`). `NAME: uint = unset` is a constant of the source this kernel leaves unset: the
+//!   source reads its `NAME_SET` as false.
 //! - **`bind`** lists the buffers the kernel binds, each with its role: `read x`, `write y`, or
 //!   `write y in x` for a value written in place, in `x`'s buffer. `read a + b` is one buffer the
-//!   kernel reads two operands from, `b` directly after `a`. A buffer's index is one past the
-//!   buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
+//!   kernel reads two operands from, `b` directly after `a`. A buffer's name is its parameter's
+//!   in the kernel's signature, and its place there is one past the buffer before it, from 0;
+//!   `name @ 16 = …` states the place where the signature skips.
+//! - **`grid`** is the launch: `[x, y, z]`, the instances of the kernel it runs along each axis,
+//!   and after `of` the lanes each instance runs (`[rows(x), 1, 1] of [THREADS, 1, 1]`: one
+//!   group of `THREADS` threads a row). An axis left out is 1, and a kernel whose instance is
+//!   one program states no lanes: `grid: [1]`.
 //! - **`state`**, optional: `kv: path::Kv` says the operand `kv` is a state of the kind `Kv`, as
 //!   `state!` emits it; `kv: path::Kv => next` also says the claim's `next` is that state a
 //!   step on, in the same buffers. The kernel binds the state's buffers by the names its
@@ -58,9 +67,9 @@
 //!   library, with its own symbol, constants, buffers and grid.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
-//!   integers, `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up`,
-//!   `div_ceil`, `next_power_of_two` and `clamp`, and a name in capitals, a const of the
-//!   declaration's own file.
+//!   integers and floats, `float(n)` (a count as a float), `+ - * / %`, comparisons with `&&`
+//!   and `||`, `min`, `max`, `round_up`, `div_ceil`, `next_power_of_two` and `clamp`, and a
+//!   name in capitals, a const of the declaration's own file.
 //!
 //! It emits, for `rmsnorm`:
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
@@ -244,7 +253,7 @@ fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
     Ok(shapes)
 }
 
-/// One constant of a kernel's shader.
+/// One constant of a kernel's source.
 struct Const {
     name: Ident,
     /// The kind it states: `int`, `uint`, `float` or `bool`.
@@ -258,8 +267,8 @@ struct Stage {
     symbols: Symbols,
     constants: Vec<Const>,
     binds: Vec<Bind>,
-    groups: Vec<Expr>,
-    threads: Vec<Expr>,
+    instances: Vec<Expr>,
+    lanes: Vec<Expr>,
 }
 
 pub(crate) struct Decl {
@@ -316,12 +325,22 @@ impl StageParts {
             }
             "grid" => {
                 twice(self.grid.is_some())?;
-                let groups = exprs(input)?;
-                let of: Ident = input.parse()?;
-                if of != "of" {
-                    return Err(Error::new(of.span(), "expected `[groups] of [threads]`"));
-                }
-                self.grid = Some((groups, exprs(input)?));
+                let instances = axes(key, exprs(input)?)?;
+                // A kernel whose instance is one program states no lanes.
+                let lanes = match input.peek(Ident) {
+                    true => {
+                        let of: Ident = input.parse()?;
+                        if of != "of" {
+                            return Err(Error::new(
+                                of.span(),
+                                "expected `[instances] of [lanes]`",
+                            ));
+                        }
+                        exprs(input)?
+                    }
+                    false => Vec::new(),
+                };
+                self.grid = Some((instances, axes(key, lanes)?));
             }
             _ => return Ok(false),
         }
@@ -330,16 +349,13 @@ impl StageParts {
 
     fn stage(self, at: &Ident) -> Result<Stage> {
         let need = |what: &str| Error::new(at.span(), format!("`{at}` states no `{what}`"));
-        let (groups, threads) = self.grid.ok_or_else(|| need("grid"))?;
-        if groups.len() != 3 || threads.len() != 3 {
-            return Err(Error::new(at.span(), "a grid is `[x, y, z] of [x, y, z]`"));
-        }
+        let (instances, lanes) = self.grid.ok_or_else(|| need("grid"))?;
         Ok(Stage {
             symbols: self.symbols.ok_or_else(|| need("symbols"))?,
             constants: self.constants.ok_or_else(|| need("const"))?,
             binds: self.binds.ok_or_else(|| need("bind"))?,
-            groups,
-            threads,
+            instances,
+            lanes,
         })
     }
 }
@@ -543,6 +559,15 @@ fn operands(claim: &[Statement]) -> Result<Vec<(Ident, Operand)>> {
         written.push(&statement.writes);
     }
     Ok(out)
+}
+
+/// A grid's three axes: the ones stated, then 1 for each left out.
+fn axes(at: &Ident, mut stated: Vec<Expr>) -> Result<Vec<Expr>> {
+    if stated.len() > 3 {
+        return Err(Error::new(at.span(), "a grid has at most three axes"));
+    }
+    stated.resize(3, syn::parse_quote!(1));
+    Ok(stated)
 }
 
 fn exprs(input: ParseStream) -> Result<Vec<Expr>> {
@@ -976,6 +1001,11 @@ impl Decl {
                         let extent = format_ident!("{}", extent.to_uppercase());
                         Ok(quote!(<#ty as ::scratchy_inference::kernel::Value>::#extent.get()))
                     }
+                    // A count as a float, for a constant the kernel reads as one.
+                    ("float", [n]) => {
+                        let n = self.expr(stage, n)?;
+                        Ok(quote!(((#n) as f64)))
+                    }
                     ("min" | "max" | "round_up" | "div_ceil", [_, _])
                     | ("next_power_of_two", [_])
                     | ("clamp", [_, _, _]) => {
@@ -986,7 +1016,7 @@ impl Decl {
                     }
                     _ => Err(Error::new_spanned(
                         call,
-                        "expected `rows(v)`, `cols(v)`, `min(a, b)`, `max(a, b)`, \
+                        "expected `rows(v)`, `cols(v)`, `float(n)`, `min(a, b)`, `max(a, b)`, \
                          `round_up(n, to)`, `div_ceil(n, by)`, `next_power_of_two(n)` or \
                          `clamp(n, low, high)`",
                     )),
@@ -999,8 +1029,9 @@ impl Decl {
         }
     }
 
-    /// A constant's kind, by its expression's form: a float literal or a scalar operand is a
-    /// float, `true` or `false` a boolean, anything else an unsigned integer.
+    /// A constant's kind, by its expression's form: a float literal, a scalar operand, `float(n)`
+    /// or arithmetic on one of them is a float, `true` or `false` a boolean, anything else an
+    /// unsigned integer.
     fn constant(&self, stated: Option<&Ident>, e: Option<&Expr>) -> Result<(TokenStream, Ident)> {
         let kind = match stated.map(Ident::to_string).as_deref() {
             Some("uint") => ("u64", "Uint"),
@@ -1029,6 +1060,24 @@ impl Decl {
             Expr::Path(p)
                 if (p.path.get_ident())
                     .is_some_and(|name| self.operand(name) == Some(Operand::Scalar)) =>
+            {
+                ("f64", "Float")
+            }
+            Expr::Call(call)
+                if matches!(&*call.func, Expr::Path(f) if f.path.is_ident("float")) =>
+            {
+                ("f64", "Float")
+            }
+            Expr::Paren(inner) => self.inferred(&inner.expr),
+            Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Div(_)
+                ) && (self.inferred(&b.left).1 == "Float"
+                    || self.inferred(&b.right).1 == "Float") =>
             {
                 ("f64", "Float")
             }
@@ -1107,11 +1156,11 @@ fn expand_stage(
     } in &stage.constants
     {
         let (const_ty, variant) = decl.constant(stated.as_ref(), value.as_ref())?;
-        let shader_name = constant.to_string();
+        let source_name = constant.to_string();
         let Some(value) = value else {
             unset.push(quote! {
                 ::scratchy_inference::kernel::Unset {
-                    name: #shader_name,
+                    name: #source_name,
                     kind: ::scratchy_inference::kernel::Kind::#variant,
                 }
             });
@@ -1127,7 +1176,7 @@ fn expand_stage(
         consts.push(quote!(#[doc = #doc] pub const #constant: #const_ty = #expr;));
         compiled.push(quote! {
             ::scratchy_inference::kernel::Constant {
-                name: #shader_name,
+                name: #source_name,
                 value: ::scratchy_inference::kernel::Compiled::#variant(Self::#constant),
             }
         });
@@ -1153,8 +1202,10 @@ fn expand_stage(
                 Role::Read => quote!(Read),
                 _ => quote!(Write),
             };
+            let name = buffer.to_string();
             stores.push(quote! {
                 ::scratchy_inference::kernel::StoreBinding {
+                    name: #name,
                     index: #index,
                     operand: #at,
                     at: <#ty<#woven> as ::scratchy_inference::state::Stored>::AT,
@@ -1193,8 +1244,14 @@ fn expand_stage(
                 quote!(::scratchy_inference::kernel::Role::WriteInPlace { of: #of })
             }
         };
+        let name = buffer.to_string();
         bindings.push(quote! {
-            ::scratchy_inference::kernel::Binding { index: #index, operand: #at, role: #role }
+            ::scratchy_inference::kernel::Binding {
+                name: #name,
+                index: #index,
+                operand: #at,
+                role: #role,
+            }
         });
     }
 
@@ -1203,10 +1260,10 @@ fn expand_stage(
         Some(condition) => decl.expr(&decl.stages[0], condition)?,
         None => quote!(true),
     };
-    let groups = (stage.groups.iter())
+    let instances = (stage.instances.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
-    let threads = (stage.threads.iter())
+    let lanes = (stage.lanes.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
 
@@ -1240,8 +1297,8 @@ fn expand_stage(
                 unset: &[#(#unset),*],
             };
             const GRID: ::scratchy_inference::kernel::Grid = ::scratchy_inference::kernel::Grid {
-                groups: [#(#groups),*],
-                threads: [#(#threads),*],
+                instances: [#(#instances),*],
+                lanes: [#(#lanes),*],
             };
             const REQUIRES: bool = #requires;
             const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
@@ -1267,7 +1324,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             0 => (
                 ty.clone(),
                 format!(
-                    "The kernel `{name}` of `{}.metal`, at one use. It claims `{claimed}`.",
+                    "The kernel `{name}` of the library `{}`, at one use. It claims `{claimed}`.",
                     library.value()
                 ),
             ),
@@ -1518,7 +1575,7 @@ pub(crate) fn declared(source: &str) -> Result<Vec<Decl>> {
 }
 
 /// The claim inventory: every `kernel!` declaration of the Rust files under `dir`, in the
-/// files' order by path. The declarations are the scan: nothing reads a shader.
+/// files' order by path. The declarations are the scan: nothing reads a kernel's source.
 pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>, String> {
     fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
@@ -1550,7 +1607,7 @@ mod tests {
     #[test]
     fn a_files_declarations_are_found_wherever_they_stand() {
         let source = r#"
-            //! A shader's kernels.
+            //! A library's kernels.
             const ROWS: u64 = 4;
             scratchy_inference_macros::kernel! {
                 first in "lib",
