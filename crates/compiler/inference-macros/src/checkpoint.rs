@@ -5,6 +5,9 @@
 //! of the arch's configs states, and one per field that has a default. A default is a const
 //! expression in the trait: the arch's own (`arch.json`'s `scalar_defaults` and
 //! `bound_defaults`), or one derived from other fields ([`derived`]). Each
+//! The arch's `params` are read in declaration order: a `from` or `len_of` value is read from
+//! each config (kept where the config states the name itself, unless the param `replaces` it),
+//! and a `value` or `expr` is the arch's default. Each
 //! `configs/<arch>/<stem>.json` becomes a type under `#[cfg(feature = "<stem>")]` implementing
 //! the trait with the values its JSON states, so a field with no default that a JSON omits is
 //! rustc's error at that impl.
@@ -15,7 +18,7 @@
 //! `<stem>-<preset>.overrides.json` files are a (checkpoint, preset) pair's and are not read
 //! here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Literal, Span, TokenStream};
@@ -84,6 +87,10 @@ impl Stated {
     /// The value as a const of `kind`: an integer a float field states is that float.
     pub(crate) fn literal(self, kind: Kind) -> TokenStream {
         match (self, kind) {
+            (Self::Bool(b), Kind::Int) => {
+                let lit = Literal::u64_unsuffixed(u64::from(b));
+                quote!(#lit)
+            }
             (Self::Bool(b), _) => quote!(#b),
             (Self::Int(i), Kind::Float) => float(i as f64),
             (Self::Int(i), _) => {
@@ -115,16 +122,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let dir = Path::new(&manifest).join("configs").join(arch.value());
 
     let arch_path = dir.join("arch.json");
-    let arch_json = read(&arch_path).map_err(&fail)?;
-    for unbuilt in ["params", "moe"] {
-        if arch_json.get(unbuilt).is_some() {
-            return Err(fail(format!(
-                "{}: `checkpoint!` does not generate `{unbuilt}` yet",
-                arch_path.display()
-            )));
-        }
-    }
+    // An arch with nothing to declare has no `arch.json`.
+    let arch_json = match arch_path.is_file() {
+        true => read(&arch_path).map_err(&fail)?,
+        false => Value::Object(serde_json::Map::new()),
+    };
+    let params = params(&arch_json).map_err(|e| fail(format!("{}: {e}", arch_path.display())))?;
     let aliases = string_map(&arch_json, "config_aliases");
+    // The dims the arch's weight shapes name: a derived dim is generated only where one does.
+    let weights_path = dir.join("weights.json");
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    if weights_path.is_file() {
+        names(&read(&weights_path).map_err(&fail)?, &mut named);
+    }
 
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| fail(format!("{}: {e}", dir.display())))?
@@ -181,8 +191,77 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     }
 
+    // The arch's `params`, in declaration order: a value read from the config is that config's
+    // (kept where the config states the name itself, unless the param replaces it); a literal or
+    // an expression is the arch's default.
+    let mut param_defaults: Vec<(&str, TokenStream)> = Vec::new();
+    for param in &params {
+        let name = param.name.as_str();
+        match &param.source {
+            Source::From { path, default } => {
+                for (i, config) in configs.iter().enumerate() {
+                    let slot = &mut stated
+                        .entry(name)
+                        .or_insert_with(|| vec![None; configs.len()])[i];
+                    if slot.is_some() && !param.replaces {
+                        continue;
+                    }
+                    let v = (path.split('.').try_fold(&config.json, at_segment))
+                        .and_then(Value::as_u64)
+                        .or(*default)
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "{}: `params` field `{name}`: the config has no `{path}`",
+                                config.path.display()
+                            ))
+                        })?;
+                    *slot = Some(Stated::Int(v));
+                }
+            }
+            Source::LenOf(path) => {
+                for (i, config) in configs.iter().enumerate() {
+                    let slot = &mut stated
+                        .entry(name)
+                        .or_insert_with(|| vec![None; configs.len()])[i];
+                    if slot.is_some() && !param.replaces {
+                        continue;
+                    }
+                    let len = (path.split('.').try_fold(&config.json, at_segment))
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "{}: `params` field `{name}`: the config has no array `{path}`",
+                                config.path.display()
+                            ))
+                        })?;
+                    *slot = Some(Stated::Int(len as u64));
+                }
+            }
+            Source::Value(_) | Source::Expr(_) => {
+                let expr = match &param.source {
+                    Source::Value(v) => Stated::Int(*v).literal(Kind::Int),
+                    Source::Expr(e) => param_expr(e).map_err(|err| {
+                        fail(format!(
+                            "{}: `params` field `{name}`: {err}",
+                            arch_path.display()
+                        ))
+                    })?,
+                    _ => continue,
+                };
+                if param.replaces {
+                    stated.remove(name);
+                }
+                param_defaults.push((name, expr));
+            }
+        }
+    }
+
     // The arch's own defaults, then the derived ones over the fields the trait has.
     let mut defaults: BTreeMap<String, (Kind, TokenStream)> = BTreeMap::new();
+    for (name, expr) in param_defaults {
+        defaults.insert(name.to_string(), (Kind::Int, expr));
+    }
     for (key, kind) in [
         ("scalar_defaults", Kind::Float),
         ("bound_defaults", Kind::Int),
@@ -201,7 +280,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                         arch_path.display()
                     ))
                 })?;
-            defaults.insert(name.clone(), (kind, v.literal(kind)));
+            defaults
+                .entry(name.clone())
+                .or_insert((kind, v.literal(kind)));
         }
     }
     let everywhere = |name: &str| {
@@ -210,7 +291,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             .is_some_and(|vs| vs.iter().all(Option::is_some))
             || defaults.contains_key(name)
     };
-    for (name, kind, expr) in derived(&everywhere) {
+    let boolean = |name: &str| {
+        (stated.get(name).into_iter().flatten().flatten()).any(|v| v.kind() == Kind::Bool)
+    };
+    for (name, kind, expr) in derived(&everywhere, &boolean, &named) {
         defaults.entry(name.to_string()).or_insert((kind, expr));
     }
 
@@ -224,13 +308,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         let kinds: Vec<Kind> = (values.iter().flatten().map(|v| v.kind()))
             .chain(default.map(|(kind, _)| *kind))
             .collect();
+        // A flag some configs state as a boolean and others (or the arch's default) as 0 or 1
+        // is an integer, the boolean its 0 or 1.
         let kind = match (kinds.contains(&Kind::Bool), kinds.contains(&Kind::Float)) {
             (true, _) if kinds.iter().all(|k| *k == Kind::Bool) => Kind::Bool,
+            (true, false) => Kind::Int,
             (false, true) => Kind::Float,
             (false, false) => Kind::Int,
-            (true, _) => {
+            (true, true) => {
                 return Err(fail(format!(
-                    "{}: `{name}` is a boolean in some configs and a number in others",
+                    "{}: `{name}` is a boolean in some configs and a float in others",
                     dir.display()
                 )));
             }
@@ -256,7 +343,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         let feature = &config.stem;
         let ident = format_ident!("{}", type_name(&config.stem));
         let doc = format!("`configs/{}/{}.json`.", arch.value(), config.stem);
-        let elem = match config.json.get("torch_dtype") {
+        // `torch_dtype`, which newer `transformers` writes as `dtype`.
+        let dtype = (config.json.get("torch_dtype")).or_else(|| config.json.get("dtype"));
+        let elem = match dtype {
             None => None,
             Some(Value::String(dtype)) => Some(match dtype.as_str() {
                 "bfloat16" => quote!(
@@ -301,8 +390,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
 
     // Every file read is a dependency of the expansion.
-    let read_files =
-        (std::iter::once(&arch_path).chain(configs.iter().map(|c| &c.path))).chain(&drift);
+    let declared = [&arch_path, &weights_path];
+    let read_files = (declared.into_iter().filter(|p| p.is_file()))
+        .chain(configs.iter().map(|c| &c.path))
+        .chain(&drift);
     let tracked = read_files.map(|p| {
         let path = p.to_string_lossy();
         quote!(
@@ -339,26 +430,284 @@ impl Kind {
 }
 
 /// The defaults a field gets from the arch's other fields, each as a const expression of the
-/// trait. `has` says whether every checkpoint has a field (stated or defaulted). A default the
-/// arch declares itself is never replaced by one of these.
-fn derived(has: &dyn Fn(&str) -> bool) -> Vec<(&'static str, Kind, TokenStream)> {
-    let mut out = Vec::new();
-    if has("qk_nope_head_dim") && has("qk_rope_head_dim") {
-        let expr = quote!(Self::QK_NOPE_HEAD_DIM + Self::QK_ROPE_HEAD_DIM);
-        out.push(("head_dim", Kind::Int, expr));
-    } else if has("hidden_size") && has("num_attention_heads") {
-        let expr = quote!(Self::HIDDEN_SIZE / Self::NUM_ATTENTION_HEADS);
-        out.push(("head_dim", Kind::Int, expr));
+/// trait, in derivation order: a rule may read one derived above it. `has` says whether every
+/// checkpoint has a field (stated or defaulted by the arch), `boolean` whether a field is a
+/// boolean, and `named` is what the arch's weight shapes name. A rule applies only where every
+/// field it reads exists; none treats an absent field as zero. A default the arch declares
+/// itself is never replaced by one of these.
+fn derived(
+    has: &dyn Fn(&str) -> bool,
+    boolean: &dyn Fn(&str) -> bool,
+    named: &BTreeSet<String>,
+) -> Vec<(&'static str, Kind, TokenStream)> {
+    let mut out: Vec<(&'static str, Kind, TokenStream)> = Vec::new();
+    let mut rule = |name: &'static str, reads: &[&str], expr: TokenStream| {
+        let known = |n: &str| has(n) || out.iter().any(|(d, ..)| *d == n);
+        if !out.iter().any(|(d, ..)| *d == name) && reads.iter().all(|r| known(r)) {
+            out.push((name, Kind::Int, expr));
+        }
+    };
+
+    // Every arch.
+    rule(
+        "head_dim",
+        &["qk_nope_head_dim", "qk_rope_head_dim"],
+        quote!(Self::QK_NOPE_HEAD_DIM + Self::QK_ROPE_HEAD_DIM),
+    );
+    rule(
+        "head_dim",
+        &["hidden_size", "num_attention_heads"],
+        quote!(Self::HIDDEN_SIZE / Self::NUM_ATTENTION_HEADS),
+    );
+    rule(
+        "num_key_value_heads",
+        &["num_attention_heads"],
+        quote!(Self::NUM_ATTENTION_HEADS),
+    );
+    rule(
+        "sliding_window_global_remainder",
+        &["sliding_window_pattern"],
+        quote!(Self::SLIDING_WINDOW_PATTERN - 1),
+    );
+    // An all-MoE decoder has no dense MLP and states no `intermediate_size`: its one unrouted
+    // SwiGLU is the shared expert's.
+    if !has("intermediate_size") {
+        rule(
+            "intermediate_size",
+            &["moe_intermediate_size", "shared_expert_intermediate_size"],
+            quote!(Self::SHARED_EXPERT_INTERMEDIATE_SIZE),
+        );
     }
-    if has("num_attention_heads") {
-        let expr = quote!(Self::NUM_ATTENTION_HEADS);
-        out.push(("num_key_value_heads", Kind::Int, expr));
+
+    // The dims a weight shape names, and what those read.
+    let gate = match boolean("attn_output_gate") {
+        true => quote!(Self::ATTN_OUTPUT_GATE),
+        false => quote!(Self::ATTN_OUTPUT_GATE != 0),
+    };
+    let dims: [(&'static str, &[&str], TokenStream); 14] = [
+        (
+            "attn_q_dim",
+            &["num_attention_heads", "head_dim"],
+            quote!(Self::NUM_ATTENTION_HEADS * Self::HEAD_DIM),
+        ),
+        (
+            "q_gate_dim",
+            &["attn_output_gate", "attn_q_dim"],
+            quote!(if #gate { 2 * Self::ATTN_Q_DIM } else { Self::ATTN_Q_DIM }),
+        ),
+        (
+            "kv_dim",
+            &["num_key_value_heads", "head_dim"],
+            quote!(Self::NUM_KEY_VALUE_HEADS * Self::HEAD_DIM),
+        ),
+        (
+            "gdn_value_dim",
+            &["linear_num_value_heads", "linear_value_head_dim"],
+            quote!(Self::LINEAR_NUM_VALUE_HEADS * Self::LINEAR_VALUE_HEAD_DIM),
+        ),
+        (
+            "gdn_conv_dim",
+            &[
+                "linear_num_key_heads",
+                "linear_key_head_dim",
+                "gdn_value_dim",
+            ],
+            quote!(
+                2 * Self::LINEAR_NUM_KEY_HEADS * Self::LINEAR_KEY_HEAD_DIM + Self::GDN_VALUE_DIM
+            ),
+        ),
+        (
+            "q_proj_out",
+            &[
+                "num_attention_heads",
+                "qk_nope_head_dim",
+                "qk_rope_head_dim",
+            ],
+            quote!(Self::NUM_ATTENTION_HEADS * (Self::QK_NOPE_HEAD_DIM + Self::QK_ROPE_HEAD_DIM)),
+        ),
+        (
+            "kv_lora_out",
+            &["num_attention_heads", "qk_nope_head_dim", "v_head_dim"],
+            quote!(Self::NUM_ATTENTION_HEADS * (Self::QK_NOPE_HEAD_DIM + Self::V_HEAD_DIM)),
+        ),
+        (
+            "attn_out",
+            &["num_attention_heads", "v_head_dim"],
+            quote!(Self::NUM_ATTENTION_HEADS * Self::V_HEAD_DIM),
+        ),
+        (
+            "kv_a_proj_out",
+            &["kv_lora_rank", "qk_rope_head_dim"],
+            quote!(Self::KV_LORA_RANK + Self::QK_ROPE_HEAD_DIM),
+        ),
+        (
+            "backbone_hidden_size",
+            &["hidden_size"],
+            quote!(Self::HIDDEN_SIZE),
+        ),
+        ("global_head_dim", &["head_dim"], quote!(Self::HEAD_DIM)),
+        (
+            "num_global_key_value_heads",
+            &["num_key_value_heads"],
+            quote!(Self::NUM_KEY_VALUE_HEADS),
+        ),
+        (
+            "q_global_dim",
+            &["num_attention_heads", "global_head_dim"],
+            quote!(Self::NUM_ATTENTION_HEADS * Self::GLOBAL_HEAD_DIM),
+        ),
+        (
+            "k_global_dim",
+            &["num_global_key_value_heads", "global_head_dim"],
+            quote!(Self::NUM_GLOBAL_KEY_VALUE_HEADS * Self::GLOBAL_HEAD_DIM),
+        ),
+    ];
+    // What a shape names, and from the last dim back, what a needed dim reads.
+    let mut needed: BTreeSet<&str> = named.iter().map(String::as_str).collect();
+    for (name, reads, _) in dims.iter().rev() {
+        if needed.contains(name) {
+            needed.extend(reads.iter().copied());
+        }
     }
-    if has("sliding_window_pattern") {
-        let expr = quote!(Self::SLIDING_WINDOW_PATTERN - 1);
-        out.push(("sliding_window_global_remainder", Kind::Int, expr));
+    for (name, reads, expr) in dims {
+        if needed.contains(name) && !has(name) {
+            rule(name, reads, expr);
+        }
     }
     out
+}
+
+/// One `params` entry of an `arch.json`: the field it defines and where its value comes from.
+struct Param {
+    name: String,
+    source: Source,
+    /// It overwrites the config's own field of the same name, where it otherwise only fills an
+    /// absent one.
+    replaces: bool,
+}
+
+enum Source {
+    /// `from`: a dotted path into the config, with a `default` for a config that omits it.
+    From { path: String, default: Option<u64> },
+    /// `expr`: arithmetic over other fields and integers.
+    Expr(String),
+    /// `value`: a literal.
+    Value(u64),
+    /// `len_of`: the length of the config's array at a dotted path.
+    LenOf(String),
+}
+
+fn params(arch_json: &Value) -> std::result::Result<Vec<Param>, String> {
+    let Some(list) = arch_json.get("params") else {
+        return Ok(Vec::new());
+    };
+    let list = list.as_array().ok_or("`params` is not a list")?;
+    let mut out = Vec::new();
+    for entry in list {
+        let name = (entry.get("name").and_then(Value::as_str))
+            .ok_or("a `params` entry has no `name`")?
+            .to_string();
+        let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
+        let source = match (
+            text("from"),
+            text("expr"),
+            entry.get("value"),
+            text("len_of"),
+        ) {
+            (Some(path), None, None, None) => Source::From {
+                path,
+                default: entry.get("default").and_then(Value::as_u64),
+            },
+            (None, Some(expr), None, None) => Source::Expr(expr),
+            (None, None, Some(value), None) => Source::Value(value.as_u64().ok_or(format!(
+                "`params` field `{name}`: `value` is not an unsigned integer"
+            ))?),
+            (None, None, None, Some(path)) => Source::LenOf(path),
+            _ => {
+                return Err(format!(
+                    "`params` field `{name}` states one of `from`, `expr`, `value` and `len_of`"
+                ));
+            }
+        };
+        let replaces = entry
+            .get("replaces")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.push(Param {
+            name,
+            source,
+            replaces,
+        });
+    }
+    Ok(out)
+}
+
+/// One step of a dotted path: a key of an object, or an index of a list.
+fn at_segment<'a>(at: &'a Value, segment: &str) -> Option<&'a Value> {
+    match at {
+        Value::Array(list) => list.get(segment.parse::<usize>().ok()?),
+        other => other.get(segment),
+    }
+}
+
+/// A `params` expression as a const expression of the trait: a name is that field, with
+/// integers, `+ - * /` (`//` is `/`: the floor quotient), parentheses and `sqrt(x)`, an exact
+/// integer root.
+fn param_expr(src: &str) -> std::result::Result<TokenStream, String> {
+    fn tokens(e: &syn::Expr) -> std::result::Result<TokenStream, String> {
+        match e {
+            syn::Expr::Path(p) if p.path.get_ident().is_some() => {
+                let field = const_ident(&p.path.segments[0].ident.to_string());
+                Ok(quote!(Self::#field))
+            }
+            syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_)) => Ok(quote!(#lit)),
+            syn::Expr::Paren(inner) => {
+                let inner = tokens(&inner.expr)?;
+                Ok(quote!((#inner)))
+            }
+            syn::Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Div(_)
+                ) =>
+            {
+                let (lhs, op, rhs) = (tokens(&b.left)?, &b.op, tokens(&b.right)?);
+                Ok(quote!(#lhs #op #rhs))
+            }
+            syn::Expr::Call(call)
+                if matches!(&*call.func, syn::Expr::Path(f) if f.path.is_ident("sqrt"))
+                    && call.args.len() == 1 =>
+            {
+                let inner = tokens(&call.args[0])?;
+                Ok(quote!(::scratchy_inference::exact_sqrt(#inner)))
+            }
+            _ => Err("not a name, an integer, `+ - * /`, parentheses or `sqrt(x)`".to_string()),
+        }
+    }
+    let parsed: syn::Expr = syn::parse_str(&src.replace("//", "/"))
+        .map_err(|e| format!("`{src}` is not an expression: {e}"))?;
+    tokens(&parsed).map_err(|e| format!("`{src}`: {e}"))
+}
+
+/// Every name beneath `v`: the identifiers of its strings (a weight's shape is a list of dim
+/// expressions).
+fn names(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::String(text) => {
+            let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            out.extend(
+                words
+                    .filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                    .map(str::to_string),
+            );
+        }
+        Value::Array(list) => list.iter().for_each(|inner| names(inner, out)),
+        Value::Object(obj) => obj.values().for_each(|inner| names(inner, out)),
+        _ => {}
+    }
 }
 
 pub(crate) fn read(path: &Path) -> std::result::Result<Value, String> {

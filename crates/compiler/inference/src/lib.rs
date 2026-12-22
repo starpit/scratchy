@@ -32,3 +32,11 @@ impl Layers {
         self.0
     }
 }
+
+/// The integer root of `n`, which a config states as a perfect square. A build error where it is
+/// not one.
+pub const fn exact_sqrt(n: u64) -> u64 {
+    let root = n.isqrt();
+    assert!(root * root == n, "not a perfect square");
+    root
+}
