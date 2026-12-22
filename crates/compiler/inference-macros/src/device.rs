@@ -177,6 +177,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub ints: &'static [(&'static str, i64)],
             pub floats: &'static [(&'static str, f64)],
             pub bools: &'static [(&'static str, bool)],
+            /// What else the device's compiler is told for its library.
+            pub flags: &'static [&'static str],
         }
 
         /// One launch of a kernel at one use: what the device's compiler builds it from,

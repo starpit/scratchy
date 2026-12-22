@@ -9,6 +9,9 @@
 #include "mlx/backend/metal/kernels/steel/defines.h"
 #include "mlx/backend/metal/kernels/steel/utils/integral_constant.h"
 
+#ifndef SCRATCHY_MPP
+#error "a library that reaches Metal Performance Primitives is compiled with the kernels crate's `MPP` flags: its `kernel!` declarations state `flags: MPP`"
+#endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
 using namespace metal;

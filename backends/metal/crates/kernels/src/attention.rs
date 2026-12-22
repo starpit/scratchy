@@ -475,6 +475,7 @@ scratchy_inference_macros::kernel! {
         grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
     },
     then in "attention_steel_nax_paged": {
+        flags: crate::MPP,
         symbols: {
             elem(q) = f16 => rope_once_nax_f16,
             elem(q) = bf16 => rope_once_nax_bf16,
@@ -503,6 +504,7 @@ scratchy_inference_macros::kernel! {
             of [64, 1, 1],
     },
     then in "attention_steel_nax_paged": {
+        flags: crate::MPP,
         symbols: {
             elem(q) = f16 => attention_nax_paged_f16,
             elem(q) = bf16 => attention_nax_paged_bf16,

@@ -18,6 +18,9 @@
 // Splash's kernels read their parameters' lane arrays; here each lane is a sequence of the step,
 // in the order its rows are.
 
+#ifndef SCRATCHY_MPP
+#error "a library that reaches Metal Performance Primitives is compiled with the kernels crate's `MPP` flags: its `kernel!` declarations state `flags: MPP`"
+#endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "baked.h"

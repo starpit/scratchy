@@ -874,10 +874,25 @@ INST_MXFP4_GATHER_QMM_T_NAX(bf16, bfloat)
   SCRATCHY_KERNEL(affine_qmm_t_nax_producer_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, affine_qmm_t_nax_kernel<act_type, scale_type, gs, bits, aln_val, true>)
 
 // `affine_qmm_n_nax_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>_batch_0`: `qmm_n` on the matrix unit,
-// whole N tiles, at build.rs's `QMM_N_NAX_FORMATS` (the generated header included below).
+// whole N tiles, at each format below and every pair of activation and scale elements.
 #define INST_QMM_N_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits) \
   SCRATCHY_KERNEL(affine_qmm_n_nax_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0, affine_qmm_n_nax_kernel<act_type, scale_type, gs, bits>)
-#include "quantized_qmm_n_nax_instantiations.h"
+INST_QMM_N_NAX(f16, half, f16, half, 64, 4)
+INST_QMM_N_NAX(f16, half, bf16, bfloat, 64, 4)
+INST_QMM_N_NAX(bf16, bfloat, f16, half, 64, 4)
+INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat, 64, 4)
+INST_QMM_N_NAX(f16, half, f16, half, 128, 4)
+INST_QMM_N_NAX(f16, half, bf16, bfloat, 128, 4)
+INST_QMM_N_NAX(bf16, bfloat, f16, half, 128, 4)
+INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat, 128, 4)
+INST_QMM_N_NAX(f16, half, f16, half, 64, 8)
+INST_QMM_N_NAX(f16, half, bf16, bfloat, 64, 8)
+INST_QMM_N_NAX(bf16, bfloat, f16, half, 64, 8)
+INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat, 64, 8)
+INST_QMM_N_NAX(f16, half, f16, half, 128, 8)
+INST_QMM_N_NAX(f16, half, bf16, bfloat, 128, 8)
+INST_QMM_N_NAX(bf16, bfloat, f16, half, 128, 8)
+INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat, 128, 8)
 
 #define INST_QMM_T_NAX_ALL(act_tag, act_type, scale_tag, scale_type, gs, bits) \
     INST_QMM_T_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits, true,  true)  \

@@ -13,6 +13,9 @@
 
 #pragma once
 
+#ifndef SCRATCHY_MPP
+#error "a library that reaches Metal Performance Primitives is compiled with the kernels crate's `MPP` flags: its `kernel!` declarations state `flags: MPP`"
+#endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
 #include <metal_stdlib>

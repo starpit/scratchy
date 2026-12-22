@@ -109,6 +109,7 @@ pub fn bake(key: &Key, scratch: &Path) -> Result<Vec<u8>, Failure> {
         Command::new("xcrun")
             .args(["-sdk", "macosx", "metal", "-O3", "-c", "-I", "."])
             .arg("-Wno-modules-import-nested-redundant")
+            .args(key.flags)
             .args(constants(key)?)
             .arg(defined(&format!("SCRATCHY_KERNEL_{}", key.symbol), "~, 1"))
             .arg(format!("{}.metal", key.library))

@@ -395,6 +395,8 @@ const _: () = {
 #[test]
 fn the_matrix_units_gemm_states_signed_dimensions() {
     type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
+    baked::<Use>();
+    assert_eq!(<Use as Kernel>::KEY.flags, metal::MPP);
     assert_eq!(
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("quantized_qmm_nax", "gemm_nax_bf16_dense")
@@ -1023,6 +1025,8 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
         ),
         ("attention_steel_nax_paged", "rope_once_nax_bf16")
     );
+    baked::<RopedOnce>();
+    baked::<Attended>();
     assert_eq!(<RopedOnce as Kernel>::KEY.uints, roped);
     assert_eq!(<RopedOnce as Kernel>::KEY.ints, roped_window);
     assert_eq!(<RopedOnce as Kernel>::KEY.floats, scale);

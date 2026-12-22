@@ -1207,8 +1207,8 @@ template <typename T_act, typename T_scale, int group_size, int bits>
 #define INST_QMM_T_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
   SCRATCHY_KERNEL(affine_qmm_t_splitk_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag, affine_qmm_t_splitk_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)
 
-// `affine_qmm_n_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>_batch_0`, at build.rs's `QMM_N_FORMATS`
-// (the generated `quantized_qmm_n_instantiations.h`, included below).
+// `affine_qmm_n_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>_batch_0`, at each format listed below
+// and every pair of activation and scale elements.
 #define INST_QMM_N(act_tag, act_type, scale_tag, scale_type, gs, bits) \
   SCRATCHY_KERNEL(affine_qmm_n_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0, affine_qmm_n_kernel<act_type, scale_type, gs, bits>)
 
@@ -1258,7 +1258,22 @@ INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
 // MLA's un-absorbed form: each head's keys out of the latent, through `embed_q` read untransposed.
-#include "quantized_qmm_n_instantiations.h"
+INST_QMM_N(f16, half, f16, half, 32, 4)
+INST_QMM_N(f16, half, bf16, bfloat, 32, 4)
+INST_QMM_N(bf16, bfloat, f16, half, 32, 4)
+INST_QMM_N(bf16, bfloat, bf16, bfloat, 32, 4)
+INST_QMM_N(f16, half, f16, half, 64, 4)
+INST_QMM_N(f16, half, bf16, bfloat, 64, 4)
+INST_QMM_N(bf16, bfloat, f16, half, 64, 4)
+INST_QMM_N(bf16, bfloat, bf16, bfloat, 64, 4)
+INST_QMM_N(f16, half, f16, half, 128, 4)
+INST_QMM_N(f16, half, bf16, bfloat, 128, 4)
+INST_QMM_N(bf16, bfloat, f16, half, 128, 4)
+INST_QMM_N(bf16, bfloat, bf16, bfloat, 128, 4)
+INST_QMM_N(f16, half, f16, half, 64, 8)
+INST_QMM_N(f16, half, bf16, bfloat, 64, 8)
+INST_QMM_N(bf16, bfloat, f16, half, 64, 8)
+INST_QMM_N(bf16, bfloat, bf16, bfloat, 64, 8)
 
 // 8-bit MoE grouped expert GEMM (non-NAX). OptiQ / mixed-bit Gemma4 ships
 // 8-bit SwitchGLU experts on edge layers; M5 runs them through the NAX gather
