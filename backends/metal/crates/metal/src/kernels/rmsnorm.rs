@@ -15,7 +15,7 @@ scratchy_inference_macros::kernel! {
         RMSNORM_HIDDEN_SIZE = cols(x),
         RMSNORM_EPS = eps,
         RMSNORM_WEIGHT_OFFSET = 0.0,
-        RMSNORM_THREADS = min(D::MAX_THREADS, round_up(cols(x), D::SIMD)),
+        RMSNORM_THREADS = clamp(next_power_of_two(cols(x)), D::SIMD, D::MAX_THREADS),
     },
     bind: { output = write y, input = read x, weight = read w },
     grid: [rows(x), 1, 1] of [RMSNORM_THREADS, 1, 1],

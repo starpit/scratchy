@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `kernel!`: each kernel instantiated at smollm2-135m, as its forward uses it.
+//! `kernel!`: each kernel instantiated at smollm2-135m, as its forward uses it. The symbols,
+//! constants and grids expected are the ones main's baked tape for the model dispatches.
 
 use scratchy_inference::Extent;
 use scratchy_inference::kernel::{
@@ -24,10 +25,10 @@ impl Value for Hidden {
     const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
 }
 
-/// A norm's gain: `[hidden_size]`, stored as the checkpoint's element.
+/// A norm's gain: `[hidden_size]`. Main's tape reads it as f16 beside bf16 activations.
 struct Gain;
 impl Value for Gain {
-    type Elem = <C as Checkpoint>::Elem;
+    type Elem = half::f16;
     const ROWS: Extent = Extent::new(1);
     const COLS: Extent = Extent::new(C::HIDDEN_SIZE);
 }
@@ -40,40 +41,45 @@ impl Scalar for Eps {
 
 type Norm = Rmsnorm<Hidden, Gain, Eps, Hidden, AppleGpu<17, false>>;
 
-/// smollm2-135m is bf16 with bf16 gains, 576 wide, eps 1e-5: the bf16/bf16 kernel, its five
-/// constants at slots 0 to 4, and one threadgroup of 576 threads a row.
+/// smollm2-135m is bf16 with f16 gains, 576 wide, eps 1e-5: the bf16/f16 kernel, its five
+/// constants by name, and one threadgroup a row of 1024 threads, the power of two covering 576.
 #[test]
 fn rmsnorm_at_smollm2_135m() {
     let key = <Norm as Kernel>::KEY;
     assert_eq!(key.library, "rmsnorm");
-    assert_eq!(key.symbol, "rmsnorm_bf16_s_bf16_specialized");
-    let slot = |slot, value| Constant { slot, value };
+    assert_eq!(key.symbol, "rmsnorm_bf16_s_f16_specialized");
+    let named = |name, value| Constant { name, value };
     assert_eq!(
         key.constants,
         [
-            slot(0, Compiled::Uint(1)),
-            slot(1, Compiled::Uint(576)),
-            slot(2, Compiled::Float(1e-5)),
-            slot(3, Compiled::Float(0.0)),
-            slot(4, Compiled::Uint(576)),
+            named("RMSNORM_M", Compiled::Uint(1)),
+            named("RMSNORM_HIDDEN_SIZE", Compiled::Uint(576)),
+            named("RMSNORM_EPS", Compiled::Float(1e-5)),
+            named("RMSNORM_WEIGHT_OFFSET", Compiled::Float(0.0)),
+            named("RMSNORM_THREADS", Compiled::Uint(1024)),
         ]
     );
+    assert!(key.unset.is_empty());
     assert_eq!(
         <Norm as Kernel>::GRID,
         Grid {
             groups: [1, 1, 1],
-            threads: [576, 1, 1]
+            threads: [1024, 1, 1]
         }
     );
-    // In binding order: `output` writes `y` (the fourth type parameter), `input` reads `x`,
+    // Buffers 0 to 2: `output` writes `y` (the fourth type parameter), `input` reads `x`,
     // `weight` reads `w`.
-    let bound = |operand, role| Binding { operand, role };
+    let bound = |index, operand, role| Binding {
+        index,
+        operand,
+        role,
+    };
     assert_eq!(
         <Norm as Kernel>::BINDINGS,
         [
-            bound(3, Role::Write),
-            bound(0, Role::Read),
-            bound(1, Role::Read)
+            bound(0, 3, Role::Write),
+            bound(1, 0, Role::Read),
+            bound(2, 1, Role::Read)
         ]
     );
     // It states no `requires`: every use meets it.
@@ -97,17 +103,32 @@ type AddNorm = AddRmsnorm<Hidden, Hidden, Gain, Eps, Hidden, Hidden, D>;
 fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     let key = <AddNorm as Kernel>::KEY;
     assert_eq!(key.library, "fused_add_rmsnorm");
-    assert_eq!(key.symbol, "fused_add_rmsnorm_bf16_s_bf16_specialized");
-    assert_eq!(key.constants[1].value, Compiled::Uint(576));
+    assert_eq!(key.symbol, "fused_add_rmsnorm_bf16_s_f16_specialized");
+    let named = |name, value| Constant { name, value };
+    assert_eq!(
+        key.constants,
+        [
+            named("FUSED_ARN_M", Compiled::Uint(1)),
+            named("FUSED_ARN_HIDDEN_SIZE", Compiled::Uint(576)),
+            named("FUSED_ARN_EPS", Compiled::Float(1e-5)),
+            named("FUSED_ARN_WEIGHT_OFFSET", Compiled::Float(0.0)),
+            named("FUSED_ARN_THREADS", Compiled::Uint(1024)),
+        ]
+    );
+    assert_eq!(<AddNorm as Kernel>::GRID.threads, [1024, 1, 1]);
     // Type parameters: a, b, w, eps, then r and y. `residual` holds `r` in `a`'s buffer, `delta`
     // holds `y` in `b`'s, `weight` reads `w`.
-    let bound = |operand, role| Binding { operand, role };
+    let bound = |index, operand, role| Binding {
+        index,
+        operand,
+        role,
+    };
     assert_eq!(
         <AddNorm as Kernel>::BINDINGS,
         [
-            bound(4, Role::WriteInPlace { of: 0 }),
-            bound(5, Role::WriteInPlace { of: 1 }),
-            bound(2, Role::Read),
+            bound(0, 4, Role::WriteInPlace { of: 0 }),
+            bound(1, 5, Role::WriteInPlace { of: 1 }),
+            bound(2, 2, Role::Read),
         ]
     );
 }
@@ -121,8 +142,8 @@ fn a_kernels_function_launches_its_use() {
     assert_eq!(
         launched.0,
         [
-            "fused_add_rmsnorm_bf16_s_bf16_specialized",
-            "rmsnorm_bf16_s_bf16_specialized"
+            "fused_add_rmsnorm_bf16_s_f16_specialized",
+            "rmsnorm_bf16_s_f16_specialized"
         ]
     );
 }
@@ -158,13 +179,13 @@ fn one_row_runs_the_gemv() {
     type Use = Gemv<Hidden, QProj, GemvY<Hidden, QProj>, D>;
     let key = <Use as Kernel>::KEY;
     assert_eq!((key.library, key.symbol), ("gemm", "gemv_bf16_specialized"));
-    let slot = |slot, value| Constant { slot, value };
+    let named = |name, value| Constant { name, value };
     assert_eq!(
         key.constants,
         [
-            slot(0, Compiled::Uint(1)),
-            slot(1, Compiled::Uint(576)),
-            slot(2, Compiled::Uint(576)),
+            named("GEMM_M", Compiled::Uint(1)),
+            named("GEMM_N", Compiled::Uint(576)),
+            named("GEMM_K", Compiled::Uint(576)),
         ]
     );
     assert_eq!(
@@ -220,13 +241,13 @@ fn the_matrix_units_gemm_states_signed_dimensions() {
         (key.library, key.symbol),
         ("quantized_qmm_nax", "gemm_nax_bf16_dense")
     );
-    let slot = |slot, value| Constant { slot, value };
+    let named = |name, value| Constant { name, value };
     assert_eq!(
         key.constants,
         [
-            slot(0, Compiled::Int(576)),
-            slot(1, Compiled::Int(576)),
-            slot(2, Compiled::Int(512)),
+            named("QMM_K", Compiled::Int(576)),
+            named("QMM_N", Compiled::Int(576)),
+            named("QMM_M", Compiled::Int(512)),
         ]
     );
     assert_eq!(
@@ -276,10 +297,13 @@ fn embed_gathers_the_tables_rows() {
         (key.library, key.symbol),
         ("embed", "embed_bf16_specialized")
     );
-    let slot = |slot, value| Constant { slot, value };
+    let named = |name, value| Constant { name, value };
     assert_eq!(
         key.constants,
-        [slot(0, Compiled::Uint(1)), slot(1, Compiled::Uint(576))]
+        [
+            named("EMBED_M", Compiled::Uint(1)),
+            named("EMBED_HIDDEN_SIZE", Compiled::Uint(576))
+        ]
     );
 }
 
@@ -302,10 +326,17 @@ fn residual_add_writes_in_place() {
     assert_eq!(key.symbol, "residual_add_bf16_specialized");
     assert!(key.constants.is_empty());
     // Type parameters: delta, residual, then y. `residual` holds `y` in `residual`'s buffer.
-    let bound = |operand, role| Binding { operand, role };
+    let bound = |index, operand, role| Binding {
+        index,
+        operand,
+        role,
+    };
     assert_eq!(
         <Use as Kernel>::BINDINGS,
-        [bound(2, Role::WriteInPlace { of: 1 }), bound(0, Role::Read)]
+        [
+            bound(0, 2, Role::WriteInPlace { of: 1 }),
+            bound(1, 0, Role::Read)
+        ]
     );
     assert_eq!(<Use as Kernel>::GRID.groups, [3, 1, 1]);
 }

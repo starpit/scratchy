@@ -38,26 +38,49 @@ pub trait Launch {
 /// One buffer a kernel binds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {
+    /// The buffer index the kernel's signature gives it.
+    pub index: u32,
     /// Which operand it holds: its place among the kernel's type parameters.
     pub operand: usize,
     pub role: Role,
 }
 
 /// What identifies one compiled kernel: the shader library, the kernel's symbol in it, and the
-/// constants compiled in. The symbol is the one string an external API takes: the Metal function
-/// a pipeline is built from.
+/// constants compiled in. The library, the symbol and the constants' names are the strings an
+/// external API takes: the shader source the bake compiles and the Metal function a pipeline is
+/// built from.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Key {
     pub library: &'static str,
     pub symbol: &'static str,
+    /// The constants this use sets, in the declaration's order.
     pub constants: &'static [Constant],
+    /// The constants of the kernel's shader this kernel leaves unset.
+    pub unset: &'static [Unset],
 }
 
-/// One constant compiled into a kernel, at its slot.
+/// One constant compiled into a kernel, under the name its shader reads it by.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Constant {
-    pub slot: u32,
+    pub name: &'static str,
     pub value: Compiled,
+}
+
+/// A constant of the kernel's shader that this kernel leaves unset: the shader reads it as its
+/// type's zero, and its `<name>_SET` as false.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unset {
+    pub name: &'static str,
+    pub kind: Kind,
+}
+
+/// What a constant is read as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Uint,
+    Int,
+    Float,
+    Bool,
 }
 
 /// A compiled-in constant's value.
@@ -105,4 +128,14 @@ pub const fn round_up(n: u64, to: u64) -> u64 {
 /// `n / by`, rounded up.
 pub const fn div_ceil(n: u64, by: u64) -> u64 {
     n.div_ceil(by)
+}
+
+/// The smallest power of two that is at least `n`.
+pub const fn next_power_of_two(n: u64) -> u64 {
+    n.next_power_of_two()
+}
+
+/// `n`, no less than `low` and no more than `high`.
+pub const fn clamp(n: u64, low: u64, high: u64) -> u64 {
+    max(low, min(n, high))
 }

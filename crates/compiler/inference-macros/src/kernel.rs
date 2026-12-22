@@ -33,17 +33,20 @@
 //!   argument.
 //! - **`symbols`** picks the symbol by the element types named on the left; the types on the
 //!   right are `f16`, `bf16` (`half`'s) or `f32`.
-//! - **`const`** lists the constants in the kernel's slot order, from slot 0. A float literal or
-//!   a scalar operand is a float constant; `true` or `false` is a boolean; anything else is an
-//!   unsigned integer. `NAME: int = …` states the kind where the shader reads another (`int`,
-//!   `uint`, `float`, `bool`).
-//! - **`bind`** lists the buffers in the order the kernel binds them, each with its role:
-//!   `read x`, `write y`, or `write y in x` for a value written in place, in `x`'s buffer.
+//! - **`const`** lists the constants of the kernel's shader, each under the name the shader
+//!   reads it by. A float literal or a scalar operand is a float constant; `true` or `false` is
+//!   a boolean; anything else is an unsigned integer. `NAME: int = …` states the kind where the
+//!   shader reads another (`int`, `uint`, `float`, `bool`). `NAME: uint = unset` is a constant
+//!   of the shader this kernel leaves unset: the shader reads its `NAME_SET` as false.
+//! - **`bind`** lists the buffers the kernel binds, each with its role: `read x`, `write y`, or
+//!   `write y in x` for a value written in place, in `x`'s buffer. A buffer's index is one past
+//!   the buffer before it, from 0; `name @ 16 = …` states it where the kernel's signature skips.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
-//!   integers, `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up` and
-//!   `div_ceil`, and a name in capitals, a const of the declaration's own file.
+//!   integers, `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up`,
+//!   `div_ceil`, `next_power_of_two` and `clamp`, and a name in capitals, a const of the
+//!   declaration's own file.
 //!
 //! It emits, for `rmsnorm`:
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
@@ -106,6 +109,8 @@ enum Role {
 
 struct Bind {
     buffer: Ident,
+    /// The buffer index of the kernel's signature.
+    index: u32,
     role: Role,
     operand: Ident,
 }
@@ -151,8 +156,9 @@ struct Decl {
     claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
     operands: Vec<(Ident, Operand)>,
-    /// Each constant: its name, the kind it states (`int`, `uint`, `float`, `bool`), its value.
-    constants: Vec<(Ident, Option<Ident>, Expr)>,
+    /// Each constant: its name, the kind it states (`int`, `uint`, `float`, `bool`), and its
+    /// value, or none where the kernel leaves it unset.
+    constants: Vec<(Ident, Option<Ident>, Option<Expr>)>,
     binds: Vec<Bind>,
     requires: Option<Expr>,
     /// The shapes it states of the values it writes.
@@ -320,9 +326,22 @@ fn exprs(input: ParseStream) -> Result<Vec<Expr>> {
 }
 
 fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
-    let mut binds = Vec::new();
+    let mut binds: Vec<Bind> = Vec::new();
     while !input.is_empty() {
         let buffer: Ident = input.parse()?;
+        let index = match input.peek(Token![@]) {
+            true => {
+                input.parse::<Token![@]>()?;
+                input.parse::<syn::LitInt>()?.base10_parse()?
+            }
+            false => binds.last().map_or(0, |before| before.index + 1),
+        };
+        if binds.iter().any(|b| b.index == index) {
+            return Err(Error::new(
+                buffer.span(),
+                format!("`{buffer}` is buffer {index}, which is bound already"),
+            ));
+        }
         input.parse::<Token![=]>()?;
         let role: Ident = input.parse()?;
         let operand: Ident = input.parse()?;
@@ -342,6 +361,7 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
         };
         binds.push(Bind {
             buffer,
+            index,
             role,
             operand,
         });
@@ -392,10 +412,16 @@ impl Parse for Decl {
                     twice(constants.is_some())?;
                     let body;
                     braced!(body in input);
-                    let mut found: Vec<(Ident, Option<Ident>, Expr)> = Vec::new();
+                    let mut found: Vec<(Ident, Option<Ident>, Option<Expr>)> = Vec::new();
                     while !body.is_empty() {
                         let constant: Ident = body.parse()?;
-                        let kind = match body.peek(Token![:]) {
+                        if found.iter().any(|(seen, ..)| *seen == constant) {
+                            return Err(Error::new(
+                                constant.span(),
+                                format!("`{constant}` is stated twice"),
+                            ));
+                        }
+                        let kind: Option<Ident> = match body.peek(Token![:]) {
                             true => {
                                 body.parse::<Token![:]>()?;
                                 Some(body.parse()?)
@@ -403,7 +429,17 @@ impl Parse for Decl {
                             false => None,
                         };
                         body.parse::<Token![=]>()?;
-                        found.push((constant, kind, body.parse()?));
+                        let value: Expr = body.parse()?;
+                        let unset = matches!(&value, Expr::Path(p) if p.path.is_ident("unset"));
+                        if unset && kind.is_none() {
+                            return Err(Error::new(
+                                constant.span(),
+                                format!(
+                                    "`{constant}` is unset: state its kind, `{constant}: uint = unset`"
+                                ),
+                            ));
+                        }
+                        found.push((constant, kind, (!unset).then_some(value)));
                         if !body.is_empty() {
                             body.parse::<Token![,]>()?;
                         }
@@ -547,8 +583,15 @@ impl Decl {
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
-                    if self.constants.iter().any(|(c, ..)| c == name) {
-                        return Ok(quote!(Self::#name));
+                    match self.constants.iter().find(|(c, ..)| c == name) {
+                        Some((_, _, Some(_))) => return Ok(quote!(Self::#name)),
+                        Some((_, _, None)) => {
+                            return Err(Error::new(
+                                name.span(),
+                                format!("`{name}` is unset: it has no value to read"),
+                            ));
+                        }
+                        None => {}
                     }
                     // A name in capitals that is no constant of the kernel is one of its file.
                     if self.operand(name).is_none() && *name == name.to_string().to_uppercase() {
@@ -587,14 +630,19 @@ impl Decl {
                         let extent = format_ident!("{}", extent.to_uppercase());
                         Ok(quote!(<#ty as ::scratchy_inference::kernel::Value>::#extent.get()))
                     }
-                    ("min" | "max" | "round_up" | "div_ceil", [a, b]) => {
-                        let (a, b) = (self.expr(a)?, self.expr(b)?);
-                        Ok(quote!(::scratchy_inference::kernel::#func(#a, #b)))
+                    ("min" | "max" | "round_up" | "div_ceil", [_, _])
+                    | ("next_power_of_two", [_])
+                    | ("clamp", [_, _, _]) => {
+                        let args = (args.iter())
+                            .map(|a| self.expr(a))
+                            .collect::<Result<Vec<_>>>()?;
+                        Ok(quote!(::scratchy_inference::kernel::#func(#(#args),*)))
                     }
                     _ => Err(Error::new_spanned(
                         call,
                         "expected `rows(v)`, `cols(v)`, `min(a, b)`, `max(a, b)`, \
-                         `round_up(n, to)` or `div_ceil(n, by)`",
+                         `round_up(n, to)`, `div_ceil(n, by)`, `next_power_of_two(n)` or \
+                         `clamp(n, low, high)`",
                     )),
                 }
             }
@@ -607,7 +655,7 @@ impl Decl {
 
     /// A constant's kind, by its expression's form: a float literal or a scalar operand is a
     /// float, `true` or `false` a boolean, anything else an unsigned integer.
-    fn constant(&self, stated: Option<&Ident>, e: &Expr) -> Result<(TokenStream, Ident)> {
+    fn constant(&self, stated: Option<&Ident>, e: Option<&Expr>) -> Result<(TokenStream, Ident)> {
         let kind = match stated.map(Ident::to_string).as_deref() {
             Some("uint") => ("u64", "Uint"),
             Some("int") => ("i64", "Int"),
@@ -619,7 +667,10 @@ impl Decl {
                     "a constant is `uint`, `int`, `float` or `bool`",
                 ));
             }
-            None => self.inferred(e),
+            None => match e {
+                Some(e) => self.inferred(e),
+                None => ("u64", "Uint"),
+            },
         };
         let ty = Ident::new(kind.0, Span::call_site());
         Ok((quote!(#ty), Ident::new(kind.1, Span::call_site())))
@@ -694,21 +745,30 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
     let mut consts = Vec::new();
     let mut compiled = Vec::new();
-    for (slot, (constant, stated, value)) in decl.constants.iter().enumerate() {
+    let mut unset = Vec::new();
+    for (constant, stated, value) in &decl.constants {
+        let (const_ty, variant) = decl.constant(stated.as_ref(), value.as_ref())?;
+        let shader_name = constant.to_string();
+        let Some(value) = value else {
+            unset.push(quote! {
+                ::scratchy_inference::kernel::Unset {
+                    name: #shader_name,
+                    kind: ::scratchy_inference::kernel::Kind::#variant,
+                }
+            });
+            continue;
+        };
         let expr = decl.expr(value)?;
-        let (const_ty, variant) = decl.constant(stated.as_ref(), value)?;
         // An `int` constant is a count the kernel reads signed.
         let expr = match variant == "Int" {
             true => quote!((#expr) as i64),
             false => expr,
         };
-        let slot =
-            u32::try_from(slot).map_err(|_| Error::new(constant.span(), "too many constants"))?;
-        let doc = format!("The kernel's `{constant}`, slot {slot}.");
+        let doc = format!("The kernel's `{constant}`.");
         consts.push(quote!(#[doc = #doc] pub const #constant: #const_ty = #expr;));
         compiled.push(quote! {
             ::scratchy_inference::kernel::Constant {
-                slot: #slot,
+                name: #shader_name,
                 value: ::scratchy_inference::kernel::Compiled::#variant(Self::#constant),
             }
         });
@@ -719,6 +779,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut bound = Vec::new();
     for Bind {
         buffer,
+        index,
         role,
         operand,
     } in &decl.binds
@@ -752,7 +813,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         };
         bindings.push(quote! {
-            ::scratchy_inference::kernel::Binding { operand: #at, role: #role }
+            ::scratchy_inference::kernel::Binding { index: #index, operand: #at, role: #role }
         });
         bound.push(operand);
     }
@@ -897,6 +958,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 library: #library,
                 symbol: <(#(#symbol_of,)*) as #symbol_trait>::SYMBOL,
                 constants: &[#(#compiled),*],
+                unset: &[#(#unset),*],
             };
             const GRID: ::scratchy_inference::kernel::Grid = ::scratchy_inference::kernel::Grid {
                 groups: [#(#groups),*],

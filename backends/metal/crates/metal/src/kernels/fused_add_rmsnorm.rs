@@ -16,7 +16,7 @@ scratchy_inference_macros::kernel! {
         FUSED_ARN_HIDDEN_SIZE = cols(a),
         FUSED_ARN_EPS = eps,
         FUSED_ARN_WEIGHT_OFFSET = 0.0,
-        FUSED_ARN_THREADS = min(D::MAX_THREADS, round_up(cols(a), D::SIMD)),
+        FUSED_ARN_THREADS = clamp(next_power_of_two(cols(a)), D::SIMD, D::MAX_THREADS),
     },
     bind: { residual = write r in a, delta = write y in b, weight = read w },
     grid: [rows(a), 1, 1] of [FUSED_ARN_THREADS, 1, 1],
