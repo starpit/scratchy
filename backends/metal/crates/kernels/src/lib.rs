@@ -40,6 +40,3 @@ scratchy_inference_macros::workload! {
 /// the fused kernel runs.
 pub const ROW_PROGRAM_ROWS: u64 = 5;
 
-// The narrowest and the widest head `shaders/kv_int8.h` codes a row of, which the build script
-// states and writes into the kernels' source too.
-include!(concat!(env!("OUT_DIR"), "/coded_heads_generated.rs"));
