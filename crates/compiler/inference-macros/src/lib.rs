@@ -3,6 +3,7 @@
 
 mod body;
 mod checkpoint;
+mod color;
 mod cover;
 mod device;
 mod forward;

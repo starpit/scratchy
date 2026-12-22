@@ -24,12 +24,14 @@
 //! generic over the checkpoint `C`, the quant `Q`, what the forward's states and step values
 //! are woven with, `S` (the checkpoint's and the workload point's facts, by each kind's
 //! `<Kind>Facts`), and the device `D`:
-//! - **the function `llama`**, which launches the cover's kernels in order on a
-//!   `scratchy_inference::kernel::Launch`. Each call names a kernel's own function with the
-//!   types of what it reads and writes, and hands it the layer of each weight and state it
-//!   reads: the kernel's function binds each buffer where its operand's type says it lies (a
-//!   value at its const offset of the region, a weight at its layer's place in the weights'
-//!   buffer, a state's buffer by its layer). A loop runs its iterations after its first
+//! - **the function `llama`**, which launches the cover's kernels in order on the target's
+//!   launcher. It takes the pipelines of the launches that run, the region, the weights'
+//!   buffer and its `Kinds`, the held buffers of each kind it reads. Each call names a
+//!   kernel's own function with the types of what it reads and writes, and hands it where
+//!   each operand lies: a value at its const offset of the region, a weight at its layer's
+//!   place in the weights' buffer, a state's held buffers with the layer read. A use waits
+//!   for the launches before it where the region's `BARRIERS` says so, a const of the
+//!   instantiation. A loop runs its iterations after its first
 //!   layer's head and before its last layer's tail, as the cover cut it, so an iteration's
 //!   launches read this layer's weights and, past the cut, the next one's;
 //! - **alternatives under a const condition.** Where several kernels claim the same ops, each
@@ -42,25 +44,21 @@
 //! - **a type per weight** it reads (`SelfAttnQProj<C, Q>`), with the extents `weights.json`
 //!   states and the checkpoint's element. A quant that stores a weight otherwise has no
 //!   forward yet: `Q`'s default storage is dense;
-//! - **the weights struct `Weights<C, Q, B>` and its loader**
-//!   ([`scratchy_inference::weights`]). Where each weight lies in the one buffer `B` is a
-//!   const: a weight read a layer at a time is the loop's count of tensors, a stride apart;
-//!   one a kernel binds directly after another (`read gate + up`) lies there in every layer;
-//!   one the arch says a checkpoint ties to another (`arch.json`'s `tied`, under a fact of the
-//!   checkpoint) is the other's bytes. `Weights::load` is the one door: it reads a
-//!   checkpoint's header once, checks each tensor that is a layer of a weight against the
-//!   weight's type, and has it copied once, to its place. `arch.json` says how the arch's
-//!   checkpoints name a weight's tensors (`decoder_safetensors_root`, `top_level_weights`),
-//!   and the quant's storage gives the tensor's suffix;
+//! - **the weights' layout `Weights<C, Q, D>`**: where each weight lies in the weights' one
+//!   buffer is a const, laid by a const fn emitted here. A weight read a layer at a time is
+//!   the loop's count of tensors, a stride apart; one a kernel binds directly after another
+//!   (`read gate + up`) lies there in every layer; one the arch says a checkpoint ties to
+//!   another (`arch.json`'s `tied`, under a fact of the checkpoint) is the other's bytes;
 //! - **a type per scalar** it reads: a fact of the checkpoint (`RmsNormEps<C>`), or a number
 //!   the forward writes;
-//! - **the region `Region<C, Q, S, D>`**, where each value lies
-//!   ([`scratchy_inference::color`]). Every value a kernel writes, and each kernel's scratch,
-//!   is listed with the uses it is live over, counted at expansion; whether the instantiation
-//!   has it, and whether it lies in another's buffer, are the `REQUIRES` of the kernel that
-//!   writes it so. A name carried around the loop is one buffer. `PLACED` is each value's
-//!   offset and the region's size, a const of the instantiation, and the build fails where a
-//!   kernel would write over a value still to be read.
+//! - **the region `Region<C, Q, S, D>`**, where each value lies, placed by const fns emitted
+//!   here. Every value a kernel writes, and each kernel's scratch, is listed with the uses it
+//!   is live over, counted at expansion; whether the instantiation has it, and whether it lies
+//!   in another's buffer, are the `REQUIRES` of the kernel that writes it so. A name carried
+//!   around the loop is one buffer. `PLACED` is each value's offset and the region's size, a
+//!   const of the instantiation, and the build fails where a kernel would write over a value
+//!   still to be read. Beside it: `LAUNCHES`, every launch as the device's compiler builds
+//!   it, and `BARRIERS`, the uses that wait, from the same offsets and the kernels' roles.
 //!
 //! A name the forward reads that it does not write, take as a parameter or load as a weight is
 //! a fact of the checkpoint, `C::NAME`, which rustc resolves.
@@ -224,32 +222,11 @@ impl Body<'_> {
     }
 }
 
-/// A weight's path as a checkpoint spells it: a segment's trailing `_<digits>` is a segment of
-/// its own.
-fn spelled(path: &str) -> String {
-    let segments = path
-        .split('.')
-        .map(|segment| match segment.rsplit_once('_') {
-            Some((stem, digits))
-                if !stem.is_empty()
-                    && !digits.is_empty()
-                    && digits.bytes().all(|digit| digit.is_ascii_digit()) =>
-            {
-                format!("{stem}.{digits}")
-            }
-            _ => segment.to_string(),
-        });
-    segments.collect::<Vec<_>>().join(".")
-}
-
-/// The forward's weights struct and its loader: where each weight it reads lies in the one
-/// buffer, and the door a checkpoint's tensors come through to it.
+/// The forward's weights: where each weight it reads lies in the one buffer.
 ///
-/// `arch.json` says how the arch's checkpoints name a weight's tensors:
-/// - `decoder_safetensors_root`: what the weights are under, `model` unless stated;
-/// - `top_level_weights`: the weights that sit beside the root, not under it;
-/// - `tied`: for a fact of the checkpoint, each weight that is another's bytes where it holds.
-fn loader(
+/// `arch.json` says which weights are one: `tied`, for a fact of the checkpoint, each weight
+/// that is another's bytes where it holds.
+fn layout(
     forward: &Body,
     invocation: &Invocation,
     arch_json: &serde_json::Value,
@@ -257,42 +234,13 @@ fn loader(
     layers: Option<&TokenStream>,
     arch_path: &std::path::Path,
 ) -> Result<TokenStream> {
-    let (arch, checkpoint, quant) = (
+    let (arch, checkpoint, quant, kernels) = (
         invocation.name.to_string(),
         &invocation.checkpoint,
         &invocation.quant,
+        &invocation.kernels,
     );
     let from = arch_path.display();
-    // What names a tensor some other way is not read here: a build that needs it says so.
-    for unread in [
-        "decoder_safetensors_prefix",
-        "weight_leaf_renames",
-        "vision_safetensors_layout",
-        "checkpoint_prefix",
-        "borrows",
-    ] {
-        if arch_json.get(unread).is_some() {
-            return Err(forward.fail(format!(
-                "{from}: `{unread}` names tensors in a way `forward!` does not read yet"
-            )));
-        }
-    }
-    let root = match arch_json.get("decoder_safetensors_root") {
-        None => "model",
-        Some(root) => root.as_str().ok_or_else(|| {
-            forward.fail(format!("{from}: `decoder_safetensors_root` is a string"))
-        })?,
-    };
-    let under = match root.is_empty() {
-        true => String::new(),
-        false => format!("{root}."),
-    };
-    let beside: Vec<&str> = (arch_json.get("top_level_weights"))
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
     let which = |path: &str| read.iter().position(|at| forward.weights[*at].path == path);
 
     // Each weight tied to another, and the checkpoint's fact it is tied under.
@@ -311,15 +259,10 @@ fn loader(
         }
     }
 
-    let suffix = quote! {
-        <<<Q as #quant::Quant>::SchemeDefault as #quant::storage::Stored>::Codes
-            as #quant::storage::Named>::SUFFIX
-    };
-    let (mut each, mut arms, mut complete) = (Vec::new(), Vec::new(), Vec::new());
+    let mut each = Vec::new();
     for (index, at) in read.iter().enumerate() {
         let weight = &forward.weights[*at];
         let (ty, path) = (&weight.ty, &weight.path);
-        let on_disk = spelled(path);
         let count = match (weight.layered, layers) {
             (true, Some(layers)) => layers.clone(),
             (true, None) => {
@@ -330,31 +273,19 @@ fn loader(
             (false, _) => quote!(1),
         };
         // Where it lies: after the one weight a kernel reads it after, or as the one weight
-        // the checkpoint ties it to, else apart.
+        // the checkpoint ties it to, else apart. Each is the weight's own place where none.
         let follows: Vec<usize> = (forward.after.iter())
             .filter(|(weight, _)| weight == at)
             .filter_map(|(_, of)| read.iter().position(|at| at == of))
             .collect();
         let tied_to: Vec<&(usize, usize, TokenStream)> =
             tied.iter().filter(|(tied, _, _)| *tied == index).collect();
-        let (lies, ties) = match (follows.as_slice(), tied_to.as_slice()) {
-            ([], []) => (
-                quote!(::scratchy_inference::weights::Lies::Apart),
-                quote!(false),
-            ),
-            ([of], []) => (
-                quote!(::scratchy_inference::weights::Lies::After(#of)),
-                quote!(false),
-            ),
-            ([], [(_, with, holds)]) => (
-                quote! {
-                    match #holds {
-                        true => ::scratchy_inference::weights::Lies::As(#with),
-                        false => ::scratchy_inference::weights::Lies::Apart,
-                    }
-                },
-                quote!(#holds),
-            ),
+        let (after, same) = match (follows.as_slice(), tied_to.as_slice()) {
+            ([], []) => (quote!(#index), quote!(#index)),
+            ([of], []) => (quote!(#of), quote!(#index)),
+            ([], [(_, with, holds)]) => {
+                (quote!(#index), quote!(if #holds { #with } else { #index }))
+            }
             _ => {
                 return Err(forward.fail(format!(
                     "`{path}` lies in one place: after one weight a kernel reads it after, or \
@@ -362,111 +293,114 @@ fn loader(
                 )));
             }
         };
-        each.push(quote!(::scratchy_inference::weights::Weight {
-            bytes: ::scratchy_inference::kernel::bytes::<#ty<C, Q>>(),
-            layers: ::scratchy_inference::Layers::new(#count),
-            lies: #lies,
-        }));
-        let is = match weight.layered {
-            true => {
-                let (prefix, stem) = (format!("{under}layers."), format!(".{on_disk}."));
-                quote! {
-                    ::scratchy_inference::weights::layer_of(tensor.name, #prefix, #stem, #suffix)
-                }
-            }
-            false => {
-                let stem = match beside.contains(&path.as_str()) {
-                    true => format!("{on_disk}."),
-                    false => format!("{under}{on_disk}."),
-                };
-                quote! {
-                    ::scratchy_inference::weights::named(tensor.name, #stem, #suffix)
-                        .then_some(::scratchy_inference::Layer::new(0))
-                }
-            }
-        };
-        arms.push(quote! {
-            if let (false, Some(layer)) = (#ties, #is) {
-                ::scratchy_inference::weights::admit::<#ty<C, Q>, _>(
-                    #path,
-                    tensor,
-                    layer,
-                    Self::WEIGHTS[#index].layers,
-                )?;
-                place
-                    .place(tensor, from, Self::LAID.weights[#index].at(layer))
-                    .map_err(::scratchy_inference::weights::Refused::Failed)?;
-                found[#index] += 1;
-                return Ok(());
-            }
-        });
-        complete.push(quote! {
-            if !(#ties) && found[#index] != Self::WEIGHTS[#index].layers.get() {
-                return Err(::scratchy_inference::weights::Refused::Missing {
-                    weight: #path,
-                    found: found[#index],
-                    layers: Self::WEIGHTS[#index].layers,
-                });
-            }
+        each.push(quote! {
+            (
+                <#ty<C, Q> as #kernels::Value>::ROWS
+                    * <#ty<C, Q> as #kernels::Value>::COLS
+                    * ::core::mem::size_of::<<#ty<C, Q> as #kernels::Value>::Elem>() as u64,
+                #count,
+                #after,
+                #same,
+            )
         });
     }
     let weights = read.len();
     let doc = format!(
-        "The weights of `{arch}` at one checkpoint and quant, in the one buffer `B` its loader \
-         fills: where each lies is a const, and [`Self::load`] is the one door a checkpoint's \
-         tensors come through."
+        "The weights of `{arch}` at one checkpoint and quant, in their one buffer on a device: \
+         where each lies is a const."
     );
     Ok(quote! {
         #[doc = #doc]
-        pub struct Weights<C, Q, B> {
-            buffer: B,
-            of: ::core::marker::PhantomData<fn() -> (C, Q)>,
-        }
+        pub struct Weights<C, Q, D>(::core::marker::PhantomData<(C, Q, D)>);
 
-        impl<C, Q, B> ::scratchy_inference::weights::Loaded for Weights<C, Q, B> {
-            type Buffer = B;
-
-            fn buffer(&self) -> &B {
-                &self.buffer
-            }
-        }
-
-        impl<C, Q, B> Weights<C, Q, B>
+        impl<C, Q, D> Weights<C, Q, D>
         where
-            C: #checkpoint,
+            C: #checkpoint<Elem: #kernels::Elem>,
             Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
+            D: #kernels::Device,
         {
-            /// Each weight the forward reads: a layer's bytes, its layers, and where it lies
-            /// among the others at this checkpoint.
-            pub const WEIGHTS: [::scratchy_inference::weights::Weight; #weights] = [#(#each),*];
-            /// Where each weight lies, and the buffer's size.
-            pub const LAID: ::scratchy_inference::weights::Layout<#weights> =
-                ::scratchy_inference::weights::lay(
-                    &Self::WEIGHTS,
-                    ::scratchy_inference::color::ALIGN,
-                );
+            /// Each weight the forward reads: a layer's bytes, its layers, the weight a kernel
+            /// reads it directly after, and the weight whose bytes it is at this checkpoint.
+            /// Each of the last two is the weight itself where there is none.
+            pub const WEIGHTS: [(u64, u64, usize, usize); #weights] = [#(#each),*];
+            /// Each weight's offset and the stride of its layers, and the buffer's size.
+            pub const LAID: ([(u64, u64); #weights], u64) =
+                Self::lay(&Self::WEIGHTS, <D as #kernels::Device>::ALIGN);
 
-            /// Load a checkpoint: each tensor that is a layer of a weight is checked against
-            /// the weight's type and copied once, to its place. A checkpoint that lacks one,
-            /// or holds one of another element or shape, is refused here and nowhere after.
-            pub fn load<S, P>(
-                source: &S,
-                mut place: P,
-            ) -> ::core::result::Result<Self, ::scratchy_inference::weights::Refused<P::Failed>>
-            where
-                S: ::scratchy_inference::weights::Source,
-                P: ::scratchy_inference::weights::Place<S::From, Buffer = B>,
-            {
-                let mut found = [0u64; #weights];
-                source.tensors(|tensor, from| {
-                    #(#arms)*
-                    Ok(())
-                })?;
-                #(#complete)*
-                Ok(Self {
-                    buffer: place.filled(),
-                    of: ::core::marker::PhantomData,
-                })
+            /// Where each weight lies:
+            /// - a weight a layer is that many tensors of one size, a stride apart;
+            /// - a weight a kernel reads directly after another, as one buffer, lies there
+            ///   layer by layer;
+            /// - a weight a checkpoint ties to another is the other's bytes.
+            const fn lay<const N: usize>(
+                weights: &[(u64, u64, usize, usize); N],
+                align: u64,
+            ) -> ([(u64, u64); N], u64) {
+                let mut at = 0;
+                while at < N {
+                    let (bytes, layers, before, same) = weights[at];
+                    assert!(
+                        layers == weights[before].1,
+                        "weights read as one buffer have as many layers"
+                    );
+                    assert!(
+                        bytes == weights[same].0 && layers == weights[same].1,
+                        "tied weights are one size"
+                    );
+                    assert!(
+                        weights[same].3 == same,
+                        "a weight is tied to one that has bytes of its own"
+                    );
+                    at += 1;
+                }
+                let (mut offsets, mut strides) = ([0u64; N], [0u64; N]);
+                let mut size = 0u64;
+                // A run starts at a weight that follows none and has bytes of its own.
+                let mut first = 0;
+                while first < N {
+                    if weights[first].2 == first && weights[first].3 == first {
+                        // The run's bytes a layer: the weights that follow one another from
+                        // here.
+                        let mut run = weights[first].0;
+                        let mut last = first;
+                        let mut next = 0;
+                        while next < N {
+                            if next != last && weights[next].2 == last {
+                                offsets[next] = run;
+                                run += weights[next].0;
+                                last = next;
+                                next = 0;
+                            } else {
+                                next += 1;
+                            }
+                        }
+                        let stride = run.div_ceil(align) * align;
+                        let base = size.div_ceil(align) * align;
+                        // Every weight of the run, from the run's start.
+                        let mut member = 0;
+                        while member < N {
+                            let mut head = member;
+                            while weights[head].2 != head {
+                                head = weights[head].2;
+                            }
+                            if head == first && weights[member].3 == member {
+                                offsets[member] += base;
+                                strides[member] = stride;
+                            }
+                            member += 1;
+                        }
+                        size = base + stride * weights[first].1;
+                    }
+                    first += 1;
+                }
+                let mut laid = [(0u64, 0u64); N];
+                let mut at = 0;
+                while at < N {
+                    let same = weights[at].3;
+                    laid[at] = (offsets[same], strides[same]);
+                    at += 1;
+                }
+                (laid, size)
             }
         }
     })
@@ -481,6 +415,8 @@ pub(crate) struct Expanded {
     pub(crate) tokens: TokenStream,
     /// The traits of what its kinds are woven with.
     pub(crate) facts: Vec<TokenStream>,
+    /// Each kind its function takes, in order: its name, and the target's held buffers of it.
+    pub(crate) takes: Vec<(Ident, TokenStream)>,
 }
 
 pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
@@ -536,6 +472,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         scalars: Vec::new(),
         number: false,
         facts: Vec::new(),
+        takes: Vec::new(),
+        launches: Vec::new(),
+        accesses: Vec::new(),
         values: Vec::new(),
         buffers: Vec::new(),
         shared: Vec::new(),
@@ -551,7 +490,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         &invocation.checkpoint,
     )?;
 
-    let checkpoint = &invocation.checkpoint;
+    let (checkpoint, kernels) = (&invocation.checkpoint, &invocation.kernels);
     let before = forward.block("Before", &cover.before, &HashMap::new())?;
     // The values the block before the loop named, and each block's uses.
     let first = before.buffers.clone();
@@ -624,9 +563,16 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                     name.path.join("."),
                     looped.ivar
                 );
-                Some(quote!(
-                    assert!(::scratchy_inference::kernel::same::<#around, #first>(), #message);
-                ))
+                Some(quote! {
+                    assert!(
+                        <#around as #kernels::Value>::ROWS == <#first as #kernels::Value>::ROWS
+                            && <#around as #kernels::Value>::COLS
+                                == <#first as #kernels::Value>::COLS
+                            && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
+                                == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS,
+                        #message
+                    );
+                })
             });
             let (ahead, each_body, last_body) = (&before.body, &each.body, &last.body);
             let first = before.layered.then(|| quote!(let layer: u64 = 0;));
@@ -693,9 +639,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         }
     }
 
-    let (quant, kernels) = (&invocation.quant, &invocation.kernels);
+    let quant = &invocation.quant;
     let of_checkpoint = quote! {
-        C: #checkpoint,
+        C: #checkpoint<Elem: #kernels::Elem>,
     };
     let of_quant = quote!(Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,);
     let facts = &forward.facts;
@@ -708,7 +654,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let read: Vec<usize> = (0..forward.weights.len())
         .filter(|at| forward.weights[*at].read)
         .collect();
-    let loaded = loader(
+    let laid = layout(
         &forward,
         invocation,
         &arch_json,
@@ -731,36 +677,28 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 #[doc = #doc]
                 pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
 
-                impl<C, Q> ::scratchy_inference::kernel::Value for #ty<C, Q>
+                impl<C, Q> #kernels::Value for #ty<C, Q>
                 where
                     #of_checkpoint
                     #of_quant
                 {
                     type Elem = <C as #checkpoint>::Elem;
-                    const ROWS: ::scratchy_inference::Extent =
-                        ::scratchy_inference::Extent::new(#rows);
-                    const COLS: ::scratchy_inference::Extent =
-                        ::scratchy_inference::Extent::new(#cols);
+                    const ROWS: u64 = #rows;
+                    const COLS: u64 = #cols;
                 }
 
-                impl<C, Q> #ty<C, Q> {
-                    /// Which of the forward's weights it is.
-                    pub const WEIGHT: usize = #index;
-                }
-
-                impl<C, Q> ::scratchy_inference::kernel::Operand for #ty<C, Q>
+                impl<C, Q> #ty<C, Q>
                 where
                     #of_checkpoint
                     #of_quant
                 {
-                    type Of = ::scratchy_inference::Layer;
+                    /// Which of the forward's weights it is.
+                    pub const WEIGHT: usize = #index;
 
-                    fn bind<B: ::scratchy_inference::kernel::Bind>(
-                        binds: &mut B,
-                        index: ::scratchy_inference::kernel::Index,
-                        of: ::scratchy_inference::Layer,
-                    ) {
-                        binds.weight(index, Weights::<C, Q, ()>::LAID.weights[#index].at(of));
+                    /// Where `layer`'s tensor of it lies in the weights' buffer, on a device.
+                    pub const fn at<D: #kernels::Device>(layer: u64) -> u64 {
+                        let (offset, stride) = Weights::<C, Q, D>::LAID.0[#index];
+                        offset + layer * stride
                     }
                 }
             }
@@ -773,7 +711,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #[doc = #doc]
             pub struct #ty<C>(::core::marker::PhantomData<C>);
 
-            impl<C: #checkpoint> ::scratchy_inference::kernel::Scalar for #ty<C> {
+            impl<C: #checkpoint> #kernels::Scalar for #ty<C> {
                 const VALUE: f64 = <C as #checkpoint>::#named as f64;
             }
         }
@@ -783,7 +721,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             /// A number the forward writes, by its bits.
             pub struct Number<const BITS: u64>;
 
-            impl<const BITS: u64> ::scratchy_inference::kernel::Scalar for Number<BITS> {
+            impl<const BITS: u64> #kernels::Scalar for Number<BITS> {
                 const VALUE: f64 = f64::from_bits(BITS);
             }
         }
@@ -812,14 +750,17 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let name = &invocation.name;
     let doc = format!(
         "The forward `{arch}`: its kernels, launched in order, at one checkpoint, quant, \
-         weave and device."
+         weave and device. It takes the target's launcher, the pipelines of the launches that \
+         run, the region, the weights' buffer, and its `Kinds`: the held buffers of each kind \
+         it reads."
     );
+    let (kinds, takes_kinds) = forward.kinds();
     let tokens = quote! {
         #(#tracked)*
 
         #(#weights)*
 
-        #loaded
+        #laid
 
         #(#scalars)*
 
@@ -831,14 +772,21 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
         #region
 
+        #kinds
+
         #[doc = #doc]
-        pub fn #name<C, Q, S, D, L>(launcher: &mut L)
+        pub fn #name<C, Q, S, D>(
+            on: &mut #kernels::launch::Launcher<'_>,
+            pipelines: &[#kernels::launch::Pipeline],
+            region: &#kernels::launch::Buffer,
+            weights: &#kernels::launch::Buffer,
+            #takes_kinds
+        )
         where
             #of_checkpoint
             #of_quant
             #woven
             D: #kernels::Device,
-            L: ::scratchy_inference::kernel::Launch,
         {
             #(#body)*
         }
@@ -846,5 +794,6 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     Ok(Expanded {
         tokens,
         facts: forward.facts,
+        takes: forward.takes,
     })
 }

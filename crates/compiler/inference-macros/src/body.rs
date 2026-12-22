@@ -77,6 +77,7 @@ pub(crate) struct Held {
 
 /// Where a value written in place lies: in a value's buffer, or in that of a value the block
 /// before the loop named.
+#[derive(Clone)]
 pub(crate) enum Place {
     Buffer(usize),
     Carried(Name),
@@ -90,6 +91,21 @@ pub(crate) struct Share {
     /// The use that writes it so, and the kernel that does.
     pub(crate) at: u32,
     pub(crate) kernel: Option<String>,
+}
+
+/// One kernel at one use: what it reads and writes, where it runs. What a launch must wait
+/// for is read off these, as what lies where is read off the values' lives.
+pub(crate) struct Access {
+    /// The use it claims.
+    pub(crate) at: u32,
+    /// Its `REQUIRES`.
+    pub(crate) runs: TokenStream,
+    /// The region's values it reads, and those it writes.
+    pub(crate) reads: Vec<Place>,
+    pub(crate) writes: Vec<usize>,
+    /// The kinds it reads, by the body's name for each, and those of them it steps.
+    pub(crate) states: Vec<String>,
+    pub(crate) steps: Vec<String>,
 }
 
 /// A body being emitted, and what its launches name.
@@ -118,6 +134,13 @@ pub(crate) struct Body<'a> {
     pub(crate) number: bool,
     /// The traits of what its kinds are woven with.
     pub(crate) facts: Vec<TokenStream>,
+    /// Each kind its function takes: the name it has in the body, and the target's held
+    /// buffers of it, a type over what the kind is woven with.
+    pub(crate) takes: Vec<(Ident, TokenStream)>,
+    /// Each kernel of each use, in order: its `REQUIRES`, and the type of each of its launches.
+    pub(crate) launches: Vec<(TokenStream, Vec<TokenStream>)>,
+    /// What each of them reads and writes.
+    pub(crate) accesses: Vec<Access>,
     /// Each value a kernel writes: its type, the shape it has, what wrote it, and which of the
     /// region's values it is.
     pub(crate) values: Vec<(Ident, TokenStream, String, usize)>,
@@ -230,16 +253,65 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
+    /// Note a kind the body's function takes, under the body's name for it: the target's held
+    /// buffers of the kind, beside the trait of what it is woven with.
+    fn take(&mut self, name: &str, kind: &str, facts: &syn::Path) -> Result<Ident> {
+        let taken = Ident::new(name, self.span);
+        if !self.takes.iter().any(|(seen, _)| *seen == taken) {
+            let mut held = facts.clone();
+            let last = held.segments.last_mut().expect("a path has a segment");
+            last.ident = format_ident!("{kind}Held");
+            let segments = held.segments.iter().skip(1);
+            let kernels = self.kernels;
+            self.takes
+                .push((taken.clone(), quote!(#kernels #(::#segments)*)));
+        }
+        Ok(taken)
+    }
+
+    /// The kinds the body's function takes, as the one value it takes them in: the type, and
+    /// the function's parameter of it. A body that takes none has neither.
+    pub(crate) fn kinds(&self) -> (TokenStream, TokenStream) {
+        if self.takes.is_empty() {
+            return (quote!(), quote!());
+        }
+        let facts = &self.facts;
+        let fields = self.takes.iter().map(|(name, held)| {
+            let doc = format!("The buffers `{name}` is held in.");
+            quote!(#[doc = #doc] pub #name: &'held #held<S>)
+        });
+        let doc = format!(
+            "The kinds the {} reads, each as the buffers the target holds it in.",
+            self.what
+        );
+        let kinds = quote! {
+            #[doc = #doc]
+            pub struct Kinds<'held, S>
+            where
+                S: #(#facts)+*,
+            {
+                #(#fields,)*
+            }
+        };
+        (kinds, quote!(kinds: Kinds<'_, S>,))
+    }
+
+    /// Where a value of the region lies: its place in the region's buffer.
+    fn lies(&self, value: &TokenStream) -> TokenStream {
+        let kernels = self.kernels;
+        quote!(region.at(#kernels::launch::Bytes::new(<#value as #kernels::Placed>::AT)))
+    }
+
     /// Which layer `[layer]` is where a block's launch reads it: the loop's, the one after
     /// for what is the next iteration's, and the one there is for what has no layers.
     fn layer(&mut self, at: Option<&cover::Layer>) -> TokenStream {
         match at {
-            None => quote!(::scratchy_inference::Layer::new(0)),
+            None => quote!(0),
             Some(at) => {
                 self.layered = true;
                 match at.next {
-                    false => quote!(::scratchy_inference::Layer::new(layer)),
-                    true => quote!(::scratchy_inference::Layer::new(layer + 1)),
+                    false => quote!(layer),
+                    true => quote!((layer + 1)),
                 }
             }
         }
@@ -388,10 +460,12 @@ impl<'a> Body<'a> {
         let mut shaped: HashSet<usize> = HashSet::new();
         let from = self.clock;
         self.layered = false;
-        // The layer of the state each op steps on.
-        let mut stepped: HashMap<usize, TokenStream> = HashMap::new();
+        // The state each op steps on: the body's name for it, and its layer.
+        let mut stepped: HashMap<usize, (Ident, TokenStream)> = HashMap::new();
         // Which of the region's values each op's is.
         let mut buffer_of: Vec<Option<usize>> = vec![None; ops.len()];
+        let kernels = self.kernels;
+        let generics = self.generics.clone();
         for alternatives in &uses {
             let now = self.clock;
             self.clock += 1;
@@ -410,10 +484,18 @@ impl<'a> Body<'a> {
                 // weight each is, for those that are weights.
                 let mut places: HashMap<String, Place> = HashMap::new();
                 let mut weighs: HashMap<String, usize> = HashMap::new();
-                // Which of each operand the launch reads: a weight's or a state's layer, and
-                // nothing for a value of the region.
+                // Where each operand lies, in the shim's order: a value's address, and a kind's
+                // held buffers with the layer read.
                 let mut of = Vec::new();
-                let mut states: HashMap<String, TokenStream> = HashMap::new();
+                let mut states: HashMap<String, (Ident, TokenStream)> = HashMap::new();
+                let mut access = Access {
+                    at: now,
+                    runs: quote!(true),
+                    reads: Vec::new(),
+                    writes: Vec::new(),
+                    states: Vec::new(),
+                    steps: Vec::new(),
+                };
                 for (operand, reads) in decl.reads()? {
                     let src = (names.get(&operand))
                         .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
@@ -421,46 +503,58 @@ impl<'a> Body<'a> {
                         .ok_or_else(|| {
                             self.fail(format!("`{}` reads no `{operand}` here", decl.name))
                         })?;
-                    read.push(self.read(decl, &operand, &reads, src, &site)?);
+                    let ty = self.read(decl, &operand, &reads, src, &site)?;
+                    read.push(ty.clone());
                     match (&reads, src) {
                         (Reads::Scalar, _) => {}
-                        (Reads::State { .. }, Src::Name(name)) => {
+                        (Reads::State { kind, facts }, Src::Name(name)) => {
+                            let taken = self.take(&name.path[0], kind, facts)?;
                             let layer = self.layer(name.at.as_ref());
-                            states.insert(operand.clone(), layer.clone());
-                            of.push(layer);
+                            access.states.push(taken.to_string());
+                            states.insert(operand.clone(), (taken.clone(), layer.clone()));
+                            of.push(quote!(kinds.#taken));
+                            of.push(quote!(#kernels::launch::Layer::new(#layer)));
                         }
                         (Reads::State { .. }, Src::Op(op)) => {
-                            let layer = stepped.get(op).cloned().ok_or_else(|| {
+                            let (taken, layer) = stepped.get(op).cloned().ok_or_else(|| {
                                 self.fail(format!(
                                     "`{}` reads `{operand}` for {what}, a state no kernel before \
                                      it stepped",
                                     decl.name
                                 ))
                             })?;
-                            states.insert(operand.clone(), layer.clone());
-                            of.push(layer);
+                            access.states.push(taken.to_string());
+                            states.insert(operand.clone(), (taken.clone(), layer.clone()));
+                            of.push(quote!(kinds.#taken));
+                            of.push(quote!(#kernels::launch::Layer::new(#layer)));
                         }
                         (Reads::Value, Src::Name(name))
                             if self.weights.iter().any(|w| w.path == name.path.join(".")) =>
                         {
-                            of.push(self.layer(name.at.as_ref()));
+                            let layer = self.layer(name.at.as_ref());
+                            of.push(quote! {
+                                weights.at(#kernels::launch::Bytes::new(<#ty>::at::<D>(#layer)))
+                            });
                         }
-                        _ => of.push(quote!(())),
+                        _ => of.push(self.lies(&ty)),
                     }
                     match src {
                         Src::Op(op) => {
                             if let Some(buffer) = buffer_of[*op] {
                                 self.buffers[buffer].reads.push(now);
+                                access.reads.push(Place::Buffer(buffer));
                                 places.insert(operand, Place::Buffer(buffer));
                             }
                         }
                         Src::Name(name) if earlier.contains_key(name) => {
                             self.carried.push((name.clone(), now));
+                            access.reads.push(Place::Carried(name.clone()));
                             places.insert(operand, Place::Carried(name.clone()));
                         }
                         Src::Name(name) if self.input(name).is_some() => {
                             let buffer = self.input(name).map_or(0, |(_, _, buffer)| *buffer);
                             self.buffers[buffer].reads.push(now);
+                            access.reads.push(Place::Buffer(buffer));
                             places.insert(operand, Place::Buffer(buffer));
                         }
                         Src::Name(name) => {
@@ -529,12 +623,19 @@ impl<'a> Body<'a> {
                         }
                         false => {
                             let value = self.value(&ty);
-                            shapes.push(quote!(
-                                ::scratchy_inference::kernel::same::<#shape, #value>()
-                            ));
+                            shapes.push(quote! {
+                                (<#shape as #kernels::Value>::ROWS
+                                    == <#value as #kernels::Value>::ROWS
+                                    && <#shape as #kernels::Value>::COLS
+                                        == <#value as #kernels::Value>::COLS
+                                    && <<#shape as #kernels::Value>::Elem as #kernels::Elem>::IS
+                                        == <<#value as #kernels::Value>::Elem as #kernels::Elem>::IS)
+                            });
                         }
                     }
-                    args.push(self.value(&ty));
+                    let value = self.value(&ty);
+                    of.push(self.lies(&value));
+                    args.push(value);
                 }
                 let mut scratch = Vec::new();
                 for value in decl.scratch() {
@@ -553,20 +654,27 @@ impl<'a> Body<'a> {
                         .push((ty.clone(), shape, self.buffers.len() - 1));
                     scratch.push(self.buffers.len() - 1);
                     own.push((value, self.buffers.len() - 1));
-                    args.push(self.value(&ty));
+                    let value = self.value(&ty);
+                    of.push(self.lies(&value));
+                    args.push(value);
                 }
                 // The state each step of its claim writes is its state operand's layer's.
                 for (next, operand) in decl.steps() {
                     let claimed = decl.claimed();
                     let at = claimed.iter().position(|(value, _)| *value == next);
-                    if let (Some(at), Some(layer)) = (at, states.get(&operand)) {
-                        stepped.insert(used.writes[at].1, layer.clone());
+                    if let (Some(at), Some(state)) = (at, states.get(&operand)) {
+                        stepped.insert(used.writes[at].1, state.clone());
+                    }
+                }
+                for operand in decl.stepped() {
+                    if let Some((taken, _)) = states.get(&operand) {
+                        access.steps.push(taken.to_string());
                     }
                 }
                 let (ty, function) = (decl.type_ident(), &decl.name);
-                let requires = quote!(
-                    <#module::#ty<#(#args,)* D> as ::scratchy_inference::kernel::Kernel>::REQUIRES
-                );
+                let requires = quote!(<#module::#ty<#(#args,)* D> as #kernels::Kernel>::REQUIRES);
+                access.runs = requires.clone();
+                access.writes = own.iter().map(|(_, buffer)| *buffer).collect();
                 // The instantiation has what this kernel writes where it runs, and a value it
                 // writes in place lies where it says.
                 for (_, buffer) in &own {
@@ -604,7 +712,31 @@ impl<'a> Body<'a> {
                     );
                     agree.push(quote!(assert!(!#requires || (#(#shapes)&&*), #message);));
                 }
-                calls.push(quote!(#module::#function::<#(#args,)* D, L>(launcher, (#(#of,)*));));
+                // Its launches' pipelines are the next of those the instantiation runs.
+                let place = self.launches.len();
+                let stages: Vec<TokenStream> = (decl.stage_idents().iter())
+                    .map(|stage| quote!(#module::#stage<#(#args,)* D>))
+                    .collect();
+                let pipelines = (0..stages.len())
+                    .map(|stage| quote!(&pipelines[Region::<#generics>::PLACES[#place] + #stage]));
+                let (lies, fields) = (decl.lies_ident(), decl.lies());
+                if fields.len() != of.len() {
+                    return Err(self.fail(format!(
+                        "`{}` takes {} places and {what} gives it {}",
+                        decl.name,
+                        fields.len(),
+                        of.len()
+                    )));
+                }
+                calls.push(quote! {
+                    #module::#function::<#(#args,)* D>(
+                        on,
+                        [#(#pipelines),*],
+                        #module::#lies { #(#fields: #of),* },
+                    );
+                });
+                self.launches.push((requires.clone(), stages));
+                self.accesses.push(access);
                 held.push(requires);
                 named.push(decl.name.to_string());
             }
@@ -616,6 +748,9 @@ impl<'a> Body<'a> {
                 const {
                     assert!(0 #(+ #held as u32)* == 1, #message);
                     #(#agree)*
+                }
+                if Region::<#generics>::BARRIERS & (1u128 << #now) != 0 {
+                    on.barrier();
                 }
                 #(if #held { #calls })*
             });
@@ -654,20 +789,19 @@ impl Body<'_> {
         });
         let written =
             (self.values.iter()).map(|(ty, shape, doc, buffer)| (ty, shape, doc.clone(), buffer));
+        let kernels = self.kernels;
         let values = written.chain(own).map(|(ty, shape, doc, buffer)| {
             quote! {
                 #[doc = #doc]
                 pub struct #ty<#generics>(::core::marker::PhantomData<(#generics,)>);
 
-                impl<#generics> ::scratchy_inference::kernel::Value for #ty<#generics>
+                impl<#generics> #kernels::Value for #ty<#generics>
                 where
                     #bounds
                 {
-                    type Elem = <#shape as ::scratchy_inference::kernel::Value>::Elem;
-                    const ROWS: ::scratchy_inference::Extent =
-                        <#shape as ::scratchy_inference::kernel::Value>::ROWS;
-                    const COLS: ::scratchy_inference::Extent =
-                        <#shape as ::scratchy_inference::kernel::Value>::COLS;
+                    type Elem = <#shape as #kernels::Value>::Elem;
+                    const ROWS: u64 = <#shape as #kernels::Value>::ROWS;
+                    const COLS: u64 = <#shape as #kernels::Value>::COLS;
                 }
 
                 impl<#generics> #ty<#generics> {
@@ -675,27 +809,11 @@ impl Body<'_> {
                     pub const BUFFER: usize = #buffer;
                 }
 
-                impl<#generics> ::scratchy_inference::kernel::Placed for #ty<#generics>
+                impl<#generics> #kernels::Placed for #ty<#generics>
                 where
                     #bounds
                 {
-                    const AT: ::scratchy_inference::state::Bytes =
-                        Region::<#generics>::PLACED.offsets[#buffer];
-                }
-
-                impl<#generics> ::scratchy_inference::kernel::Operand for #ty<#generics>
-                where
-                    #bounds
-                {
-                    type Of = ();
-
-                    fn bind<B: ::scratchy_inference::kernel::Bind>(
-                        binds: &mut B,
-                        index: ::scratchy_inference::kernel::Index,
-                        (): (),
-                    ) {
-                        binds.value(index, <Self as ::scratchy_inference::kernel::Placed>::AT);
-                    }
+                    const AT: u64 = Region::<#generics>::PLACED.0[#buffer];
                 }
             }
         });
@@ -751,54 +869,105 @@ impl Body<'_> {
                 }
             }
             let in_place = share.kernel.is_some();
-            shared.push(quote!(::scratchy_inference::color::Shared {
-                value: #value,
-                with: #with,
-                holds: #holds,
-                in_place: #in_place,
-            }));
+            shared.push(quote!((#value, #with, #holds, #in_place)));
+        }
+        let kernels = self.kernels;
+        // A value is live over the uses from its write to its last read, and over each later
+        // stretch it is read in: a bit a use.
+        if self.clock > 128 {
+            return Err(self.fail(format!(
+                "`{name}` has {} uses: a {what} of at most 128 is colored",
+                self.clock
+            )));
         }
         let held = self.buffers.iter().map(|held| {
             let until = (held.reads.iter().copied())
                 .chain([held.written, held.until])
                 .max()
                 .unwrap_or(held.written);
-            let spans = std::iter::once((held.written, until))
+            let live = std::iter::once((held.written, until))
                 .chain(held.beyond.iter().copied())
-                .map(|(from, until)| {
-                    quote!(::scratchy_inference::color::Span { from: #from, until: #until })
-                });
+                .flat_map(|(from, until)| from..=until)
+                .fold(0u128, |live, at| live | 1 << at);
             let (ty, conditions) = (&held.ty, &held.held);
-            quote!(::scratchy_inference::color::Buffer {
-                bytes: ::scratchy_inference::kernel::bytes::<#ty>(),
-                live: &[#(#spans),*],
-                held: false #(|| #conditions)*,
-            })
+            quote! {
+                (
+                    <#ty as #kernels::Value>::ROWS
+                        * <#ty as #kernels::Value>::COLS
+                        * ::core::mem::size_of::<<#ty as #kernels::Value>::Elem>() as u64,
+                    #live,
+                    false #(|| #conditions)*,
+                )
+            }
         });
         let (values_held, values_shared) = (self.buffers.len(), shared.len());
+        if values_held > 128 {
+            return Err(self.fail(format!(
+                "`{name}` has {values_held} values: a {what} of at most 128 is colored"
+            )));
+        }
         // The values it takes are the first listed, each where the body that wrote it placed
         // it.
-        let given = self
-            .inputs
-            .iter()
-            .map(|(_, ty, _)| quote!(<#ty as ::scratchy_inference::kernel::Placed>::AT));
+        let given = (self.inputs.iter()).map(|(_, ty, _)| quote!(<#ty as #kernels::Placed>::AT));
+        let align = quote!(<D as #kernels::Device>::ALIGN);
         let placed = match self.inputs.is_empty() {
-            true => quote! {
-                ::scratchy_inference::color::place(
-                    &Self::BUFFERS,
-                    &Self::SHARED,
-                    ::scratchy_inference::color::ALIGN,
-                )
-            },
+            true => quote!(Self::place(&Self::BUFFERS, &Self::SHARED, #align)),
             false => quote! {
-                ::scratchy_inference::color::place_among(
-                    &[#(#given),*],
-                    &Self::BUFFERS,
-                    &Self::SHARED,
-                    ::scratchy_inference::color::ALIGN,
-                )
+                Self::place_among(&[#(#given),*], &Self::BUFFERS, &Self::SHARED, #align)
             },
         };
+
+        // Each kernel of each use: whether it runs, and every launch of it as the device's
+        // compiler builds it.
+        let launches: Vec<TokenStream> = (self.launches.iter())
+            .flat_map(|(runs, stages)| {
+                stages.iter().map(move |stage| {
+                    quote! {
+                        (
+                            #runs,
+                            <#stage as #kernels::Kernel>::LIBRARY,
+                            <#stage as #kernels::Kernel>::SYMBOL,
+                            <#stage as #kernels::Kernel>::UINTS,
+                            <#stage as #kernels::Kernel>::INTS,
+                            <#stage as #kernels::Kernel>::FLOATS,
+                            <#stage as #kernels::Kernel>::BOOLS,
+                        )
+                    }
+                })
+            })
+            .collect();
+        let launched = launches.len();
+        let counted = (self.launches.iter()).map(|(runs, stages)| {
+            let stages = stages.len();
+            quote!((#runs, #stages))
+        });
+        let kernels_of = self.launches.len();
+
+        // What each kernel reads and writes, a bit a value and a bit a kind.
+        let mask =
+            |bits: &mut dyn Iterator<Item = usize>| bits.fold(0u128, |mask, at| mask | 1 << at);
+        let kind_of = |name: &String| (self.takes.iter()).position(|(taken, _)| taken == name);
+        let mut accesses = Vec::new();
+        for access in &self.accesses {
+            let reads = (access.reads.iter()).filter_map(|place| match place {
+                Place::Buffer(buffer) => Some(*buffer),
+                Place::Carried(name) => first.get(name).copied(),
+            });
+            let reads = mask(&mut reads.into_iter());
+            let writes = mask(&mut access.writes.iter().copied());
+            let states = mask(&mut access.states.iter().filter_map(kind_of));
+            let steps = mask(&mut access.steps.iter().filter_map(kind_of));
+            let (at, runs) = (access.at, &access.runs);
+            accesses.push(quote!((#at, #runs, #reads, #writes, #states, #steps)));
+        }
+        let accessed = accesses.len();
+        // The first use of each block after the first: what runs there waits for the block
+        // before it, and for the iteration before it.
+        // A body that takes values lies in the region of the body that wrote them, whose
+        // launches it follows: its own first use waits for them.
+        let follows = usize::from(self.inputs.is_empty());
+        let firsts = blocks.iter().skip(follows).map(|(from, _)| *from);
+
         let doc = match self.inputs.is_empty() {
             true => format!(
                 "Where each value of `{name}` lies in its one region, at one instantiation: \
@@ -807,22 +976,22 @@ impl Body<'_> {
             false => format!(
                 "Where each value of `{name}` lies, at one instantiation, in the region of the \
                  forward whose values it takes: among those of them that are dead by then. \
-                 Every offset is a const, and `PLACED.region` is where the last of its values \
-                 ends."
+                 Every offset is a const, and `PLACED.1` is where the last of its values ends."
             ),
         };
         let listed = match self.inputs.is_empty() {
             true => {
                 "Every value that may lie in a buffer of its own, in the order they are \
-                     first written: its size, the uses it is live over, and whether this \
-                     instantiation has it."
+                     first written: its size, the uses it is live over (a bit a use), and \
+                     whether this instantiation has it."
             }
             false => {
                 "The values it takes, then every value that may lie in a buffer of its \
                       own, in the order they are first written: its size, the uses it is live \
-                      over, and whether this instantiation has it."
+                      over (a bit a use), and whether this instantiation has it."
             }
         };
+        let coloring = crate::color::functions(!self.inputs.is_empty());
         Ok(quote! {
             #[doc = #doc]
             pub struct Region<#generics>(::core::marker::PhantomData<(#generics,)>);
@@ -832,17 +1001,57 @@ impl Body<'_> {
                 #bounds
             {
                 #[doc = #listed]
-                pub const BUFFERS: [::scratchy_inference::color::Buffer; #values_held] =
-                    [#(#held),*];
+                pub const BUFFERS: [(u64, u128, bool); #values_held] = [#(#held),*];
                 /// The values that lie in one buffer: one written in place over another by the
-                /// kernel that runs, or one name carried around the loop.
-                pub const SHARED: [::scratchy_inference::color::Shared; #values_shared] =
-                    [#(#shared),*];
+                /// kernel that runs, or one name carried around the loop. Each is the value,
+                /// the one it lies with, whether it does at this instantiation, and whether a
+                /// kernel writes it there.
+                pub const SHARED: [(usize, usize, bool, bool); #values_shared] = [#(#shared),*];
                 /// Each value's offset, and the region's size.
-                pub const PLACED: ::scratchy_inference::color::Colored<#values_held> = {
+                pub const PLACED: ([u64; #values_held], u64) = {
                     #(#sound)*
                     #placed
                 };
+                /// Every launch of every kernel of every use, in order: whether this
+                /// instantiation runs it, its library, its symbol, and each constant it sets,
+                /// by kind. What a build compiles is the ones that run.
+                pub const LAUNCHES: [(
+                    bool,
+                    &'static str,
+                    &'static str,
+                    &'static [(&'static str, u64)],
+                    &'static [(&'static str, i64)],
+                    &'static [(&'static str, f64)],
+                    &'static [(&'static str, bool)],
+                ); #launched] = [#(#launches),*];
+                /// Where each kernel's pipelines are among those of the launches that run, and
+                /// last how many those are.
+                pub const PLACES: [usize; #kernels_of + 1] = {
+                    let kernels: [(bool, usize); #kernels_of] = [#(#counted),*];
+                    let mut places = [0usize; #kernels_of + 1];
+                    let mut at = 0;
+                    while at < #kernels_of {
+                        places[at + 1] = places[at] + if kernels[at].0 { kernels[at].1 } else { 0 };
+                        at += 1;
+                    }
+                    places
+                };
+                /// What each kernel of each use reads and writes: its use, whether it runs,
+                /// the values it reads and those it writes (a bit a value), the kinds it reads
+                /// and those it steps (a bit a kind).
+                pub const ACCESSES: [(u32, bool, u128, u128, u128, u128); #accessed] =
+                    [#(#accesses),*];
+                /// The uses that wait for what was launched before them, a bit a use: a use
+                /// that reads or writes what a launch since the last wait wrote, or writes
+                /// what one read, by where the values lie.
+                pub const BARRIERS: u128 = Self::barriers(
+                    &Self::PLACED.0,
+                    &Self::BUFFERS,
+                    &Self::ACCESSES,
+                    &[#(#firsts),*],
+                );
+
+                #coloring
             }
         })
     }

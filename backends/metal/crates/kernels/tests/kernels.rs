@@ -241,35 +241,18 @@ impl<const ROWS: u64> Value for F16Rows<ROWS> {
 /// body with no symbol for a use's element does not claim it.
 const _: () = {
     type Out<X> = GemvY<X, QProj>;
-    // A body is a `Kernel` at a use only where it states a symbol for the use's element, so
-    // the bodies are read by element: the four that state a bf16 symbol, in the order the
-    // matrix-vector kernel, the matrix unit's, the blocked body, the 8-by-8 tiles; and the two
-    // that state an f16 one, the matrix-vector kernel and the f16 tiles.
-    const fn bf16<X, G>() -> [bool; 4]
-    where
-        X: Value<Elem = half::bf16>,
-        G: scratchy_target_metal_kernels::Device,
-    {
+    const fn claims<X: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 5] {
         [
             <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmNax<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmBlocked<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmTile<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
-        ]
-    }
-    const fn f16<X, G>() -> [bool; 2]
-    where
-        X: Value<Elem = half::f16>,
-        G: scratchy_target_metal_kernels::Device,
-    {
-        [
-            <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
             <GemmTileF16<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
         ]
     }
-    const fn only<const N: usize>(claims: [bool; N], which: usize) -> bool {
+    const fn only(claims: [bool; 5], which: usize) -> bool {
         let mut i = 0;
-        while i < N {
+        while i < 5 {
             if claims[i] != (i == which) {
                 return false;
             }
@@ -277,16 +260,16 @@ const _: () = {
         }
         true
     }
-    assert!(only(bf16::<Hidden, AppleGpu<17, false>>(), 0));
-    assert!(only(bf16::<Hidden, AppleGpu<16, false>>(), 0));
-    assert!(only(bf16::<Prompt, AppleGpu<17, false>>(), 1));
-    assert!(only(bf16::<Prompt, AppleGpu<16, false>>(), 2));
-    assert!(only(bf16::<Rows8<576, Act>, AppleGpu<17, false>>(), 0));
-    assert!(only(f16::<F16Rows<1>, AppleGpu<17, false>>(), 0));
-    assert!(only(f16::<F16Rows<512>, AppleGpu<17, false>>(), 1));
-    assert!(only(f16::<F16Rows<512>, AppleGpu<16, false>>(), 1));
-    // A use no body states a symbol for has no symbol and no claim: `GemmTileF16<Prompt, QProj,
-    // Out<Prompt>, D>` is no `Kernel`, which nothing here can assert.
+    assert!(only(claims::<Hidden, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<Hidden, AppleGpu<16, false>>(), 0));
+    assert!(only(claims::<Prompt, AppleGpu<17, false>>(), 1));
+    assert!(only(claims::<Prompt, AppleGpu<16, false>>(), 2));
+    assert!(only(claims::<Rows8<576, Act>, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<F16Rows<1>, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<F16Rows<512>, AppleGpu<17, false>>(), 4));
+    assert!(only(claims::<F16Rows<512>, AppleGpu<16, false>>(), 4));
+    // A use no body states a symbol for has no symbol and no claim.
+    assert!(!<GemmTileF16<Prompt, QProj, Out<Prompt>, D>>::PICKED.1);
 };
 
 /// The matrix unit's body reads its dimensions as signed counts, K then N then M.
@@ -473,7 +456,7 @@ type Woven = Weave<Step<8, 1, 128>>;
 
 /// A step of eight rows: each projection's output.
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
-impl<const COLS: u64, E> Value for Rows8<COLS, E> {
+impl<const COLS: u64, E: scratchy_target_metal_kernels::Elem> Value for Rows8<COLS, E> {
     type Elem = E;
     const ROWS: u64 = 8;
     const COLS: u64 = COLS;

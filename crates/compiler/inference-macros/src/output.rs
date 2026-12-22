@@ -21,17 +21,18 @@
 //!
 //! What is emitted is generic over the type of each value it takes (`Logits`), what its kinds
 //! are woven with, `S`, and the device `D`:
-//! - **the function `generate`**, which launches the cover's kernels in order on a
-//!   `scratchy_inference::kernel::Launch`, each alternative under its `REQUIRES`, as a
-//!   forward's are;
+//! - **the function `generate`**, which launches the cover's kernels in order, each alternative
+//!   under its `REQUIRES`, as a forward's are. It takes the target's launcher, the pipelines of
+//!   the launches that run, the region, and its `Kinds`: the held buffers of each kind it
+//!   reads (`params: &SamplingHeld<S>`);
 //! - **a type per value** a kernel writes (`Generate0<Logits, S, D>`) and per value of a
 //!   kernel's own, and an alias per value it returns (`Tokens`);
 //! - **the region `Region<Logits, S, D>`**: where each of its values lies in the region of the
-//!   forward whose values it takes. Those lie where the forward placed them
-//!   (`scratchy_inference::kernel::Placed`), live for as long as the output reads them; the
-//!   forward's other values are dead by then, so the output's own lie among them, from the
-//!   region's start ([`scratchy_inference::color::place_among`]). A value a kernel writes
-//!   over one it takes lies there.
+//!   forward whose values it takes. Those lie where the forward placed them (the target's
+//!   `Placed`), live for as long as the output reads them; the forward's other values are dead
+//!   by then, so the output's own lie among them, from the region's start. A value a kernel
+//!   writes over one it takes lies there. Beside it, as a forward's: every launch as the
+//!   device's compiler builds it, and the uses that wait for the launches before them.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -163,6 +164,8 @@ pub(crate) struct Expanded {
     pub(crate) tokens: TokenStream,
     /// The traits of what its kinds are woven with.
     pub(crate) facts: Vec<TokenStream>,
+    /// Each kind its function takes, in order: its name, and the target's held buffers of it.
+    pub(crate) takes: Vec<(Ident, TokenStream)>,
 }
 
 pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
@@ -234,6 +237,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         scalars: Vec::new(),
         number: false,
         facts: Vec::new(),
+        takes: Vec::new(),
+        launches: Vec::new(),
+        accesses: Vec::new(),
         values: Vec::new(),
         // The values it takes are the region's first: each lies where it was written, live
         // from the output's start for as long as the output reads it.
@@ -291,8 +297,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         false => quote!(S: #(#facts)+*,),
     };
     let bounds = quote! {
-        #(#taken: ::scratchy_inference::kernel::Placed
-            + ::scratchy_inference::kernel::Operand<Of = ()>,)*
+        #(#taken: #kernels::Placed,)*
         #woven
         D: #kernels::Device,
     };
@@ -301,7 +306,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             /// A number the output writes, by its bits.
             pub struct Number<const BITS: u64>;
 
-            impl<const BITS: u64> ::scratchy_inference::kernel::Scalar for Number<BITS> {
+            impl<const BITS: u64> #kernels::Scalar for Number<BITS> {
                 const VALUE: f64 = f64::from_bits(BITS);
             }
         }
@@ -322,6 +327,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
     let function = format_ident!("{}", lower(&name), span = invocation.name.span());
     let launches = &emitted.body;
+    let (kinds, takes_kinds) = body.kinds();
     let doc = format!(
         "The output `{name}`: its kernels, launched in order after the forward whose values it \
          takes, at one weave and device."
@@ -337,11 +343,17 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
         #region
 
+        #kinds
+
         #[doc = #doc]
-        pub fn #function<#generics, L>(launcher: &mut L)
+        pub fn #function<#generics>(
+            on: &mut #kernels::launch::Launcher<'_>,
+            pipelines: &[#kernels::launch::Pipeline],
+            region: &#kernels::launch::Buffer,
+            #takes_kinds
+        )
         where
             #bounds
-            L: ::scratchy_inference::kernel::Launch,
         {
             #(#launches)*
         }
@@ -349,5 +361,6 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     Ok(Expanded {
         tokens,
         facts: body.facts,
+        takes: body.takes,
     })
 }

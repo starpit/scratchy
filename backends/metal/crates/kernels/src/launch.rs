@@ -284,7 +284,9 @@ impl Chunked {
                 // SAFETY: the entry lies inside the table, which holds `chunks` addresses a
                 // layer and is shared memory aligned for one.
                 unsafe {
-                    entries.add((at * chunks + chunk_at) as usize).write(address);
+                    entries
+                        .add((at * chunks + chunk_at) as usize)
+                        .write(address);
                 }
             }
         }

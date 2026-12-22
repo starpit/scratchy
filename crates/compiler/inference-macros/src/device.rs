@@ -78,16 +78,33 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .iter()
         .map(|(fact, ty, value)| quote!(const #fact: #ty = #value;));
     let doc = format!("The device `{name}`.");
+    // Each element a value may have is told from the others by its place among them.
+    let elems = (crate::kernel::ELEMS.iter().enumerate())
+        .map(|(is, elem)| {
+            let ty = crate::kernel::elem_type(&proc_macro2::Ident::new(elem, name.span()))?;
+            let is = is as u64;
+            Ok(quote!(impl Elem for #ty { const IS: u64 = #is; }))
+        })
+        .collect::<Result<Vec<_>>>()?;
     Ok(quote! {
         /// The target's device: its hardware facts.
         pub trait Device {
             #(#declared)*
         }
 
+        /// An element of a value. A kernel's symbol is picked by the elements of what it
+        /// reads and writes.
+        pub trait Elem {
+            /// Which of the elements it is.
+            const IS: u64;
+        }
+
+        #(#elems)*
+
         /// A value the device's kernels read or write: its element and its shape. Each use of
         /// a kernel is generic over the values it claims.
         pub trait Value {
-            type Elem;
+            type Elem: Elem;
             const ROWS: u64;
             const COLS: u64;
         }

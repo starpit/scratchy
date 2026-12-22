@@ -30,7 +30,7 @@
 //!   them. An argument is an operand's name or a nested `op(…)`; a later statement may read a
 //!   value an earlier one writes. `r = add(a, b); y = rmsnorm(r, w, eps = eps)` claims an add
 //!   and the norm of its sum, and writes both. A positional operand is a value
-//!   (`scratchy_inference::kernel::Value`), a keyword one a scalar (`…::Scalar`).
+//!   (the target's `Value`, as `device!` emits it), a keyword one a scalar (its `Scalar`).
 //! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
 //!   whose element it has; `of f32` (or `u32`, `i8`) states the element itself. A value with
 //!   none has the shape and element of its op's first argument.
@@ -82,14 +82,17 @@
 //! It emits, for `rmsnorm`:
 //! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
 //!   operands it reads (in the claim's order), the values it writes, and the device. It
-//!   implements `scratchy_inference::kernel::Kernel`, the kernel's entry in the claim inventory:
-//!   its key (library, symbol, constants), grid, whether it claims the use (every launch
-//!   states a symbol for the use's elements, and the use meets `requires`), and each buffer's
-//!   operand and role, all consts computed from those types;
+//!   implements the target's `Kernel`: its library and symbol, each constant it sets by kind,
+//!   its grid, and whether it claims the use (`requires`), all consts computed from those
+//!   types. Its symbol is the one its `symbols` state for the use's elements: a use of other
+//!   elements has no `Kernel`, an error from rustc;
 //! - the type `RmsnormY<X, W, Eps>`, the shape of the value it writes as a function of what it
 //!   reads: the caller's value takes its element and extents from it;
-//! - the function `rmsnorm`, generic the same way, which launches that use on a
-//!   `scratchy_inference::kernel::Launch`;
+//! - the type `RmsnormLies`, where each operand of a use lies (a value's address, a state's
+//!   held buffers and the layer read), and the function `rmsnorm`, generic as the kernel is,
+//!   which launches that use on the target's launcher: each launch's pipeline set, each
+//!   buffer bound, run over its grid, waiting between two of its launches where the second
+//!   reads or writes what the first wrote;
 //! - for a kernel with a `then`, the type `<Name>Then` of its second launch (`<Name>Then3` of
 //!   its third, and so on), generic the same way, which the function launches after the one
 //!   before it.
@@ -1292,6 +1295,9 @@ impl Decl {
 }
 
 /// An element type a declaration names.
+/// Every element a value may have, by the name a declaration writes.
+pub(crate) const ELEMS: [&str; 7] = ["f16", "bf16", "f32", "u32", "i32", "i8", "u8"];
+
 pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
     match elem.to_string().as_str() {
         "f16" => Ok(quote!(::half::f16)),
@@ -1365,25 +1371,31 @@ fn expand_stage(
 ) -> Result<TokenStream> {
     let library = &stage.library;
 
-    // The symbol is picked by the elements of the operands `symbols` names: rustc resolves
-    // it, and a use at elements no arm states does not compile.
-    let symbol_trait = format_ident!("{ty}Symbol");
-    let mut symbol_impls = Vec::new();
-    for (picks, symbol) in &stage.symbols.arms {
-        let elems = picks.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
-        let symbol = symbol.to_string();
-        symbol_impls.push(quote! {
-            impl #symbol_trait for (#(#elems,)*) {
-                const SYMBOL: &'static str = #symbol;
-            }
-        });
-    }
+    // The symbol is picked by the elements of the operands `symbols` names, in a const: the
+    // first arm whose elements are the use's. A use at elements no arm states is one the
+    // kernel does not take.
     let picked = (stage.symbols.of.iter())
         .map(|operand| {
             let ty = decl.value(operand)?;
-            Ok(quote!(<#ty as crate::Value>::Elem))
+            Ok(quote!(<<#ty as crate::Value>::Elem as crate::Elem>::IS))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut arms = Vec::new();
+    for (picks, symbol) in &stage.symbols.arms {
+        let elems = picks.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
+        let symbol = symbol.to_string();
+        arms.push(match elems.is_empty() {
+            true => quote!({ (#symbol, true) }),
+            false => quote! {
+                if #(#picked == <#elems as crate::Elem>::IS)&&* { (#symbol, true) } else
+            },
+        });
+    }
+    // A symbol picked by no element is the one there is.
+    let picks = match stage.symbols.of.is_empty() {
+        true => quote!(#(#arms)*),
+        false => quote!(#(#arms)* { ("", false) }),
+    };
 
     // One type parameter per operand: the ones it reads in the claim's order, the values it
     // writes, then its scratch.
@@ -1471,10 +1483,20 @@ fn expand_stage(
         }
     }
 
-    // `requires` is of the use, in the first launch's constants.
+    // A use is one the kernel takes where every launch states a symbol for its elements and
+    // it meets `requires`, which is of the use, in the first launch's constants.
     let requires = match (&decl.requires, first) {
-        (Some(condition), true) => decl.expr(&decl.stages[0], condition)?,
-        _ => quote!(true),
+        (Some(condition), true) => {
+            let condition = decl.expr(&decl.stages[0], condition)?;
+            quote!(&& (#condition))
+        }
+        _ => quote!(),
+    };
+    let later: Vec<TokenStream> = match first {
+        true => (decl.stage_idents().iter().skip(1))
+            .map(|later| quote!(<#later<#(#params,)* D>>::PICKED.1))
+            .collect(),
+        false => Vec::new(),
     };
     let instances = (stage.instances.iter())
         .map(|e| decl.expr(stage, e))
@@ -1483,15 +1505,7 @@ fn expand_stage(
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
 
-    let symbol_doc = format!("The symbol of `{ty}` for its operands' elements.");
     Ok(quote! {
-        #[doc = #symbol_doc]
-        pub trait #symbol_trait {
-            const SYMBOL: &'static str;
-        }
-
-        #(#symbol_impls)*
-
         #[doc = #doc]
         pub struct #ty<#(#params,)* D>(::core::marker::PhantomData<(#(#params,)* D)>);
 
@@ -1500,20 +1514,23 @@ fn expand_stage(
             #bounds
         {
             #(#consts)*
+            /// The symbol its `symbols` state for the use's elements, and whether they state
+            /// one.
+            pub const PICKED: (&'static str, bool) = #picks;
         }
 
         impl<#(#params,)* D> crate::Kernel for #ty<#(#params,)* D>
         where
             #bounds
-            (#(#picked,)*): #symbol_trait,
         {
             const LIBRARY: &'static str = #library;
-            const SYMBOL: &'static str = <(#(#picked,)*) as #symbol_trait>::SYMBOL;
+            const SYMBOL: &'static str = Self::PICKED.0;
             const UINTS: &'static [(&'static str, u64)] = &[#(#uints),*];
             const INTS: &'static [(&'static str, i64)] = &[#(#ints),*];
             const FLOATS: &'static [(&'static str, f64)] = &[#(#floats),*];
             const BOOLS: &'static [(&'static str, bool)] = &[#(#bools),*];
-            const REQUIRES: bool = #requires;
+            const REQUIRES: bool =
+                Self::PICKED.1 #(&& #later)* #requires;
             const INSTANCES: [u64; 3] = [#(#instances),*];
             const LANES: [u64; 3] = [#(#lanes),*];
         }

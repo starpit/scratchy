@@ -16,13 +16,16 @@
 //!   fact from the axis that states it: the point's where the target's `workload!` states a
 //!   fact of that name, else the checkpoint's; a kind's `act` element is the checkpoint's. A
 //!   fact neither states is a build error from rustc, at the checkpoint's type;
+//! - **the buffers `Held<C, W>`** the target holds those kinds in, each kind's once, and
+//!   `Held::hold`, which holds them;
 //! - **the function `chat`**, which calls the forward and then the output on the values the
 //!   forward returns under the names the output takes. An output that takes a value its
-//!   forward does not return does not compile;
-//! - **the type `Chat<C, Q, W, D>`**, implementing `scratchy_inference::Inference`: its step,
-//!   its region's size (the larger of where the forward's values end and where the output's do
-//!   among them), and the buffers the target holds its kinds in, each kind's after the ones
-//!   woven before it: a buffer's place among them is a const of its type (`Stored::SLOT`).
+//!   forward does not return does not compile. The output's first use waits for the forward's
+//!   launches: that is its own region's `BARRIERS`, nothing stated here;
+//! - **the type `Chat<C, Q, W, D>`** and its consts: its region's size (the larger of where
+//!   the forward's values end and where the output's do among them), its weights' size, how
+//!   many launches the forward runs, and `LAUNCHES`, every launch of the two as the device's
+//!   compiler builds it: the build's instance list.
 
 use std::path::PathBuf;
 
@@ -127,25 +130,44 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
 
     // The kinds the two read, and what each reads of what it is woven with.
+    let (of_forward, of_output) = (
+        crate::forward::expanded(&forward)?,
+        crate::output::expanded(&output)?,
+    );
     let mut woven: Vec<TokenStream> = Vec::new();
-    for facts in (crate::forward::expanded(&forward)?.facts.into_iter())
-        .chain(crate::output::expanded(&output)?.facts)
-    {
+    for facts in of_forward.facts.iter().chain(&of_output.facts) {
         if !woven
             .iter()
             .any(|seen| seen.to_string() == facts.to_string())
         {
-            woven.push(facts);
+            woven.push(facts.clone());
         }
     }
+    // The buffers the target holds each kind in, each kind's once: under the kind's name,
+    // whatever name a body reads it by.
+    let mut held: Vec<(Ident, TokenStream)> = Vec::new();
+    let mut field = |path: &TokenStream| -> Result<Ident> {
+        let kind: syn::Path = syn::parse2(path.clone())?;
+        let last = kind.segments.last().map(|last| last.ident.to_string());
+        let named = last.as_deref().and_then(|last| last.strip_suffix("Held"));
+        let named = named.ok_or_else(|| fail(format!("`{path}` is no kind's held buffers")))?;
+        let name = format_ident!("{}", crate::output::lower(named));
+        if !held.iter().any(|(seen, _)| *seen == name) {
+            held.push((name.clone(), path.clone()));
+        }
+        Ok(name)
+    };
+    let mut kinds_of = |takes: &[(Ident, TokenStream)]| -> Result<Vec<TokenStream>> {
+        (takes.iter())
+            .map(|(name, path)| field(path).map(|held| quote!(#name: &held.#held)))
+            .collect()
+    };
+    let (forward_kinds, output_kinds) = (kinds_of(&of_forward.takes)?, kinds_of(&of_output.takes)?);
     let models = manifest.join(forward.dir.value()).join("src");
     let kernels_dir = manifest.join(forward.kernels_dir.value());
     let kinds = crate::state::kinds(&models)?;
     let of_point = crate::workload::facts(&kernels_dir)?;
     let mut weaves = Vec::new();
-    // The buffers the target holds each kind in, in the weave's order: the order of their
-    // slots.
-    let mut held: Vec<TokenStream> = Vec::new();
     for facts in &woven {
         let path: syn::Path = syn::parse2(facts.clone())?;
         let last = path.segments.last().map(|last| last.ident.to_string());
@@ -175,22 +197,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
             elems.push(quote!(type #elem = <C as #checkpoint>::Elem;));
         }
-        let stores = {
-            let mut stores = path.clone();
-            let last = stores.segments.last_mut().expect("a path has a segment");
-            last.ident = format_ident!("{}Stores", reads.kind);
-            quote!(#stores<Woven<C, W>>)
-        };
         weaves.push(quote! {
             impl<C: #checkpoint, W: #kernels::Workload> #facts for Woven<C, W> {
                 #(#consts)*
                 #(#elems)*
-                const HELD: ::scratchy_inference::state::Slot =
-                    ::scratchy_inference::state::Slot::FIRST
-                        #(.past(<#held as ::scratchy_inference::state::Held>::PARTS))*;
             }
         });
-        held.push(stores);
     }
 
     let module = |within: &[String]| {
@@ -214,7 +226,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         span = name.span()
     );
     let bounds = quote! {
-        C: #checkpoint,
+        C: #checkpoint<Elem: #kernels::Elem>,
         Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
         W: #kernels::Workload,
         D: #kernels::Device,
@@ -235,12 +247,27 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         "What `{name}` weaves its kinds with: a checkpoint and a point of the workload. Each \
          fact a kind reads is the point's where the workload states it, else the checkpoint's."
     );
+    let held_doc = format!("The buffers this target holds the kinds of `{name}` in.");
     let function_doc = format!(
         "The inference `{name}`: the forward `{}`, then the output `{}` on the values it \
-         returns.",
+         returns. It takes the target's launcher, the pipelines of the launches that run (the \
+         forward's, then the output's), the region, the weights' buffer and the held kinds.",
         forward.name, output.name
     );
     let type_doc = format!("`{name}` at one checkpoint, quant, point of the workload and device.");
+    let (held_names, held_paths): (Vec<&Ident>, Vec<&TokenStream>) =
+        held.iter().map(|(name, path)| (name, path)).unzip();
+    // A body that reads no kind takes none.
+    let kinds = |module: &TokenStream, fields: &[TokenStream]| match fields.is_empty() {
+        true => quote!(),
+        false => quote!(#module::Kinds { #(#fields),* },),
+    };
+    let (forward_kinds, output_kinds) = (
+        kinds(&forward_mod, &forward_kinds),
+        kinds(&output_mod, &output_kinds),
+    );
+    let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
+    let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
     Ok(quote! {
         #(const _: &[u8] = include_bytes!(#tracked);)*
 
@@ -249,60 +276,81 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #(#weaves)*
 
+        #[doc = #held_doc]
+        pub struct Held<C: #checkpoint, W: #kernels::Workload> {
+            #(#held_names: #held_paths<Woven<C, W>>,)*
+        }
+
+        impl<C: #checkpoint, W: #kernels::Workload> Held<C, W> {
+            /// Hold every kind's buffers on a device.
+            pub fn hold(
+                gpu: &#kernels::launch::Gpu,
+            ) -> ::core::result::Result<Self, #kernels::launch::Failure> {
+                Ok(Self {
+                    #(#held_names: <#held_paths<Woven<C, W>>>::hold(gpu)?,)*
+                })
+            }
+        }
+
         #[doc = #function_doc]
-        pub fn #function<C, Q, W, D, L>(launcher: &mut L)
+        pub fn #function<C, Q, W, D>(
+            on: &mut #kernels::launch::Launcher<'_>,
+            pipelines: &[#kernels::launch::Pipeline],
+            region: &#kernels::launch::Buffer,
+            weights: &#kernels::launch::Buffer,
+            held: &Held<C, W>,
+        )
         where
             #bounds
-            L: ::scratchy_inference::kernel::Launch,
         {
-            #forward_mod::#forward_fn::<C, Q, Woven<C, W>, D, L>(launcher);
-            #output_mod::#output_fn::<#(#taken,)* Woven<C, W>, D, L>(launcher);
+            let (forward, output) = pipelines.split_at(#name::<C, Q, W, D>::FORWARD);
+            #forward_mod::#forward_fn::<C, Q, Woven<C, W>, D>(
+                on,
+                forward,
+                region,
+                weights,
+                #forward_kinds
+            );
+            #output_mod::#output_fn::<#(#taken,)* Woven<C, W>, D>(
+                on,
+                output,
+                region,
+                #output_kinds
+            );
         }
 
         #[doc = #type_doc]
         pub struct #name<C, Q, W, D>(::core::marker::PhantomData<(C, Q, W, D)>);
 
-        impl<C, Q, W, D> ::scratchy_inference::Inference for #name<C, Q, W, D>
+        impl<C, Q, W, D> #name<C, Q, W, D>
         where
             #bounds
         {
-            type Checkpoint = C;
-            type Quant = Q;
-            type Point = W;
-            type Device = D;
-
-            const REGION: ::scratchy_inference::state::Bytes =
-                ::scratchy_inference::state::Bytes::new(::scratchy_inference::kernel::max(
-                    #forward_mod::Region::<C, Q, Woven<C, W>, D>::PLACED.region.get(),
-                    #output_mod::Region::<#(#taken,)* Woven<C, W>, D>::PLACED.region.get(),
-                ));
-
-            type Weights<B> = #forward_mod::Weights<C, Q, B>;
-
-            const WEIGHTS: ::scratchy_inference::state::Bytes =
-                #forward_mod::Weights::<C, Q, ()>::LAID.bytes;
-
-            fn load<S, P>(
-                source: &S,
-                place: P,
-            ) -> ::core::result::Result<
-                Self::Weights<P::Buffer>,
-                ::scratchy_inference::weights::Refused<P::Failed>,
-            >
-            where
-                S: ::scratchy_inference::weights::Source,
-                P: ::scratchy_inference::weights::Place<S::From>,
-            {
-                #forward_mod::Weights::<C, Q, P::Buffer>::load(source, place)
-            }
-
-            fn step<L: ::scratchy_inference::kernel::Launch>(launcher: &mut L) {
-                #function::<C, Q, W, D, L>(launcher);
-            }
-
-            fn held<H: ::scratchy_inference::state::Hold>(hold: &mut H) {
-                #(<#held as ::scratchy_inference::state::Held>::each(hold);)*
-            }
+            /// The size of its one region: where the last of the forward's values ends, or
+            /// the last of the output's among them.
+            pub const REGION: u64 = {
+                let (forward, output) = (#forward_region::PLACED.1, #output_region::PLACED.1);
+                if forward > output { forward } else { output }
+            };
+            /// The size of its weights' one buffer.
+            pub const WEIGHTS: u64 = #forward_mod::Weights::<C, Q, D>::LAID.1;
+            /// How many launches the forward runs: its pipelines are the first of the step's.
+            pub const FORWARD: usize = {
+                let places = #forward_region::PLACES;
+                places[places.len() - 1]
+            };
+            /// Every launch of the forward, then of the output, in order: whether this
+            /// instantiation runs it, its library, its symbol and each constant it sets, by
+            /// kind. The build compiles the ones that run, and a step's pipelines are those.
+            pub const LAUNCHES: [&'static [(
+                bool,
+                &'static str,
+                &'static str,
+                &'static [(&'static str, u64)],
+                &'static [(&'static str, i64)],
+                &'static [(&'static str, f64)],
+                &'static [(&'static str, bool)],
+            )]; 2] = [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
         }
     })
 }

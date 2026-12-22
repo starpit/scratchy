@@ -44,4 +44,3 @@ pub const CODED_HEAD_MAX: u64 = 512;
 /// The most rows a step's residual add and norm run as one program in registers; past them
 /// the fused kernel runs.
 pub const ROW_PROGRAM_ROWS: u64 = 5;
-
