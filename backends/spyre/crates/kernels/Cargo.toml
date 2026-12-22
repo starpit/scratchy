@@ -8,7 +8,5 @@ description = "Spyre's kernels: the chip they run on, and each Triton kernel's `
 [dependencies]
 # `device!` and `kernel!`: the chip and the kernels as Rust types.
 scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
-# The types those macros' output names.
-scratchy-inference = { path = "../../../../crates/compiler/inference" }
 # The elements a kernel's entry is picked by.
 half = "2.3"

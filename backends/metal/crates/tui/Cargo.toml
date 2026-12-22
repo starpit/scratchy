@@ -35,8 +35,6 @@ scratchy-serving-api = { path = "../../../../crates/serving/api", features = [
     "sampler-telemetry",
     "live-stats",
 ] }
-# The metal worker.
-scratchy-target-metal-worker = { path = "../worker" }
 # Shared low-level types — the telemetry seams the TUI reads directly.
 scratchy-core-common = { path = "../../../../crates/core/common", features = [
     "forward-telemetry",

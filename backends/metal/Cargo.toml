@@ -9,7 +9,6 @@ members = [
     "crates/kernels",
     "crates/cli",
     "crates/models",
-    "crates/worker",
     "crates/e2e",
     "crates/power-sampler",
 ]
@@ -59,7 +58,6 @@ scratchy-serving-engine = { path = "../../crates/serving/engine" }
 scratchy-serving-scheduler = { path = "../../crates/serving/scheduler" }
 scratchy-serving-worker = { path = "../../crates/serving/worker" }
 scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
-scratchy-target-metal-worker = { path = "crates/worker" }
 scratchy-tensors = { path = "../../crates/tensors" }
 scratchy-tls-provider = { path = "../../crates/core/tls-provider" }
 scratchy-vision = { path = "../../crates/models/vision" }

@@ -8,8 +8,6 @@ description = "Metal's kernels: the shaders, the device they run on, and each ke
 [dependencies]
 # `device!` and `kernel!`: the device and the kernels as Rust types.
 scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
-# The types those macros' output names.
-scratchy-inference = { path = "../../../../crates/compiler/inference" }
 # The elements a kernel's symbol is picked by.
 half = "2.3"
 # The kinds of state a kernel claims (`scratchy_models::state`).
