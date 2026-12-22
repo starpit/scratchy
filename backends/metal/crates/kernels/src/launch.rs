@@ -271,6 +271,21 @@ impl<Of> Buffer<Of> {
         Address(self.address + T::AT.0 + layer.0 * T::STRIDE.0)
     }
 
+    /// Copy `bytes` to where `layer`'s `T` lies: the one copy that places a weight where the
+    /// kernels read it.
+    pub fn place<T: crate::Layered<Of>>(&mut self, layer: Layer, bytes: &[u8]) {
+        let at = (T::AT.0 + layer.0 * T::STRIDE.0) as usize;
+        // SAFETY: the buffer's contents are `length` bytes of shared memory, and this buffer's
+        // alone for as long as it is borrowed mutably.
+        let held = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.buffer.contents().as_ptr().cast::<u8>(),
+                self.buffer.length(),
+            )
+        };
+        held[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// The buffer itself, for the host to write and read.
     pub fn shared(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer

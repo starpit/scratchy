@@ -44,11 +44,16 @@
 //! - **a type per weight** it reads (`SelfAttnQProj<C, Q>`), with the extents `weights.json`
 //!   states and the checkpoint's element. A quant that stores a weight otherwise has no
 //!   forward yet: `Q`'s default storage is dense;
-//! - **the weights' layout `Weights<C, Q, D>`**: where each weight lies in the weights' one
-//!   buffer is a const, laid by a const fn emitted here. A weight read a layer at a time is
+//! - **the weights `Weights<C, Q, D>` and their loader**: where each weight lies in the
+//!   weights' one buffer is a const, laid by a const fn emitted here. A weight read a layer at a time is
 //!   the loop's count of tensors, a stride apart; one a kernel binds directly after another
 //!   (`read gate + up`) lies there in every layer; one the arch says a checkpoint ties to
-//!   another (`arch.json`'s `tied`, under a fact of the checkpoint) is the other's bytes;
+//!   another (`arch.json`'s `tied`, under a fact of the checkpoint) is the other's bytes.
+//!   `Weights::load` is the one door: it reads each file's header once, checks each tensor
+//!   that is a layer of a weight against the weight's type, and copies it once, to its place
+//!   in the target's buffer. `arch.json` says how the arch's checkpoints name a weight's
+//!   tensors (`decoder_safetensors_root`, `top_level_weights`), and the quant's storage gives
+//!   the tensor's suffix;
 //! - **a type per scalar** it reads: a fact of the checkpoint (`RmsNormEps<C>`), or a number
 //!   the forward writes;
 //! - **the region `Region<C, Q, S, D>`**, where each value lies, placed by const fns emitted
@@ -222,10 +227,31 @@ impl Body<'_> {
     }
 }
 
-/// The forward's weights: where each weight it reads lies in the one buffer.
+/// A weight's path as a checkpoint spells it: a segment's trailing `_<digits>` is a segment of
+/// its own.
+fn spelled(path: &str) -> String {
+    let segments = path
+        .split('.')
+        .map(|segment| match segment.rsplit_once('_') {
+            Some((stem, digits))
+                if !stem.is_empty()
+                    && !digits.is_empty()
+                    && digits.bytes().all(|digit| digit.is_ascii_digit()) =>
+            {
+                format!("{stem}.{digits}")
+            }
+            _ => segment.to_string(),
+        });
+    segments.collect::<Vec<_>>().join(".")
+}
+
+/// The forward's weights and their loader: where each weight it reads lies in the one buffer,
+/// and the door a checkpoint's tensors come through to it.
 ///
-/// `arch.json` says which weights are one: `tied`, for a fact of the checkpoint, each weight
-/// that is another's bytes where it holds.
+/// `arch.json` says how the arch's checkpoints name a weight's tensors, and which are one:
+/// - `decoder_safetensors_root`: what the weights are under, `model` unless stated;
+/// - `top_level_weights`: the weights that sit beside the root, not under it;
+/// - `tied`: for a fact of the checkpoint, each weight that is another's bytes where it holds.
 fn layout(
     forward: &Body,
     invocation: &Invocation,
@@ -241,6 +267,41 @@ fn layout(
         &invocation.kernels,
     );
     let from = arch_path.display();
+    // What names a tensor some other way is not read here: a build that needs it says so.
+    for unread in [
+        "decoder_safetensors_prefix",
+        "weight_leaf_renames",
+        "vision_safetensors_layout",
+        "checkpoint_prefix",
+        "borrows",
+    ] {
+        if arch_json.get(unread).is_some() {
+            return Err(forward.fail(format!(
+                "{from}: `{unread}` names tensors in a way `forward!` does not read yet"
+            )));
+        }
+    }
+    let root = match arch_json.get("decoder_safetensors_root") {
+        None => "model",
+        Some(root) => root.as_str().ok_or_else(|| {
+            forward.fail(format!("{from}: `decoder_safetensors_root` is a string"))
+        })?,
+    };
+    let under = match root.is_empty() {
+        true => String::new(),
+        false => format!("{root}."),
+    };
+    let beside: Vec<&str> = (arch_json.get("top_level_weights"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    // What a tensor's name ends in: the quant's storage says.
+    let suffix = quote! {
+        <<<Q as #quant::Quant>::SchemeDefault as #quant::storage::Stored>::Codes
+            as #quant::storage::Named>::SUFFIX
+    };
     let which = |path: &str| read.iter().position(|at| forward.weights[*at].path == path);
 
     // Each weight tied to another, and the checkpoint's fact it is tied under.
@@ -259,7 +320,7 @@ fn layout(
         }
     }
 
-    let mut each = Vec::new();
+    let (mut each, mut arms, mut complete) = (Vec::new(), Vec::new(), Vec::new());
     for (index, at) in read.iter().enumerate() {
         let weight = &forward.weights[*at];
         let (ty, path) = (&weight.ty, &weight.path);
@@ -303,13 +364,66 @@ fn layout(
                 #same,
             )
         });
+        // Which layer of it a tensor is, by the tensor's name.
+        let on_disk = spelled(path);
+        let is = match weight.layered {
+            true => {
+                let (prefix, stem) = (format!("{under}layers."), format!(".{on_disk}."));
+                quote!(Self::layer_of(name, #prefix, #stem, #suffix))
+            }
+            false => {
+                let stem = match beside.contains(&path.as_str()) {
+                    true => format!("{on_disk}."),
+                    false => format!("{under}{on_disk}."),
+                };
+                quote!(Self::named(name, #stem, #suffix).then_some(0))
+            }
+        };
+        // A weight tied to another is the other's bytes: none of its own are placed.
+        arms.push(quote! {
+            if let (true, Some(layer)) = (Self::WEIGHTS[#index].3 == #index, #is) {
+                Self::admit::<#ty<C, Q>>(#path, &tensor, layer, Self::WEIGHTS[#index].1)?;
+                into.place::<#ty<C, Q>>(#kernels::launch::Layer::new(layer), tensor.data());
+                found[#index] += 1;
+                continue;
+            }
+        });
+        complete.push(quote! {
+            if Self::WEIGHTS[#index].3 == #index && found[#index] != Self::WEIGHTS[#index].1 {
+                return Err(Refused::Missing { weight: #path });
+            }
+        });
     }
+    // The checkpoint's element of each of the target's.
+    let stored = (crate::kernel::elems().into_iter())
+        .zip(["F16", "BF16", "F32", "U32", "I32", "I8", "U8"])
+        .map(|(elem, dtype)| {
+            let dtype = format_ident!("{dtype}");
+            quote!(::safetensors::Dtype::#dtype => <#elem as #kernels::Elem>::IS == E::IS)
+        });
     let weights = read.len();
     let doc = format!(
         "The weights of `{arch}` at one checkpoint and quant, in their one buffer on a device: \
-         where each lies is a const."
+         where each lies is a const, and [`Self::load`] is the one door a checkpoint's tensors \
+         come through."
     );
     Ok(quote! {
+        /// Why a checkpoint is not the forward's weights. The loader is the one door: what
+        /// comes through it is the forward's weights, and nothing checks them again.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Refused {
+            /// A file is no safetensors file.
+            File,
+            /// A tensor's element is not the one the weight is stored at.
+            Elem { weight: &'static str },
+            /// A tensor's extents are not the weight's.
+            Shape { weight: &'static str },
+            /// A tensor is of a layer the forward does not have.
+            Layer { weight: &'static str },
+            /// The checkpoint does not hold each layer of a weight once.
+            Missing { weight: &'static str },
+        }
+
         #[doc = #doc]
         pub struct Weights<C, Q, D>(::core::marker::PhantomData<(C, Q, D)>);
 
@@ -326,6 +440,82 @@ fn layout(
             /// Each weight's offset and the stride of its layers, and the buffer's size.
             pub const LAID: ([(u64, u64); #weights], u64) =
                 Self::lay(&Self::WEIGHTS, <D as #kernels::Device>::ALIGN);
+
+            /// Load a checkpoint from its files, each a safetensors file in memory: each
+            /// tensor that is a layer of a weight is checked against the weight's type and
+            /// copied once, to where the kernels read it. A checkpoint that lacks one, or
+            /// holds one of another element or shape, is refused here and nowhere after.
+            pub fn load(
+                files: &[&[u8]],
+                into: &mut #kernels::launch::Buffer<Self>,
+            ) -> ::core::result::Result<(), Refused> {
+                let mut found = [0u64; #weights];
+                for file in files {
+                    let tensors = ::safetensors::SafeTensors::deserialize(file)
+                        .map_err(|_| Refused::File)?;
+                    for (name, tensor) in tensors.iter() {
+                        #(#arms)*
+                    }
+                }
+                #(#complete)*
+                Ok(())
+            }
+
+            /// The layer a tensor's name states, where it is `prefix`, a layer, `stem`, then
+            /// the `suffix` its storage gives the tensor.
+            fn layer_of(name: &str, prefix: &str, stem: &str, suffix: &str) -> Option<u64> {
+                let digits = (name.strip_prefix(prefix)?)
+                    .strip_suffix(suffix)?
+                    .strip_suffix(stem)?;
+                let canonical = digits == "0" || !digits.starts_with('0');
+                match canonical && digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                    true => digits.parse().ok(),
+                    false => None,
+                }
+            }
+
+            /// Whether a tensor's name is `stem`, then the `suffix` its storage gives it.
+            fn named(name: &str, stem: &str, suffix: &str) -> bool {
+                name.strip_suffix(suffix) == Some(stem)
+            }
+
+            /// Whether a checkpoint's element is the target's `E`.
+            fn stored_as<E: #kernels::Elem>(dtype: ::safetensors::Dtype) -> bool {
+                match dtype {
+                    #(#stored,)*
+                    _ => false,
+                }
+            }
+
+            /// Admit a tensor as a layer of the weight `V`: its element is the weight's, its
+            /// extents are the weight's rows and columns in either order (a projection is
+            /// stored outputs first) or its columns alone where it is one row, and the
+            /// forward has the layer.
+            fn admit<V: #kernels::Value>(
+                weight: &'static str,
+                tensor: &::safetensors::tensor::TensorView<'_>,
+                layer: u64,
+                layers: u64,
+            ) -> ::core::result::Result<(), Refused> {
+                if !Self::stored_as::<V::Elem>(tensor.dtype()) {
+                    return Err(Refused::Elem { weight });
+                }
+                let (rows, cols) = (V::ROWS.get() as usize, V::COLS.get() as usize);
+                let shaped = match tensor.shape() {
+                    [only] => rows == 1 && *only == cols,
+                    [first, second] => {
+                        (*first, *second) == (rows, cols) || (*first, *second) == (cols, rows)
+                    }
+                    _ => false,
+                };
+                if !shaped {
+                    return Err(Refused::Shape { weight });
+                }
+                match layer < layers {
+                    true => Ok(()),
+                    false => Err(Refused::Layer { weight }),
+                }
+            }
 
             /// Where each weight lies:
             /// - a weight a layer is that many tensors of one size, a stride apart;

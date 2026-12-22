@@ -2845,6 +2845,7 @@ dependencies = [
  "anyhow",
  "half",
  "objc2-metal",
+ "safetensors",
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-golden-hash",

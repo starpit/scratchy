@@ -24,6 +24,9 @@ scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macr
 # The dim markers and typed weight handles each model's emitted `Weights` holds.
 scratchy-tensors = { workspace = true }
 scratchy-quantizations = { workspace = true }
+# What the generated weight loader reads a checkpoint's files with, and the elements it checks.
+safetensors = { workspace = true }
+half = { workspace = true }
 scratchy-vision = { workspace = true, optional = true }
 anyhow = { workspace = true }
 
