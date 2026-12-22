@@ -19,6 +19,52 @@ pub mod state {
             rollback: Truncate,
         }
     }
+
+    // A sliding-window KV cache: `Kv`'s rows, of which a layer attends to the last
+    // `sliding_window`.
+    scratchy_inference_macros::state! {
+        KvWindow: Rows {
+            layers: num_hidden_layers,
+            parts: {
+                keys: [num_key_value_heads, head_dim],
+                values: [num_key_value_heads, head_dim],
+            },
+            storage: Narrowest,
+            retention: Last(sliding_window),
+            rollback: Truncate,
+        }
+    }
+
+    // Multi-head latent attention's cache: one row a token, the compressed KV beside the one
+    // shared rope key (`shaders/mla.h`: `MLA_ROW = MLA_LATENT + MLA_ROPE`).
+    scratchy_inference_macros::state! {
+        Latent: Rows {
+            layers: num_hidden_layers,
+            parts: {
+                latent: [kv_lora_rank],
+                rope: [qk_rope_head_dim],
+            },
+            storage: Narrowest,
+            retention: All,
+            rollback: Truncate,
+        }
+    }
+
+    // A recurrent mixer's state, Gated-DeltaNet's and Mamba-2's: a causal-conv ring of the last
+    // `kernel - 1` tokens a channel, and the recurrent matrix of each value head
+    // (`crates/state/decoder/gdn/src/layout.rs`). It cannot be truncated: a sequence keeps one
+    // checkpoint a draft to go back by.
+    scratchy_inference_macros::state! {
+        Recurrent: Fixed {
+            layers: linear_layers,
+            parts: {
+                conv: [gdn_conv_dim, linear_conv_kernel_dim - 1],
+                ssm: [linear_num_value_heads, linear_value_head_dim, linear_key_head_dim],
+            },
+            storage: Narrowest,
+            rollback: Checkpoints(spec_drafts),
+        }
+    }
 }
 
 /// The llama arch.

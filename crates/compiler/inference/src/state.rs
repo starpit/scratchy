@@ -46,13 +46,32 @@ impl Storage for Narrowest {}
 pub trait Retention: sealed::Sealed {}
 /// Every row stays.
 pub struct All;
+/// Only the last `W` rows stay: a windowed state.
+pub struct Last<W>(core::marker::PhantomData<W>);
+/// The one value of a [`Fixed`] state stays, rewritten by each step.
+pub struct Whole;
 impl Retention for All {}
+impl<W: Window> Retention for Last<W> {}
+impl Retention for Whole {}
+
+/// How many rows a [`Last`] state keeps.
+pub trait Window {
+    const ROWS: crate::Extent;
+}
 
 /// [`State::Rollback`].
 pub trait Rollback: sealed::Sealed {}
 /// Going back drops the rows past the point.
 pub struct Truncate;
+/// Going back restores one of the `N` checkpoints a sequence keeps of its value.
+pub struct Checkpoints<N>(core::marker::PhantomData<N>);
 impl Rollback for Truncate {}
+impl<N: Count> Rollback for Checkpoints<N> {}
+
+/// How many checkpoints a [`Checkpoints`] state keeps for each sequence.
+pub trait Count {
+    const COUNT: u64;
+}
 
 mod sealed {
     pub trait Sealed {}
@@ -60,5 +79,8 @@ mod sealed {
     impl Sealed for super::Fixed {}
     impl Sealed for super::Narrowest {}
     impl Sealed for super::All {}
+    impl<W: super::Window> Sealed for super::Last<W> {}
+    impl Sealed for super::Whole {}
     impl Sealed for super::Truncate {}
+    impl<N: super::Count> Sealed for super::Checkpoints<N> {}
 }

@@ -16,6 +16,12 @@
 //! }
 //! ```
 //!
+//! - **Kind:** `Rows`, a state a step appends rows to, or `Fixed`, one value per sequence.
+//! - **Retention** of a `Rows` state: `All`, or `Last(<rows>)` for a windowed one. A `Fixed`
+//!   state states none.
+//! - **Rollback:** `Truncate`, or `Checkpoints(<count>)`, the checkpoints a sequence keeps of a
+//!   value it cannot truncate.
+//!
 //! One invocation per KIND of state, not per arch: every forward that takes a KV cache takes
 //! the one `Kv`.
 //!
@@ -40,8 +46,31 @@ struct Decl {
     layers: Expr,
     parts: Vec<(Ident, Vec<Expr>)>,
     storage: Ident,
-    retention: Ident,
-    rollback: Ident,
+    /// `All`, or `Last(<rows>)`. A `Fixed` state states none.
+    retention: Option<Counted>,
+    /// `Truncate`, or `Checkpoints(<count>)`.
+    rollback: Counted,
+}
+
+/// A vocabulary word, with the count it takes: `All`, `Last(sliding_window)`.
+struct Counted {
+    word: Ident,
+    count: Option<Expr>,
+}
+
+impl Parse for Counted {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let word: Ident = input.parse()?;
+        let count = match input.peek(syn::token::Paren) {
+            true => {
+                let inner;
+                syn::parenthesized!(inner in input);
+                Some(inner.parse()?)
+            }
+            false => None,
+        };
+        Ok(Self { word, count })
+    }
 }
 
 impl Parse for Decl {
@@ -121,7 +150,7 @@ impl Parse for Decl {
             layers: layers.ok_or_else(|| need("layers"))?,
             parts,
             storage: storage.ok_or_else(|| need("storage"))?,
-            retention: retention.ok_or_else(|| need("retention"))?,
+            retention,
             rollback: rollback.ok_or_else(|| need("rollback"))?,
             name,
             kind,
@@ -135,8 +164,6 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         name,
         kind,
         storage,
-        retention,
-        rollback,
         ..
     } = &decl;
     // The names the declaration is written in: what the state reads of whatever it is woven
@@ -161,6 +188,63 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
 
     let facts = format_ident!("{name}Facts");
+
+    // The words that take a count each get a type that states it, from the facts.
+    let mut counts = Vec::new();
+    let retention = match (kind.to_string().as_str(), &decl.retention) {
+        ("Fixed", None) => quote!(::scratchy_inference::state::Whole),
+        ("Fixed", Some(stated)) => {
+            return Err(Error::new(
+                stated.word.span(),
+                "a `Fixed` state keeps its one value: it states no `retention`",
+            ));
+        }
+        (_, None) => {
+            return Err(Error::new(
+                name.span(),
+                format!("`{name}` states no `retention`"),
+            ));
+        }
+        (_, Some(Counted { word, count: None })) => quote!(::scratchy_inference::state::#word),
+        (
+            _,
+            Some(Counted {
+                word,
+                count: Some(rows),
+            }),
+        ) => {
+            let window = format_ident!("{name}Window");
+            let rows = of_facts(rows, &mut reads)?;
+            let doc = format!("The rows `{name}` keeps.");
+            counts.push(quote! {
+                #[doc = #doc]
+                pub struct #window<F>(::core::marker::PhantomData<F>);
+                impl<F: #facts> ::scratchy_inference::state::Window for #window<F> {
+                    const ROWS: ::scratchy_inference::Extent = ::scratchy_inference::Extent::new(#rows);
+                }
+            });
+            quote!(::scratchy_inference::state::#word<#window<F>>)
+        }
+    };
+    let rollback = match &decl.rollback {
+        Counted { word, count: None } => quote!(::scratchy_inference::state::#word),
+        Counted {
+            word,
+            count: Some(count),
+        } => {
+            let kept = format_ident!("{name}Checkpoints");
+            let count = of_facts(count, &mut reads)?;
+            let doc = format!("The checkpoints `{name}` keeps for each sequence.");
+            counts.push(quote! {
+                #[doc = #doc]
+                pub struct #kept<F>(::core::marker::PhantomData<F>);
+                impl<F: #facts> ::scratchy_inference::state::Count for #kept<F> {
+                    const COUNT: u64 = #count;
+                }
+            });
+            quote!(::scratchy_inference::state::#word<#kept<F>>)
+        }
+    };
     let facts_doc = format!(
         "What the state `{name}` reads: one const per name its declaration is written in. A \
          state is woven into an inference by a type that supplies these, from the checkpoint, \
@@ -186,8 +270,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         impl<F: #facts> ::scratchy_inference::state::State for #name<F> {
             type Kind = ::scratchy_inference::state::#kind;
             type Storage = ::scratchy_inference::state::#storage;
-            type Retention = ::scratchy_inference::state::#retention;
-            type Rollback = ::scratchy_inference::state::#rollback;
+            type Retention = #retention;
+            type Rollback = #rollback;
             const LAYERS: ::scratchy_inference::Layers = ::scratchy_inference::Layers::new(#layers);
             const PARTS: &'static [::scratchy_inference::state::Part] = &[#(#table),*];
         }
@@ -195,6 +279,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         impl<F: #facts> #name<F> {
             #(#named)*
         }
+
+        #(#counts)*
     })
 }
 
