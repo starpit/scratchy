@@ -904,7 +904,10 @@ pub(crate) enum Reads {
     Value,
     Scalar,
     /// A state or a step's value of the kind named, and the trait of what it is woven with.
-    State { kind: String, facts: syn::Path },
+    State {
+        kind: String,
+        facts: syn::Path,
+    },
 }
 
 impl Decl {
@@ -943,6 +946,19 @@ impl Decl {
     /// The values of its own, its last type parameters before the device.
     pub(crate) fn scratch(&self) -> Vec<String> {
         self.scratch.iter().map(Ident::to_string).collect()
+    }
+
+    /// Each value it writes in place, with the operand or the value whose buffer it writes it
+    /// in.
+    pub(crate) fn in_place(&self) -> Vec<(String, String)> {
+        (self.stages.iter())
+            .flat_map(|stage| &stage.binds)
+            .filter(|bind| bind.store.is_none())
+            .filter_map(|bind| match &bind.role {
+                Role::WriteIn(place) => Some((bind.operand.to_string(), place.to_string())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Its type's name.
@@ -1837,7 +1853,10 @@ pub(crate) fn inventory(dir: &std::path::Path) -> std::result::Result<Vec<Decl>,
         let mut file: Vec<String> = (under.iter())
             .map(|part| part.to_string_lossy().into_owned())
             .collect();
-        if matches!(file.last().map(String::as_str), Some("lib" | "main" | "mod")) {
+        if matches!(
+            file.last().map(String::as_str),
+            Some("lib" | "main" | "mod")
+        ) {
             file.pop();
         }
         for decl in &mut found {

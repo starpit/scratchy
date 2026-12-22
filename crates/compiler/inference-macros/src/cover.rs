@@ -513,8 +513,8 @@ fn cover(
     objective: &impl Objective,
 ) -> Result<Covered, String> {
     let mut uses: Vec<(Use, u64)> = Vec::new();
-    for used in (patterns.iter().enumerate())
-        .flat_map(|(at, pattern)| matches(&block, live, at, pattern))
+    for used in
+        (patterns.iter().enumerate()).flat_map(|(at, pattern)| matches(&block, live, at, pattern))
     {
         let cost = objective.cost(&patterns[used.pattern], &used);
         // Two claims of the same ops are one choice of the cover.
@@ -931,5 +931,4 @@ mod tests {
         // output's.
         assert_eq!(looped.each.cost, 9);
     }
-
 }

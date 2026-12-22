@@ -210,10 +210,7 @@ impl Parse for Stores {
             };
             let seen = |part: &Ident| groups.iter().any(|g| g.parts.contains(part));
             if let Some(twice) = parts.iter().find(|part| seen(part)) {
-                return Err(Error::new(
-                    twice.span(),
-                    format!("`{twice}` is held twice"),
-                ));
+                return Err(Error::new(twice.span(), format!("`{twice}` is held twice")));
             }
             if groups.iter().any(|g| g.name == name) {
                 return Err(Error::new(name.span(), format!("`{name}` is stated twice")));

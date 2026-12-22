@@ -36,6 +36,195 @@ pub struct Colored<const N: usize> {
     pub region: Bytes,
 }
 
+/// A value that may lie in a buffer of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Buffer {
+    pub bytes: Bytes,
+    /// Every stretch it is live over.
+    pub live: &'static [Span],
+    /// Whether the instantiation has it: a value of a kernel that does not run there has no
+    /// buffer.
+    pub held: bool,
+}
+
+/// Two values that lie in one buffer where `holds`: one written in place over the other by the
+/// kernel that runs, or one name carried around a loop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shared {
+    pub value: usize,
+    pub with: usize,
+    pub holds: bool,
+    /// Whether a kernel writes `value` over `with`: the two are then live together at that
+    /// one launch, the kernel's. Two values that share a buffer any other way never are.
+    pub in_place: bool,
+}
+
+/// The multiple every buffer lies at: one of every element's size and of a vector register's.
+pub const ALIGN: Bytes = Bytes::new(16);
+
+/// The launches a buffer is live over, a bit a launch.
+const fn over(live: &[Span]) -> u128 {
+    let mut mask = 0u128;
+    let mut at = 0;
+    while at < live.len() {
+        assert!(
+            live[at].from <= live[at].until && live[at].until < 128,
+            "a forward of at most 128 uses is colored"
+        );
+        let mut launch = live[at].from;
+        while launch <= live[at].until {
+            mask |= 1 << launch;
+            launch += 1;
+        }
+        at += 1;
+    }
+    mask
+}
+
+/// Place every value of an instantiation. The values that share a buffer are one class, live
+/// wherever any of them is; the classes are then placed as [`color`] places them, in the order
+/// their first values are listed. A value the instantiation does not have lies nowhere: its
+/// offset is the region's size.
+pub const fn place<const N: usize>(
+    buffers: &[Buffer; N],
+    shared: &[Shared],
+    align: Bytes,
+) -> Colored<N> {
+    // Each value's class: the first listed of the values it shares a buffer with.
+    let mut class = [0usize; N];
+    let mut at = 0;
+    while at < N {
+        class[at] = at;
+        at += 1;
+    }
+    let mut at = 0;
+    while at < shared.len() {
+        let Shared {
+            value, with, holds, ..
+        } = shared[at];
+        if holds && buffers[value].held && buffers[with].held {
+            let (mut a, mut b) = (value, with);
+            while class[a] != a {
+                a = class[a];
+            }
+            while class[b] != b {
+                b = class[b];
+            }
+            if a < b {
+                class[b] = a;
+            } else {
+                class[a] = b;
+            }
+        }
+        at += 1;
+    }
+    let (mut own, mut live) = ([0u128; N], [0u128; N]);
+    let mut at = 0;
+    while at < N {
+        let mut first = at;
+        while class[first] != first {
+            first = class[first];
+        }
+        class[at] = first;
+        if buffers[at].held {
+            assert!(
+                buffers[at].bytes.get() == buffers[first].bytes.get(),
+                "the values of one buffer have one size"
+            );
+            own[at] = over(buffers[at].live);
+            live[first] |= own[at];
+        }
+        at += 1;
+    }
+    // Two values of one buffer are live together only at the launch that writes one over the
+    // other.
+    let mut a = 0;
+    while a < N {
+        let mut b = a + 1;
+        while b < N {
+            let mut together = own[a] & own[b];
+            if class[a] == class[b] && together != 0 {
+                let mut at = 0;
+                while at < shared.len() {
+                    let Shared {
+                        value,
+                        with,
+                        holds,
+                        in_place,
+                    } = shared[at];
+                    if holds && in_place && ((value == a && with == b) || (value == b && with == a))
+                    {
+                        // The launch that writes it: the first it is live at.
+                        together &= !(own[value] & own[value].wrapping_neg());
+                    }
+                    at += 1;
+                }
+                assert!(
+                    together == 0,
+                    "two values of one buffer are live together only where a kernel writes one \
+                     over the other"
+                );
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+
+    let mut offsets = [0u64; N];
+    let mut region = 0u64;
+    let mut at = 0;
+    while at < N {
+        if class[at] == at && buffers[at].held {
+            // The lowest place of its size that nothing live beside it holds.
+            let mut taken = u64::MAX;
+            let mut held = 0;
+            while held < at {
+                let candidate = class[held] == held
+                    && buffers[held].held
+                    && buffers[held].bytes.get() == buffers[at].bytes.get()
+                    && offsets[held] < taken;
+                if candidate {
+                    let place = offsets[held];
+                    let mut free = true;
+                    let mut other = 0;
+                    while other < at {
+                        if class[other] == other
+                            && buffers[other].held
+                            && offsets[other] == place
+                            && live[other] & live[at] != 0
+                        {
+                            free = false;
+                        }
+                        other += 1;
+                    }
+                    if free {
+                        taken = place;
+                    }
+                }
+                held += 1;
+            }
+            if taken == u64::MAX {
+                taken = region.div_ceil(align.get()) * align.get();
+                region = taken + buffers[at].bytes.get();
+            }
+            offsets[at] = taken;
+        }
+        at += 1;
+    }
+    let mut placed = [Bytes::new(region); N];
+    let mut at = 0;
+    while at < N {
+        if buffers[at].held {
+            placed[at] = Bytes::new(offsets[class[at]]);
+        }
+        at += 1;
+    }
+    Colored {
+        offsets: placed,
+        region: Bytes::new(region),
+    }
+}
+
 /// Whether two buffers are live over a launch in common.
 const fn meet(a: &[Span], b: &[Span]) -> bool {
     let mut i = 0;
@@ -166,6 +355,105 @@ mod tests {
         let offsets = PLACED.offsets.map(Bytes::get);
         assert_eq!(offsets, [0, 1152, 2304, 3456, 3840, 1152, 2304, 4224]);
         assert_eq!(PLACED.region.get(), 3 * 1152 + 2 * 384 + 3072);
+    }
+
+    /// Placed as values with nothing shared, the layer lies as its classes do.
+    #[test]
+    fn values_with_nothing_shared_are_their_own_classes() {
+        const VALUES: [Buffer; 8] = {
+            let mut values = [Buffer {
+                bytes: Bytes::new(0),
+                live: &[],
+                held: true,
+            }; 8];
+            let mut at = 0;
+            while at < 8 {
+                values[at].bytes = LAYER[at].bytes;
+                values[at].live = LAYER[at].live;
+                at += 1;
+            }
+            values
+        };
+        const PLACED: Colored<8> = place(&VALUES, &[], Bytes::new(16));
+        const COLORED: Colored<8> = color(&LAYER, Bytes::new(16));
+        assert_eq!(PLACED, COLORED);
+    }
+
+    /// A value written in place lies where the one it overwrites does, where the kernel that
+    /// writes it so runs; where another kernel runs it has a buffer of its own, and a value
+    /// only the first kernel has lies nowhere.
+    #[test]
+    fn a_value_written_in_place_lies_where_its_kernel_says() {
+        const fn values(fused: bool) -> [Buffer; 4] {
+            let row = Bytes::new(1152);
+            [
+                // The delta, and the sum over the residual.
+                Buffer {
+                    bytes: row,
+                    live: &[Span { from: 0, until: 1 }],
+                    held: true,
+                },
+                Buffer {
+                    bytes: row,
+                    live: &[Span { from: 0, until: 3 }],
+                    held: true,
+                },
+                // The norm of the sum: in the delta's buffer where the fused kernel runs.
+                Buffer {
+                    bytes: row,
+                    live: &[Span { from: 1, until: 2 }],
+                    held: true,
+                },
+                // A value of the fused kernel's own.
+                Buffer {
+                    bytes: Bytes::new(64),
+                    live: &[Span { from: 1, until: 1 }],
+                    held: fused,
+                },
+            ]
+        }
+        const fn shared(fused: bool) -> [Shared; 1] {
+            [Shared {
+                value: 2,
+                with: 0,
+                holds: fused,
+                in_place: true,
+            }]
+        }
+        const FUSED: Colored<4> = place(&values(true), &shared(true), Bytes::new(16));
+        const APART: Colored<4> = place(&values(false), &shared(false), Bytes::new(16));
+        assert_eq!(FUSED.offsets.map(Bytes::get), [0, 1152, 0, 2304]);
+        assert_eq!(FUSED.region.get(), 2304 + 64);
+        assert_eq!(APART.offsets.map(Bytes::get), [0, 1152, 2304, 3456]);
+        assert_eq!(APART.region.get(), 3456);
+    }
+
+    /// A name carried around a loop is one buffer, so the value an iteration hands on is not
+    /// written while the one it was handed is still read, unless a kernel writes it over that
+    /// one.
+    #[test]
+    #[should_panic(expected = "live together only where a kernel writes one over the other")]
+    fn a_value_handed_on_is_not_written_while_the_one_handed_is_read() {
+        let row = Bytes::new(1152);
+        let values = [
+            Buffer {
+                bytes: row,
+                live: &[Span { from: 0, until: 0 }, Span { from: 1, until: 3 }],
+                held: true,
+            },
+            Buffer {
+                bytes: row,
+                live: &[Span { from: 2, until: 4 }],
+                held: true,
+            },
+        ];
+        let carried = [Shared {
+            value: 1,
+            with: 0,
+            holds: true,
+            in_place: false,
+        }];
+        place(&values, &carried, ALIGN);
     }
 
     /// A buffer written by the launch that reads another does not take its place: the two are

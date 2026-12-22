@@ -13,6 +13,17 @@ pub enum Format {
     U8,
 }
 
+impl Format {
+    /// The size of one element.
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 | Self::U32 | Self::I32 => 4,
+        }
+    }
+}
+
 /// An element a value holds. A kernel's symbol is picked by its operands' formats.
 pub trait Element {
     const FORMAT: Format;
@@ -46,6 +57,11 @@ pub trait Value {
     type Elem: Element;
     const ROWS: crate::Extent;
     const COLS: crate::Extent;
+}
+
+/// The size of a value: its elements, each at its format's size.
+pub const fn bytes<V: Value>() -> crate::state::Bytes {
+    crate::state::Bytes::new(V::ROWS.get() * V::COLS.get() * <V::Elem as Element>::FORMAT.bytes())
 }
 
 /// Whether two values have the same extents and the same element.

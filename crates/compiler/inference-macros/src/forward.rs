@@ -39,7 +39,14 @@
 //!   states and the checkpoint's element. A quant that stores a weight otherwise has no
 //!   forward yet: `Q`'s default storage is dense;
 //! - **a type per scalar** it reads: a fact of the checkpoint (`RmsNormEps<C>`), or a number
-//!   the forward writes.
+//!   the forward writes;
+//! - **the region `Region<C, Q, S, D>`**, where each value lies
+//!   ([`scratchy_inference::color`]). Every value a kernel writes, and each kernel's scratch,
+//!   is listed with the uses it is live over, counted at expansion; whether the instantiation
+//!   has it, and whether it lies in another's buffer, are the `REQUIRES` of the kernel that
+//!   writes it so. A name carried around the loop is one buffer. `PLACED` is each value's
+//!   offset and the region's size, a const of the instantiation, and the build fails where a
+//!   kernel would write over a value still to be read.
 //!
 //! A name the forward reads that it does not write, take as a parameter or load as a weight is
 //! a fact of the checkpoint, `C::NAME`, which rustc resolves.
@@ -101,8 +108,7 @@ impl Parse for Invocation {
                 }
             }
         }
-        let missing =
-            |key: &str| Error::new(name.span(), format!("the forward states no `{key}`"));
+        let missing = |key: &str| Error::new(name.span(), format!("the forward states no `{key}`"));
         let (kernels, kernels_dir) = kernels.ok_or_else(|| missing("kernels"))?;
         Ok(Self {
             checkpoint: checkpoint.ok_or_else(|| missing("checkpoint"))?,
@@ -150,10 +156,45 @@ struct Site<'b> {
     earlier: &'b HashMap<Name, TokenStream>,
 }
 
-/// A block as emitted: its launches, and the type of the value each name has where it ends.
+/// A block as emitted: its launches, the type of the value each name has where it ends and
+/// which of the region's values that is, and the uses it is.
 struct Emitted {
     body: Vec<TokenStream>,
     named: HashMap<Name, TokenStream>,
+    buffers: HashMap<Name, usize>,
+    from: u32,
+    to: u32,
+}
+
+/// A value that may lie in a buffer of its own.
+struct Held {
+    ty: TokenStream,
+    /// The `REQUIRES` of the kernels that write it: the instantiation has it under any.
+    held: Vec<TokenStream>,
+    /// The use that writes it, and the uses that read it.
+    written: u32,
+    reads: Vec<u32>,
+    /// The use it is live until whatever reads it: its block's last, for a value carried on.
+    until: u32,
+    /// The stretches of later blocks it is read over.
+    beyond: Vec<(u32, u32)>,
+}
+
+/// Where a value written in place lies: in a value's buffer, or in that of a value the block
+/// before the loop named.
+enum Place {
+    Buffer(usize),
+    Carried(Name),
+}
+
+/// Two values in one buffer, where `holds`.
+struct Share {
+    value: usize,
+    with: Place,
+    holds: TokenStream,
+    /// The use that writes it so, and the kernel that does.
+    at: u32,
+    kernel: Option<String>,
 }
 
 struct Forward<'a> {
@@ -169,8 +210,16 @@ struct Forward<'a> {
     number: bool,
     /// The traits of what its kinds are woven with.
     facts: Vec<TokenStream>,
-    /// Each value a kernel writes: its type, the shape it has, and what wrote it.
-    values: Vec<(Ident, TokenStream, String)>,
+    /// Each value a kernel writes: its type, the shape it has, what wrote it, and which of the
+    /// region's values it is.
+    values: Vec<(Ident, TokenStream, String, usize)>,
+    /// Every value that may lie in a buffer of its own, in the order they are first written.
+    buffers: Vec<Held>,
+    shared: Vec<Share>,
+    /// Each read of a value the block before the loop named: its name, and the use that reads.
+    carried: Vec<(Name, u32)>,
+    /// The uses emitted so far.
+    clock: u32,
 }
 
 /// The name a claim's pattern gives each name of a kernel's own claim: the two differ only in
@@ -322,7 +371,11 @@ impl<'a> Forward<'a> {
         }
         let kernels = &self.invocation.kernels;
         let facts = quote!(#kernels #(::#segments)*);
-        if !self.facts.iter().any(|seen| seen.to_string() == facts.to_string()) {
+        if !self
+            .facts
+            .iter()
+            .any(|seen| seen.to_string() == facts.to_string())
+        {
             self.facts.push(facts);
         }
         Ok(())
@@ -343,7 +396,10 @@ impl<'a> Forward<'a> {
             earlier,
         } = site;
         let spelled = |name: &Name| {
-            let layer = name.at.as_ref().map_or(String::new(), |at| format!("[{}]", at.ivar));
+            let layer = name
+                .at
+                .as_ref()
+                .map_or(String::new(), |at| format!("[{}]", at.ivar));
             format!("{}{layer}", name.path.join("."))
         };
         let at = format!("`{}`'s `{operand}`", kernel.name);
@@ -400,9 +456,7 @@ impl<'a> Forward<'a> {
                     ))),
                 }
             }
-            (Reads::State { facts, .. }, Src::Op(op))
-                if written[*op] == Some(Written::State) =>
-            {
+            (Reads::State { facts, .. }, Src::Op(op)) if written[*op] == Some(Written::State) => {
                 self.woven(facts)?;
                 Ok(quote!(S))
             }
@@ -449,7 +503,12 @@ impl<'a> Forward<'a> {
         };
         let mut body = Vec::new();
         let mut shaped: HashSet<usize> = HashSet::new();
+        let from = self.clock;
+        // Which of the region's values each op's is.
+        let mut buffer_of: Vec<Option<usize>> = vec![None; ops.len()];
         for alternatives in &uses {
+            let now = self.clock;
+            self.clock += 1;
             let first = alternatives[0].used.ops[0];
             let what = match ops[first].line {
                 Some(line) => format!("`{}` at line {line}", ops[first].op),
@@ -461,6 +520,8 @@ impl<'a> Forward<'a> {
                 let Alternative { decl, used, names } = alternative;
                 let module = self.module(decl);
                 let mut read = Vec::new();
+                // Where each operand's value lies, for those that are the region's.
+                let mut places: HashMap<String, Place> = HashMap::new();
                 for (operand, reads) in decl.reads()? {
                     let src = (names.get(&operand))
                         .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
@@ -469,9 +530,24 @@ impl<'a> Forward<'a> {
                             self.fail(format!("`{}` reads no `{operand}` here", decl.name))
                         })?;
                     read.push(self.read(decl, &operand, &reads, src, &site)?);
+                    match src {
+                        Src::Op(op) => {
+                            if let Some(buffer) = buffer_of[*op] {
+                                self.buffers[buffer].reads.push(now);
+                                places.insert(operand, Place::Buffer(buffer));
+                            }
+                        }
+                        Src::Name(name) if earlier.contains_key(name) => {
+                            self.carried.push((name.clone(), now));
+                            places.insert(operand, Place::Carried(name.clone()));
+                        }
+                        _ => {}
+                    }
                 }
                 let mut args = read.clone();
                 let mut shapes = Vec::new();
+                // The values this kernel writes, by its own names for them.
+                let mut own: Vec<(String, usize)> = Vec::new();
                 for (at, (value, next)) in decl.claimed().into_iter().enumerate() {
                     if next {
                         continue;
@@ -480,6 +556,21 @@ impl<'a> Forward<'a> {
                     let ty = format_ident!("{tag}{op}");
                     let shape = decl.shape_ident(&value);
                     let shape = quote!(#module::#shape<#(#read),*>);
+                    let buffer = match buffer_of[op] {
+                        Some(buffer) => buffer,
+                        None => {
+                            self.buffers.push(Held {
+                                ty: quote!(#ty<C, Q, S>),
+                                held: Vec::new(),
+                                written: now,
+                                reads: Vec::new(),
+                                until: now,
+                                beyond: Vec::new(),
+                            });
+                            *buffer_of[op].insert(self.buffers.len() - 1)
+                        }
+                    };
+                    own.push((value.clone(), buffer));
                     match shaped.insert(op) {
                         true => {
                             let wrote = match ops[op].line {
@@ -492,7 +583,7 @@ impl<'a> Forward<'a> {
                                     ops[op].op, decl.name
                                 ),
                             };
-                            self.values.push((ty.clone(), shape, wrote));
+                            self.values.push((ty.clone(), shape, wrote, buffer));
                         }
                         false => shapes.push(quote!(
                             ::scratchy_inference::kernel::same::<#shape, #ty<C, Q, S>>()
@@ -500,14 +591,56 @@ impl<'a> Forward<'a> {
                     }
                     args.push(quote!(#ty<C, Q, S>));
                 }
-                for own in decl.scratch() {
-                    let shape = decl.shape_ident(&own);
-                    args.push(quote!(#module::#shape<#(#read),*>));
+                let mut scratch = Vec::new();
+                for value in decl.scratch() {
+                    let shape = decl.shape_ident(&value);
+                    let shape = quote!(#module::#shape<#(#read),*>);
+                    self.buffers.push(Held {
+                        ty: shape.clone(),
+                        held: Vec::new(),
+                        written: now,
+                        reads: Vec::new(),
+                        until: now,
+                        beyond: Vec::new(),
+                    });
+                    scratch.push(self.buffers.len() - 1);
+                    own.push((value, self.buffers.len() - 1));
+                    args.push(shape);
                 }
                 let (ty, function) = (decl.type_ident(), &decl.name);
                 let requires = quote!(
                     <#module::#ty<#(#args,)* D> as ::scratchy_inference::kernel::Kernel>::REQUIRES
                 );
+                // The instantiation has what this kernel writes where it runs, and a value it
+                // writes in place lies where it says.
+                for (_, buffer) in &own {
+                    self.buffers[*buffer].held.push(requires.clone());
+                }
+                for (value, place) in decl.in_place() {
+                    let Some((_, value)) = own.iter().find(|(name, _)| *name == value) else {
+                        continue;
+                    };
+                    let with = match own.iter().find(|(name, _)| *name == place) {
+                        Some((_, buffer)) => Place::Buffer(*buffer),
+                        None => match places.remove(&place) {
+                            Some(place) => place,
+                            None => {
+                                return Err(self.fail(format!(
+                                    "`{}` writes in `{place}`'s buffer for {what}, and that is \
+                                     no value of the forward's",
+                                    decl.name
+                                )));
+                            }
+                        },
+                    };
+                    self.shared.push(Share {
+                        value: *value,
+                        with,
+                        holds: requires.clone(),
+                        at: now,
+                        kernel: Some(decl.name.to_string()),
+                    });
+                }
                 if !shapes.is_empty() {
                     let message = format!(
                         "`{}` shapes what it writes for {what} as the kernel before it does",
@@ -539,7 +672,16 @@ impl<'a> Forward<'a> {
                 (name.clone(), quote!(#ty<C, Q, S>))
             })
             .collect();
-        Ok(Emitted { body, named })
+        let buffers = (covered.block.named())
+            .filter_map(|(name, op)| Some((name.clone(), buffer_of[op]?)))
+            .collect();
+        Ok(Emitted {
+            body,
+            named,
+            buffers,
+            from,
+            to: self.clock,
+        })
     }
 }
 
@@ -553,8 +695,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let models = manifest.join(invocation.dir.value());
 
     let source = models.join("dsl").join(format!("{arch}.py"));
-    let text = std::fs::read_to_string(&source)
-        .map_err(|e| fail(format!("{}: {e}", source.display())))?;
+    let text =
+        std::fs::read_to_string(&source).map_err(|e| fail(format!("{}: {e}", source.display())))?;
     let ast = parse_python_file(&text)
         .map_err(|e| fail(format!("{}: {e}", source.display())))?
         .ast;
@@ -587,16 +729,66 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         number: false,
         facts: Vec::new(),
         values: Vec::new(),
+        buffers: Vec::new(),
+        shared: Vec::new(),
+        carried: Vec::new(),
+        clock: 0,
     };
     forward.weights(&stated, &shapes.display().to_string())?;
 
     let checkpoint = &invocation.checkpoint;
     let before = forward.block("Before", &cover.before, &HashMap::new())?;
-    let (body, named) = match &cover.looped {
-        None => (before.body, before.named),
+    // The values the block before the loop named, and each block's uses.
+    let first = before.buffers.clone();
+    let mut blocks = vec![(before.from, before.to)];
+    // The values an iteration hands the next.
+    let mut around = HashMap::new();
+    let (body, named, buffers) = match &cover.looped {
+        None => (before.body, before.named, before.buffers),
         Some(looped) => {
             let each = forward.block("Each", &looped.each, &before.named)?;
             let last = forward.block("Last", &looped.last, &before.named)?;
+            blocks.extend([(each.from, each.to), (last.from, last.to)]);
+            // A value an iteration hands the next lies where the first was handed, live to
+            // the iteration's end.
+            for (name, value) in &each.buffers {
+                if let Some(handed) = first.get(name) {
+                    forward.shared.push(Share {
+                        value: *value,
+                        with: Place::Buffer(*handed),
+                        holds: quote!(true),
+                        at: each.to - 1,
+                        kernel: None,
+                    });
+                    forward.buffers[*value].until = each.to - 1;
+                    around.insert(name.clone(), *value);
+                }
+            }
+            // A value read past the block that wrote it is live to that block's end, and in
+            // each later block from its start to its last read there. One the iterations do
+            // not hand on anew is the same value in every one of them: it is live over them
+            // all.
+            for (name, at) in forward.carried.clone() {
+                let Some(handed) = first.get(&name) else {
+                    continue;
+                };
+                let held = &mut forward.buffers[*handed];
+                held.until = before.to - 1;
+                let iterations = (each.from, each.to - 1);
+                let mut live = Vec::new();
+                match (at < each.to, around.contains_key(&name)) {
+                    (true, true) => live.push((each.from, at)),
+                    (true, false) => live.push(iterations),
+                    (false, true) => live.push((last.from, at)),
+                    (false, false) => live.extend([iterations, (last.from, at)]),
+                }
+                for (from, until) in live {
+                    match held.beyond.iter_mut().find(|(start, _)| *start == from) {
+                        Some((_, end)) => *end = until.max(*end),
+                        None => held.beyond.push((from, until)),
+                    }
+                }
+            }
             let bound = match looped.bound.parse::<u64>() {
                 Ok(count) => quote!(#count),
                 Err(_) => {
@@ -629,19 +821,25 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 }
                 #(#last_body)*
             }];
-            let mut named = before.named;
+            let (mut named, mut buffers) = (before.named, before.buffers);
             named.extend(last.named);
-            (body, named)
+            buffers.extend(last.buffers);
+            (body, named, buffers)
         }
     };
 
     // What it returns: a value's type by its name, or a state it took.
     let mut returned = Vec::new();
     for name in &ast.returns {
-        let value = named.get(&Name {
+        let name_of = Name {
             path: vec![name.to_string()],
             at: None,
-        });
+        };
+        // What it returns is live to its end: the output reads it.
+        if let Some(buffer) = buffers.get(&name_of) {
+            forward.buffers[*buffer].until = forward.clock - 1;
+        }
+        let value = named.get(&name_of);
         match value {
             Some(value) => {
                 let alias = format_ident!("{}", type_name(&name.to_string()));
@@ -673,29 +871,33 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         false => quote!(S: #(#facts)+*,),
     };
 
-    let weights = forward.weights.iter().filter(|weight| weight.read).map(|weight| {
-        let Weight { ty, rows, cols, .. } = weight;
-        let doc = format!(
-            "The weight `{}`: `[{}]` as its arch states it, of the checkpoint's element.",
-            weight.path, weight.stated
-        );
-        quote! {
-            #[doc = #doc]
-            pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
+    let weights = forward
+        .weights
+        .iter()
+        .filter(|weight| weight.read)
+        .map(|weight| {
+            let Weight { ty, rows, cols, .. } = weight;
+            let doc = format!(
+                "The weight `{}`: `[{}]` as its arch states it, of the checkpoint's element.",
+                weight.path, weight.stated
+            );
+            quote! {
+                #[doc = #doc]
+                pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
 
-            impl<C, Q> ::scratchy_inference::kernel::Value for #ty<C, Q>
-            where
-                #of_checkpoint
-                #of_quant
-            {
-                type Elem = <C as #checkpoint>::Elem;
-                const ROWS: ::scratchy_inference::Extent =
-                    ::scratchy_inference::Extent::new(#rows);
-                const COLS: ::scratchy_inference::Extent =
-                    ::scratchy_inference::Extent::new(#cols);
+                impl<C, Q> ::scratchy_inference::kernel::Value for #ty<C, Q>
+                where
+                    #of_checkpoint
+                    #of_quant
+                {
+                    type Elem = <C as #checkpoint>::Elem;
+                    const ROWS: ::scratchy_inference::Extent =
+                        ::scratchy_inference::Extent::new(#rows);
+                    const COLS: ::scratchy_inference::Extent =
+                        ::scratchy_inference::Extent::new(#cols);
+                }
             }
-        }
-    });
+        });
     let scalars = forward.scalars.iter().map(|fact| {
         let ty = format_ident!("{}", type_name(fact));
         let named = format_ident!("{}", fact.to_uppercase());
@@ -719,7 +921,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         }
     });
-    let values = forward.values.iter().map(|(ty, shape, doc)| {
+    let values = forward.values.iter().map(|(ty, shape, doc, buffer)| {
         quote! {
             #[doc = #doc]
             pub struct #ty<C, Q, S>(::core::marker::PhantomData<(C, Q, S)>);
@@ -736,8 +938,110 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 const COLS: ::scratchy_inference::Extent =
                     <#shape as ::scratchy_inference::kernel::Value>::COLS;
             }
+
+            impl<C, Q, S> #ty<C, Q, S> {
+                /// Which of the region's values it is.
+                pub const BUFFER: usize = #buffer;
+            }
         }
     });
+
+    // The region: every value that may lie in a buffer of its own, and the values that share
+    // one.
+    let block_of = |at: u32| (blocks.iter()).position(|(from, to)| (*from..*to).contains(&at));
+    let (mut shared, mut sound) = (Vec::new(), Vec::new());
+    for share in &forward.shared {
+        let Share {
+            value, holds, at, ..
+        } = share;
+        let with = match &share.with {
+            Place::Buffer(buffer) => Some(*buffer),
+            Place::Carried(name) => first.get(name).copied(),
+        };
+        let Some(with) = with else {
+            return Err(forward.fail(format!(
+                "a kernel of `{arch}` writes over a value that lies in no buffer of the forward's"
+            )));
+        };
+        if let Some(kernel) = &share.kernel {
+            // What it writes over is read again: later in its block, in a later block, or by
+            // the next iteration, which is handed nothing new in its place.
+            let later = forward.buffers[with].reads.iter().any(|read| read > at)
+                || (forward.carried.iter()).any(|(name, when)| {
+                    first.get(name) == Some(&with)
+                        && when > at
+                        && (block_of(*at) == Some(0) || block_of(*when) == block_of(*at))
+                });
+            let again = matches!(
+                &share.with,
+                Place::Carried(name) if block_of(*at) == Some(1) && !around.contains_key(name)
+            );
+            if later || again {
+                let message = format!("`{kernel}` writes over a value the forward reads after it");
+                sound.push(quote!(assert!(!#holds, #message);));
+            }
+        }
+        let in_place = share.kernel.is_some();
+        shared.push(quote!(::scratchy_inference::color::Shared {
+            value: #value,
+            with: #with,
+            holds: #holds,
+            in_place: #in_place,
+        }));
+    }
+    let held = forward.buffers.iter().map(|held| {
+        let until = (held.reads.iter().copied())
+            .chain([held.written, held.until])
+            .max()
+            .unwrap_or(held.written);
+        let spans = std::iter::once((held.written, until))
+            .chain(held.beyond.iter().copied())
+            .map(|(from, until)| {
+                quote!(::scratchy_inference::color::Span { from: #from, until: #until })
+            });
+        let (ty, conditions) = (&held.ty, &held.held);
+        quote!(::scratchy_inference::color::Buffer {
+            bytes: ::scratchy_inference::kernel::bytes::<#ty>(),
+            live: &[#(#spans),*],
+            held: false #(|| #conditions)*,
+        })
+    });
+    let (values_held, values_shared) = (forward.buffers.len(), shared.len());
+    let region_doc = format!(
+        "Where each value of `{arch}` lies in its one region, at one checkpoint, quant, weave \
+         and device: every offset and the region's size are consts."
+    );
+    let region = quote! {
+        #[doc = #region_doc]
+        pub struct Region<C, Q, S, D>(::core::marker::PhantomData<(C, Q, S, D)>);
+
+        impl<C, Q, S, D> Region<C, Q, S, D>
+        where
+            #of_checkpoint
+            #of_quant
+            #woven
+            D: #kernels::Device,
+        {
+            /// Every value that may lie in a buffer of its own, in the order they are first
+            /// written: its size, the uses it is live over, and whether this instantiation
+            /// has it.
+            pub const BUFFERS: [::scratchy_inference::color::Buffer; #values_held] =
+                [#(#held),*];
+            /// The values that lie in one buffer: one written in place over another by the
+            /// kernel that runs, or one name carried around the loop.
+            pub const SHARED: [::scratchy_inference::color::Shared; #values_shared] =
+                [#(#shared),*];
+            /// Each value's offset, and the region's size.
+            pub const PLACED: ::scratchy_inference::color::Colored<#values_held> = {
+                #(#sound)*
+                ::scratchy_inference::color::place(
+                    &Self::BUFFERS,
+                    &Self::SHARED,
+                    ::scratchy_inference::color::ALIGN,
+                )
+            };
+        }
+    };
 
     // A change to any file read here is a change to what is emitted.
     let read = [source.clone(), shapes]
@@ -767,6 +1071,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         #(#values)*
 
         #(#returned)*
+
+        #region
 
         #[doc = #doc]
         pub fn #name<C, Q, S, D, L>(launcher: &mut L)
