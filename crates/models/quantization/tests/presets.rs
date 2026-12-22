@@ -1,23 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `quant!` over the real presets and schemes.
-#![cfg(all(feature = "mlx-affine-b4-g64", feature = "fp8-dynamic-per-tensor"))]
+#![cfg(all(
+    feature = "mlx-affine-b4-g64",
+    feature = "mlx-affine-b4-g64-mlp8-router8",
+    feature = "mlx-affine-b2-g64-attn4-router8-qembed",
+    feature = "fp8-dynamic-per-tensor"
+))]
 
-use scratchy_quantizations::{Fp8DynamicPerTensor, MlxAffineB4G64, Quant, scheme_experts, storage};
+use scratchy_quantizations::storage::{Fp8PerTensorDynamic, MlxAffine, Or, Unstated};
+use scratchy_quantizations::{
+    Fp8DynamicPerTensor, MlxAffineB2G64Attn4Router8Qembed, MlxAffineB4G64,
+    MlxAffineB4G64Mlp8Router8, Quant, scheme_experts, scheme_norm_gain, scheme_tables,
+};
 
-/// The preset `Q` stores a weight no override names as `S`, its experts as `E`.
-fn stores<Q: Quant<SchemeDefault = S, SchemeExperts = E>, S, E>() {}
+/// `A` and `B` are one type.
+fn same<A: Is<B>, B>() {}
+trait Is<T> {}
+impl<T> Is<T> for T {}
 
-/// `presets/mlx-affine-b4-g64.json`: MLX affine at 4 bits in groups of 64, experts stacked.
+/// `presets/mlx-affine-b4-g64.json`: MLX affine at 4 bits in groups of 64, experts stacked,
+/// tables quantized, gains stored whole. It states no `embedding`, no override and no `ignore`.
 #[test]
 fn mlx_affine_b4_g64_is_its_json() {
-    stores::<MlxAffineB4G64, storage::MlxAffine<4, 64>, scheme_experts::Stacked>();
-    assert_eq!(MlxAffineB4G64::QUANTIZATION_CONFIG_BITS, 4);
-    assert_eq!(MlxAffineB4G64::QUANTIZATION_CONFIG_GROUP_SIZE, 64);
+    type Q = MlxAffineB4G64;
+    same::<<Q as Quant>::SchemeDefault, MlxAffine<4, 64>>();
+    same::<<Q as Quant>::SchemeExperts, scheme_experts::Stacked>();
+    same::<<Q as Quant>::SchemeTables, scheme_tables::Quantized>();
+    same::<<Q as Quant>::SchemeNormGain, scheme_norm_gain::Full>();
+    same::<<Q as Quant>::SchemeOverridesMlpGateProj, Unstated>();
+    assert_eq!(Q::QUANTIZATION_CONFIG_BITS, 4);
+    assert_eq!(Q::QUANTIZATION_CONFIG_GROUP_SIZE, 64);
+    assert_eq!(
+        [
+            <Q as Quant>::SCHEME_EMBEDDING,
+            <Q as Quant>::SCHEME_IGNORE_LM_HEAD
+        ],
+        [false, false]
+    );
 }
 
-/// `presets/fp8-dynamic-per-tensor.json`: FP8 with one dynamic scale a tensor; its storage takes
-/// no parameter.
+/// `presets/mlx-affine-b4-g64-mlp8-router8.json`: `{"bits": 8}` over a default of 4 bits in
+/// groups of 64 is 8 bits in the default's groups of 64.
 #[test]
-fn fp8_dynamic_per_tensor_is_its_json() {
-    stores::<Fp8DynamicPerTensor, storage::Fp8PerTensorDynamic, scheme_experts::PerExpert>();
+fn an_override_takes_what_it_omits_from_the_default() {
+    type Q = MlxAffineB4G64Mlp8Router8;
+    same::<<Q as Quant>::SchemeDefault, MlxAffine<4, 64>>();
+    same::<<Q as Quant>::SchemeOverridesMlpGateProj, MlxAffine<8, 64>>();
+    same::<<Q as Quant>::SchemeOverridesMlpUpProj, MlxAffine<8, 64>>();
+    same::<<Q as Quant>::SchemeOverridesMlpDownProj, MlxAffine<8, 64>>();
+    same::<<Q as Quant>::SchemeOverridesRouterProj, MlxAffine<8, 64>>();
+    // A key another preset states, which this one does not.
+    same::<<Q as Quant>::SchemeOverridesSelfAttnQProj, Unstated>();
+}
+
+/// The first storage stated: the override where the preset states one, else the default.
+#[test]
+fn an_unstated_override_falls_to_the_default() {
+    type Held<Q, Key> = <Key as Or<<Q as Quant>::SchemeDefault>>::Out;
+    type Mlp8 = MlxAffineB4G64Mlp8Router8;
+    same::<Held<Mlp8, <Mlp8 as Quant>::SchemeOverridesMlpGateProj>, MlxAffine<8, 64>>();
+    same::<Held<Mlp8, <Mlp8 as Quant>::SchemeOverridesSelfAttnQProj>, MlxAffine<4, 64>>();
+}
+
+/// `presets/mlx-affine-b2-g64-attn4-router8-qembed.json`: overrides above a 2-bit default, and
+/// the embedding quantized too.
+#[test]
+fn overrides_sit_above_a_low_default() {
+    type Q = MlxAffineB2G64Attn4Router8Qembed;
+    same::<<Q as Quant>::SchemeDefault, MlxAffine<2, 64>>();
+    same::<<Q as Quant>::SchemeOverridesSelfAttnQProj, MlxAffine<4, 64>>();
+    same::<<Q as Quant>::SchemeOverridesEmbedTokens, MlxAffine<4, 64>>();
+    same::<<Q as Quant>::SchemeOverridesLmHead, MlxAffine<4, 64>>();
+    same::<<Q as Quant>::SchemeOverridesMlpRouter, MlxAffine<8, 64>>();
+    assert_eq!([<Q as Quant>::SCHEME_EMBEDDING], [true]);
+}
+
+/// `presets/fp8-dynamic-per-tensor.json`: its storage takes no parameter. It states no `tables`
+/// and no `norm_gain`, so tables are dense and a gain is its offset; it keeps `lm_head` dense.
+#[test]
+fn fp8_dynamic_per_tensor_has_the_implicit_values() {
+    type Q = Fp8DynamicPerTensor;
+    same::<<Q as Quant>::SchemeDefault, Fp8PerTensorDynamic>();
+    same::<<Q as Quant>::SchemeExperts, scheme_experts::PerExpert>();
+    same::<<Q as Quant>::SchemeTables, scheme_tables::Dense>();
+    same::<<Q as Quant>::SchemeNormGain, scheme_norm_gain::Offset>();
+    assert_eq!(
+        [
+            <Q as Quant>::SCHEME_EMBEDDING,
+            <Q as Quant>::SCHEME_IGNORE_LM_HEAD
+        ],
+        [false, true]
+    );
 }

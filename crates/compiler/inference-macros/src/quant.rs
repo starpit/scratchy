@@ -1,38 +1,311 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `quant!`: the quant presets as Rust types, flattened.
+//! `quant!`: the quant presets and the storage schemes as Rust types, with every implicit value
+//! and every override resolved.
 //!
 //! - **Storages.** Each key of the schemes file is a type of the `storage` module, with one
 //!   const parameter per entry of its `params`: `"mlx-affine"` is
 //!   `storage::MlxAffine<const BITS: u64, const GROUP_SIZE: u64>`, `"dense"` is `storage::Dense`.
 //! - **Presets.** Every `<dir>/<preset>.json` is a type under `#[cfg(feature = "<preset>")]`
-//!   implementing `Quant`. Its `scheme.default` is the storage type it names with its
-//!   parameters applied, `Quant::SchemeDefault` (`storage::MlxAffine<4, 64>`).
-//! - **The other leaves** are named by their path (`scheme.experts`). `Quant` has one item per
-//!   leaf every preset states: a const for a number or a boolean, and an associated type for a
-//!   string, whose values are the types of a module named after the path (`"stacked"` is
-//!   `scheme_experts::Stacked`). A number or a boolean only some presets state is a const of
-//!   those presets' own types. A string only some presets state, a list and a `null` are not
-//!   generated.
+//!   implementing `Quant`, which states its `scheme` whole:
+//!   - `default` is the storage it names with its parameters applied (`Quant::SchemeDefault`);
+//!   - an entry of `overrides` or `modules` is the storage it states, with what it omits taken
+//!     from the default: the default's storage where it names none, and the default's
+//!     parameters where it is of the default's storage. `{"bits": 8}` over a default of
+//!     `MlxAffine<4, 64>` is `MlxAffine<8, 64>`;
+//!   - `Quant` has one associated type per override key and per module key any preset states. A
+//!     preset that does not state a key has `storage::Unstated` there, and
+//!     `storage::Or<Else>` picks the first storage stated;
+//!   - `tables`, `embedding`, `norm_gain` and `kv_cache` have their implicit values where a
+//!     preset omits them: dense tables, no embedding, the gain as its offset, no KV cache
+//!     scheme;
+//!   - each `ignore` entry any preset lists is a boolean of every preset.
+//! - **`quantization_config`**, the block a checkpoint states in its own `config.json`: each
+//!   number and boolean is a const of that preset's own type.
+//!
+//! The rules are the scheme's own (`presets/README.md`): an unknown key, a parameter the
+//! storage does not declare or a value it does not allow fails the build, as do `tables`,
+//! `overrides` and `modules` under a default whose codes do not pack into words.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{Ident, Span, TokenStream};
+use proc_macro2::{Ident, Literal, Span, TokenStream};
 use quote::{format_ident, quote};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use syn::{Error, LitStr, Result};
 
-use crate::checkpoint::{Kind, Stated, read, type_name};
+use crate::checkpoint::{Stated, read, type_name};
 
-/// One leaf a preset states.
-#[derive(Clone, Debug)]
-enum Leaf {
-    Value(Stated),
-    Name(String),
+type Fallible<T> = std::result::Result<T, String>;
+
+/// The keys of a preset's `scheme`.
+const SCHEME_KEYS: [&str; 10] = [
+    "default",
+    "experts",
+    "tables",
+    "embedding",
+    "norm_gain",
+    "overrides",
+    "modules",
+    "ignore",
+    "sidecar",
+    "kv_cache",
+];
+
+/// The keys of a storage scheme.
+const STORAGE_KEYS: [&str; 5] = ["params", "codes", "scale", "offset", "act"];
+
+/// One storage scheme: its parameters with the values each may take, and whether its codes pack
+/// into words.
+struct StorageScheme {
+    params: Vec<(String, Vec<u64>)>,
+    packs: bool,
 }
 
-/// A preset's leaves by path, objects descended.
-fn leaves(v: &Value, path: &mut Vec<String>, out: &mut BTreeMap<String, Leaf>) {
+type Schemes = BTreeMap<String, StorageScheme>;
+
+fn schemes(json: &Value) -> Fallible<Schemes> {
+    let obj = json.as_object().ok_or("not a JSON object")?;
+    let mut out = Schemes::new();
+    for (name, scheme) in obj {
+        let scheme = scheme
+            .as_object()
+            .ok_or(format!("`{name}` is not an object"))?;
+        if let Some(key) = scheme.keys().find(|k| !STORAGE_KEYS.contains(&k.as_str())) {
+            return Err(format!("`{name}` has no key `{key}`"));
+        }
+        let mut params = Vec::new();
+        for (param, allowed) in scheme
+            .get("params")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let allowed = (allowed.as_array())
+                .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
+                .ok_or(format!("`{name}.params.{param}` is not a list of integers"))?;
+            params.push((param.clone(), allowed));
+        }
+        let packs = scheme
+            .get("codes")
+            .is_some_and(|codes| codes.get("word").is_some());
+        out.insert(name.clone(), StorageScheme { params, packs });
+    }
+    Ok(out)
+}
+
+/// A storage at its parameters: a scheme name and one value per parameter the scheme declares.
+#[derive(Clone)]
+struct Storage {
+    name: String,
+    params: Vec<(String, u64)>,
+}
+
+impl Storage {
+    /// The storage an entry states whole, `{"storage": <name>, <param>: <value>, …}`: the
+    /// scheme's `default`, or its `sidecar`.
+    fn stated(entry: &Value, what: &str, schemes: &Schemes) -> Fallible<Self> {
+        let obj = entry
+            .as_object()
+            .ok_or(format!("`{what}` is not an object"))?;
+        let name = (obj.get("storage").and_then(Value::as_str)).ok_or(format!(
+            "`{what}.storage` names no storage, and inherits none"
+        ))?;
+        Self::with_params(obj, what, name, Vec::new(), schemes)
+    }
+
+    /// The storage an entry of `overrides` or `modules` states: its own storage and parameters,
+    /// the default's where it states none of its own. A parameter is inherited only by an entry
+    /// of the default's storage.
+    fn entry(entry: &Value, what: &str, default: &Self, schemes: &Schemes) -> Fallible<Self> {
+        let obj = entry
+            .as_object()
+            .ok_or(format!("`{what}` is not an object"))?;
+        let name = match obj.get("storage") {
+            Some(name) => name
+                .as_str()
+                .ok_or(format!("`{what}.storage` is not a string"))?,
+            None => default.name.as_str(),
+        };
+        let inherited = match default.name == name {
+            true => default.params.clone(),
+            false => Vec::new(),
+        };
+        Self::with_params(obj, what, name, inherited, schemes)
+    }
+
+    /// The storage `name` at `params` with an entry's own parameters (its keys but `storage`)
+    /// stated over them. Every parameter the storage declares is given, at one of the values it
+    /// declares, and none other.
+    fn with_params(
+        obj: &Map<String, Value>,
+        what: &str,
+        name: &str,
+        mut params: Vec<(String, u64)>,
+        schemes: &Schemes,
+    ) -> Fallible<Self> {
+        let scheme = schemes.get(name).ok_or_else(|| {
+            let known: Vec<&str> = schemes.keys().map(String::as_str).collect();
+            format!(
+                "`{what}` names the storage `{name}`, not one of: {}",
+                known.join(", ")
+            )
+        })?;
+        for (key, value) in obj.iter().filter(|(k, _)| *k != "storage") {
+            let value = (value.as_u64()).ok_or(format!(
+                "`{what}.{key}` is {value}, not an unsigned integer"
+            ))?;
+            match params.iter_mut().find(|(p, _)| p == key) {
+                Some(slot) => slot.1 = value,
+                None => params.push((key.clone(), value)),
+            }
+        }
+        for (param, value) in &params {
+            let Some((_, allowed)) = scheme.params.iter().find(|(p, _)| p == param) else {
+                return Err(format!(
+                    "`{what}.{param}`: `{name}` declares no such parameter"
+                ));
+            };
+            if !allowed.contains(value) {
+                return Err(format!(
+                    "`{what}.{param}` is {value}; `{name}` takes one of {allowed:?}"
+                ));
+            }
+        }
+        // In the scheme's own parameter order, which is the storage type's.
+        let params = (scheme.params.iter())
+            .map(|(param, _)| {
+                (params.iter().find(|(p, _)| p == param))
+                    .cloned()
+                    .ok_or(format!("`{what}` gives `{name}` no `{param}`"))
+            })
+            .collect::<Fallible<Vec<_>>>()?;
+        Ok(Self {
+            name: name.to_string(),
+            params,
+        })
+    }
+
+    /// Its type: `storage::<Name>`, with its parameters applied.
+    fn ty(&self) -> TokenStream {
+        let ident = format_ident!("{}", type_name(&self.name));
+        let args = self.params.iter().map(|(_, v)| Literal::u64_unsuffixed(*v));
+        match self.params.is_empty() {
+            true => quote!(storage::#ident),
+            false => quote!(storage::#ident<#(#args),*>),
+        }
+    }
+}
+
+/// A preset's `scheme`, every implicit value resolved.
+struct Scheme {
+    default: Storage,
+    /// `tables: "quantized"`; absent, every table is dense.
+    tables_quantized: bool,
+    /// `embedding: true`, read only under quantized tables; absent, the embedding is not.
+    embedding: bool,
+    /// `norm_gain: "full"`; absent, a gain is stored as its offset.
+    norm_gain_full: bool,
+    /// `experts: "per_expert"`, else `"stacked"`.
+    per_expert: bool,
+    overrides: BTreeMap<String, Storage>,
+    modules: BTreeMap<String, Storage>,
+    ignore: Vec<String>,
+    /// `kv_cache` is stated.
+    kv_cache: bool,
+    sidecar: Option<Storage>,
+}
+
+fn entries(
+    obj: &Map<String, Value>,
+    block: &str,
+    default: &Storage,
+    schemes: &Schemes,
+) -> Fallible<BTreeMap<String, Storage>> {
+    let Some(map) = obj.get(block) else {
+        return Ok(BTreeMap::new());
+    };
+    let map = map
+        .as_object()
+        .ok_or(format!("`scheme.{block}` is not an object"))?;
+    (map.iter())
+        .map(|(key, entry)| {
+            let what = format!("scheme.{block}.{key}");
+            Ok((key.clone(), Storage::entry(entry, &what, default, schemes)?))
+        })
+        .collect()
+}
+
+fn scheme(root: &Value, schemes: &Schemes) -> Fallible<Scheme> {
+    let obj = (root.get("scheme").and_then(Value::as_object)).ok_or("no `scheme` object")?;
+    if let Some(key) = obj.keys().find(|k| !SCHEME_KEYS.contains(&k.as_str())) {
+        return Err(format!("`scheme` has no key `{key}`"));
+    }
+    let default = obj.get("default").ok_or("`scheme.default` is missing")?;
+    let default = Storage::stated(default, "scheme.default", schemes)?;
+
+    let embedding = match obj.get("embedding") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("`scheme.embedding` is not a boolean")?,
+    };
+    let tables_quantized = match (obj.get("tables"), embedding) {
+        (None, false) => false,
+        (None, true) => {
+            return Err("`scheme.embedding` is read only under `\"tables\": \"quantized\"`".into());
+        }
+        (Some(v), _) if v.as_str() == Some("quantized") => true,
+        (Some(v), _) => return Err(format!("`scheme.tables` is {v}, not `\"quantized\"`")),
+    };
+    let norm_gain_full = match obj.get("norm_gain") {
+        None => false,
+        Some(v) if v.as_str() == Some("full") => true,
+        Some(v) => return Err(format!("`scheme.norm_gain` is {v}, not `\"full\"`")),
+    };
+    let per_expert = match obj.get("experts").and_then(Value::as_str) {
+        Some("stacked") => false,
+        Some("per_expert") => true,
+        _ => return Err("`scheme.experts` is neither `\"stacked\"` nor `\"per_expert\"`".into()),
+    };
+    let overrides = entries(obj, "overrides", &default, schemes)?;
+    let modules = entries(obj, "modules", &default, schemes)?;
+    let packs = schemes.get(&default.name).is_some_and(|s| s.packs);
+    if !packs && (tables_quantized || !overrides.is_empty() || !modules.is_empty()) {
+        return Err(format!(
+            "`tables`, `overrides` and `modules` are read only under a default whose codes pack \
+             into words, and `{}`'s do not",
+            default.name
+        ));
+    }
+    let ignore = match obj.get("ignore") {
+        None => Vec::new(),
+        Some(v) => (v.as_array())
+            .and_then(|a| a.iter().map(|e| e.as_str().map(str::to_string)).collect())
+            .ok_or("`scheme.ignore` is not a list of strings")?,
+    };
+    let kv_cache = match obj.get("kv_cache") {
+        None => false,
+        Some(Value::Object(_)) => true,
+        Some(_) => return Err("`scheme.kv_cache` is not an object".into()),
+    };
+    let sidecar = (obj.get("sidecar"))
+        .map(|entry| Storage::stated(entry, "scheme.sidecar", schemes))
+        .transpose()?;
+    Ok(Scheme {
+        default,
+        tables_quantized,
+        embedding,
+        norm_gain_full,
+        per_expert,
+        overrides,
+        modules,
+        ignore,
+        kv_cache,
+        sidecar,
+    })
+}
+
+/// The numbers and booleans beneath `v`, by dotted path.
+fn leaves(v: &Value, path: &mut Vec<String>, out: &mut BTreeMap<String, Stated>) {
     match v {
         Value::Object(obj) => {
             for (key, inner) in obj {
@@ -41,21 +314,23 @@ fn leaves(v: &Value, path: &mut Vec<String>, out: &mut BTreeMap<String, Leaf>) {
                 path.pop();
             }
         }
-        Value::String(s) => {
-            out.insert(path.join("."), Leaf::Name(s.clone()));
-        }
         other => {
             if let Some(stated) = Stated::of(other) {
-                out.insert(path.join("."), Leaf::Value(stated));
+                out.insert(path.join("."), stated);
             }
         }
     }
 }
 
-/// A path's words: its segments, split where a character is not a letter or a digit.
+/// A path's words: split where a character is not a letter or a digit.
 fn words(path: &str) -> impl Iterator<Item = &str> {
     path.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
+}
+
+fn screaming(path: &str) -> Ident {
+    let name: Vec<String> = words(path).map(str::to_uppercase).collect();
+    Ident::new(&name.join("_"), Span::call_site())
 }
 
 /// `quant!`'s input: the presets directory and the schemes file, each relative to the crate.
@@ -73,79 +348,34 @@ impl syn::parse::Parse for Input {
     }
 }
 
-/// The path of a preset's default storage, which becomes [`storage_type`] rather than leaves.
-const DEFAULT: &str = "scheme.default";
-
-/// A storage scheme's parameters and the values each may take, by scheme name.
-type Schemes = BTreeMap<String, Vec<(String, Vec<u64>)>>;
-
-fn schemes(json: &Value, at: &Path) -> std::result::Result<Schemes, String> {
-    let obj = json
-        .as_object()
-        .ok_or_else(|| format!("{}: not a JSON object", at.display()))?;
-    let mut out = Schemes::new();
-    for (name, scheme) in obj {
-        let mut params = Vec::new();
-        for (param, allowed) in scheme
-            .get("params")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-        {
-            let allowed = (allowed.as_array())
-                .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>())
-                .ok_or_else(|| {
-                    format!(
-                        "{}: `{name}.params.{param}` is not a list of integers",
-                        at.display()
-                    )
-                })?;
-            params.push((param.clone(), allowed));
-        }
-        out.insert(name.clone(), params);
-    }
-    Ok(out)
+/// One preset: its name, its file, its scheme and its `quantization_config`'s leaves.
+struct Preset {
+    stem: String,
+    path: PathBuf,
+    scheme: Scheme,
+    config: BTreeMap<String, Stated>,
 }
 
-/// A preset's `scheme.default`, `{"storage": <scheme>, <param>: <value>, …}`, as that scheme's
-/// storage type with its parameters applied.
-fn storage_type(
-    default: Option<&Value>,
-    schemes: &Schemes,
-) -> std::result::Result<TokenStream, String> {
-    let obj = (default.and_then(Value::as_object)).ok_or(format!("no `{DEFAULT}` object"))?;
-    let name = (obj.get("storage").and_then(Value::as_str))
-        .ok_or(format!("`{DEFAULT}.storage` names no scheme"))?;
-    let params = schemes.get(name).ok_or_else(|| {
-        let known: Vec<&str> = schemes.keys().map(String::as_str).collect();
-        format!(
-            "`{DEFAULT}.storage` is `{name}`, not one of the schemes: {}",
-            known.join(", ")
-        )
-    })?;
-    if let Some(extra) = obj
-        .keys()
-        .find(|k| *k != "storage" && params.iter().all(|(p, _)| p != *k))
-    {
-        return Err(format!("`{DEFAULT}.{extra}` is no parameter of `{name}`"));
-    }
-    let mut args = Vec::new();
-    for (param, allowed) in params {
-        let value = (obj.get(param).and_then(Value::as_u64)).ok_or(format!(
-            "`{DEFAULT}` states no `{param}`, which `{name}` takes"
-        ))?;
-        if !allowed.contains(&value) {
+/// The keys any preset states in `block`, each with the associated type it becomes. Two keys
+/// that would be one type fail the build.
+fn keyed(
+    presets: &[Preset],
+    block: &str,
+    prefix: &str,
+    of: impl Fn(&Scheme) -> &BTreeMap<String, Storage>,
+) -> Fallible<BTreeMap<String, Ident>> {
+    let keys: BTreeSet<&String> = presets.iter().flat_map(|p| of(&p.scheme).keys()).collect();
+    let mut out: BTreeMap<String, Ident> = BTreeMap::new();
+    for key in keys {
+        let ident = format_ident!("{prefix}{}", type_name(key));
+        if let Some((other, _)) = out.iter().find(|(_, seen)| **seen == ident) {
             return Err(format!(
-                "`{DEFAULT}.{param}` is {value}; `{name}` takes one of {allowed:?}"
+                "`scheme.{block}`: `{key}` and `{other}` are both `{ident}`"
             ));
         }
-        args.push(proc_macro2::Literal::u64_unsuffixed(value));
+        out.insert(key.clone(), ident);
     }
-    let ident = format_ident!("{}", type_name(name));
-    Ok(match args.is_empty() {
-        true => quote!(storage::#ident),
-        false => quote!(storage::#ident<#(#args),*>),
-    })
+    Ok(out)
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -158,7 +388,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map_err(|e| fail(format!("CARGO_MANIFEST_DIR: {e}")))?;
     let dir = Path::new(&manifest).join(dir_name.value());
     let schemes_path = Path::new(&manifest).join(schemes_name.value());
-    let schemes = schemes(&read(&schemes_path).map_err(&fail)?, &schemes_path).map_err(&fail)?;
+    let at = |path: &Path, e: String| fail(format!("{}: {e}", path.display()));
+    let schemes =
+        schemes(&read(&schemes_path).map_err(&fail)?).map_err(|e| at(&schemes_path, e))?;
 
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map_err(|e| fail(format!("{}: {e}", dir.display())))?
@@ -166,171 +398,182 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .collect();
     paths.sort();
-    let mut presets: Vec<(String, PathBuf, BTreeMap<String, Leaf>)> = Vec::new();
-    let mut defaults: Vec<TokenStream> = Vec::new();
+    let mut presets: Vec<Preset> = Vec::new();
     for path in paths {
         let stem = (path.file_stem().and_then(|s| s.to_str()))
-            .ok_or_else(|| fail(format!("{}: not a UTF-8 file name", path.display())))?
+            .ok_or_else(|| at(&path, "not a UTF-8 file name".into()))?
             .to_string();
         let json = read(&path).map_err(&fail)?;
-        let default = storage_type(json.pointer("/scheme/default"), &schemes)
-            .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-        defaults.push(default);
-        let mut found = BTreeMap::new();
-        leaves(&json, &mut Vec::new(), &mut found);
-        found.retain(|leaf, _| !leaf.starts_with(&format!("{DEFAULT}.")));
-        presets.push((stem, path, found));
+        let scheme = scheme(&json, &schemes).map_err(|e| at(&path, e))?;
+        let mut config = BTreeMap::new();
+        if let Some(block) = json.get("quantization_config") {
+            leaves(
+                block,
+                &mut vec!["quantization_config".to_string()],
+                &mut config,
+            );
+        }
+        presets.push(Preset {
+            stem,
+            path,
+            scheme,
+            config,
+        });
     }
-    let Some((_, _, first)) = presets.first() else {
+    if presets.is_empty() {
         return Err(fail(format!("{}: no preset", dir.display())));
-    };
-
-    // The trait's items: the leaves every preset states.
-    let mut consts: BTreeMap<&str, Kind> = BTreeMap::new();
-    let mut names: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for path in first.keys() {
-        let stated: Vec<&Leaf> = presets.iter().filter_map(|(.., l)| l.get(path)).collect();
-        if stated.len() != presets.len() {
-            continue;
-        }
-        let kinds: Vec<Option<Kind>> = (stated.iter())
-            .map(|leaf| match leaf {
-                Leaf::Value(v) => Some(v.kind()),
-                Leaf::Name(_) => None,
-            })
-            .collect();
-        if kinds.iter().all(Option::is_none) {
-            let mut values: Vec<&str> = (stated.iter())
-                .filter_map(|leaf| match leaf {
-                    Leaf::Name(n) => Some(n.as_str()),
-                    Leaf::Value(_) => None,
-                })
-                .collect();
-            values.sort();
-            values.dedup();
-            names.insert(path, values);
-            continue;
-        }
-        let kinds: Vec<Kind> = kinds.into_iter().flatten().collect();
-        let all = |k: Kind| kinds.iter().all(|x| *x == k);
-        let kind = match () {
-            () if kinds.len() != presets.len() => None,
-            () if all(Kind::Bool) => Some(Kind::Bool),
-            () if kinds.contains(&Kind::Bool) => None,
-            () if kinds.contains(&Kind::Float) => Some(Kind::Float),
-            () => Some(Kind::Int),
-        };
-        let Some(kind) = kind else {
-            return Err(fail(format!(
-                "{}: `{path}` is not one kind of value in every preset",
-                dir.display()
-            )));
-        };
-        consts.insert(path, kind);
     }
 
-    let const_ident = |path: &str| {
-        let name: Vec<String> = words(path).map(str::to_uppercase).collect();
-        Ident::new(&name.join("_"), Span::call_site())
-    };
-    let type_ident = |path: &str| format_ident!("{}", type_name(path));
-    let module_ident = |path: &str| {
-        let name: Vec<String> = words(path).map(str::to_lowercase).collect();
-        Ident::new(&name.join("_"), Span::call_site())
-    };
-
-    let trait_consts = consts.iter().map(|(path, kind)| {
-        let (ident, ty, doc) = (const_ident(path), kind.ty(), format!("`{path}`."));
-        quote!(#[doc = #doc] const #ident: #ty;)
-    });
-    let trait_types = names.keys().map(|path| {
-        let (ident, doc) = (type_ident(path), format!("`{path}`."));
-        quote!(#[doc = #doc] type #ident;)
-    });
-    let modules = names.iter().map(|(path, values)| {
-        let module = module_ident(path);
-        let doc = format!("The values of `{path}`.");
-        let types = values.iter().map(|value| {
-            let (ident, doc) = (type_ident(value), format!("`\"{value}\"`."));
-            quote!(#[doc = #doc] pub struct #ident;)
-        });
-        quote! {
-            #[doc = #doc]
-            pub mod #module {
-                #(#types)*
-            }
+    // What any preset states, which every preset then answers.
+    let overrides = keyed(&presets, "overrides", "SchemeOverrides", |s| &s.overrides)
+        .map_err(|e| at(&dir, e))?;
+    let modules =
+        keyed(&presets, "modules", "SchemeModules", |s| &s.modules).map_err(|e| at(&dir, e))?;
+    let mut ignores: BTreeMap<String, Ident> = BTreeMap::new();
+    for entry in presets.iter().flat_map(|p| &p.scheme.ignore) {
+        if entry.starts_with("re:") {
+            return Err(at(
+                &dir,
+                format!("`scheme.ignore` entry `{entry}`: a pattern is not generated yet"),
+            ));
         }
-    });
+        let ident = format_ident!("SCHEME_IGNORE_{}", screaming(entry));
+        if let Some((other, _)) = ignores
+            .iter()
+            .find(|(e, seen)| *e != entry && **seen == ident)
+        {
+            return Err(at(
+                &dir,
+                format!("`scheme.ignore`: `{entry}` and `{other}` are both `{ident}`"),
+            ));
+        }
+        ignores.insert(entry.clone(), ident);
+    }
 
-    let storages = schemes.iter().map(|(name, params)| {
-        let ident = type_ident(name);
-        let generics = params.iter().map(|(param, _)| {
-            let param = Ident::new(&param.to_uppercase(), Span::call_site());
-            quote!(const #param: u64)
-        });
-        let takes: Vec<String> = (params.iter())
+    let storages = schemes.iter().map(|(name, scheme)| {
+        let ident = format_ident!("{}", type_name(name));
+        let names: Vec<Ident> = (scheme.params.iter())
+            .map(|(param, _)| Ident::new(&param.to_uppercase(), Span::call_site()))
+            .collect();
+        let takes: Vec<String> = (scheme.params.iter())
             .map(|(param, allowed)| format!(" `{param}` is one of {allowed:?}."))
             .collect();
         let doc = format!("`\"{name}\"`.{}", takes.concat());
-        match params.is_empty() {
-            true => quote!(#[doc = #doc] pub struct #ident;),
-            false => quote!(#[doc = #doc] pub struct #ident<#(#generics),*>;),
+        match names.is_empty() {
+            true => quote! {
+                #[doc = #doc]
+                pub struct #ident;
+                impl<Else> Or<Else> for #ident {
+                    type Out = Self;
+                }
+            },
+            false => quote! {
+                #[doc = #doc]
+                pub struct #ident<#(const #names: u64),*>;
+                impl<Else, #(const #names: u64),*> Or<Else> for #ident<#(#names),*> {
+                    type Out = Self;
+                }
+            },
         }
     });
 
-    let types = presets
-        .iter()
-        .zip(&defaults)
-        .map(|((stem, _, found), default)| {
-            let ident = type_ident(stem);
-            let doc = format!("`{}/{stem}.json`.", dir_name.value());
-            let own = found.iter().filter_map(|(path, leaf)| {
-                let Leaf::Value(v) = leaf else {
-                    return None;
-                };
-                if consts.contains_key(path.as_str()) {
-                    return None;
-                }
-                let (ident, kind, doc) = (const_ident(path), v.kind(), format!("`{path}`."));
-                let (ty, lit) = (kind.ty(), v.literal(kind));
-                Some(quote!(#[doc = #doc] pub const #ident: #ty = #lit;))
-            });
-            let values = consts.iter().filter_map(|(path, kind)| {
-                let Leaf::Value(v) = found.get(*path)? else {
-                    return None;
-                };
-                let (ident, ty, lit) = (const_ident(path), kind.ty(), v.literal(*kind));
-                Some(quote!(const #ident: #ty = #lit;))
-            });
-            let chosen = names.keys().filter_map(|path| {
-                let Leaf::Name(value) = found.get(*path)? else {
-                    return None;
-                };
-                let (ident, module, value) =
-                    (type_ident(path), module_ident(path), type_ident(value));
-                Some(quote!(type #ident = #module::#value;))
-            });
-            quote! {
-                #[doc = #doc]
-                #[cfg(feature = #stem)]
-                pub struct #ident;
+    let keyed_types = |keys: &BTreeMap<String, Ident>, block: &str| -> Vec<TokenStream> {
+        (keys.iter())
+            .map(|(key, ident)| {
+                let doc = format!(
+                    "`scheme.{block}.{key}`: the storage it states there, with what the entry \
+                     omits taken from the default; `storage::Unstated` where it states none."
+                );
+                quote!(#[doc = #doc] type #ident;)
+            })
+            .collect()
+    };
+    let override_types = keyed_types(&overrides, "overrides");
+    let module_types = keyed_types(&modules, "modules");
+    let ignore_consts = ignores.iter().map(|(entry, ident)| {
+        let doc = format!("Whether `scheme.ignore` lists `{entry}`, which keeps it dense.");
+        quote!(#[doc = #doc] const #ident: bool;)
+    });
 
-                #[cfg(feature = #stem)]
-                impl Quant for #ident {
-                    type SchemeDefault = #default;
-                    #(#chosen)*
-                    #(#values)*
-                }
-
-                #[cfg(feature = #stem)]
-                impl #ident {
-                    #(#own)*
-                }
-            }
+    let types = presets.iter().map(|preset| {
+        let Preset {
+            stem,
+            scheme,
+            config,
+            ..
+        } = preset;
+        let ident = format_ident!("{}", type_name(stem));
+        let doc = format!("`{}/{stem}.json`.", dir_name.value());
+        let default = scheme.default.ty();
+        let tables = match scheme.tables_quantized {
+            true => quote!(scheme_tables::Quantized),
+            false => quote!(scheme_tables::Dense),
+        };
+        let embedding = scheme.embedding;
+        let norm_gain = match scheme.norm_gain_full {
+            true => quote!(scheme_norm_gain::Full),
+            false => quote!(scheme_norm_gain::Offset),
+        };
+        let experts = match scheme.per_expert {
+            true => quote!(scheme_experts::PerExpert),
+            false => quote!(scheme_experts::Stacked),
+        };
+        let kv_cache = match scheme.kv_cache {
+            true => quote!(scheme_kv_cache::Stated),
+            false => quote!(scheme_kv_cache::Absent),
+        };
+        let or_unstated = |storage: Option<&Storage>| match storage {
+            Some(storage) => storage.ty(),
+            None => quote!(storage::Unstated),
+        };
+        let sidecar = or_unstated(scheme.sidecar.as_ref());
+        let stated_modules = !scheme.modules.is_empty();
+        let own_overrides = overrides.iter().map(|(key, ident)| {
+            let ty = or_unstated(scheme.overrides.get(key));
+            quote!(type #ident = #ty;)
         });
+        let own_modules = modules.iter().map(|(key, ident)| {
+            let ty = or_unstated(scheme.modules.get(key));
+            quote!(type #ident = #ty;)
+        });
+        let own_ignores = ignores.iter().map(|(entry, ident)| {
+            let listed = scheme.ignore.contains(entry);
+            quote!(const #ident: bool = #listed;)
+        });
+        let own_config = config.iter().map(|(path, v)| {
+            let (ident, kind, doc) = (screaming(path), v.kind(), format!("`{path}`."));
+            let (ty, lit) = (kind.ty(), v.literal(kind));
+            quote!(#[doc = #doc] pub const #ident: #ty = #lit;)
+        });
+        quote! {
+            #[doc = #doc]
+            #[cfg(feature = #stem)]
+            pub struct #ident;
+
+            #[cfg(feature = #stem)]
+            impl Quant for #ident {
+                type SchemeDefault = #default;
+                type SchemeTables = #tables;
+                const SCHEME_EMBEDDING: bool = #embedding;
+                type SchemeNormGain = #norm_gain;
+                type SchemeExperts = #experts;
+                type SchemeKvCache = #kv_cache;
+                type SchemeSidecar = #sidecar;
+                const SCHEME_MODULES: bool = #stated_modules;
+                #(#own_overrides)*
+                #(#own_modules)*
+                #(#own_ignores)*
+            }
+
+            #[cfg(feature = #stem)]
+            impl #ident {
+                #(#own_config)*
+            }
+        }
+    });
 
     // Every file read is a dependency of the expansion.
-    let read_files = std::iter::once(&schemes_path).chain(presets.iter().map(|(_, p, _)| p));
+    let read_files = std::iter::once(&schemes_path).chain(presets.iter().map(|p| &p.path));
     let tracked = read_files.map(|path| {
         let path = path.to_string_lossy();
         quote!(
@@ -339,20 +582,83 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     });
 
     Ok(quote! {
-        /// A quant preset: what every preset's JSON states.
+        /// A quant preset: its `scheme`, with every implicit value and every override resolved.
         pub trait Quant {
-            /// `scheme.default`: the storage of a weight no override names.
+            /// `scheme.default`: the storage of a quantized weight nothing else names.
             type SchemeDefault;
-            #(#trait_types)*
-            #(#trait_consts)*
+            /// `scheme.tables`: how the tables the forward gathers are stored. Dense where the
+            /// preset states none.
+            type SchemeTables;
+            /// `scheme.embedding`: whether an untied embedding table is quantized too, under
+            /// quantized tables. False where the preset states none.
+            const SCHEME_EMBEDDING: bool;
+            /// `scheme.norm_gain`: how a zero-centered norm's gain is stored. Its offset where
+            /// the preset states none.
+            type SchemeNormGain;
+            /// `scheme.experts`: how the exporter lays out a MoE's experts.
+            type SchemeExperts;
+            /// `scheme.kv_cache`: whether the checkpoint states a KV cache scheme.
+            type SchemeKvCache;
+            /// `scheme.sidecar`: the storage of a multi-token-prediction head's sidecar file;
+            /// `storage::Unstated` where the preset states none.
+            type SchemeSidecar;
+            /// Whether it states `scheme.modules`, which is then authoritative: a module the
+            /// map does not list is dense.
+            const SCHEME_MODULES: bool;
+            #(#override_types)*
+            #(#module_types)*
+            #(#ignore_consts)*
         }
 
         /// How a weight is stored: the schemes, each with its parameters.
         pub mod storage {
+            /// No storage: the preset states none here.
+            pub struct Unstated;
+
+            /// `Self`, or `Else` where `Self` is [`Unstated`]: the first storage stated.
+            pub trait Or<Else> {
+                /// The storage chosen.
+                type Out;
+            }
+
+            impl<Else> Or<Else> for Unstated {
+                type Out = Else;
+            }
+
             #(#storages)*
         }
 
-        #(#modules)*
+        /// The values of `scheme.tables`.
+        pub mod scheme_tables {
+            /// Every table the forward gathers is dense.
+            pub struct Dense;
+            /// The tables are stored at the scheme's storages.
+            pub struct Quantized;
+        }
+
+        /// The values of `scheme.norm_gain`.
+        pub mod scheme_norm_gain {
+            /// The gain is stored as the model's weight, its offset from one.
+            pub struct Offset;
+            /// The gain is stored whole, the one already added.
+            pub struct Full;
+        }
+
+        /// The values of `scheme.experts`.
+        pub mod scheme_experts {
+            /// Each projection's experts are one `[E, N, K]` tensor.
+            pub struct Stacked;
+            /// Each expert has its own `[N, K]` tensor.
+            pub struct PerExpert;
+        }
+
+        /// The values of `scheme.kv_cache`.
+        pub mod scheme_kv_cache {
+            /// The checkpoint states no KV cache scheme.
+            pub struct Absent;
+            /// The checkpoint states one.
+            pub struct Stated;
+        }
 
         #(#types)*
 
