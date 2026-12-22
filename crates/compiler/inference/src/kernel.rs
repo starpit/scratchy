@@ -21,8 +21,26 @@ pub trait Kernel {
     const KEY: Key;
     /// The threadgroups it runs and the threads of each.
     const GRID: Grid;
-    /// Each buffer's role, in the order the kernel binds them.
-    const ROLES: &'static [Role];
+    /// Whether this use meets the kernel's `requires`. Where two kernels claim the same subtree,
+    /// the one whose condition holds runs.
+    const REQUIRES: bool;
+    /// Each buffer, in the order the kernel binds them: the operand it holds and its role.
+    /// Coloring places every value from these.
+    const BINDINGS: &'static [Binding];
+}
+
+/// What launches a kernel: `kernel!`'s function hands it the use, a type whose every fact is a
+/// const.
+pub trait Launch {
+    fn launch<K: Kernel>(&mut self);
+}
+
+/// One buffer a kernel binds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Binding {
+    /// Which operand it holds: its place among the kernel's type parameters.
+    pub operand: usize,
+    pub role: Role,
 }
 
 /// What identifies one compiled kernel: the shader library, the kernel's symbol in it, and the
@@ -62,8 +80,10 @@ pub struct Grid {
 pub enum Role {
     /// It reads the value.
     Read,
-    /// It writes the value.
+    /// It writes the value, in a buffer of its own.
     Write,
+    /// It writes the value in place: in the buffer of the operand `of`, which it overwrites.
+    WriteInPlace { of: usize },
 }
 
 /// The smaller of two counts.

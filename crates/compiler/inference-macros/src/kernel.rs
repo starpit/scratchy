@@ -23,22 +23,31 @@
 //!
 //! Nothing parses a shader: the declaration is the kernel's facts.
 //!
-//! It emits the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of
-//! the values it claims (in the claim's order, the value it writes last) and the device. It
-//! implements `scratchy_inference::kernel::Kernel`: its key (library, symbol, constants), grid
-//! and buffer roles are consts computed from those types by the declaration's expressions.
-//!
+//! - **`claims`** is the subtree it claims: one or more statements `out = op(…)`, `;` between
+//!   them. An argument is an operand's name or a nested `op(…)`; a later statement may read a
+//!   value an earlier one writes. `r = add(a, b); y = rmsnorm(r, w, eps = eps)` claims an add
+//!   and the norm of its sum, and writes both. A positional operand is a value
+//!   (`scratchy_inference::kernel::Value`), a keyword one a scalar (`…::Scalar`).
 //! - **`symbols`** picks the symbol by the element types named on the left; the types on the
 //!   right are `f16`, `bf16` (`half`'s) or `f32`.
-//! - **`claims`** names the operands: a positional one is a value
-//!   (`scratchy_inference::kernel::Value`), a keyword one a scalar (`…::Scalar`).
 //! - **`const`** lists the constants in the kernel's slot order, from slot 0. A float literal or
 //!   a scalar operand is a float constant; `true` or `false` is a boolean; anything else is an
 //!   unsigned integer.
-//! - **`bind`** lists the buffers in the order the kernel binds them, each `read` or `write`.
+//! - **`bind`** lists the buffers in the order the kernel binds them, each with its role:
+//!   `read x`, `write y`, or `write y in x` for a value written in place, in `x`'s buffer.
+//! - **`requires`**, optional: a condition of the use under which the kernel claims it.
 //! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
-//!   integers, `+ - * /`, and `min`, `max`, `round_up`.
+//!   integers, `+ - * /`, comparisons with `&&` and `||`, and `min`, `max`, `round_up`.
+//!
+//! It emits, for `rmsnorm`:
+//! - the type `Rmsnorm<X, W, Eps, Y, D>`, the kernel at one use, generic over the types of the
+//!   operands it reads (in the claim's order), the values it writes, and the device. It
+//!   implements `scratchy_inference::kernel::Kernel`, the kernel's entry in the claim inventory:
+//!   its key (library, symbol, constants), grid, whether the use meets `requires`, and each
+//!   buffer's operand and role, all consts computed from those types;
+//! - the function `rmsnorm`, generic the same way, which launches that use on a
+//!   `scratchy_inference::kernel::Launch`.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -62,16 +71,48 @@ struct Symbols {
     arms: Vec<(Vec<Ident>, Ident)>,
 }
 
+/// An op of the claimed subtree, over operands and nested ops.
+struct Op {
+    name: Ident,
+    args: Vec<Arg>,
+    kwargs: Vec<(Ident, Arg)>,
+}
+
+enum Arg {
+    Named(Ident),
+    Nested(Op),
+}
+
+/// One statement of the claim: the value an op writes.
+struct Statement {
+    writes: Ident,
+    op: Op,
+}
+
+/// A buffer's role.
+enum Role {
+    Read,
+    Write,
+    /// Written in the buffer of the operand named.
+    WriteIn(Ident),
+}
+
+struct Bind {
+    buffer: Ident,
+    role: Role,
+    operand: Ident,
+}
+
 struct Decl {
     name: Ident,
     library: LitStr,
     symbols: Symbols,
-    /// The value the kernel writes.
-    writes: Ident,
+    claim: Vec<Statement>,
     /// The operands it reads, in the claim's order.
     operands: Vec<(Ident, Operand)>,
     constants: Vec<(Ident, Expr)>,
-    binds: Vec<(Ident, Ident)>,
+    binds: Vec<Bind>,
+    requires: Option<Expr>,
     groups: Vec<Expr>,
     threads: Vec<Expr>,
 }
@@ -131,35 +172,99 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
     Ok(symbols)
 }
 
-/// `y = op(a, b, key = s)`: the written value, then the operands read.
-fn parse_claim(input: ParseStream) -> Result<(Ident, Vec<(Ident, Operand)>)> {
-    let writes: Ident = input.parse()?;
-    input.parse::<Token![=]>()?;
-    let _op: Ident = input.parse()?;
+/// An argument: a name, or a nested `op(…)`.
+fn parse_arg(input: ParseStream) -> Result<Arg> {
+    let name: Ident = input.parse()?;
+    match input.peek(syn::token::Paren) {
+        true => Ok(Arg::Nested(parse_op(name, input)?)),
+        false => Ok(Arg::Named(name)),
+    }
+}
+
+/// `name(a, op(b), key = s)`, after its name.
+fn parse_op(name: Ident, input: ParseStream) -> Result<Op> {
     let args;
     parenthesized!(args in input);
-    let mut operands: Vec<(Ident, Operand)> = Vec::new();
+    let mut op = Op {
+        name,
+        args: Vec::new(),
+        kwargs: Vec::new(),
+    };
     while !args.is_empty() {
-        let first: Ident = args.parse()?;
-        let operand = match args.peek(Token![=]) {
-            true => {
-                args.parse::<Token![=]>()?;
-                (args.parse()?, Operand::Scalar)
-            }
-            false => (first, Operand::Value),
-        };
-        if operands.iter().any(|(seen, _)| *seen == operand.0) || operand.0 == writes {
-            return Err(Error::new(
-                operand.0.span(),
-                format!("`{}` is named twice", operand.0),
-            ));
+        if args.peek(Ident) && args.peek2(Token![=]) && !args.peek2(Token![==]) {
+            let key: Ident = args.parse()?;
+            args.parse::<Token![=]>()?;
+            op.kwargs.push((key, parse_arg(&args)?));
+        } else if op.kwargs.is_empty() {
+            op.args.push(parse_arg(&args)?);
+        } else {
+            return Err(args.error("a positional argument follows a keyword argument"));
         }
-        operands.push(operand);
         if !args.is_empty() {
             args.parse::<Token![,]>()?;
         }
     }
-    Ok((writes, operands))
+    Ok(op)
+}
+
+/// `out = op(…)` statements, `;` between them.
+fn parse_claim(input: ParseStream) -> Result<Vec<Statement>> {
+    let mut claim = Vec::new();
+    while !input.is_empty() {
+        let writes: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let name: Ident = input.parse()?;
+        claim.push(Statement {
+            writes,
+            op: parse_op(name, input)?,
+        });
+        if !input.is_empty() {
+            input.parse::<Token![;]>()?;
+        }
+    }
+    match claim.is_empty() {
+        true => Err(input.error("a kernel claims at least one op")),
+        false => Ok(claim),
+    }
+}
+
+/// The operands the claim reads, in its order: every name an op takes that no statement of the
+/// claim writes. A keyword argument's name is a scalar, any other a value.
+fn operands(claim: &[Statement]) -> Result<Vec<(Ident, Operand)>> {
+    fn walk(op: &Op, written: &[&Ident], out: &mut Vec<(Ident, Operand)>) -> Result<()> {
+        let args = op.args.iter().map(|a| (a, Operand::Value));
+        let kwargs = op.kwargs.iter().map(|(_, a)| (a, Operand::Scalar));
+        for (arg, kind) in args.chain(kwargs) {
+            match arg {
+                Arg::Nested(inner) => walk(inner, written, out)?,
+                Arg::Named(name) if written.contains(&name) => {}
+                Arg::Named(name) => match out.iter().find(|(seen, _)| seen == name) {
+                    None => out.push((name.clone(), kind)),
+                    Some((_, seen)) if *seen == kind => {}
+                    Some(_) => {
+                        return Err(Error::new(
+                            name.span(),
+                            format!("`{name}` is both a value and a scalar"),
+                        ));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut written: Vec<&Ident> = Vec::new();
+    for statement in claim {
+        walk(&statement.op, &written, &mut out)?;
+        if written.contains(&&statement.writes) || out.iter().any(|(o, _)| *o == statement.writes) {
+            return Err(Error::new(
+                statement.writes.span(),
+                format!("`{}` is named twice", statement.writes),
+            ));
+        }
+        written.push(&statement.writes);
+    }
+    Ok(out)
 }
 
 fn exprs(input: ParseStream) -> Result<Vec<Expr>> {
@@ -170,6 +275,39 @@ fn exprs(input: ParseStream) -> Result<Vec<Expr>> {
         .collect())
 }
 
+fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
+    let mut binds = Vec::new();
+    while !input.is_empty() {
+        let buffer: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let role: Ident = input.parse()?;
+        let operand: Ident = input.parse()?;
+        let role = match (role.to_string().as_str(), input.peek(Token![in])) {
+            ("read", false) => Role::Read,
+            ("write", false) => Role::Write,
+            ("write", true) => {
+                input.parse::<Token![in]>()?;
+                Role::WriteIn(input.parse()?)
+            }
+            _ => {
+                return Err(Error::new(
+                    role.span(),
+                    "a buffer is bound `read x`, `write y` or `write y in x`",
+                ));
+            }
+        };
+        binds.push(Bind {
+            buffer,
+            role,
+            operand,
+        });
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(binds)
+}
+
 impl Parse for Decl {
     fn parse(input: ParseStream) -> Result<Self> {
         let name: Ident = input.parse()?;
@@ -177,8 +315,8 @@ impl Parse for Decl {
         let library: LitStr = input.parse()?;
         input.parse::<Token![,]>()?;
 
-        let (mut symbols, mut claim, mut constants, mut binds, mut grid) =
-            (None, None, None, None, None);
+        let (mut symbols, mut claim, mut constants, mut binds, mut requires, mut grid) =
+            (None, None, None, None, None, None);
         while !input.is_empty() {
             let key = match input.peek(Token![const]) {
                 true => {
@@ -224,16 +362,11 @@ impl Parse for Decl {
                     twice(binds.is_some())?;
                     let body;
                     braced!(body in input);
-                    let mut found: Vec<(Ident, Ident)> = Vec::new();
-                    while !body.is_empty() {
-                        let _buffer: Ident = body.parse()?;
-                        body.parse::<Token![=]>()?;
-                        found.push((body.parse()?, body.parse()?));
-                        if !body.is_empty() {
-                            body.parse::<Token![,]>()?;
-                        }
-                    }
-                    binds = Some(found);
+                    binds = Some(parse_binds(&body)?);
+                }
+                "requires" => {
+                    twice(requires.is_some())?;
+                    requires = Some(input.parse()?);
                 }
                 "grid" => {
                     twice(grid.is_some())?;
@@ -248,7 +381,8 @@ impl Parse for Decl {
                     return Err(Error::new(
                         key.span(),
                         format!(
-                            "`{key}` is not part of a kernel: symbols, claims, const, bind, grid"
+                            "`{key}` is not part of a kernel: symbols, claims, const, bind, \
+                             requires, grid"
                         ),
                     ));
                 }
@@ -258,7 +392,7 @@ impl Parse for Decl {
             }
         }
         let need = |what: &str| Error::new(name.span(), format!("`{name}` states no `{what}`"));
-        let (writes, operands) = claim.ok_or_else(|| need("claims"))?;
+        let claim = claim.ok_or_else(|| need("claims"))?;
         let (groups, threads) = grid.ok_or_else(|| need("grid"))?;
         if groups.len() != 3 || threads.len() != 3 {
             return Err(Error::new(
@@ -269,10 +403,11 @@ impl Parse for Decl {
         Ok(Self {
             library,
             symbols: symbols.ok_or_else(|| need("symbols"))?,
-            writes,
-            operands,
+            operands: operands(&claim)?,
+            claim,
             constants: constants.ok_or_else(|| need("const"))?,
             binds: binds.ok_or_else(|| need("bind"))?,
+            requires,
             groups,
             threads,
             name,
@@ -286,14 +421,24 @@ fn param(operand: &Ident) -> Ident {
 }
 
 impl Decl {
+    /// Every operand, the ones it reads then the values it writes: the type parameters' order.
+    fn all(&self) -> impl Iterator<Item = (&Ident, Operand)> {
+        let read = self.operands.iter().map(|(name, kind)| (name, *kind));
+        read.chain(self.claim.iter().map(|s| (&s.writes, Operand::Value)))
+    }
+
     fn operand(&self, name: &Ident) -> Option<Operand> {
-        if *name == self.writes {
-            return Some(Operand::Value);
-        }
-        self.operands
-            .iter()
-            .find(|(o, _)| o == name)
-            .map(|(_, kind)| *kind)
+        self.all().find(|(o, _)| *o == name).map(|(_, kind)| kind)
+    }
+
+    /// Where an operand sits among the type parameters.
+    fn index(&self, name: &Ident) -> Result<usize> {
+        self.all().position(|(o, _)| o == name).ok_or_else(|| {
+            Error::new(
+                name.span(),
+                format!("`{name}` is no operand the kernel claims"),
+            )
+        })
     }
 
     fn value(&self, name: &Ident) -> Result<Ident> {
@@ -308,19 +453,32 @@ impl Decl {
 
     /// An expression of the claimed values, the device and the earlier constants.
     fn expr(&self, e: &Expr) -> Result<TokenStream> {
+        use syn::BinOp;
         match e {
             Expr::Lit(lit) => Ok(quote!(#lit)),
             Expr::Paren(inner) => {
                 let inner = self.expr(&inner.expr)?;
                 Ok(quote!((#inner)))
             }
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                let inner = self.expr(&u.expr)?;
+                Ok(quote!(!#inner))
+            }
             Expr::Binary(b)
                 if matches!(
                     b.op,
-                    syn::BinOp::Add(_)
-                        | syn::BinOp::Sub(_)
-                        | syn::BinOp::Mul(_)
-                        | syn::BinOp::Div(_)
+                    BinOp::Add(_)
+                        | BinOp::Sub(_)
+                        | BinOp::Mul(_)
+                        | BinOp::Div(_)
+                        | BinOp::Eq(_)
+                        | BinOp::Ne(_)
+                        | BinOp::Lt(_)
+                        | BinOp::Le(_)
+                        | BinOp::Gt(_)
+                        | BinOp::Ge(_)
+                        | BinOp::And(_)
+                        | BinOp::Or(_)
                 ) =>
             {
                 let (lhs, op, rhs) = (self.expr(&b.left)?, &b.op, self.expr(&b.right)?);
@@ -430,19 +588,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
     let symbol_of = (decl.symbols.of.iter())
         .map(|operand| {
-            decl.value(operand)
+            (decl.value(operand))
                 .map(|ty| quote!(<#ty as ::scratchy_inference::kernel::Value>::Elem))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // One type parameter per operand, in the claim's order, the written value last.
+    // One type parameter per operand: the ones it reads in the claim's order, then the values
+    // it writes.
     let mut params = Vec::new();
     let mut bounds = Vec::new();
-    for (operand, kind) in decl
-        .operands
-        .iter()
-        .chain(std::iter::once(&(decl.writes.clone(), Operand::Value)))
-    {
+    for (operand, kind) in decl.all() {
         let ty = param(operand);
         bounds.push(match kind {
             Operand::Value => quote!(#ty: ::scratchy_inference::kernel::Value),
@@ -473,20 +628,62 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         });
     }
 
-    let mut roles = Vec::new();
-    for (role, operand) in &decl.binds {
+    // Each buffer, in binding order: the operand it holds and its role.
+    let mut bindings = Vec::new();
+    let mut bound = Vec::new();
+    for Bind {
+        buffer,
+        role,
+        operand,
+    } in &decl.binds
+    {
         decl.value(operand)?;
-        roles.push(match role.to_string().as_str() {
-            "read" => quote!(::scratchy_inference::kernel::Role::Read),
-            "write" => quote!(::scratchy_inference::kernel::Role::Write),
-            _ => {
+        let at = decl.index(operand)?;
+        let written = decl.claim.iter().any(|s| s.writes == *operand);
+        let role = match role {
+            Role::Read if written => {
                 return Err(Error::new(
-                    role.span(),
-                    "a buffer is bound `read` or `write`",
+                    operand.span(),
+                    format!("`{buffer}` reads `{operand}`, which the kernel writes"),
                 ));
             }
+            Role::Read => quote!(::scratchy_inference::kernel::Role::Read),
+            Role::Write | Role::WriteIn(_) if !written => {
+                return Err(Error::new(
+                    operand.span(),
+                    format!(
+                        "`{buffer}` writes `{operand}`, which no statement of the claim writes"
+                    ),
+                ));
+            }
+            Role::Write => quote!(::scratchy_inference::kernel::Role::Write),
+            Role::WriteIn(place) => {
+                decl.value(place)?;
+                let of = decl.index(place)?;
+                // The value it overwrites lives in this buffer too.
+                bound.push(place);
+                quote!(::scratchy_inference::kernel::Role::WriteInPlace { of: #of })
+            }
+        };
+        bindings.push(quote! {
+            ::scratchy_inference::kernel::Binding { operand: #at, role: #role }
         });
+        bound.push(operand);
     }
+    // Every value of the claim has a buffer.
+    for (operand, kind) in decl.all() {
+        if kind == Operand::Value && !bound.contains(&operand) {
+            return Err(Error::new(
+                operand.span(),
+                format!("no buffer binds `{operand}`"),
+            ));
+        }
+    }
+
+    let requires = match &decl.requires {
+        Some(condition) => decl.expr(condition)?,
+        None => quote!(true),
+    };
     let groups = decl
         .groups
         .iter()
@@ -498,11 +695,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map(|e| decl.expr(e))
         .collect::<Result<Vec<_>>>()?;
 
+    let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
+    let claimed = claimed.join("; ");
     let doc = format!(
-        "The kernel `{name}` of `{}.metal`, at one use.",
+        "The kernel `{name}` of `{}.metal`, at one use. It claims `{claimed}`.",
         library.value()
     );
     let symbol_doc = format!("`{name}`'s symbol, by its operands' element types.");
+    let launch_doc = format!("Launch `{name}` at this use: `{claimed}`.");
     Ok(quote! {
         #[doc = #doc]
         pub struct #ty<#(#params,)* D>(::core::marker::PhantomData<(#(#params,)* D)>);
@@ -534,7 +734,37 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 groups: [#(#groups),*],
                 threads: [#(#threads),*],
             };
-            const ROLES: &'static [::scratchy_inference::kernel::Role] = &[#(#roles),*];
+            const REQUIRES: bool = #requires;
+            const BINDINGS: &'static [::scratchy_inference::kernel::Binding] = &[#(#bindings),*];
+        }
+
+        #[doc = #launch_doc]
+        pub fn #name<#(#params,)* D, L>(launcher: &mut L)
+        where
+            #bounds
+            L: ::scratchy_inference::kernel::Launch,
+        {
+            launcher.launch::<#ty<#(#params,)* D>>();
         }
     })
+}
+
+/// A statement as the declaration writes it, for the docs.
+fn spell(writes: &Ident, op: &Op) -> String {
+    fn arg(a: &Arg) -> String {
+        match a {
+            Arg::Named(name) => name.to_string(),
+            Arg::Nested(op) => call(op),
+        }
+    }
+    fn call(op: &Op) -> String {
+        let args = op.args.iter().map(arg);
+        let kwargs = op
+            .kwargs
+            .iter()
+            .map(|(key, a)| format!("{key} = {}", arg(a)));
+        let all: Vec<String> = args.chain(kwargs).collect();
+        format!("{}({})", op.name, all.join(", "))
+    }
+    format!("{writes} = {}", call(op))
 }
