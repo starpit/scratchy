@@ -41,9 +41,11 @@
 //!   (`NUM_HIDDEN_LAYERS`, `NUM_KEY_VALUE_HEADS`, `HEAD_DIM`) and one type per element name. The
 //!   type that weaves the kind into an inference supplies them, from the checkpoint, the quant
 //!   and the workload;
-//! - `Kv<F: KvFacts>`, implementing `scratchy_inference::state::Parts` (its parts' shapes) and,
-//!   for a state, `…::State`: its kind, storage, retention and rollback as the vocabulary types
-//!   of that module, and its layers. Each part's shape is also a const named after the part.
+//! - `Kv<F: KvFacts>`, the kind's type. Each part's shape is a const named after the part
+//!   (`KEYS`), and so are its paging (`PAGE`, `SEQUENCE`), its layers (`LAYERS`), the most rows
+//!   of it that are held (`HELD`), the rows a windowed one keeps (`WINDOW`) and the checkpoints
+//!   one that cannot be truncated keeps (`CHECKPOINTS`). A kind that states no window has no
+//!   `WINDOW`: what reads one does not compile against it.
 //!
 //! A kind says nothing of buffers. The kernels that read and write it are a target's, and so
 //! is the layout they agree on, so each target states it beside its kernels:
@@ -76,13 +78,12 @@
 //!
 //! It emits, in the target's crate:
 //! - the kind and its facts again (`pub use`), so the target's kernels name both in one place;
-//! - one type per buffer, `KvKeysCodes<F>`, implementing `scratchy_inference::state::Stored`: its
-//!   element, its shape and its place. A kernel that binds a buffer names this type, so a kind
+//! - one type per buffer, `KvKeysCodes<F>`, with its shape, its sizes, the rows it holds and
+//!   how many of it are held as consts. A kernel that binds a buffer names this type, so a kind
 //!   this target holds no such buffer of does not compile there. A part held in one buffer is
 //!   also that buffer by the part's name alone (`PositionsAt<F>`);
-//! - `KvStores<F>`, implementing `scratchy_inference::state::Held`: the table of every part's
-//!   buffers, which the pool is sized from. It is a build error unless it holds each of the
-//!   kind's parts.
+//! - `KvStores<F>`, with the size of what is kept of the kind from step to step (`KEPT`), which
+//!   the pool is sized from. It is a build error unless it holds each of the kind's parts.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -437,9 +438,17 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     let mut reads: Vec<Ident> = Vec::new();
     let facts = format_ident!("{name}Facts");
 
-    let (mut named, mut table) = (Vec::new(), Vec::new());
+    let mut named = Vec::new();
     for (part, shape) in &decl.parts {
         let ident = format_ident!("{}", part.to_string().to_uppercase(), span = part.span());
+        // A part's shape is a const of the kind, beside the kind's own.
+        let own = ["PARTS", "LAYERS", "HELD", "PAGE", "SEQUENCE", "WINDOW", "CHECKPOINTS"];
+        if own.iter().any(|own| ident == own) {
+            return Err(Error::new(
+                part.span(),
+                format!("`{part}` is a name of the kind's own: a part takes another"),
+            ));
+        }
         let dims = (shape.iter())
             .map(|dim| of_facts(dim, &quote!(F), &mut reads))
             .collect::<Result<Vec<_>>>()?;
@@ -447,27 +456,16 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         let doc = format!("Part `{part}`'s shape.");
         named.push(quote! {
             #[doc = #doc]
-            pub const #ident: [::scratchy_inference::Extent; #rank] =
-                [#(::scratchy_inference::Extent::new(#dims)),*];
+            pub const #ident: [u64; #rank] = [#(#dims),*];
         });
-        table.push(quote!(&Self::#ident));
     }
+    let parts = decl.parts.len();
 
     let mut elems: Vec<Ident> = Vec::new();
-    let mut counts = Vec::new();
-    let mut state_impl = quote!();
-    // A step's value is held once, whole, and is the host's to write.
-    let (mut held_layers, mut held_rows) = (quote!(1), quote!(1));
-    let (told, step_impl) = match &decl.state {
-        Some(_) => (quote!(whole), quote!()),
-        None => (
-            quote!(written),
-            quote!(impl<F: #facts> ::scratchy_inference::state::Step for #name<F> {}),
-        ),
-    };
+    // A step's value is held once, whole.
+    let (mut layers, mut rows) = (quote!(1), quote!(1));
     if let Some(state) = &decl.state {
-        let layers = of_facts(&state.layers, &quote!(F), &mut reads)?;
-        held_layers = layers.clone();
+        layers = of_facts(&state.layers, &quote!(F), &mut reads)?;
         elems.push(Ident::new(
             &type_name(&state.elem.to_string()),
             state.elem.span(),
@@ -479,15 +477,19 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                 "page" => "The rows of one page.",
                 _ => "The most pages a sequence holds.",
             };
-            named.push(quote! {
-                #[doc = #doc]
-                pub const #ident: ::scratchy_inference::Extent =
-                    ::scratchy_inference::Extent::new(#extent);
-            });
+            named.push(quote!(#[doc = #doc] pub const #ident: u64 = #extent;));
         }
-        // The words that take a count each get a type that states it, from the facts.
-        let retention = match (kind.to_string().as_str(), &state.retention) {
-            ("Fixed", None) => quote!(::scratchy_inference::state::Whole),
+        if state.storage != "Narrowest" {
+            return Err(Error::new(
+                state.storage.span(),
+                "a state's storage is `Narrowest`: the narrowest element the target's kernels \
+                 read it in",
+            ));
+        }
+        // The rows a windowed state keeps.
+        let mut window = None;
+        match (kind.to_string().as_str(), &state.retention) {
+            ("Fixed", None) => {}
             ("Fixed", Some(stated)) => {
                 return Err(Error::new(
                     stated.word.span(),
@@ -500,63 +502,48 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                     format!("`{name}` states no `retention`"),
                 ));
             }
-            (_, Some(Counted { word, count: None })) => {
-                quote!(::scratchy_inference::state::#word)
+            (_, Some(Counted { word, count: None })) if word == "All" => {}
+            (_, Some(Counted { word, count })) if word == "Last" && count.is_some() => {
+                window = count.as_ref();
             }
-            (
-                _,
-                Some(Counted {
-                    word,
-                    count: Some(rows),
-                }),
-            ) => {
-                let window = format_ident!("{name}Window");
-                let rows = of_facts(rows, &quote!(F), &mut reads)?;
-                let doc = format!("The rows `{name}` keeps.");
-                counts.push(quote! {
-                    #[doc = #doc]
-                    pub struct #window<F>(::core::marker::PhantomData<F>);
-                    impl<F: #facts> ::scratchy_inference::state::Window for #window<F> {
-                        const ROWS: ::scratchy_inference::Extent =
-                            ::scratchy_inference::Extent::new(#rows);
-                    }
-                });
-                quote!(::scratchy_inference::state::#word<#window<F>>)
+            (_, Some(Counted { word, .. })) => {
+                return Err(Error::new(
+                    word.span(),
+                    "a `Rows` state's retention is `All` or `Last(<rows>)`",
+                ));
             }
-        };
-        let rollback = match &state.rollback {
-            Counted { word, count: None } => quote!(::scratchy_inference::state::#word),
+        }
+        if let Some(stated) = window {
+            let kept = of_facts(stated, &quote!(F), &mut reads)?;
+            let doc = format!("The rows `{name}` keeps: its last ones.");
+            named.push(quote!(#[doc = #doc] pub const WINDOW: u64 = #kept;));
+        }
+        match &state.rollback {
+            Counted { word, count: None } if word == "Truncate" => {}
             Counted {
                 word,
                 count: Some(count),
-            } => {
-                let kept = format_ident!("{name}Checkpoints");
+            } if word == "Checkpoints" => {
                 let count = of_facts(count, &quote!(F), &mut reads)?;
                 let doc = format!("The checkpoints `{name}` keeps for each sequence.");
-                counts.push(quote! {
-                    #[doc = #doc]
-                    pub struct #kept<F>(::core::marker::PhantomData<F>);
-                    impl<F: #facts> ::scratchy_inference::state::Count for #kept<F> {
-                        const COUNT: u64 = #count;
-                    }
-                });
-                quote!(::scratchy_inference::state::#word<#kept<F>>)
+                named.push(quote!(#[doc = #doc] pub const CHECKPOINTS: u64 = #count;));
             }
-        };
+            Counted { word, .. } => {
+                return Err(Error::new(
+                    word.span(),
+                    "a state's rollback is `Truncate` or `Checkpoints(<count>)`",
+                ));
+            }
+        }
         // A state is held for every sequence of a step. The most rows a sequence holds: its
         // pages' where it is paged, else its window; a `Fixed` state's one value.
         let sequences = of_facts(&syn::parse_quote!(sequences), &quote!(F), &mut reads)?;
-        held_rows = sequences.clone();
+        rows = sequences.clone();
         if kind == "Rows" {
-            let each = match (state.paging.is_empty(), &state.retention) {
-                (false, _) => quote!(Self::PAGE.get() * Self::SEQUENCE.get()),
-                (
-                    true,
-                    Some(Counted {
-                        count: Some(rows), ..
-                    }),
-                ) => of_facts(rows, &quote!(F), &mut reads)?,
-                (true, _) => {
+            let each = match (state.paging.is_empty(), window) {
+                (false, _) => quote!(Self::PAGE * Self::SEQUENCE),
+                (true, Some(_)) => quote!(Self::WINDOW),
+                (true, None) => {
                     return Err(Error::new(
                         name.span(),
                         format!(
@@ -566,17 +553,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
                     ));
                 }
             };
-            held_rows = quote!((#each) * #sequences);
+            rows = quote!((#each) * #sequences);
         }
-        let storage = &state.storage;
-        state_impl = quote! {
-            impl<F: #facts> ::scratchy_inference::state::State for #name<F> {
-                type Kind = ::scratchy_inference::state::#kind;
-                type Storage = ::scratchy_inference::state::#storage;
-                type Retention = #retention;
-                type Rollback = #rollback;
-            }
-        };
     }
 
     let facts_doc = format!(
@@ -610,37 +588,22 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         pub trait #facts {
             #(#fact_consts)*
             #(#fact_elems)*
-            /// Where a target's buffers of this kind start among the inference's.
-            const HELD: ::scratchy_inference::state::Slot;
         }
 
         #[doc = #doc]
         pub struct #name<F>(::core::marker::PhantomData<F>);
 
-        impl<F: #facts> ::scratchy_inference::state::Parts for #name<F> {
-            const PARTS: &'static [&'static [::scratchy_inference::Extent]] = &[#(#table),*];
-            const LAYERS: ::scratchy_inference::Layers =
-                ::scratchy_inference::Layers::new(#held_layers);
-            const ROWS: ::scratchy_inference::Extent =
-                ::scratchy_inference::Extent::new(#held_rows);
-
-            fn hold<S, H>(hold: &mut H)
-            where
-                S: ::scratchy_inference::state::Stored<Of = Self>,
-                H: ::scratchy_inference::state::Hold,
-            {
-                hold.#told::<S>(<Self as ::scratchy_inference::state::Parts>::ROWS);
-            }
-        }
-
-        #step_impl
-        #state_impl
-
         impl<F: #facts> #name<F> {
             #(#named)*
+            /// How many parts it has.
+            pub const PARTS: usize = #parts;
+            /// How many layers each hold one. A step's value is held once.
+            pub const LAYERS: u64 = #layers;
+            /// The most rows of it that are held: for a state, every sequence's of a step (a
+            /// paged one's pages times a page's rows, a windowed one's window, one for a
+            /// `Fixed` one's value). One for a step's value, held whole.
+            pub const HELD: u64 = #rows;
         }
-
-        #(#counts)*
     };
     let reads = Reads {
         kind: name.to_string(),
@@ -697,10 +660,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     };
     let woven = quote!(<F as #facts>);
 
-    let (mut stored, mut table, mut held) = (Vec::new(), Vec::new(), Vec::new());
-    let mut each: Vec<TokenStream> = Vec::new();
-    let holds = format_ident!("{name}Stores");
-    for (part_at, group) in stores.groups.iter().enumerate() {
+    let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    for group in &stores.groups {
         let (part, buffers) = (&group.name, &group.stores);
         for held_part in &group.parts {
             let ident = format_ident!(
@@ -710,8 +671,6 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
             );
             held.push(quote!(<#name<F>>::#ident));
         }
-        let (mut kept, mut scratch) = (Vec::new(), Vec::new());
-        let (mut each_kept, mut each_scratch) = (Vec::new(), Vec::new());
         for store in buffers {
             let ty = Ident::new(
                 &format!(
@@ -724,6 +683,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
             let dims = (store.shape.iter())
                 .map(|dim| of_facts(dim, &woven, &mut Vec::new()))
                 .collect::<Result<Vec<_>>>()?;
+            let rank = dims.len();
             let elem = match store.elem.to_string().as_str() {
                 "i8" | "u8" | "i32" | "u32" | "f32" | "f16" | "bf16" => {
                     crate::kernel::elem_type(&store.elem)?
@@ -733,50 +693,46 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     quote!(#woven::#own)
                 }
             };
-            let (life, life_doc, store_at) = match store.scratch {
-                true => (
-                    quote!(Scratch),
-                    "held within one layer of one step",
-                    scratch.len(),
-                ),
-                false => (quote!(Kept), "kept from one step to the next", kept.len()),
+            let (life_doc, layers) = match store.scratch {
+                true => ("held within one layer of one step", quote!(1)),
+                false => ("kept from one step to the next", quote!(<#name<F>>::LAYERS)),
             };
-            let rows = quote!(<#name<F> as ::scratchy_inference::state::Parts>::ROWS);
-            let told = match &store.chunks {
+            let chunk = match &store.chunks {
                 Some(chunk) => {
                     let chunk = of_facts(chunk, &woven, &mut Vec::new())?;
-                    quote!(hold.chunks::<#ty<F>>(#rows, ::scratchy_inference::Extent::new(#chunk));)
+                    quote! {
+                        /// The rows of one chunk: a kernel binds it as the table of its chunks'
+                        /// addresses.
+                        pub const CHUNK: u64 = #chunk;
+                    }
                 }
-                None => quote! {
-                    <#name<F> as ::scratchy_inference::state::Parts>::hold::<#ty<F>, H>(hold);
-                },
-            };
-            let layers = match store.scratch {
-                true => quote!(::scratchy_inference::Layers::new(1)),
-                false => quote!(<#name<F> as ::scratchy_inference::state::Parts>::LAYERS),
+                None => quote!(),
             };
             let doc = format!("`{name}`'s `{part}.{}`: {life_doc}.", store.name);
             stored.push(quote! {
                 #[doc = #doc]
                 pub struct #ty<F>(::core::marker::PhantomData<F>);
-                impl<F: #facts> ::scratchy_inference::state::Stored for #ty<F> {
-                    type Of = #name<F>;
-                    type Elem = #elem;
-                    const STORE: ::scratchy_inference::state::Store =
-                        ::scratchy_inference::state::Store {
-                            shape: &[#(::scratchy_inference::Extent::new(#dims)),*],
-                            elem: ::scratchy_inference::state::Bytes::of::<#elem>(),
-                        };
-                    const AT: ::scratchy_inference::state::At = ::scratchy_inference::state::At {
-                        part: #part_at,
-                        life: ::scratchy_inference::state::Life::#life,
-                        store: #store_at,
+                impl<F: #facts> #ty<F> {
+                    /// What it holds of one row; of the whole value where its kind has no rows.
+                    pub const SHAPE: [u64; #rank] = [#(#dims),*];
+                    /// The size of that.
+                    pub const ROW_BYTES: u64 = {
+                        let (mut bytes, mut axis) =
+                            (::core::mem::size_of::<#elem>() as u64, 0);
+                        while axis < #rank {
+                            bytes *= Self::SHAPE[axis];
+                            axis += 1;
+                        }
+                        bytes
                     };
-                    const SLOT: ::scratchy_inference::state::Slot = #woven::HELD.at(
-                        <#holds<F> as ::scratchy_inference::state::Held>::PARTS,
-                        Self::AT,
-                    );
-                    const LAYERS: ::scratchy_inference::Layers = #layers;
+                    /// The rows it holds.
+                    pub const ROWS: u64 = <#name<F>>::HELD;
+                    /// How many of it are held: one a layer of its kind where it is kept, one
+                    /// the layers share where it is scratch.
+                    pub const LAYERS: u64 = #layers;
+                    /// The size of one of them.
+                    pub const BYTES: u64 = Self::ROWS * Self::ROW_BYTES;
+                    #chunk
                 }
             });
             // A part held in one buffer is that buffer, by the part's name alone.
@@ -788,28 +744,14 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 let doc = format!("`{name}`'s `{part}`, held in its one buffer.");
                 stored.push(quote!(#[doc = #doc] pub type #alone<F> = #ty<F>;));
             }
-            let entry = quote!(<#ty<F> as ::scratchy_inference::state::Stored>::STORE);
-            match store.scratch {
-                true => {
-                    scratch.push(entry);
-                    each_scratch.push(told);
-                }
-                false => {
-                    kept.push(entry);
-                    each_kept.push(told);
-                }
+            if !store.scratch {
+                kept.push(quote!(<#ty<F>>::LAYERS * <#ty<F>>::BYTES));
             }
         }
-        // A part's kept buffers and then its scratch ones: the order of their slots.
-        each.extend(each_kept);
-        each.extend(each_scratch);
-        table.push(quote!(::scratchy_inference::state::Part {
-            kept: &[#(#kept),*],
-            scratch: &[#(#scratch),*],
-        }));
     }
 
     let count = held.len();
+    let holds = format_ident!("{name}Stores");
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
     Ok(quote! {
@@ -820,20 +762,15 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
         #[doc = #doc]
         pub struct #holds<F>(::core::marker::PhantomData<F>);
 
-        impl<F: #facts> ::scratchy_inference::state::Held for #holds<F> {
-            const PARTS: &'static [::scratchy_inference::state::Part] = {
+        impl<F: #facts> #holds<F> {
+            /// The size of what is kept from one step to the next, every layer's: what the
+            /// pool holds of this kind.
+            pub const KEPT: u64 = {
                 // Each part held is one of the kind's, and every one of the kind's is held.
                 let _ = (#(#held,)*);
-                assert!(
-                    <#name<F> as ::scratchy_inference::state::Parts>::PARTS.len() == #count,
-                    #short
-                );
-                &[#(#table),*]
+                assert!(<#name<F>>::PARTS == #count, #short);
+                0 #(+ #kept)*
             };
-
-            fn each<H: ::scratchy_inference::state::Hold>(hold: &mut H) {
-                #(#each)*
-            }
         }
     })
 }

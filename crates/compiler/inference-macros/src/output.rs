@@ -253,7 +253,6 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         after: Vec::new(),
         carried: Vec::new(),
         clock: 0,
-        waves: Vec::new(),
     };
     let emitted = body.block(&name, &cover.before, &HashMap::new())?;
     if let Some(fact) = body.scalars.first() {

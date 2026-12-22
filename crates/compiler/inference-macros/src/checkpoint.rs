@@ -460,7 +460,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         #[doc = #trait_doc]
         pub trait Checkpoint {
             /// The element its weights are stored as (`torch_dtype`).
-            type Elem: ::scratchy_inference::kernel::Element;
+            type Elem;
             #(#consts)*
         }
 
@@ -745,7 +745,12 @@ fn param_expr(src: &str) -> std::result::Result<TokenStream, String> {
                     && call.args.len() == 1 =>
             {
                 let inner = tokens(&call.args[0])?;
-                Ok(quote!(::scratchy_inference::exact_sqrt(#inner)))
+                Ok(quote!({
+                    let n: u64 = #inner;
+                    let root = n.isqrt();
+                    assert!(root * root == n, "not a perfect square");
+                    root
+                }))
             }
             _ => Err("not a name, an integer, `+ - * /`, parentheses or `sqrt(x)`".to_string()),
         }

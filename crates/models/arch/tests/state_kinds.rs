@@ -9,15 +9,9 @@
     feature = "qwen3.6-35b-a3b-dflash2"
 ))]
 
-use scratchy_inference::state::{
-    All, Checkpoints, Count, Fixed, Last, Narrowest, Parts, Rows, Slot, State, Truncate, Whole,
-    Window,
-};
-use scratchy_inference::{Extent, Layers};
 use scratchy_models::state::{
-    Context, ContextFacts, ContextWindow, Kv, KvFacts, KvRing, KvRingFacts, KvRingWindow, KvWindow,
-    KvWindowFacts, KvWindowWindow, Latent, LatentFacts, Recurrent, RecurrentCheckpoints,
-    RecurrentFacts,
+    Context, ContextFacts, Kv, KvFacts, KvRing, KvRingFacts, KvWindow, KvWindowFacts, Latent,
+    LatentFacts, Recurrent, RecurrentFacts,
 };
 
 mod gemma3 {
@@ -36,15 +30,9 @@ mod dflash2 {
     scratchy_inference_macros::checkpoint!("dflash2");
 }
 
-/// `A` and `B` are one type.
-fn same<A: Is<B>, B>() {}
-trait Is<T> {}
-impl<T> Is<T> for T {}
-
 struct At<C>(std::marker::PhantomData<C>);
 
 impl<C: gemma3::Checkpoint> KvWindowFacts for At<C> {
-    const HELD: Slot = Slot::FIRST;
     type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
@@ -60,19 +48,14 @@ impl<C: gemma3::Checkpoint> KvWindowFacts for At<C> {
 #[test]
 fn a_windowed_kv_keeps_its_last_rows() {
     type S = KvWindow<At<gemma3::Gemma3_1bIt>>;
-    assert_eq!(<S as Parts>::LAYERS, Layers::new(26));
-    assert_eq!(S::KEYS, [Extent::new(1), Extent::new(256)]);
-    same::<<S as State>::Kind, Rows>();
-    same::<<S as State>::Retention, Last<KvWindowWindow<At<gemma3::Gemma3_1bIt>>>>();
-    same::<<S as State>::Rollback, Truncate>();
-    assert_eq!(
-        <KvWindowWindow<At<gemma3::Gemma3_1bIt>> as Window>::ROWS,
-        Extent::new(512)
-    );
+    assert_eq!(S::LAYERS, 26);
+    assert_eq!(S::KEYS, [1, 256]);
+    assert_eq!(S::WINDOW, 512);
+    // It is paged as `Kv` is: its pages are what it holds.
+    assert_eq!(S::HELD, 16 * 128);
 }
 
 impl<C: glm4_moe_lite::Checkpoint> LatentFacts for At<C> {
-    const HELD: Slot = Slot::FIRST;
     type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const KV_LORA_RANK: u64 = C::KV_LORA_RANK;
@@ -86,16 +69,13 @@ impl<C: glm4_moe_lite::Checkpoint> LatentFacts for At<C> {
 #[test]
 fn a_latent_cache_is_one_row_of_two_parts() {
     type S = Latent<At<glm4_moe_lite::Glm4_7Flash>>;
-    assert_eq!(<S as Parts>::LAYERS, Layers::new(47));
-    const LATENT: [Extent; 1] = [Extent::new(512)];
-    const ROPE: [Extent; 1] = [Extent::new(64)];
-    assert_eq!(<S as Parts>::PARTS, [&LATENT[..], &ROPE[..]]);
-    same::<<S as State>::Retention, All>();
-    same::<<S as State>::Storage, Narrowest>();
+    assert_eq!(S::LAYERS, 47);
+    assert_eq!(S::PARTS, 2);
+    assert_eq!(S::LATENT, [512]);
+    assert_eq!(S::ROPE, [64]);
 }
 
 impl<C: qwen3_5_moe::Checkpoint> RecurrentFacts for At<C> {
-    const HELD: Slot = Slot::FIRST;
     type Act = C::Elem;
     // Every `full_attention_interval`-th layer attends; the rest are linear.
     const LINEAR_LAYERS: u64 =
@@ -117,23 +97,18 @@ impl<C: qwen3_5_moe::Checkpoint> RecurrentFacts for At<C> {
 fn a_recurrent_state_is_fixed_and_checkpointed() {
     type F = At<qwen3_5_moe::Qwen3_5_35bA3b>;
     type S = Recurrent<F>;
-    assert_eq!(<S as Parts>::LAYERS, Layers::new(30));
-    assert_eq!(S::CONV, [Extent::new(8192), Extent::new(3)]);
-    assert_eq!(
-        S::SSM,
-        [Extent::new(32), Extent::new(128), Extent::new(128)]
-    );
-    same::<<S as State>::Kind, Fixed>();
-    same::<<S as State>::Retention, Whole>();
-    same::<<S as State>::Rollback, Checkpoints<RecurrentCheckpoints<F>>>();
-    assert_eq!(<RecurrentCheckpoints<F> as Count>::COUNT, 2);
+    assert_eq!(S::LAYERS, 30);
+    assert_eq!(S::CONV, [8192, 3]);
+    assert_eq!(S::SSM, [32, 128, 128]);
+    // One value a sequence.
+    assert_eq!(S::HELD, 1);
+    assert_eq!(S::CHECKPOINTS, 2);
 }
 
 /// What a drafter's inference weaves its states with: its own checkpoint, as a head reads it.
 struct Drafter<C>(std::marker::PhantomData<C>);
 
 impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
-    const HELD: Slot = Slot::FIRST;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
     const HEAD_DIM: u64 = C::HEAD_DIM;
@@ -149,15 +124,13 @@ impl<C: qwen3_5_mtp::Checkpoint> KvFacts for Drafter<C> {
 #[test]
 fn an_mtp_heads_kv_is_the_kv_kind() {
     type S = Kv<Drafter<qwen3_5_mtp::Qwen3_5_35bA3b>>;
-    assert_eq!(<S as Parts>::LAYERS, Layers::new(1));
-    assert_eq!(S::KEYS, [Extent::new(2), Extent::new(256)]);
-    same::<<S as State>::Rollback, Truncate>();
+    assert_eq!(S::LAYERS, 1);
+    assert_eq!(S::KEYS, [2, 256]);
 }
 
 struct Dflash<C>(std::marker::PhantomData<C>);
 
 impl<C: dflash2::Checkpoint> KvRingFacts for Dflash<C> {
-    const HELD: Slot = Slot::FIRST;
     type Act = C::Elem;
     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
@@ -167,7 +140,6 @@ impl<C: dflash2::Checkpoint> KvRingFacts for Dflash<C> {
 }
 
 impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
-    const HELD: Slot = Slot::FIRST;
     type Act = C::Elem;
     const HIDDEN_SIZE: u64 = C::HIDDEN_SIZE;
     const SLIDING_WINDOW: u64 = C::SLIDING_WINDOW;
@@ -180,12 +152,12 @@ impl<C: dflash2::Checkpoint> ContextFacts for Dflash<C> {
 #[test]
 fn a_dflash2_drafter_keeps_rings_and_a_context_window() {
     type F = Dflash<dflash2::Qwen3_6_35bA3bDflash2>;
-    assert_eq!(<KvRing<F> as Parts>::LAYERS, Layers::new(6));
-    assert_eq!(KvRing::<F>::KEYS, [Extent::new(8), Extent::new(128)]);
-    assert_eq!(<KvRingWindow<F> as Window>::ROWS, Extent::new(2048));
+    assert_eq!(KvRing::<F>::LAYERS, 6);
+    assert_eq!(KvRing::<F>::KEYS, [8, 128]);
+    // Unpaged: a sequence holds its window.
+    assert_eq!((KvRing::<F>::WINDOW, KvRing::<F>::HELD), (2048, 2048));
 
-    assert_eq!(<Context<F> as Parts>::LAYERS, Layers::new(1));
-    assert_eq!(Context::<F>::ROWS, [Extent::new(2048)]);
-    same::<<Context<F> as State>::Retention, Last<ContextWindow<F>>>();
-    assert_eq!(<ContextWindow<F> as Window>::ROWS, Extent::new(2048));
+    assert_eq!(Context::<F>::LAYERS, 1);
+    assert_eq!(Context::<F>::ROWS, [2048]);
+    assert_eq!((Context::<F>::WINDOW, Context::<F>::HELD), (2048, 2048));
 }
