@@ -1300,13 +1300,14 @@ impl Decl {
     fn constant(&self, stated: Option<&Ident>, e: Option<&Expr>) -> Result<(TokenStream, Ident)> {
         let kind = match stated.map(Ident::to_string).as_deref() {
             Some("uint") => ("u64", "Uint"),
+            Some("ulong") => ("u64", "Ulong"),
             Some("int") => ("i64", "Int"),
             Some("float") => ("f64", "Float"),
             Some("bool") => ("bool", "Bool"),
             Some(_) => {
                 return Err(Error::new_spanned(
                     stated,
-                    "a constant is `uint`, `int`, `float` or `bool`",
+                    "a constant is `uint`, `ulong`, `int`, `float` or `bool`",
                 ));
             }
             None => match e {
@@ -1493,6 +1494,7 @@ fn expand_stage(
     let mut consts = Vec::new();
     let (mut uints, mut ints, mut floats, mut bools) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut ulongs = Vec::new();
     for Const {
         name: constant,
         kind: stated,
@@ -1515,6 +1517,7 @@ fn expand_stage(
         let entry = quote!((#source_name, Self::#constant));
         match variant.to_string().as_str() {
             "Uint" => uints.push(entry),
+            "Ulong" => ulongs.push(entry),
             "Int" => ints.push(entry),
             "Float" => floats.push(entry),
             _ => bools.push(entry),
@@ -1602,6 +1605,7 @@ fn expand_stage(
                 library: #library,
                 symbol: Self::PICKED.0,
                 uints: &[#(#uints),*],
+                ulongs: &[#(#ulongs),*],
                 ints: &[#(#ints),*],
                 floats: &[#(#floats),*],
                 bools: &[#(#bools),*],

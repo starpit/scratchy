@@ -57,6 +57,9 @@ fn constants(key: &Key) -> Result<Vec<String>, Failure> {
         let value = u32::try_from(value).map_err(|_| Failure::Constant { name })?;
         flags.extend(constant(name, format!("{value}u")));
     }
+    for &(name, value) in key.ulongs {
+        flags.extend(constant(name, format!("{value}ul")));
+    }
     for &(name, value) in key.ints {
         let value = i32::try_from(value).map_err(|_| Failure::Constant { name })?;
         flags.extend(constant(name, format!("({value})")));

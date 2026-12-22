@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The kernels of `shaders/rope.metal`.
 
-use crate::state::CHUNK_PAGES;
+use crate::state::{
+    CHUNK_PAGES, CODEC_MAX_CODE, CODEC_MIN_CODE, CODEC_SIGN_LAST_SHIFT, CODEC_SIGN_MUL_1,
+    CODEC_SIGN_MUL_2, CODEC_SIGN_SEED, CODEC_SIGN_SHIFT_1, CODEC_SIGN_SHIFT_2,
+};
 use crate::{CODED_HEAD_MAX, CODED_HEAD_MIN};
 
 // The table the rope kernels read (`cos_sin`): a row a position the checkpoint may hold, a
@@ -64,6 +67,16 @@ scratchy_inference_macros::kernel! {
         next = append(kv, kr, v, slots)
     },
     const: {
+        KV_SIGN_SEED: ulong = CODEC_SIGN_SEED,
+        KV_SIGN_SHIFT_1 = CODEC_SIGN_SHIFT_1,
+        KV_SIGN_MUL_1: ulong = CODEC_SIGN_MUL_1,
+        KV_SIGN_SHIFT_2 = CODEC_SIGN_SHIFT_2,
+        KV_SIGN_MUL_2: ulong = CODEC_SIGN_MUL_2,
+        KV_SIGN_LAST_SHIFT = CODEC_SIGN_LAST_SHIFT,
+        KV_MAX_CODE: float = CODEC_MAX_CODE,
+        KV_MIN_CODE: float = CODEC_MIN_CODE,
+        KV_MIN_HEAD_DIM = CODED_HEAD_MIN,
+        KV_MAX_HEAD_DIM = CODED_HEAD_MAX,
         ROPE_HEAD_DIM = kv.keys[1],
         ROPE_NUM_Q_HEADS = cols(q) / kv.keys[1],
         ROPE_NUM_KV_HEADS = kv.keys[0],

@@ -97,6 +97,39 @@ fn rmsnorm_at_smollm2_135m() {
     const { assert!(<Norm as Kernel>::REQUIRES) };
 }
 
+/// A kernel of a library that includes `shaders/kv_int8.h` states the codec's numbers
+/// (`scratchy_layers::kv_int8`) before its own: main wrote them into a header its build
+/// script generated. What is left is the kernel's own unsigned and real constants.
+type Own = (
+    &'static [(&'static str, u64)],
+    &'static [(&'static str, f64)],
+);
+fn own(key: metal::Key) -> Own {
+    assert_eq!(
+        key.uints[..5],
+        [
+            ("KV_SIGN_SHIFT_1", 30),
+            ("KV_SIGN_SHIFT_2", 27),
+            ("KV_SIGN_LAST_SHIFT", 31),
+            ("KV_MIN_HEAD_DIM", 64),
+            ("KV_MAX_HEAD_DIM", 512),
+        ]
+    );
+    assert_eq!(
+        key.ulongs,
+        [
+            ("KV_SIGN_SEED", 0x9E37_79B9_7F4A_7C15),
+            ("KV_SIGN_MUL_1", 0xBF58_476D_1CE4_E5B9),
+            ("KV_SIGN_MUL_2", 0x94D0_49BB_1331_11EB),
+        ]
+    );
+    assert_eq!(
+        key.floats[..2],
+        [("KV_MAX_CODE", 127.0), ("KV_MIN_CODE", -128.0)]
+    );
+    (&key.uints[5..], &key.floats[2..])
+}
+
 /// The bake refuses a key its shader does not hold: a symbol the library does not
 /// instantiate, and a constant the shader reads that the key leaves unset.
 #[test]
@@ -589,8 +622,9 @@ fn eight_rows_roped_and_appended() {
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("rope", "rope_append_bf16_specialized")
     );
+    baked::<Use>();
     assert_eq!(
-        <Use as Kernel>::KEY.uints,
+        own(<Use as Kernel>::KEY).0,
         [
             ("ROPE_HEAD_DIM", 64),
             ("ROPE_NUM_Q_HEADS", 9),
@@ -604,7 +638,7 @@ fn eight_rows_roped_and_appended() {
         ]
     );
     assert_eq!(<Use as Kernel>::KEY.ints, []);
-    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(own(<Use as Kernel>::KEY).1, []);
     assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
@@ -645,8 +679,9 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
     );
+    baked::<Use>();
     assert_eq!(
-        <Use as Kernel>::KEY.uints,
+        own(<Use as Kernel>::KEY).0,
         [
             ("ATTN_HEAD_DIM", 64),
             ("ATTN_NUM_Q_HEADS", 9),
@@ -668,7 +703,7 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         ]
     );
     assert_eq!(<Use as Kernel>::KEY.ints, [("ATTN_WINDOW", 0)]);
-    assert_eq!(<Use as Kernel>::KEY.floats, [("ATTN_SCALE_FC", 0.125)]);
+    assert_eq!(own(<Use as Kernel>::KEY).1, [("ATTN_SCALE_FC", 0.125)]);
     assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
@@ -686,10 +721,11 @@ fn one_row_is_roped_written_and_attended_in_two_launches() {
         <Then as Kernel>::KEY.symbol,
         "attention_via_cache_v2_combine_bf16_specialized"
     );
+    baked::<Then>();
     assert_eq!(
-        <Then as Kernel>::KEY.uints.len()
+        own(<Then as Kernel>::KEY).0.len()
             + <Then as Kernel>::KEY.ints.len()
-            + <Then as Kernel>::KEY.floats.len()
+            + own(<Then as Kernel>::KEY).1.len()
             + <Then as Kernel>::KEY.bools.len(),
         15
     );
@@ -775,8 +811,9 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
         ("rope", "rope_append_bf16_specialized")
     );
+    baked::<Use>();
     assert_eq!(
-        <Use as Kernel>::KEY.uints,
+        own(<Use as Kernel>::KEY).0,
         [
             ("ROPE_HEAD_DIM", 64),
             ("ROPE_NUM_Q_HEADS", 9),
@@ -790,7 +827,7 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
         ]
     );
     assert_eq!(<Use as Kernel>::KEY.ints, []);
-    assert_eq!(<Use as Kernel>::KEY.floats, []);
+    assert_eq!(own(<Use as Kernel>::KEY).1, []);
     assert_eq!(<Use as Kernel>::KEY.bools, []);
     assert_eq!(
         (
@@ -810,8 +847,9 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
         ),
         ("attention", "attention_decode_gqa_int8_bf16_specialized")
     );
+    baked::<Scored>();
     assert_eq!(
-        <Scored as Kernel>::KEY.uints,
+        own(<Scored as Kernel>::KEY).0,
         [
             ("ATTN_HEAD_DIM", 64),
             ("ATTN_NUM_Q_HEADS", 9),
@@ -832,7 +870,7 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
         ]
     );
     assert_eq!(<Scored as Kernel>::KEY.ints, [("ATTN_WINDOW", 0)]);
-    assert_eq!(<Scored as Kernel>::KEY.floats, [("ATTN_SCALE_FC", 0.125)]);
+    assert_eq!(own(<Scored as Kernel>::KEY).1, [("ATTN_SCALE_FC", 0.125)]);
     assert_eq!(<Scored as Kernel>::KEY.bools, []);
     assert_eq!(
         (
@@ -853,10 +891,11 @@ fn eight_rows_are_appended_then_attended_in_three_launches() {
             "attention_via_cache_v2_combine_bf16_specialized"
         )
     );
+    baked::<Combined>();
     assert_eq!(
-        <Combined as Kernel>::KEY.uints.len()
+        own(<Combined as Kernel>::KEY).0.len()
             + <Combined as Kernel>::KEY.ints.len()
-            + <Combined as Kernel>::KEY.floats.len()
+            + own(<Combined as Kernel>::KEY).1.len()
             + <Combined as Kernel>::KEY.bools.len(),
         16
     );
@@ -944,13 +983,15 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
         ),
         ("attention", "kv_stage_bf16")
     );
-    assert_eq!(<StagedKeys as Kernel>::KEY.uints, staged);
+    baked::<StagedKeys>();
+    assert_eq!(own(<StagedKeys as Kernel>::KEY).0, staged);
     assert_eq!(<StagedKeys as Kernel>::KEY.ints, staged_window);
-    assert_eq!(<StagedKeys as Kernel>::KEY.floats, []);
+    assert_eq!(own(<StagedKeys as Kernel>::KEY).1, []);
     assert_eq!(<StagedKeys as Kernel>::KEY.bools, []);
-    assert_eq!(<StagedValues as Kernel>::KEY.uints, staged);
+    baked::<StagedValues>();
+    assert_eq!(own(<StagedValues as Kernel>::KEY).0, staged);
     assert_eq!(<StagedValues as Kernel>::KEY.ints, staged_window);
-    assert_eq!(<StagedValues as Kernel>::KEY.floats, []);
+    assert_eq!(own(<StagedValues as Kernel>::KEY).1, []);
     assert_eq!(<StagedValues as Kernel>::KEY.bools, []);
     assert_eq!(
         (

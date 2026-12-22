@@ -53,8 +53,7 @@ impl std::fmt::Display for KvCodec {
 }
 
 mod numbers;
-pub use numbers::{MAX_CODE, MIN_CODE};
-use numbers::{SIGN_LAST_SHIFT, SIGN_ROUNDS, SIGN_SEED};
+pub use numbers::{MAX_CODE, MIN_CODE, SIGN_LAST_SHIFT, SIGN_ROUNDS, SIGN_SEED};
 
 /// The head dims a target's kernels code: the powers of two from `min` to `max`, its table's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

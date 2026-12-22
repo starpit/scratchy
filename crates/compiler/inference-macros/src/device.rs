@@ -173,6 +173,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub library: &'static str,
             pub symbol: &'static str,
             pub uints: &'static [(&'static str, u64)],
+            pub ulongs: &'static [(&'static str, u64)],
             pub ints: &'static [(&'static str, i64)],
             pub floats: &'static [(&'static str, f64)],
             pub bools: &'static [(&'static str, bool)],

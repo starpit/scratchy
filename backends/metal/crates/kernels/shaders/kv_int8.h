@@ -13,7 +13,26 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#include "kv_int8_codec.h"
+#include "baked.h"
+
+// The codec's numbers (`scratchy_layers::kv_int8`), which every kernel that includes this
+// header states. The sign hash (splitmix64's finalizer): its seed, rounds `(shift, mul)` and
+// last shift.
+SCRATCHY_CONSTANT(ulong, KV_SIGN_SEED, 0);
+SCRATCHY_CONSTANT(uint, KV_SIGN_SHIFT_1, 0);
+SCRATCHY_CONSTANT(ulong, KV_SIGN_MUL_1, 0);
+SCRATCHY_CONSTANT(uint, KV_SIGN_SHIFT_2, 0);
+SCRATCHY_CONSTANT(ulong, KV_SIGN_MUL_2, 0);
+SCRATCHY_CONSTANT(uint, KV_SIGN_LAST_SHIFT, 0);
+// The largest positive code and the most negative one.
+SCRATCHY_CONSTANT(float, KV_MAX_CODE, 0);
+SCRATCHY_CONSTANT(float, KV_MIN_CODE, 0);
+// The head dims the kernels code: the powers of two from KV_MIN_HEAD_DIM to KV_MAX_HEAD_DIM.
+SCRATCHY_CONSTANT(uint, KV_MIN_HEAD_DIM, 0);
+SCRATCHY_CONSTANT(uint, KV_MAX_HEAD_DIM, 0);
+constexpr bool kv_coded_head(uint d) {
+    return (d & (d - 1u)) == 0u && d >= KV_MIN_HEAD_DIM && d <= KV_MAX_HEAD_DIM;
+}
 
 // Element `e`'s sign before the transform: `kv_int8::sign`'s hash.
 inline float kv_sign(uint e) {

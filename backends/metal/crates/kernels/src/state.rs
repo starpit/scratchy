@@ -3,6 +3,18 @@
 //! step: one `state!` per kind, which also names the kind here. The layouts are the shaders'
 //! own, so they are stated beside the kernels that read them.
 
+/// The int8 KV codec's numbers (`scratchy_layers::kv_int8`, every target's), as the kernels of
+/// `shaders/kv_int8.h` read them: the sign hash's seed, its two rounds' shift and multiplier and
+/// its last shift, and the largest positive code and the most negative one.
+pub const CODEC_SIGN_SEED: u64 = scratchy_layers::kv_int8::SIGN_SEED;
+pub const CODEC_SIGN_SHIFT_1: u64 = scratchy_layers::kv_int8::SIGN_ROUNDS[0].0 as u64;
+pub const CODEC_SIGN_MUL_1: u64 = scratchy_layers::kv_int8::SIGN_ROUNDS[0].1;
+pub const CODEC_SIGN_SHIFT_2: u64 = scratchy_layers::kv_int8::SIGN_ROUNDS[1].0 as u64;
+pub const CODEC_SIGN_MUL_2: u64 = scratchy_layers::kv_int8::SIGN_ROUNDS[1].1;
+pub const CODEC_SIGN_LAST_SHIFT: u64 = scratchy_layers::kv_int8::SIGN_LAST_SHIFT as u64;
+pub const CODEC_MAX_CODE: f64 = scratchy_layers::kv_int8::MAX_CODE as f64;
+pub const CODEC_MIN_CODE: f64 = scratchy_layers::kv_int8::MIN_CODE as f64;
+
 /// The pages of one chunk of a paged store: a paged buffer is bound as the table of its chunks.
 pub const CHUNK_PAGES: u64 = 128;
 
