@@ -5,9 +5,9 @@
 
 use scratchy_models::llama::Smollm2_135m;
 use scratchy_quantizations::Dense;
+use scratchy_target_metal_inferences::chat::Chat;
 use scratchy_target_metal_kernels::bake::bake;
 use scratchy_target_metal_kernels::{AppleGpu, Key, Step};
-use scratchy_target_metal_models::chat::Chat;
 
 type At<const TOKENS: u64> = Chat<Smollm2_135m, Dense, Step<TOKENS, 1, 128>, AppleGpu<17, false>>;
 

@@ -6,10 +6,10 @@
 
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
+use scratchy_target_metal_inferences::chat::{Chat, Woven, chat};
+use scratchy_target_metal_inferences::{generate, llama};
 use scratchy_target_metal_kernels::state::{BlocksFacts, KvFacts, SamplingFacts, TokensFacts};
 use scratchy_target_metal_kernels::{AppleGpu, Holds, Key, Step};
-use scratchy_target_metal_models::chat::{Chat, Woven, chat};
-use scratchy_target_metal_models::{generate, llama};
 
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;

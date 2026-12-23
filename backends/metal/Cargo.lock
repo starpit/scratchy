@@ -2647,10 +2647,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scratchy-golden-hash"
-version = "0.1.0"
-
-[[package]]
 name = "scratchy-hf-hub-downloader"
 version = "0.1.0"
 dependencies = [
@@ -2842,6 +2838,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-target-metal-inferences"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "objc2-metal",
+ "safetensors",
+ "scratchy-hf-hub-downloader",
+ "scratchy-inference-macros",
+ "scratchy-layers",
+ "scratchy-models",
+ "scratchy-quantizations",
+ "scratchy-target-metal-kernels",
+ "tokenizers",
+]
+
+[[package]]
 name = "scratchy-target-metal-kernels"
 version = "0.1.0"
 dependencies = [
@@ -2860,24 +2872,10 @@ dependencies = [
 name = "scratchy-target-metal-models"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "half",
- "objc2-metal",
- "safetensors",
- "scratchy-core-common",
- "scratchy-core-config",
- "scratchy-golden-hash",
- "scratchy-hf-hub-downloader",
- "scratchy-inference-macros",
- "scratchy-layers",
  "scratchy-models",
  "scratchy-quantizations",
+ "scratchy-target-metal-inferences",
  "scratchy-target-metal-kernels",
- "scratchy-tensors",
- "scratchy-vision",
- "serde_json",
- "sha2",
- "tokenizers",
 ]
 
 [[package]]

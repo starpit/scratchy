@@ -26,7 +26,8 @@
 //!   the forward's values end and where the output's do among them) and the weights' buffer,
 //!   the target's `Holds` of each, so a buffer of either is held at that size and no other.
 //!   Its consts are how many launches the forward runs, and `LAUNCHES`, every launch of the
-//!   two as the device's compiler builds it: the build's instance list.
+//!   two as the device's compiler builds it: the build's instance list. `built` reads, in a
+//!   const, what a build's table holds for each of them.
 
 use std::path::PathBuf;
 
@@ -341,6 +342,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// build compiles the ones that run, and a step's pipelines are those.
             pub const LAUNCHES: [&'static [(bool, #kernels::Key)]; 2] =
                 [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
+
+            /// What the build `B` holds for each launch of `LAUNCHES`, and nothing for one
+            /// that does not run: each is read from the build's table in a const, so an
+            /// instantiation the build does not name does not build.
+            pub const fn built<B: #kernels::Built>() -> [&'static [#kernels::launch::Library]; 2] {
+                [
+                    const { &#kernels::built::<B, _>(&#forward_region::LAUNCHES) },
+                    const { &#kernels::built::<B, _>(&#output_region::LAUNCHES) },
+                ]
+            }
         }
 
         /// It holds its one region at where the last of the forward's values ends, or the

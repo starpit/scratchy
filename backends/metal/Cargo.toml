@@ -8,6 +8,7 @@ default-members = ["crates/cli"]
 members = [
     "crates/kernels",
     "crates/cli",
+    "crates/inferences",
     "crates/models",
     "crates/e2e",
     "crates/power-sampler",

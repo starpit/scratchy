@@ -17,11 +17,13 @@
 //!
 //! It also emits what the device's kernels are written against, in the target's crate: `Value`,
 //! a value's element and shape; `Placed`, where one lies in a region; `Scalar`, a number a claim
-//! reads; and `Kernel`, one launch of a
-//! kernel at one use. `kernel!` implements `Kernel`, and a forward's values implement `Value`.
+//! reads; `Kernel`, one launch of a kernel at one use; `Key`, what the device's compiler builds
+//! a launch from; and `Built`, what it built for one build, with `built`, which finds an
+//! instantiation's launches there in a const. `kernel!` implements `Kernel`, a forward's values
+//! implement `Value`, and a build's script writes the type that implements `Built`.
 
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Error, Expr, Generics, Ident, Result, Token, Type, braced};
 
@@ -101,6 +103,27 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         }
     });
+    // A key's constants of each kind are the same where each is, name and value.
+    let kinds = ["uints", "ulongs", "ints", "floats", "bools"].map(|kind| format_ident!("{kind}"));
+    let same = (kinds.iter()).zip([
+        (quote!(u64), quote!(a[at].1 == b[at].1)),
+        (quote!(u64), quote!(a[at].1 == b[at].1)),
+        (quote!(i64), quote!(a[at].1 == b[at].1)),
+        (quote!(f64), quote!(a[at].1.to_bits() == b[at].1.to_bits())),
+        (quote!(bool), quote!(a[at].1 == b[at].1)),
+    ]);
+    let same = same.map(|(kind, (ty, equal))| {
+        quote! {
+            const fn #kind(a: &[(&str, #ty)], b: &[(&str, #ty)]) -> bool {
+                let mut at = 0;
+                while at < a.len() && at < b.len() && text(a[at].0, b[at].0) && #equal {
+                    at += 1;
+                }
+                at == a.len() && at == b.len()
+            }
+        }
+    });
+    let same: Vec<TokenStream> = same.collect();
     Ok(quote! {
         /// The target's device: its hardware facts.
         pub trait Device {
@@ -256,6 +279,61 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub bools: &'static [(&'static str, bool)],
             /// How the device's compiler builds its library.
             pub build: crate::launch::Build,
+        }
+
+        impl Key {
+            /// Whether two keys are one: the same library, symbol and build, and the same
+            /// constants under the same names, in the same order. In a const, where `==` is
+            /// not; a float is the same by its bits.
+            pub const fn same(&self, other: &Self) -> bool {
+                const fn text(a: &str, b: &str) -> bool {
+                    let (a, b) = (a.as_bytes(), b.as_bytes());
+                    let mut at = 0;
+                    while at < a.len() && at < b.len() && a[at] == b[at] {
+                        at += 1;
+                    }
+                    at == a.len() && at == b.len()
+                }
+                #(#same)*
+                text(self.library, other.library)
+                    && text(self.symbol, other.symbol)
+                    && self.build.same(other.build)
+                    #(&& #kinds(self.#kinds, other.#kinds))*
+            }
+        }
+
+        /// What the device's compiler built for one build: each key the build's instances
+        /// launch, and what it built from that key. The build's script writes the type that
+        /// implements it, from the keys rustc evaluated.
+        pub trait Built {
+            const KERNELS: &'static [(Key, crate::launch::Library)];
+        }
+
+        /// What the build `B` holds for each of an instantiation's launches, and nothing for a
+        /// launch the instantiation does not run. Evaluated in a const, an instantiation that
+        /// runs a launch the build compiled nothing for fails the build: it is not one of the
+        /// build's.
+        pub const fn built<B: Built, const N: usize>(
+            launches: &[(bool, Key); N],
+        ) -> [crate::launch::Library; N] {
+            let mut built = [crate::launch::Library::NONE; N];
+            let mut launch = 0;
+            while launch < N {
+                if launches[launch].0 {
+                    let mut at = 0;
+                    while at < B::KERNELS.len() && !B::KERNELS[at].0.same(&launches[launch].1) {
+                        at += 1;
+                    }
+                    assert!(
+                        at < B::KERNELS.len(),
+                        "the build compiled nothing for a launch of this instantiation: it is \
+                         not one the build names",
+                    );
+                    built[launch] = B::KERNELS[at].1;
+                }
+                launch += 1;
+            }
+            built
         }
 
         /// One launch of a kernel at one use: what the device's compiler builds it from,

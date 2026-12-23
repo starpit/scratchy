@@ -11,15 +11,15 @@ macro_rules! device {
         type D = ::scratchy_target_metal_kernels::AppleGpu<17, false>;
         /// A step of `ROWS` rows of one sequence of 128 pages.
         type W<const ROWS: u64> = ::scratchy_target_metal_kernels::Step<ROWS, 1, 128>;
-        type At<const ROWS: u64> = ::scratchy_target_metal_models::chat::Chat<C, Q, W<ROWS>, D>;
-        type Weave<const ROWS: u64> = ::scratchy_target_metal_models::chat::Woven<C, W<ROWS>>;
+        type At<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Chat<C, Q, W<ROWS>, D>;
+        type Weave<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Woven<C, W<ROWS>>;
         type Region<const ROWS: u64> =
-            ::scratchy_target_metal_models::llama::Region<C, Q, Weave<ROWS>, D>;
-        type Weights = ::scratchy_target_metal_models::llama::Weights<C, Q, D>;
+            ::scratchy_target_metal_inferences::llama::Region<C, Q, Weave<ROWS>, D>;
+        type Weights = ::scratchy_target_metal_inferences::llama::Weights<C, Q, D>;
         type Logits<const ROWS: u64> =
-            ::scratchy_target_metal_models::llama::Logits<C, Q, Weave<ROWS>, D>;
+            ::scratchy_target_metal_inferences::llama::Logits<C, Q, Weave<ROWS>, D>;
         type Tokens<const ROWS: u64> =
-            ::scratchy_target_metal_models::generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
+            ::scratchy_target_metal_inferences::generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
 
         const REPO: &str = $repo;
 
@@ -72,7 +72,7 @@ macro_rules! device {
             gpu: ::scratchy_target_metal_kernels::launch::Gpu,
             weights: ::scratchy_target_metal_kernels::launch::Buffer<Weights>,
             region: ::scratchy_target_metal_kernels::launch::Buffer<Region<ROWS>>,
-            held: ::scratchy_target_metal_models::chat::Held<C, W<ROWS>>,
+            held: ::scratchy_target_metal_inferences::chat::Held<C, W<ROWS>>,
             pipelines: Vec<::scratchy_target_metal_kernels::launch::Pipeline>,
         }
 
@@ -84,7 +84,7 @@ macro_rules! device {
                     Buffer::<Weights>::hold::<At<ROWS>>(&gpu).expect("the weights' buffer");
                 assert_eq!(Weights::load(&[file], &mut weights), Ok(()));
                 let region = Buffer::<Region<ROWS>>::hold::<At<ROWS>>(&gpu).expect("the region");
-                let held = ::scratchy_target_metal_models::chat::Held::<C, W<ROWS>>::hold(&gpu)
+                let held = ::scratchy_target_metal_inferences::chat::Held::<C, W<ROWS>>::hold(&gpu)
                     .expect("the kinds' buffers");
                 let pipelines = pipelines::<ROWS>(&gpu);
                 gpu.wire(&region);
@@ -120,7 +120,7 @@ macro_rules! device {
                     (&self.pipelines, &mut self.region, &self.weights, &self.held);
                 (self.gpu)
                     .step(|on| {
-                        ::scratchy_target_metal_models::chat::chat::<C, Q, W<ROWS>, D>(
+                        ::scratchy_target_metal_inferences::chat::chat::<C, Q, W<ROWS>, D>(
                             on, pipelines, region, weights, held,
                         )
                     })

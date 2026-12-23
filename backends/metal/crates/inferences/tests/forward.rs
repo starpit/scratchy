@@ -9,13 +9,13 @@
 
 use scratchy_models::llama::Smollm2_135m;
 use scratchy_quantizations::Dense;
+use scratchy_target_metal_inferences::llama::Region;
 use scratchy_target_metal_kernels::{AppleGpu, Step};
-use scratchy_target_metal_models::llama::Region;
 
 type C = Smollm2_135m;
 
 /// What the inference weaves its kinds with at smollm2-135m and a point of the workload.
-type Weave<W> = scratchy_target_metal_models::chat::Woven<C, W>;
+type Weave<W> = scratchy_target_metal_inferences::chat::Woven<C, W>;
 
 /// The forward's region at a step of `TOKENS` rows of one sequence of 128 pages.
 type At<const TOKENS: u64, const GEN: u32> =
@@ -110,9 +110,9 @@ fn a_chunk_launches_mains_prefill_tape() {
 /// The loader fills it, and no step launches anything for it.
 #[test]
 fn the_rotary_table_is_a_weight_the_loader_fills() {
+    use scratchy_target_metal_inferences::llama::{Rotary, Weights};
     use scratchy_target_metal_kernels::launch::Bytes;
     use scratchy_target_metal_kernels::{Cols, Elem, Layered, Rows, Value};
-    use scratchy_target_metal_models::llama::{Rotary, Weights};
     type Table = Rotary<C, Dense>;
     type Held = Weights<C, Dense, AppleGpu<17, false>>;
     assert_eq!(
@@ -139,7 +139,7 @@ fn the_rotary_table_is_a_weight_the_loader_fills() {
 /// const of the instantiation is evaluated where it is named.
 #[test]
 fn the_forward_and_its_loader_are_functions_of_the_instantiation() {
-    use scratchy_target_metal_models::llama::{Weights, llama};
+    use scratchy_target_metal_inferences::llama::{Weights, llama};
     type D = AppleGpu<17, false>;
     let forward = llama::<C, Dense, Weave<Step<1, 1, 128>>, D> as fn(_, _, _, _, _);
     let load = Weights::<C, Dense, D>::load as fn(_, _) -> _;
@@ -152,9 +152,9 @@ fn the_forward_and_its_loader_are_functions_of_the_instantiation() {
 #[test]
 fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_it() {
     use scratchy_models::llama::Llama3_2_1b;
+    use scratchy_target_metal_inferences::chat::Woven;
+    use scratchy_target_metal_inferences::llama::{Rotary, Weights, llama};
     use scratchy_target_metal_kernels::{Cols, Rows, Value};
-    use scratchy_target_metal_models::chat::Woven;
-    use scratchy_target_metal_models::llama::{Rotary, Weights, llama};
     type D = AppleGpu<17, false>;
     type Table = Rotary<Llama3_2_1b, Dense>;
     assert_eq!(
@@ -185,17 +185,17 @@ fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_i
 mod affine {
     use scratchy_models::llama::Llama3_2_1b;
     use scratchy_quantizations::MlxAffineB4G64;
+    use scratchy_target_metal_inferences::llama::Region;
     use scratchy_target_metal_kernels::{AppleGpu, Key, Step};
-    use scratchy_target_metal_models::llama::Region;
 
     type C = Llama3_2_1b;
-    type Weave = scratchy_target_metal_models::chat::Woven<C, Step<1, 1, 128>>;
+    type Weave = scratchy_target_metal_inferences::chat::Woven<C, Step<1, 1, 128>>;
     type At = Rows<1, 17>;
     /// The forward's region at a step of `ROWS` rows of one sequence, on a chip of `GEN`.
     type Rows<const ROWS: u64, const GEN: u32> = Region<
         C,
         MlxAffineB4G64,
-        scratchy_target_metal_models::chat::Woven<C, Step<ROWS, 1, 128>>,
+        scratchy_target_metal_inferences::chat::Woven<C, Step<ROWS, 1, 128>>,
         AppleGpu<GEN, false>,
     >;
 

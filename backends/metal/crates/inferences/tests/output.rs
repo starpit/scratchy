@@ -6,13 +6,13 @@
 
 use scratchy_models::llama::Smollm2_135m;
 use scratchy_quantizations::Dense;
+use scratchy_target_metal_inferences::{generate, llama};
 use scratchy_target_metal_kernels::{AppleGpu, Step};
-use scratchy_target_metal_models::{generate, llama};
 
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
 type Woven<const TOKENS: u64, const SEQUENCES: u64> =
-    scratchy_target_metal_models::chat::Woven<C, Step<TOKENS, SEQUENCES, 128>>;
+    scratchy_target_metal_inferences::chat::Woven<C, Step<TOKENS, SEQUENCES, 128>>;
 type Forward<const TOKENS: u64, const SEQUENCES: u64> =
     llama::Region<C, Dense, Woven<TOKENS, SEQUENCES>, D>;
 type Logits<const TOKENS: u64, const SEQUENCES: u64> =

@@ -36,6 +36,8 @@
 //!     default.
 //! - **Dense.** `Dense` is the quant of a checkpoint no preset applies to: it states no scheme,
 //!   so every weight is `storage::Dense` and every implicit value holds.
+//! - **`quants!`** yields, as types, every quant the build selects: each selected preset, and
+//!   `Dense` where it selects none.
 //! - **`quantization_config`**, the block a checkpoint states in its own `config.json`: each
 //!   number and boolean is a const of that preset's own type.
 //!
@@ -1031,6 +1033,37 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         ));
     }
 
+    // Whether the build selects a preset is this crate's to say: a macro that keeps what it is
+    // given where it does, and drops it where it does not. `Dense` is selected where none is.
+    let d = proc_macro2::Punct::new('$', proc_macro2::Spacing::Alone);
+    let stems: Vec<&String> = presets.iter().map(|preset| &preset.stem).collect();
+    let dense = quote!(not(any(#(feature = #stems),*)));
+    let chosen = (stems
+        .iter()
+        .map(|stem| (type_name(stem), quote!(feature = #stem))))
+    .chain([("Dense".to_owned(), dense)]);
+    let (mut gates, mut gated, mut selected) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, holds) in chosen {
+        let gate = format_ident!("__quant_{}", name.to_lowercase());
+        gates.push(quote! {
+            #[cfg(#holds)]
+            #[doc(hidden)]
+            #[macro_export]
+            macro_rules! #gate {
+                (#d (#d selected:tt)*) => { #d (#d selected)* };
+            }
+
+            #[cfg(not(#holds))]
+            #[doc(hidden)]
+            #[macro_export]
+            macro_rules! #gate {
+                (#d (#d selected:tt)*) => {};
+            }
+        });
+        gated.push(gate);
+        selected.push(format_ident!("{name}"));
+    }
+
     // Every file read is a dependency of the expansion.
     let read_files = std::iter::once(&schemes_path).chain(presets.iter().map(|p| &p.path));
     let tracked = read_files.map(|path| {
@@ -1378,6 +1411,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
 
         #(#types)*
+
+        #(#gates)*
+
+        /// Every quant this build selects, in the order of the presets' names, as types:
+        /// `quants! { visit! { with } }` is `visit! { with Q }` once a selected preset `Q`,
+        /// and once at `Dense` where the build selects none. A build's instantiations are
+        /// named with it.
+        #[macro_export]
+        macro_rules! quants {
+            (#d (#d visit:tt)::+ ! { #d (#d with:tt)* }) => {
+                #(#d crate::#gated! { #d (#d visit)::+! { #d (#d with)* #d crate::#selected } })*
+            };
+        }
 
         #(#tracked)*
     })

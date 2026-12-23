@@ -5,11 +5,11 @@
 
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
-use scratchy_target_metal_kernels::AppleGpu;
-use scratchy_target_metal_models::llama::{
+use scratchy_target_metal_inferences::llama::{
     EmbedTokensCodes, LmHeadCodes, MlpGateProjCodes, MlpUpProjCodes, Rotary, SelfAttnQProjCodes,
     Weights,
 };
+use scratchy_target_metal_kernels::AppleGpu;
 
 type C = Smollm2_135m;
 type Held = Weights<C, Dense, AppleGpu<17, false>>;
@@ -89,13 +89,13 @@ fn a_tied_head_is_the_embedding_tables_bytes() {
 mod affine {
     use scratchy_models::llama::{Checkpoint, Llama3_2_1b};
     use scratchy_quantizations::MlxAffineB4G64;
-    use scratchy_target_metal_kernels::{AppleGpu, Elem, Value};
-    use scratchy_target_metal_models::llama::{
+    use scratchy_target_metal_inferences::llama::{
         EmbedTokensCodes, EmbedTokensOffset, EmbedTokensScale, InputLayernorm, LmHeadCodes,
         LmHeadOffset, LmHeadScale, MlpDownProjCodes, MlpDownProjScale, MlpGateProjCodes,
         MlpUpProjCodes, Norm, SelfAttnKProjCodes, SelfAttnKProjScale, SelfAttnQProjCodes,
         SelfAttnQProjOffset, SelfAttnQProjScale, Weights,
     };
+    use scratchy_target_metal_kernels::{AppleGpu, Elem, Value};
 
     type C = Llama3_2_1b;
     type Q = MlxAffineB4G64;

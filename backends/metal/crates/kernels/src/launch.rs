@@ -217,6 +217,11 @@ impl Gpu {
         }
     }
 
+    /// The pipeline of the kernel `key` names, from what the build's table holds for it.
+    pub fn built(&self, library: Library, key: &crate::Key) -> Result<Pipeline, Failure> {
+        self.pipeline(library.0, key)
+    }
+
     /// The pipeline of the kernel `key` names, from the metallib its bake compiled.
     pub fn pipeline(&self, metallib: &[u8], key: &crate::Key) -> Result<Pipeline, Failure> {
         let library = self
@@ -292,6 +297,30 @@ pub struct Build {
 impl Build {
     pub const PLAIN: Self = Self { primitives: false };
     pub const PRIMITIVES: Self = Self { primitives: true };
+
+    /// Whether two builds are one, in a const.
+    pub const fn same(self, other: Self) -> bool {
+        self.primitives == other.primitives
+    }
+}
+
+/// What the Metal compiler built from one key: the metallib that holds its kernel, as a
+/// build's binary holds it. A launch that does not run has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Library(&'static [u8]);
+
+impl Library {
+    /// What a launch that does not run has.
+    pub const NONE: Self = Self(&[]);
+
+    pub const fn new(metallib: &'static [u8]) -> Self {
+        Self(metallib)
+    }
+
+    /// Whether it holds a kernel.
+    pub const fn built(self) -> bool {
+        !self.0.is_empty()
+    }
 }
 
 /// A kernel compiled for one use. A step's launches of the same kernel share it.

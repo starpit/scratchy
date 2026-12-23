@@ -19,7 +19,8 @@
 //!
 //! It emits the target's `Workload` trait with one const per fact, the point type
 //! `Step<const TOKENS: u64, const SEQUENCES: u64, const SEQUENCE_PAGES: u64>` over its axes in
-//! the order stated, which implements it, and each axis's rungs as `TOKENS_RUNGS`.
+//! the order stated, which implements it, and each axis's rungs as `TOKENS_RUNGS` and, a
+//! literal each, by the macro `tokens_rungs!`.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -110,7 +111,24 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         };
         let (list, count) = (format_ident!("{axis}_RUNGS"), rungs.len());
         let doc = format!("The rungs of `{axis}` the target runs at.");
-        Some(quote!(#[doc = #doc] pub const #list: [u64; #count] = [#(#rungs),*];))
+        let each = format_ident!("{}", list.to_string().to_lowercase());
+        let each_doc = format!(
+            "Each rung of `{axis}`, as a literal: `{each}! {{ visit! {{ with }} }}` is \
+             `visit! {{ with R }}` once a rung `R`. A build's instantiations are named with it."
+        );
+        let d = proc_macro2::Punct::new('$', proc_macro2::Spacing::Alone);
+        Some(quote! {
+            #[doc = #doc]
+            pub const #list: [u64; #count] = [#(#rungs),*];
+
+            #[doc = #each_doc]
+            #[macro_export]
+            macro_rules! #each {
+                (#d (#d visit:tt)::+ ! { #d (#d with:tt)* }) => {
+                    #(#d (#d visit)::+! { #d (#d with)* #rungs })*
+                };
+            }
+        })
     });
     let doc = format!("A point of the target's workload: `{name}` at one value of each axis.");
     Ok(quote! {

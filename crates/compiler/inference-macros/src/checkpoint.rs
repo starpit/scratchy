@@ -24,6 +24,12 @@
 //! `<stem>-<preset>.overrides.json` files are a (checkpoint, preset) pair's and are not read
 //! here.
 //!
+//! `checkpoints!` yields, as types, the checkpoints the build selects: a selection is this
+//! crate's features, which no other crate's `cfg` reads, so each config has a macro that keeps
+//! what it is given where its feature is on, and `checkpoints! { visit! { with } }` is
+//! `visit! { with C }` once a selected `C`. The arch's module is named as the arch
+//! (`configs/llama` in `crate::llama`), which is where the macro names the types.
+//!
 //! A head that ships inside its targets' checkpoints (`arch.json`'s `checkpoint_of`) has no
 //! config of its own: its checkpoints are its targets' configs that carry it, the ones that
 //! state a positive count where its `num_hidden_layers` is read from.
@@ -417,7 +423,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         quote!(#[doc = #doc] type #ident;)
     });
 
-    let (mut types, mut selected) = (Vec::new(), Vec::new());
+    // The arch's module in its crate, which names its checkpoints' types: the arch's name.
+    let module = format_ident!("{}", snake(&arch.value()));
+    let d = proc_macro2::Punct::new('$', proc_macro2::Spacing::Alone);
+    let (mut types, mut selected, mut gates) = (Vec::new(), Vec::new(), Vec::new());
     for (i, config) in configs.iter().enumerate() {
         let feature = &config.stem;
         let ident = format_ident!("{}", type_name(&config.stem));
@@ -485,9 +494,26 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let (ident, ty, lit) = (const_ident(name), kind.ty(), v.literal(*kind));
             Some(quote!(const #ident: #ty = #lit;))
         });
+        // Whether the build selects it is this crate's to say: a macro that keeps what it is
+        // given where it does, and drops it where it does not.
+        let gate = format_ident!("__{module}_{}", snake(&config.stem));
         selected.push(quote! {
+            #d crate::#gate! { #d (#d visit)::+! { #d (#d with)* #d crate::#module::#ident } }
+        });
+        gates.push(quote! {
             #[cfg(feature = #feature)]
-            each.of::<#ident>();
+            #[doc(hidden)]
+            #[macro_export]
+            macro_rules! #gate {
+                (#d (#d selected:tt)*) => { #d (#d selected)* };
+            }
+
+            #[cfg(not(feature = #feature))]
+            #[doc(hidden)]
+            #[macro_export]
+            macro_rules! #gate {
+                (#d (#d selected:tt)*) => {};
+            }
         });
         types.push(quote! {
             #[doc = #doc]
@@ -521,9 +547,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         arch.value()
     );
     let each_doc = format!(
-        "Every `{}` checkpoint this build selects, in the order of their configs' names.",
+        "Every `{}` checkpoint this build selects, in the order of their configs' names, as \
+         types: `checkpoints! {{ visit! {{ with }} }}` is `visit! {{ with C }}` once a selected \
+         checkpoint `C`. A build's instantiations are named with it: what an instantiation \
+         asks of its checkpoint is checked at each type.",
         arch.value()
     );
+    let all = format_ident!("__{module}_checkpoints");
     Ok(quote! {
         #[doc = #trait_doc]
         pub trait Checkpoint {
@@ -544,17 +574,18 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #(#types)*
 
-        /// What a build does with each checkpoint it selects.
-        pub trait Each {
-            /// One selected checkpoint.
-            fn of<C: Checkpoint>(&mut self);
+        #(#gates)*
+
+        #[doc(hidden)]
+        #[macro_export]
+        macro_rules! #all {
+            (#d (#d visit:tt)::+ ! { #d (#d with:tt)* }) => {
+                #(#selected)*
+            };
         }
 
         #[doc = #each_doc]
-        pub fn each<E: Each>(each: &mut E) -> &mut E {
-            #(#selected)*
-            each
-        }
+        pub use #all as checkpoints;
 
         #(#tracked)*
     })
@@ -911,6 +942,15 @@ fn normalize(mut json: Value, aliases: &[(String, String)]) -> Value {
 /// A field's const: its key in SCREAMING_SNAKE_CASE.
 fn const_ident(key: &str) -> proc_macro2::Ident {
     proc_macro2::Ident::new(&key.to_uppercase(), Span::call_site())
+}
+
+/// A name as a Rust identifier in snake case: what is no letter or digit becomes `_`.
+fn snake(name: &str) -> String {
+    let lower = name.chars().map(|c| match c.is_ascii_alphanumeric() {
+        true => c.to_ascii_lowercase(),
+        false => '_',
+    });
+    lower.collect()
 }
 
 /// A config's type: its stem in UpperCamelCase. A `-` or `.` starts a new word; between two

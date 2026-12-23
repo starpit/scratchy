@@ -7,10 +7,17 @@
 //! A key comes from a `kernel!` declaration at one use, so the Metal compiler checks every
 //! instance: a constant the shader reads and the declaration does not state, or a symbol the
 //! shader does not instantiate, fails here.
+//!
+//! A build's script bakes the keys its instances launch and writes the build's table
+//! ([`write`]): the [`Built`](crate::Built) its crate includes, from each key to its metallib,
+//! which an instantiation reads in a const.
 
+use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rayon::prelude::*;
 
 use crate::Key;
 
@@ -148,4 +155,76 @@ pub fn bake(key: &Key, scratch: &Path) -> Result<Vec<u8>, Failure> {
         true => Ok(metallib),
         false => Err(Failure::Symbol),
     }
+}
+
+/// A key's constants of one kind as Rust source: each name and its value, as `value` spells it.
+fn listed<T: Copy>(constants: &[(&str, T)], value: impl Fn(T) -> String) -> String {
+    let each = constants
+        .iter()
+        .map(|&(name, v)| format!("({name:?}, {})", value(v)));
+    format!("&[{}]", each.collect::<Vec<_>>().join(", "))
+}
+
+/// Bake each distinct key of `keys`, a build's launches, and write under `out` what the
+/// build's crate includes: each kernel's metallib (`built/<n>.metallib`), and `built.rs`, which
+/// declares `Kernels`, the build's [`Built`](crate::Built), with one `include_bytes!` a key.
+/// The crate includes it with `include!(concat!(env!("OUT_DIR"), "/built.rs"))`.
+///
+/// It returns the keys that did not bake, each with why: the table is written when there are
+/// none.
+pub fn write(keys: &[Key], out: &Path) -> std::io::Result<Vec<(Key, Failure)>> {
+    let mut distinct: Vec<Key> = Vec::new();
+    for key in keys {
+        if !distinct.iter().any(|seen| seen.same(key)) {
+            distinct.push(*key);
+        }
+    }
+    let dir = out.join("built");
+    std::fs::create_dir_all(&dir)?;
+    let baked: Vec<Result<Vec<u8>, Failure>> =
+        distinct.par_iter().map(|key| bake(key, &dir)).collect();
+    let mut refused = Vec::new();
+    for (at, (key, baked)) in distinct.iter().zip(baked).enumerate() {
+        match baked {
+            Ok(metallib) => std::fs::write(dir.join(format!("{at}.metallib")), metallib)?,
+            Err(failure) => refused.push((*key, failure)),
+        }
+    }
+    if !refused.is_empty() {
+        return Ok(refused);
+    }
+
+    let kernels = "::scratchy_target_metal_kernels";
+    let mut source = format!(
+        "// Written by the build's script: what the Metal compiler built for each key this \
+         build's\n// instances launch.\n\n/// The kernels this build compiled.\npub struct \
+         Kernels;\n\nimpl {kernels}::Built for Kernels {{\n    const KERNELS: &'static \
+         [({kernels}::Key, {kernels}::launch::Library)] = &[\n"
+    );
+    for (at, key) in distinct.iter().enumerate() {
+        let build = match key.build == crate::launch::Build::PRIMITIVES {
+            true => "PRIMITIVES",
+            false => "PLAIN",
+        };
+        let _ = writeln!(
+            source,
+            "        ({kernels}::Key {{ library: {:?}, symbol: {:?}, uints: {}, ulongs: {}, \
+             ints: {}, floats: {}, bools: {}, build: {kernels}::launch::Build::{build} }}, \
+             {kernels}::launch::Library::new(include_bytes!(concat!(env!(\"OUT_DIR\"), \
+             \"/built/{at}.metallib\")))),",
+            key.library,
+            key.symbol,
+            listed(key.uints, |v| v.to_string()),
+            listed(key.ulongs, |v| v.to_string()),
+            listed(key.ints, |v| v.to_string()),
+            listed(key.floats, |v| format!(
+                "f64::from_bits({:#x})",
+                v.to_bits()
+            )),
+            listed(key.bools, |v| v.to_string()),
+        );
+    }
+    source += "    ];\n}\n";
+    std::fs::write(out.join("built.rs"), source)?;
+    Ok(refused)
 }

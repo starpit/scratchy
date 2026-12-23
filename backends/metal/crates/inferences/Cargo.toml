@@ -1,0 +1,34 @@
+[package]
+name = "scratchy-target-metal-inferences"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The inferences as generic Rust over Metal's kernels: each arch's forward, each output, and the two composed, at any checkpoint, quant, point of the workload and chip"
+
+[dependencies]
+# The archs: each one's carrier, and its checkpoints as types.
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
+# What the emitted code names: Metal's kernels, each a `kernel!` declaration `forward!` reads.
+scratchy-target-metal-kernels = { path = "../kernels" }
+# `forward!`, `output!` and `infer!`.
+scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macros" }
+# The quants a forward's weights are stored by.
+scratchy-quantizations = { workspace = true }
+# What the generated weight loader reads a checkpoint's files with, and the elements it checks.
+safetensors = { workspace = true }
+half = { workspace = true }
+
+[dev-dependencies]
+# tests/step.rs: the int8 KV codec's host reference, which the math of a step's coded rows uses.
+scratchy-layers = { workspace = true }
+# The tests instantiate the forward at a real checkpoint's config, and at one whose config
+# stretches its rope's long waves (llama-3.2-1b).
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m", "llama-3.2-1b"] }
+# tests/weights.rs lays the weights as a quant preset stores them.
+scratchy-quantizations = { workspace = true, features = ["mlx-affine-b4-g64"] }
+# tests/load.rs reads the buffer the weights are held in.
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }
+# The device tests: the checkpoint from the local Hub cache, and its tokenizer.
+hf-hub-downloader = { workspace = true }
+tokenizers = { workspace = true }

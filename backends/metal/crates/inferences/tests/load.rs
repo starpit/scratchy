@@ -10,12 +10,12 @@ use objc2_metal::MTLBuffer;
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
 use scratchy_models::llama::Smollm2_135m;
 use scratchy_quantizations::Dense;
+use scratchy_target_metal_inferences::chat::Chat;
+use scratchy_target_metal_inferences::llama::{
+    EmbedTokensCodes, MlpUpProjCodes, Norm, Refused, Rotary, SelfAttnQProjCodes, Weights,
+};
 use scratchy_target_metal_kernels::launch::{Buffer, Gpu};
 use scratchy_target_metal_kernels::{AppleGpu, Layered, Step};
-use scratchy_target_metal_models::chat::Chat;
-use scratchy_target_metal_models::llama::{
-    EmbedTokens, MlpUpProj, Norm, Refused, Rotary, SelfAttnQProj, Weights,
-};
 
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
@@ -51,8 +51,9 @@ fn at<T: Layered<Held>>(layer: u64) -> usize {
     (T::AT.get() + layer * T::STRIDE.get()) as usize
 }
 
-/// Each tensor is copied once, to where its layer of its weight lies, and the rotary table is
-/// each position's cos then sin at the checkpoint's base, in bf16.
+/// Each tensor is placed once, where its layer of its weight lies: a projection's as the
+/// checkpoint stores it, a norm's gain cast to the element its kernels read. The rotary table
+/// is each position's cos then sin at the checkpoint's base, in bf16.
 #[test]
 fn the_checkpoints_tensors_lie_where_the_kernels_read_them() {
     let file = checkpoint();
@@ -62,18 +63,40 @@ fn the_checkpoints_tensors_lie_where_the_kernels_read_them() {
     let tensors = SafeTensors::deserialize(&file).expect("a safetensors file");
     let lies = |name: &str, at: usize| {
         let tensor = tensors.tensor(name).expect("the checkpoint has the tensor");
-        assert_eq!(&held[at..at + tensor.data().len()], tensor.data(), "{name}");
+        assert!(
+            held[at..at + tensor.data().len()] == *tensor.data(),
+            "{name}"
+        );
     };
-    lies("model.embed_tokens.weight", at::<EmbedTokens<C, Dense>>(0));
-    lies("model.norm.weight", at::<Norm<C, Dense>>(0));
+    lies(
+        "model.embed_tokens.weight",
+        at::<EmbedTokensCodes<C, Dense>>(0),
+    );
+    // A norm's gain is held at the element its kernels read it at, the checkpoint's scale
+    // element: each of the checkpoint's floats, cast.
+    let gain = tensors
+        .tensor("model.norm.weight")
+        .expect("the norm's gain");
+    let (stored, _) = gain.data().as_chunks::<2>();
+    let cast: Vec<u8> = (stored.iter())
+        .flat_map(|stored| {
+            let stored = half::bf16::from_le_bytes(*stored);
+            half::f16::from_f32(stored.to_f32()).to_le_bytes()
+        })
+        .collect();
+    let norm = at::<Norm<C, Dense>>(0);
+    assert!(
+        held[norm..norm + cast.len()] == cast[..],
+        "model.norm.weight"
+    );
     for layer in [0, 7, 29] {
         lies(
             &format!("model.layers.{layer}.self_attn.q_proj.weight"),
-            at::<SelfAttnQProj<C, Dense>>(layer),
+            at::<SelfAttnQProjCodes<C, Dense>>(layer),
         );
         lies(
             &format!("model.layers.{layer}.mlp.up_proj.weight"),
-            at::<MlpUpProj<C, Dense>>(layer),
+            at::<MlpUpProjCodes<C, Dense>>(layer),
         );
     }
     let table = at::<Rotary<C, Dense>>(0);
@@ -103,11 +126,13 @@ fn a_checkpoint_that_is_not_the_forwards_weights_is_refused() {
     };
     let refused = |file: Vec<u8>, buffer: &mut Buffer<Held>| Held::load(&[&file], buffer);
 
-    let widened = one("model.norm.weight", Dtype::F32, vec![576]);
+    // A float of another width is cast as it is placed; what is no float is refused.
+    let counted = one("model.norm.weight", Dtype::I32, vec![576]);
     assert_eq!(
-        refused(widened, &mut buffer),
+        refused(counted, &mut buffer),
         Err(Refused::Elem { weight: "norm" })
     );
+    // A refusal names the tensor: a projection's own, of the tensors its storage states.
     let reshaped = one(
         "model.layers.3.self_attn.k_proj.weight",
         Dtype::BF16,
@@ -116,7 +141,7 @@ fn a_checkpoint_that_is_not_the_forwards_weights_is_refused() {
     assert_eq!(
         refused(reshaped, &mut buffer),
         Err(Refused::Shape {
-            weight: "self_attn.k_proj"
+            weight: "self_attn.k_proj.codes"
         })
     );
     let deeper = one(
