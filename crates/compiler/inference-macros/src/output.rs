@@ -5,7 +5,7 @@
 //! output! {
 //!     Generate(logits) -> Tokens { tokens = sample(logits, params) },
 //!     kernels: target_kernels in "../kernels/src",
-//!     objective: FewestKernels,
+//!     objective: FewestKernelsThenValues,
 //! }
 //! ```
 //!
@@ -200,11 +200,13 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let inventory = crate::kernel::inventory(&kernels_dir)?;
     let patterns = cover::patterns(&inventory);
     let cover = match invocation.objective.to_string().as_str() {
-        "FewestKernels" => cover::choose(&ast, &patterns, &cover::FewestKernels),
+        "FewestKernelsThenValues" => {
+            cover::choose(&ast, &patterns, &cover::FewestKernelsThenValues)
+        }
         other => {
             return Err(Error::new(
                 invocation.objective.span(),
-                format!("no objective `{other}`: a cover is chosen by `FewestKernels`"),
+                format!("no objective `{other}`: a cover is chosen by `FewestKernelsThenValues`"),
             ));
         }
     }

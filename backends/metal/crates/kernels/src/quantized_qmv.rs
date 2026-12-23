@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The kernels of `shaders/quantized_qmv.metal`: a matmul of one row whose weight is stored as
-//! MLX-affine codes, `w = scale * code + offset`, with a scale and an offset a group of inputs.
-//! Each reads the weight as its checkpoint stores it: the codes' words, the scales and the
-//! offsets, a row an output.
+//! The kernels of `shaders/quantized_qmv.metal`: a matmul of one row, or of a few, whose weight
+//! is stored as MLX-affine codes, `w = scale * code + offset`, with a scale and an offset a
+//! group of inputs. Each reads the weight as its checkpoint stores it: the codes' words, the
+//! scales and the offsets, a row an output.
+
+use crate::ROW_PROGRAM_ROWS;
 
 /// The outputs one threadgroup computes: two simdgroups of two rows.
 const TILE_OUTPUTS: u64 = 4;
@@ -31,6 +33,35 @@ const fn bits(inputs: u64, words: u64) -> u64 {
 /// width.
 const fn quad(inputs: u64, bits: u64) -> bool {
     (inputs == 64 || inputs == 128) && bits.is_power_of_two()
+}
+
+/// The most rows one threadgroup of the wide kernel dots a decoded group with.
+const WIDE_VECTORS: u64 = 5;
+/// The outputs one of its threadgroups computes: two simdgroups of four rows of eight lanes.
+const WIDE_OUTPUTS: u64 = 8;
+/// The inputs it decodes at a time, whole bytes of codes at every width.
+const WIDE_INPUTS: u64 = 8;
+
+/// The rows a threadgroup of the wide kernel takes of a step's `rows`: the step's rows spread
+/// evenly over the fewest threadgroups of at most [`WIDE_VECTORS`].
+const fn vectors(rows: u64) -> u64 {
+    match rows {
+        0 => 0,
+        rows => rows.div_ceil(rows.div_ceil(WIDE_VECTORS)),
+    }
+}
+
+/// The rows from which a matmul of `inputs` by `outputs` runs as tiles of rows, on a chip the
+/// wide kernel runs on: under them each row tile re-reads less of the weight than a matmul's
+/// tile pads (MLX's `get_qmv_batch_limit`, generation 15 and later).
+const fn matmul_rows(inputs: u64, outputs: u64) -> u64 {
+    if inputs <= 2048 && outputs <= 2048 {
+        18
+    } else if inputs <= 4096 && outputs <= 4096 {
+        12
+    } else {
+        10
+    }
 }
 
 // One row: each threadgroup computes four outputs, a lane dotting its sixteen inputs of every
@@ -175,6 +206,109 @@ scratchy_inference_macros::kernel! {
         && cols(x) % LANE_INPUTS == 0
         && !quad(cols(x), bits(cols(x), cols(w.codes))),
     grid: [1, div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
+}
+
+// A few rows: a threadgroup decodes each group of the weight once and dots it with every row
+// it takes, so the weight is read once a threadgroup of rows where the one-row kernel would
+// read it a row.
+scratchy_inference_macros::kernel! {
+    affine_qmv_wide in "quantized_qmv",
+    symbols: {
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)))
+            = (bf16, f16, f16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)))
+            = (bf16, bf16, bf16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)))
+            = (f16, f16, f16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)))
+            = (bf16, bf16, bf16, u32, 64, 2 | 3, 2 | 3 | 4 | 5)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)))
+            = (f16, f16, f16, u32, 64, 2 | 3, 2 | 3 | 4 | 5)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+    },
+    stored: { w: weight },
+    claims: { y = gemm(x, w) },
+    shape: { y = [rows(x), cols(w)] of elem(x) },
+    const: {
+        IN_VEC_SIZE: int = cols(x),
+        OUT_VEC_SIZE: int = cols(w),
+        QMV_WIDE_M: int = rows(x),
+    },
+    bind: {
+        w = read w.codes,
+        scales = read w.scale,
+        biases = read w.offset,
+        x = read x,
+        y = write y,
+    },
+    requires: rows(x) >= 2
+        && rows(x) < matmul_rows(cols(x), cols(w))
+        && D::WIDE_MATVEC
+        && group(cols(x), cols(w.scale)) % WIDE_INPUTS == 0
+        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+    grid: [div_ceil(rows(x), vectors(rows(x))), div_ceil(cols(w), WIDE_OUTPUTS), 1] of [32, 2, 1],
+}
+
+// The same rows added into the residual stream they are written to, while the rows are few
+// enough that the row-wise ops of a step run in registers.
+scratchy_inference_macros::kernel! {
+    affine_qmv_wide_added in "quantized_qmv",
+    symbols: {
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)), elem(r))
+            = (bf16, f16, f16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5, bf16)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)), elem(r))
+            = (bf16, bf16, bf16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5, bf16)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)), elem(r))
+            = (f16, f16, f16, u32, 32 | 64 | 128, 4 | 8, 2 | 3 | 4 | 5, f16)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)), elem(r))
+            = (bf16, bf16, bf16, u32, 64, 2 | 3, 2 | 3 | 4 | 5, bf16)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), vectors(rows(x)), elem(r))
+            = (f16, f16, f16, u32, 64, 2 | 3, 2 | 3 | 4 | 5, f16)
+            => "affine_qmv_wide_{0}_s_{1}_gs_{4}_b_{5}_nv_{6}_kl_8_batch_0",
+    },
+    stored: { w: weight },
+    claims: { y = add(gemm(x, w), r) },
+    shape: { y = [rows(r), cols(r)] of elem(r) },
+    const: {
+        IN_VEC_SIZE: int = cols(x),
+        OUT_VEC_SIZE: int = cols(w),
+        QMV_WIDE_M: int = rows(x),
+        QMV_RESIDUAL: bool = true,
+    },
+    bind: {
+        w = read w.codes,
+        scales = read w.scale,
+        biases = read w.offset,
+        x = read x,
+        y = write y in r,
+    },
+    requires: rows(x) >= 2
+        && rows(x) <= ROW_PROGRAM_ROWS
+        && rows(x) < matmul_rows(cols(x), cols(w))
+        && rows(r) == rows(x)
+        && cols(r) == cols(w)
+        && D::WIDE_MATVEC
+        && group(cols(x), cols(w.scale)) % WIDE_INPUTS == 0
+        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+    grid: [div_ceil(rows(x), vectors(rows(x))), div_ceil(cols(w), WIDE_OUTPUTS), 1] of [32, 2, 1],
 }
 
 // One row of a gated MLP: both projections of a block of four outputs, then the activation of

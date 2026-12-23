@@ -12,7 +12,7 @@ pub mod llama {
         checkpoint: scratchy_models::llama::Checkpoint,
         quant: scratchy_quantizations in "../../../../crates/models/quantization/presets",
         kernels: scratchy_target_metal_kernels in "../kernels/src",
-        objective: FewestKernels,
+        objective: FewestKernelsThenValues,
     }
 }
 
@@ -21,7 +21,7 @@ pub mod generate {
     scratchy_inference_macros::output! {
         Generate(logits) -> Tokens { tokens = sample(logits, params) },
         kernels: scratchy_target_metal_kernels in "../kernels/src",
-        objective: FewestKernels,
+        objective: FewestKernelsThenValues,
     }
 }
 

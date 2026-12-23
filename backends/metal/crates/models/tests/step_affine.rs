@@ -17,6 +17,46 @@ device!(
     "mlx-community/Llama-3.2-1B-Instruct-4bit"
 );
 
+const PROMPT: &str = "The history of France begins with the Gauls,";
+
+/// The clause's ten tokens, as the checkpoint's own tokenizer reads it.
+fn prompt() -> Vec<u32> {
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
+    let prompt = tokenizer
+        .encode(PROMPT, false)
+        .expect("the prompt's tokens");
+    assert_eq!(prompt.get_ids().len(), 10);
+    prompt.get_ids().to_vec()
+}
+
+/// The token sampled at the last of `tokens`, taken `ROWS` rows a step from an empty sequence.
+fn taken<const ROWS: u64>(file: &[u8], tokens: &[u32]) -> u32 {
+    let mut device = Device::<ROWS>::new(file);
+    let mut sampled = 0;
+    for (step, rows) in tokens.chunks_exact(ROWS as usize).enumerate() {
+        sampled = device.launch(rows, (step * ROWS as usize) as u32);
+    }
+    sampled
+}
+
+/// The clause taken a few rows a step: each step's projections are the wide kernel, which
+/// decodes the weight once for the step's rows. Two rows a step and five add into the
+/// residual stream where they write it, and after the clause's ten tokens each samples the
+/// first token main writes, " who". Its first eight tokens taken four rows a step, and eight
+/// (two threadgroups of rows, each add run with the norm after it), sample what they do taken
+/// a token a step, by the one-row kernels.
+#[test]
+fn a_few_rows_a_step_sample_what_a_token_a_step_does() {
+    let file = checkpoint();
+    let prompt = prompt();
+    assert_eq!(taken::<2>(&file, &prompt), 889);
+    assert_eq!(taken::<5>(&file, &prompt), 889);
+    let one = taken::<1>(&file, &prompt[..8]);
+    assert_eq!(taken::<4>(&file, &prompt[..8]), one);
+    assert_eq!(taken::<8>(&file, &prompt[..8]), one);
+}
+
 /// A clause as the prompt, a token a step, then each step's own sample, 24 tokens: the text
 /// main at `10100a03ac` writes after it, greedy, on an M5, built with
 /// `quant/mlx-affine-b4-g64` and handed the clause as its whole prompt
@@ -27,19 +67,14 @@ device!(
 /// it a token a step.
 #[test]
 fn a_sequence_decodes_what_main_writes() {
-    const PROMPT: &str = "The history of France begins with the Gauls,";
     let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
         .expect("the checkpoint's tokenizer");
-    let prompt = tokenizer
-        .encode(PROMPT, false)
-        .expect("the prompt's tokens");
-    let prompt = prompt.get_ids();
-    assert_eq!(prompt.len(), 10);
+    let prompt = prompt();
 
     let mut device = Device::<1>::new(&checkpoint());
     let (mut token, mut position) = (0, 0);
     for id in prompt {
-        token = device.launch(&[*id], position);
+        token = device.launch(&[id], position);
         position += 1;
     }
     let mut sampled = vec![token];

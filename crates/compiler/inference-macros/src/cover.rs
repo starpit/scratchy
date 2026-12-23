@@ -103,12 +103,19 @@ pub(crate) trait Objective {
     fn cost(&self, pattern: &Pattern, used: &Use) -> u64;
 }
 
-/// The cover of the fewest kernels: every use costs one, whatever it claims.
-pub(crate) struct FewestKernels;
+/// The cover of the fewest kernels and, of those of as few, the one that writes the fewest
+/// values: a use costs one kernel, whatever it claims, and then a value each statement of its
+/// claim. A value a claim nests is one no kernel writes.
+pub(crate) struct FewestKernelsThenValues;
 
-impl Objective for FewestKernels {
-    fn cost(&self, _: &Pattern, _: &Use) -> u64 {
-        1
+impl FewestKernelsThenValues {
+    /// What one kernel costs, over any count of values a block's cover writes.
+    const KERNEL: u64 = 1 << 32;
+}
+
+impl Objective for FewestKernelsThenValues {
+    fn cost(&self, pattern: &Pattern, _: &Use) -> u64 {
+        Self::KERNEL + pattern.claim.len() as u64
     }
 }
 
@@ -1071,7 +1078,7 @@ mod tests {
     #[test]
     fn llama_is_cut_after_its_first_norm() {
         let patterns = claims();
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("a cover");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("a cover");
         let looped = cover.looped.as_ref().expect("llama loops over its layers");
         assert_eq!(
             (looped.ivar.as_str(), looped.bound.as_str()),
@@ -1115,7 +1122,7 @@ mod tests {
     #[test]
     fn the_next_layers_norm_reads_the_next_layers_gain() {
         let patterns = claims();
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("a cover");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("a cover");
         let (each, _) = cover.cuts[1].around.as_ref().expect("a loop");
         let gain = |used: &Use| {
             let (_, src) = used
@@ -1145,7 +1152,7 @@ mod tests {
     fn an_op_no_kernel_claims_is_an_error() {
         let mut patterns = claims();
         patterns.retain(|p| p.kernels[0] != "rope");
-        let refused = choose(&llama(), &patterns, &FewestKernels)
+        let refused = choose(&llama(), &patterns, &FewestKernelsThenValues)
             .err()
             .expect("no cover");
         assert!(
@@ -1164,7 +1171,7 @@ mod tests {
         patterns.retain(|p| p.kernels[0] != "gate_up");
         patterns.push(pattern("gated", "y = silu(gemm(x, w))"));
         patterns.push(pattern("mul", "y = mul(a, b)"));
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("its covers");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("its covers");
         let (each, _) = cover.cuts[0].around.as_ref().expect("a loop");
         let (_, none, tied) = taken(each, &patterns, |_| true);
         assert_eq!(none, 0);
@@ -1201,7 +1208,7 @@ mod tests {
         let mut patterns = claims();
         patterns.push(pattern("silu", "y = silu(x)"));
         patterns.push(pattern("mul", "y = mul(a, b)"));
-        let cover = choose(&ast, &patterns, &FewestKernels).expect("a cover");
+        let cover = choose(&ast, &patterns, &FewestKernelsThenValues).expect("a cover");
         assert_eq!(
             kernels(&cover.cuts[0].before, &patterns),
             ["gemm", "silu", "gemm", "mul", "residual_add"]
@@ -1209,8 +1216,9 @@ mod tests {
     }
 
     /// A claim that keeps the roped rows its own and one that writes them cover the same ops
-    /// where nothing else reads them: two covers of one choice, and which runs is which has a
-    /// kernel that claims.
+    /// where nothing else reads them: two covers of one choice. Of the two as one kernel each,
+    /// the one that writes fewer values runs where it has a kernel that claims, and the other
+    /// where it alone has.
     #[test]
     fn two_claims_of_the_same_ops_are_two_covers() {
         let mut patterns = claims();
@@ -1225,7 +1233,7 @@ mod tests {
             "qr = rope(q, positions, table); kr = rope(k, positions, table); \
              next = append(state, kr, v, slots); y = attention(qr, next, blocks)",
         ));
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("a cover");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("a cover");
         let (each, _) = cover.cuts[1].around.as_ref().expect("a loop");
         let attention = |kernel: &str| {
             (each.uses.iter())
@@ -1234,14 +1242,15 @@ mod tests {
         };
         assert_eq!(attention("one_row").ops.len(), 4);
         assert_eq!(attention("rows").ops, attention("one_row").ops);
-        // Both claimed, they tie; one claimed, it runs: three projections, the attention, its
-        // output's, two fused norms, the MLP and its output's.
-        let (_, _, tied) = taken(each, &patterns, |_| true);
-        assert_eq!(tied.count_ones(), 1);
-        let (run, none, tied) = taken(each, &patterns, |kernel| kernel != "rows");
-        assert_eq!((none, tied), (0, 0));
-        assert_eq!(run.len(), 9);
-        assert_eq!(run.iter().filter(|kernel| *kernel == "one_row").count(), 1);
+        // Three projections, the attention, its output's, two fused norms, the MLP and its
+        // output's.
+        for (claimed, runs) in [("rows", "one_row"), ("one_row", "rows")] {
+            let but = |kernel: &str| claimed == "rows" || kernel != "one_row";
+            let (run, none, tied) = taken(each, &patterns, but);
+            assert_eq!((none, tied), (0, 0), "{runs}");
+            assert_eq!(run.len(), 9);
+            assert_eq!(run.iter().filter(|kernel| *kernel == runs).count(), 1);
+        }
     }
 
     /// The claims of kernels that compute the norm of what they read, and add what they
@@ -1264,7 +1273,7 @@ mod tests {
     #[test]
     fn a_value_is_nested_by_each_use_that_reads_it() {
         let patterns = folds();
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("its covers");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("its covers");
         let (cut, tied) = cut_of(&cover, &patterns, |_| true);
         assert_eq!((cut.head, tied), (Head(0), false));
         let each = [
@@ -1290,7 +1299,7 @@ mod tests {
     #[test]
     fn the_cover_is_the_cheapest_the_instantiations_kernels_claim() {
         let patterns = folds();
-        let cover = choose(&llama(), &patterns, &FewestKernels).expect("its covers");
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("its covers");
         let heads: Vec<usize> = cover.cuts.iter().map(|cut| cut.head.0).collect();
         assert_eq!(heads, [0, 1]);
         let dense = |kernel: &str| !["normed", "added", "gated_normed"].contains(&kernel);
@@ -1315,9 +1324,29 @@ mod tests {
         ];
         assert_eq!(run, each);
         // Where the norm has kernels that compute it and the add none that adds, the loop
-        // cut after its norm and the loop not cut cost the same and are two covers: the
-        // objective does not say which, and the build fails there.
-        let (_, tied) = cut_of(&cover, &patterns, |kernel| kernel != "added");
-        assert!(tied);
+        // cut after its norm and the loop not cut run as many kernels. The loop not cut
+        // writes fewer values, a norm in each kernel that reads it where the cut one writes
+        // each add's sum and its norm, and it runs.
+        let unadded = |kernel: &str| kernel != "added";
+        let (cut, tied) = cut_of(&cover, &patterns, unadded);
+        assert_eq!((cut.head, tied), (Head(0), false));
+        let (iteration, _) = cut.around.as_ref().expect("a loop");
+        let (run, none, tied) = taken(iteration, &patterns, unadded);
+        assert_eq!((none, tied), (0, 0));
+        let each = [
+            "normed",
+            "normed",
+            "normed",
+            "rope",
+            "rope",
+            "append",
+            "attention",
+            "gemm",
+            "residual_add",
+            "gated_normed",
+            "gemm",
+            "residual_add",
+        ];
+        assert_eq!(run, each);
     }
 }

@@ -1492,7 +1492,7 @@ mod affine {
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
     use scratchy_target_metal_kernels::quantized_qmv::{
         AffineQmvFast, AffineQmvFastAdded, AffineQmvFastNormed, AffineQmvFastY, AffineQmvGatedFast,
-        AffineQmvGatedFastNormed, AffineQmvGatedFastY,
+        AffineQmvGatedFastNormed, AffineQmvGatedFastY, AffineQmvWide, AffineQmvWideAdded,
     };
     use scratchy_target_metal_kernels::{Elem, Kernel, Step, Value};
     use std::marker::PhantomData;
@@ -1767,6 +1767,108 @@ mod affine {
             ),
             ([1, 2048, 1], [32, 4, 1])
         );
+    }
+
+    /// A step's `ROWS` rows of `COLS`.
+    type Rows<const ROWS: u64, const COLS: u64> = Of<ROWS, COLS, Act>;
+    /// A projection of `ROWS` rows by the wide kernel on a chip of `GEN`.
+    type Wide<
+        const ROWS: u64,
+        const INPUTS: u64,
+        const WORDS: u64,
+        const GROUPS: u64,
+        const OUTPUTS: u64,
+        const GEN: u32,
+    > = AffineQmvWide<
+        Rows<ROWS, INPUTS>,
+        Weight<INPUTS, OUTPUTS>,
+        Codes<WORDS, OUTPUTS>,
+        Groups<GROUPS, OUTPUTS>,
+        Groups<GROUPS, OUTPUTS>,
+        Rows<ROWS, OUTPUTS>,
+        metal::AppleGpu<GEN, false>,
+    >;
+    /// The same projection added into the residual stream it is written to.
+    type WideAdded<const ROWS: u64, const INPUTS: u64, const WORDS: u64, const GROUPS: u64> =
+        AffineQmvWideAdded<
+            Rows<ROWS, INPUTS>,
+            Weight<INPUTS, 2048>,
+            Rows<ROWS, 2048>,
+            Codes<WORDS, 2048>,
+            Groups<GROUPS, 2048>,
+            Groups<GROUPS, 2048>,
+            Rows<ROWS, 2048>,
+            D,
+        >;
+
+    /// A wide kernel's symbol at `vectors` rows a threadgroup.
+    fn wide(vectors: u32) -> String {
+        format!("affine_qmv_wide_bf16_s_f16_gs_64_b_4_nv_{vectors}_kl_8_batch_0")
+    }
+
+    /// A projection of a few rows is the wide kernel, as main's tapes launch it: a threadgroup
+    /// decodes a group of the weight once for the rows it takes, the step's rows spread over
+    /// the fewest threadgroups of at most five, eight outputs each.
+    #[test]
+    fn a_few_rows_are_the_wide_kernel() {
+        fn check<K: Kernel>(vectors: u32, ints: [i64; 3], grid: [u64; 3]) {
+            let (library, symbol, stated, instances) = stated::<K>();
+            assert_eq!((library, symbol), ("quantized_qmv", wide(vectors).as_str()));
+            assert_eq!(
+                stated,
+                [
+                    ("IN_VEC_SIZE", ints[0]),
+                    ("OUT_VEC_SIZE", ints[1]),
+                    ("QMV_WIDE_M", ints[2])
+                ]
+            );
+            assert_eq!((instances, K::GRID.lanes()), (grid, [32, 2, 1]));
+        }
+        // Two rows: `q_proj`, `k_proj`, the MLP's gate and the head.
+        check::<Wide<2, 2048, 256, 32, 2048, 17>>(2, [2048, 2048, 2], [1, 256, 1]);
+        check::<Wide<2, 2048, 256, 32, 512, 17>>(2, [2048, 512, 2], [1, 64, 1]);
+        check::<Wide<2, 2048, 256, 32, 8192, 17>>(2, [2048, 8192, 2], [1, 1024, 1]);
+        check::<Wide<2, 2048, 256, 32, 128_256, 17>>(2, [2048, 128_256, 2], [1, 16_032, 1]);
+        // Four rows and five are one threadgroup of rows; eight are two of four.
+        check::<Wide<4, 2048, 256, 32, 2048, 17>>(4, [2048, 2048, 4], [1, 256, 1]);
+        check::<Wide<5, 8192, 1024, 128, 2048, 17>>(5, [8192, 2048, 5], [1, 256, 1]);
+        check::<Wide<8, 2048, 256, 32, 2048, 16>>(4, [2048, 2048, 8], [2, 256, 1]);
+        // One row is the one-row kernel's, and the rows from which a matmul's tiles are ahead
+        // are not a matvec's: eighteen of a square projection, ten of the MLP's.
+        const { assert!(!<Wide<1, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(<Wide<17, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<18, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(<Wide<9, 2048, 256, 32, 8192, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<10, 2048, 256, 32, 8192, 17> as Kernel>::REQUIRES) }
+        // A chip older than the wide kernel is ahead on has none.
+        const { assert!(!<Wide<2, 2048, 256, 32, 2048, 14> as Kernel>::REQUIRES) }
+    }
+
+    /// The wide kernel adds into the residual stream it writes while the rows are few enough
+    /// that a step's row-wise ops run in registers: `o_proj` and `down_proj` of main's two-
+    /// and four-row tapes.
+    #[test]
+    fn a_few_rows_add_where_they_write() {
+        fn check<K: Kernel>(vectors: u32, ints: [i64; 3]) {
+            ends::<K>(&[], &[("QMV_RESIDUAL", true)]);
+            assert_eq!(K::KEY.symbol, wide(vectors));
+            assert_eq!(
+                K::KEY.ints,
+                [
+                    ("IN_VEC_SIZE", ints[0]),
+                    ("OUT_VEC_SIZE", ints[1]),
+                    ("QMV_WIDE_M", ints[2])
+                ]
+            );
+            assert_eq!(
+                (K::GRID.instances(), K::GRID.lanes()),
+                ([1, 256, 1], [32, 2, 1])
+            );
+        }
+        check::<WideAdded<2, 2048, 256, 32>>(2, [2048, 2048, 2]);
+        check::<WideAdded<4, 8192, 1024, 128>>(4, [8192, 2048, 4]);
+        const { assert!(<WideAdded<5, 2048, 256, 32> as Kernel>::REQUIRES) }
+        const { assert!(!<WideAdded<8, 2048, 256, 32> as Kernel>::REQUIRES) }
     }
 
     /// A weight is read by the kernels of its storage alone: the dense matrix-vector kernel

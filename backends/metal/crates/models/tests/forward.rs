@@ -190,10 +190,22 @@ mod affine {
 
     type C = Llama3_2_1b;
     type Weave = scratchy_target_metal_models::chat::Woven<C, Step<1, 1, 128>>;
-    type At = Region<C, MlxAffineB4G64, Weave, AppleGpu<17, false>>;
+    type At = Rows<1, 17>;
+    /// The forward's region at a step of `ROWS` rows of one sequence, on a chip of `GEN`.
+    type Rows<const ROWS: u64, const GEN: u32> = Region<
+        C,
+        MlxAffineB4G64,
+        scratchy_target_metal_models::chat::Woven<C, Step<ROWS, 1, 128>>,
+        AppleGpu<GEN, false>,
+    >;
 
     fn launched() -> Vec<Key> {
-        (At::LAUNCHES.iter())
+        rows::<1, 17>()
+    }
+
+    /// The launches that run at a step of `ROWS` rows, in the forward's order.
+    fn rows<const ROWS: u64, const GEN: u32>() -> Vec<Key> {
+        (Rows::<ROWS, GEN>::LAUNCHES.iter())
             .filter(|(runs, _)| *runs)
             .map(|(_, key)| *key)
             .collect()
@@ -285,6 +297,109 @@ mod affine {
         assert_eq!([9, 10, 11].map(|at| ends(&all[at])), [q, k, k]);
         assert_eq!([14, 15, 16].map(|at| ends(&all[at])), [o, gated, down]);
         assert_eq!(ends(&all[17]), head);
+    }
+
+    /// A projection of a few rows, as the wide kernel is built for it: its symbol's rows a
+    /// threadgroup, its dimensions and rows, and whether it adds into what it writes.
+    fn wide(key: &Key, vectors: u32) -> (i64, i64, i64, bool) {
+        assert_eq!(
+            key.symbol,
+            format!("affine_qmv_wide_bf16_s_f16_gs_64_b_4_nv_{vectors}_kl_8_batch_0")
+        );
+        let (ints, floats, bools) = ends(key);
+        assert_eq!(
+            [ints[0].0, ints[1].0, ints[2].0],
+            ["IN_VEC_SIZE", "OUT_VEC_SIZE", "QMV_WIDE_M"]
+        );
+        assert!(floats.is_empty());
+        assert!(bools.is_empty() || bools == ADDED);
+        (ints[0].1, ints[1].1, ints[2].1, bools == ADDED)
+    }
+
+    const NORM: &str = "rmsnorm_bf16_s_f16_specialized";
+    const ADD_NORM: &str = "fused_add_rmsnorm_bf16_s_f16_specialized";
+    const ROWS_ATTENTION: [&str; 3] = [
+        "rope_append_bf16_specialized",
+        "attention_decode_gqa_int8_bf16_specialized",
+        "attention_via_cache_v2_combine_bf16_specialized",
+    ];
+
+    /// Two rows and four: main's commands. A projection is the wide kernel, which decodes the
+    /// weight once for the step's rows; the two that end a half add into the residual stream,
+    /// so each norm is a launch of its own; and the MLP's two projections are followed by
+    /// their product. Thirteen launches a layer, an iteration a layer, with the final norm
+    /// and the head after the last.
+    #[test]
+    fn a_few_rows_launch_mains_kernels() {
+        fn check<const ROWS: u64>(vectors: u32) {
+            let all = rows::<ROWS, 17>();
+            assert_eq!(all.len(), 1 + 2 * 13 + 2, "{ROWS} rows");
+            assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
+            let m = ROWS as i64;
+            for layer in [&all[1..14], &all[14..27]] {
+                assert_eq!(layer[0].symbol, NORM);
+                assert_eq!(
+                    [1, 2, 3].map(|at| wide(&layer[at], vectors)),
+                    [
+                        (2048, 2048, m, false),
+                        (2048, 512, m, false),
+                        (2048, 512, m, false)
+                    ]
+                );
+                assert_eq!([4, 5, 6].map(|at| layer[at].symbol), ROWS_ATTENTION);
+                assert_eq!(wide(&layer[7], vectors), (2048, 2048, m, true));
+                assert_eq!(layer[8].symbol, NORM);
+                assert_eq!(
+                    [9, 10].map(|at| wide(&layer[at], vectors)),
+                    [(2048, 8192, m, false); 2]
+                );
+                assert_eq!(layer[11].symbol, "silu_mul_bf16");
+                assert_eq!(wide(&layer[12], vectors), (8192, 2048, m, true));
+            }
+            assert_eq!(all[27].symbol, NORM);
+            assert_eq!(wide(&all[28], vectors), (2048, 128_256, m, false));
+            assert_eq!(Rows::<ROWS, 17>::CUT, 0);
+        }
+        check::<2>(2);
+        check::<4>(4);
+    }
+
+    /// Eight rows on a chip without the matrix unit: main's commands for it. The wide kernel
+    /// takes the rows four a threadgroup, and past the rows a step's row-wise ops run in
+    /// registers no projection adds: each add runs with the norm after it, as one kernel, and
+    /// the loop is cut after its first norm. On an M5 main runs a step of five to eight rows
+    /// by the matrix unit's small tile, which nothing here declares yet: the same launches
+    /// run there.
+    #[test]
+    fn eight_rows_launch_mains_kernels_for_a_chip_without_the_matrix_unit() {
+        let all = rows::<8, 16>();
+        assert_eq!(all.len(), 2 + 2 * 13 + 1);
+        assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
+        assert_eq!(all[1].symbol, NORM);
+        for layer in [&all[2..15], &all[15..28]] {
+            assert_eq!(
+                [0, 1, 2].map(|at| wide(&layer[at], 4)),
+                [
+                    (2048, 2048, 8, false),
+                    (2048, 512, 8, false),
+                    (2048, 512, 8, false)
+                ]
+            );
+            assert_eq!([3, 4, 5].map(|at| layer[at].symbol), ROWS_ATTENTION);
+            assert_eq!(wide(&layer[6], 4), (2048, 2048, 8, false));
+            assert_eq!(layer[7].symbol, ADD_NORM);
+            assert_eq!(
+                [8, 9].map(|at| wide(&layer[at], 4)),
+                [(2048, 8192, 8, false); 2]
+            );
+            assert_eq!(layer[10].symbol, "silu_mul_bf16");
+            assert_eq!(wide(&layer[11], 4), (8192, 2048, 8, false));
+            assert_eq!(layer[12].symbol, ADD_NORM);
+        }
+        assert_eq!(wide(&all[28], 4), (2048, 128_256, 8, false));
+        assert_eq!(Rows::<8, 16>::CUT, 1);
+        let symbols = |all: Vec<Key>| all.iter().map(|key| key.symbol).collect::<Vec<_>>();
+        assert_eq!(symbols(rows::<8, 17>()), symbols(all));
     }
 
     /// The same forward at the same checkpoint stored dense runs the kernels that read a norm

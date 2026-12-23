@@ -25,6 +25,7 @@ scratchy_inference_macros::device! {
         SIMD: u64 = 32,
         MAX_THREADS: u64 = 1024,
         NAX: bool = GEN >= 17,
+        WIDE_MATVEC: bool = GEN >= 15,
         ALIGN: u64 = 16,
     }
 }
@@ -44,6 +45,7 @@ scratchy_inference_macros::workload! {
 pub const CODED_HEAD_MIN: u64 = 64;
 pub const CODED_HEAD_MAX: u64 = 512;
 
-/// The most rows a step's residual add and norm run as one program in registers; past them
+/// The most rows a step's row-wise ops run with the rows in registers: its residual add and
+/// norm as one program, and a matvec of codes adding into the residual it writes. Past them
 /// the fused kernel runs.
 pub const ROW_PROGRAM_ROWS: u64 = 5;
