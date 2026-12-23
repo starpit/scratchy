@@ -30,6 +30,7 @@
 //!     const LIVE: u64 = LIVE;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
+//!     const REACHED: u64 = 128 * 16;
 //!     const PAGE_ROWS: u64 = 16;
 //! }
 //! impl<const LIVE: u64> KvFacts for At<LIVE> {
@@ -77,6 +78,7 @@
 //!     const LIVE: u64 = LIVE;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
+//!     const REACHED: u64 = 128 * 16;
 //!     const PAGE_ROWS: u64 = 16;
 //! }
 //! impl<const LIVE: u64> KvFacts for At<LIVE> {
@@ -543,6 +545,7 @@ scratchy_inference_macros::kernel! {
             scales = read next.keys.scales,
         },
         grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+        live: [blocks],
     },
     then in "attention": {
         symbols: {
@@ -578,6 +581,7 @@ scratchy_inference_macros::kernel! {
             scales = read next.values.scales,
         },
         grid: [kv.sequence, kv.keys[0], blocks.used[0]] of [32 * min(kv.page, 32), 1, 1],
+        live: [blocks],
     },
     then in "attention_steel_nax_paged": {
         build: crate::launch::Build::PRIMITIVES,
@@ -607,6 +611,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [div_ceil(kv.keys[0] * kv.page * max(cols(table) / 2, 1), 64), kv.sequence, 1]
             of [64, 1, 1],
+        live: [_, blocks],
     },
     then in "attention_steel_nax_paged": {
         build: crate::launch::Build::PRIMITIVES,

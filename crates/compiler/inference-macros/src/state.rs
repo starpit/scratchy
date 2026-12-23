@@ -35,7 +35,9 @@
 //!   writes them reads one past the last id there.
 //! - **Live** of a `Step`, optional: `live: live` says how many of its rows a step runs, the
 //!   first so many, a const of the kind (`LIVE`): a kernel whose value takes its rows from
-//!   the kind states that it runs so many of them.
+//!   the kind states that it runs so many of them. `live: <n> of <m>` says of how many
+//!   (`LIVE_OF`): a launch whose grid covers all `m` runs as many of its instances as cover
+//!   the first `n`.
 //! - **Elem:** the name of the element its values have before a storage narrows them. The state
 //!   is woven with it (`act`: `KvFacts::Act`), and a target's buffers may be `of` it.
 //! - **Paging** of a `Rows` state, `paging: { page: <rows>, sequence: <pages> }`: its rows are
@@ -148,8 +150,9 @@ struct Decl {
     fixed: Vec<(Ident, Expr)>,
     /// How many tokens the vocabulary its ids are of has, where a `Step` states one.
     vocabulary: Option<Expr>,
-    /// How many of its rows a step runs, where a `Step` states it.
-    live: Option<Expr>,
+    /// How many of its rows a step runs, where a `Step` states it, and of how many, where
+    /// it states that.
+    live: Option<(Expr, Option<Expr>)>,
     /// What a state states beside its parts. A `Step` states none of it.
     state: Option<StateDecl>,
 }
@@ -412,7 +415,7 @@ impl Parse for Decl {
         let mut paging: Option<Vec<(Ident, Expr)>> = None;
         let mut fixed: Vec<(Ident, Expr)> = Vec::new();
         let mut vocabulary: Option<Expr> = None;
-        let mut live: Option<Expr> = None;
+        let mut live: Option<(Expr, Option<Expr>)> = None;
         while !body.is_empty() {
             let key: Ident = body.parse()?;
             body.parse::<Token![:]>()?;
@@ -449,7 +452,21 @@ impl Parse for Decl {
                 }
                 "live" => {
                     twice(live.is_some())?;
-                    live = Some(body.parse()?);
+                    let run: Expr = body.parse()?;
+                    let of = match body.peek(Ident) {
+                        true => {
+                            let word: Ident = body.parse()?;
+                            if word != "of" {
+                                return Err(Error::new(
+                                    word.span(),
+                                    "expected `live: <n>` or `live: <n> of <m>`",
+                                ));
+                            }
+                            Some(body.parse()?)
+                        }
+                        false => None,
+                    };
+                    live = Some((run, of));
                 }
                 "layers" => {
                     twice(layers.is_some())?;
@@ -665,12 +682,19 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             pub const VOCABULARY: u64 = #tokens;
         });
     }
-    if let Some(live) = &decl.live {
+    if let Some((live, of)) = &decl.live {
         let live = of_facts(live, &quote!(F), &mut reads)?;
         named.push(quote! {
             /// How many of its rows a step runs: the first so many.
             pub const LIVE: u64 = #live;
         });
+        if let Some(of) = of {
+            let of = of_facts(of, &quote!(F), &mut reads)?;
+            named.push(quote! {
+                /// Of how many a step runs the first `LIVE`.
+                pub const LIVE_OF: u64 = #of;
+            });
+        }
     }
     let fixed = decl.fixed.len();
     // The parts of a step's value the host writes each step: those its point does not fix.

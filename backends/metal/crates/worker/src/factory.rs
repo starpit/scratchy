@@ -18,22 +18,25 @@ use scratchy_target_metal_kernels::{Step, Stored, Workload};
 use scratchy_target_metal_models::chat::Chat;
 use scratchy_target_metal_models::chat_scored::ChatScored;
 
-use crate::rungs::{Chain, Chained, Over, Rung, Rungs, Scoring, Shared};
+use crate::rungs::{Among, Chain, Chained, Rung, Rungs, Scoring, Shared};
 use crate::worker::GpuWorker;
 
 /// The Metal backend's factory: the one this binary serves through.
 pub struct MetalWorkerFactory;
 
-/// The rungs of the model `C` stored as `Q` on the chip `D`: the rung at each point, ascending,
-/// as the list a worker steps, widest first. The narrowest is a `Rung`, or a `Chain`, whose
-/// step is handed to the device and not waited for.
+/// The rungs of the model `C` stored as `Q` on the chip `D`: the rung at each point that is
+/// one of its own, ascending, as the list a worker steps, widest first. The narrowest is a
+/// `Rung`, or a `Chain`, whose step is handed to the device and not waited for.
 macro_rules! rungs {
-    ($held:ident, $c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*) => {
-        rungs!(@over [$held<Chat<$c, $q, $narrowest, $d>>] $c, $q, $d; $($wider),*)
+    ($held:ident, $c:ty, $q:ty, $d:ty; ($narrowest:ty, $own:expr) $(, ($wider:ty, $owns:expr))*) => {
+        rungs!(@over [$held<Chat<$c, $q, $narrowest, $d>>] $c, $q, $d; $(($wider, $owns)),*)
     };
     (@over [$below:ty] $c:ty, $q:ty, $d:ty; ) => { $below };
-    (@over [$below:ty] $c:ty, $q:ty, $d:ty; $next:ty $(, $wider:ty)*) => {
-        rungs!(@over [Over<Chat<$c, $q, $next, $d>, $below>] $c, $q, $d; $($wider),*)
+    (@over [$below:ty] $c:ty, $q:ty, $d:ty; ($next:ty, $own:expr) $(, ($wider:ty, $owns:expr))*) => {
+        rungs!(
+            @over [Among<{ $own }, Chat<$c, $q, $next, $d>, $below>] $c, $q, $d;
+            $(($wider, $owns)),*
+        )
     };
 }
 
@@ -133,10 +136,10 @@ impl WorkerFactory for MetalWorkerFactory {
         .with_context(|| format!("parsing {}", path.display()))?;
         let gpu = Gpu::system().context("no Metal 4")?;
         macro_rules! serve {
-            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
-                type Model = rungs!(Chain, $c, $q, $d; $narrowest $(, $wider)*);
-                type Drawn = rungs!(Chain, $c, $q, $d; $drawn);
-                type Penalized = rungs!(Rung, $c, $q, $d; $penalized);
+            ($c:ty, $q:ty, $d:ty; ($narrowest:ty, $own:expr) $(, ($wider:ty, $owns:expr))*; $drawn:ty; $penalized:ty) => {{
+                type Model = rungs!(Chain, $c, $q, $d; ($narrowest, $own) $(, ($wider, $owns))*);
+                type Drawn = rungs!(Chain, $c, $q, $d; ($drawn, true));
+                type Penalized = rungs!(Rung, $c, $q, $d; ($penalized, true));
                 // The rungs that score the row they sample: one row, sampled each way.
                 type Largest = Rung<ChatScored<$c, $q, $narrowest, $d>>;
                 type Draws = Rung<ChatScored<$c, $q, $drawn, $d>>;
@@ -159,7 +162,7 @@ impl WorkerFactory for MetalWorkerFactory {
 
     /// A block is a page of the pool, the same at every point of Metal's workload.
     fn required_block_size(&self) -> Option<KvBlockTokens> {
-        KvBlockTokens::new(<Step<1, 1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize)
+        KvBlockTokens::new(<Step<1, 1, 1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize)
     }
 
     /// A step's output ends in the sample of its sampled row: its largest logit, or a draw

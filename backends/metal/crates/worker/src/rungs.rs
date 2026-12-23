@@ -33,11 +33,11 @@ use scratchy_target_metal_kernels::sampling::{
     RECORD_UNIFORM,
 };
 use scratchy_target_metal_kernels::state::{
-    BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, Sampling, SamplingFacts,
-    SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
+    Blocks, BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, Sampling,
+    SamplingFacts, SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{
-    Device, Holds, Inference, Key, LIVE_COVER, Placed, Stored, Value, Workload,
+    Device, Holds, Inference, Key, LIVE_COVER, Placed, Stored, Value, Workload, reached_cover,
 };
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
@@ -120,9 +120,10 @@ impl Draw {
     }
 }
 
-/// A rung, as the rows of its step: the one a count of rows is first run on.
+/// A rung, as the rows of its step and the rows of its sequence the step reaches: the one a
+/// count of rows is first run on.
 #[derive(Clone, Copy)]
-pub struct Width(usize);
+pub struct Width(usize, usize);
 
 /// The slot of a row a step runs and writes nowhere: the kernels' write-skip, a row whose key
 /// is the one the sequence's store holds (`shaders/rope.metal`, `shaders/attention.metal`).
@@ -149,10 +150,17 @@ impl<'s> Rows<'s> {
     }
 
     /// The rung of the first step that runs them, as Metal's workload covers their count
-    /// (`LIVE_COVER`). A rung wider than them runs rows beside them too.
-    fn first(&self) -> Width {
+    /// (`LIVE_COVER`) and the rows of their sequence that step reaches, through its last
+    /// (`reached_cover`), of the `every` a sequence may hold. A rung wider than them runs
+    /// rows beside them too.
+    fn first(&self, every: usize) -> Width {
         let count = self.tokens.len().min(LIVE_COVER.len() - 1);
-        Width(LIVE_COVER[count] as usize)
+        let step = LIVE_COVER[count] as usize;
+        // Of the rows the step runs beside these, those before them are the sequence's.
+        let before = (step - count.min(step)).min(self.position as usize);
+        let reached = self.position as usize - before + step;
+        let reached = reached_cover(step as u64, reached as u64, every as u64);
+        Width(step, reached as usize)
     }
 
     /// Of the rows a step of `step` rows runs beside these, how many are the sequence's
@@ -204,6 +212,8 @@ impl Sampled {
 pub trait Paged: Inference {
     /// The rows a step runs: the first so many of those its point holds.
     const ROWS: usize;
+    /// The rows of its sequence a step reaches: through the last it runs.
+    const REACHED: usize;
     /// The size of an element of its activations.
     const ELEM: usize;
 
@@ -248,6 +258,7 @@ where
     for<'r> I::Returned<'r>: Answered,
 {
     const ROWS: usize = <I::Point as Workload>::LIVE as usize;
+    const REACHED: usize = <I::Point as Workload>::REACHED as usize;
     const ELEM: usize = size_of::<<I::Woven as KvFacts>::Act>();
 
     /// A step's tokens reach the device from the host copied, 4 bytes a row: but for a step
@@ -304,7 +315,10 @@ where
             *slot = rows.pages[(at / page_rows) as usize] as u32 * page_rows + at % page_rows;
         }
         let blocks = AsMut::<BlocksHeld<I::Woven>>::as_mut(held);
-        let table = &mut blocks.write_pages_table()[..(first + step).div_ceil(page_rows) as usize];
+        // The pages the step's launches cover are those its point reaches: a step that
+        // names a page past them is at no rung of its own.
+        let reached = &mut blocks.write_pages_table()[..<Blocks<I::Woven>>::LIVE as usize];
+        let table = &mut reached[..(first + step).div_ceil(page_rows) as usize];
         let mut last = 0;
         for (entry, page) in table.iter_mut().zip(rows.pages) {
             *entry = *page as u32;
@@ -694,8 +708,9 @@ pub trait Rungs: Sized {
     /// What every rung keeps from step to step.
     type Kept;
 
-    /// The rows of the widest rung's step.
+    /// The rows of the widest rung's step, and the rows of its sequence that step reaches.
     const WIDEST: usize;
+    const REACHES: usize;
     /// The size of the largest region among the rungs'.
     const REGION: Bytes;
     /// The size of what is kept: the pool's.
@@ -721,8 +736,8 @@ pub trait Rungs: Sized {
     /// Hold every rung on `gpu`.
     fn hold(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure>;
 
-    /// One step of the rung of `width` rows, whose last rows are `rows`, and the token it
-    /// sampled at the last of them.
+    /// One step of the rung `width`, whose last rows are `rows`, and the token it sampled at
+    /// the last of them.
     fn step_of<M: Widest>(
         &mut self,
         width: Width,
@@ -741,7 +756,7 @@ pub trait Rungs: Sized {
     ) -> Result<Option<Sampled>, Failure> {
         let mut sampled = None;
         while !rows.tokens.is_empty() {
-            let width = rows.first();
+            let width = rows.first(Self::SEQUENCE_ROWS);
             let (step, rest) = rows.split_at(width.0.min(rows.tokens.len()));
             sampled = Some(self.step_of(width, on, step)?);
             rows = rest;
@@ -756,6 +771,7 @@ impl<I: Paged> Rungs for Rung<I> {
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REACHES: usize = I::REACHED;
     const REGION: Bytes = <I as Holds<I::Region>>::BYTES;
     const KEPT: Bytes = I::KEPT;
     const SEQUENCES: usize = <I::Point as Workload>::SEQUENCES as usize;
@@ -806,7 +822,7 @@ impl<I: Paged> Rungs for Rung<I> {
 /// use scratchy_target_metal_worker::{Rung, Scoring};
 ///
 /// fn scores<R: Scoring>() {}
-/// scores::<Rung<ChatScored<Smollm2_135m, Dense, Step<1, 1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// scores::<Rung<ChatScored<Smollm2_135m, Dense, Step<1, 1, 1, 128, 2048, 0, 0>, AppleGpu<17, false>>>>();
 /// ```
 ///
 /// A request that asks for scores is not run on an inference whose output returns none:
@@ -820,7 +836,7 @@ impl<I: Paged> Rungs for Rung<I> {
 /// use scratchy_target_metal_worker::{Rung, Scoring};
 ///
 /// fn scores<R: Scoring>() {}
-/// scores::<Rung<Chat<Smollm2_135m, Dense, Step<1, 1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// scores::<Rung<Chat<Smollm2_135m, Dense, Step<1, 1, 1, 128, 2048, 0, 0>, AppleGpu<17, false>>>>();
 /// ```
 pub trait Scoring: Rungs {
     /// What a request that asks for `top` logprobs is answered of the last step.
@@ -842,6 +858,7 @@ impl<I: Fed> Rungs for Chain<I> {
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REACHES: usize = <Rung<I> as Rungs>::REACHES;
     const REGION: Bytes = <Rung<I> as Rungs>::REGION;
     const KEPT: Bytes = I::KEPT;
     const SEQUENCES: usize = <Rung<I> as Rungs>::SEQUENCES;
@@ -879,8 +896,29 @@ impl<I: Fed> Rungs for Chain<I> {
     }
 }
 
-/// A rung over the narrower ones of the same model: it runs the steps of its own rows, and
-/// they run the others.
+/// The rungs of a model with the rung at `I` among them, where `OWN` says its point is one
+/// of its own, and else those below alone: a rung of the rows a step reaches that is no
+/// fewer than a sequence may hold is the rung at those.
+pub type Among<const OWN: bool, I, Below> = <Own<OWN> as Either<I, Below>>::Is;
+
+/// Whether a point is one of its own.
+pub struct Own<const OWN: bool>;
+
+/// The rungs with the rung at `I` over `Below`, or `Below` alone.
+pub trait Either<I, Below> {
+    type Is;
+}
+
+impl<I: Inference, Below> Either<I, Below> for Own<true> {
+    type Is = Over<I, Below>;
+}
+
+impl<I, Below> Either<I, Below> for Own<false> {
+    type Is = Below;
+}
+
+/// A rung over the narrower ones of the same model: it runs the steps of its own rows and
+/// reach, and they run the others.
 pub struct Over<I: Inference, Below> {
     rung: Rung<I>,
     below: Below,
@@ -895,6 +933,7 @@ where
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REACHES: usize = I::REACHED;
     const REGION: Bytes = <Rung<I> as Rungs>::REGION.or_more(Below::REGION);
     const KEPT: Bytes = Below::KEPT;
     const SEQUENCES: usize = Below::SEQUENCES;
@@ -929,11 +968,12 @@ where
     ) -> Result<Sampled, Failure> {
         const {
             assert!(
-                I::ROWS > Below::WIDEST,
-                "a rung is wider than those below it"
+                I::ROWS > Below::WIDEST
+                    || (I::ROWS == Below::WIDEST && I::REACHED > Below::REACHES),
+                "a rung is wider than those below it, or as wide and reaches further"
             )
         };
-        match width.0 == I::ROWS {
+        match (width.0, width.1) == (I::ROWS, I::REACHED) {
             true => self.rung.step(on, rows),
             false => self.below.step_of(width, on, rows),
         }
@@ -1137,7 +1177,7 @@ mod tests {
         let config: serde_json::Value = serde_json::from_slice(&config).expect("JSON");
         let gpu = Gpu::system().expect("a Metal 4 GPU");
         macro_rules! at {
-            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
+            ($c:ty, $q:ty, $d:ty; ($narrowest:ty, $own:expr) $(, ($wider:ty, $owns:expr))*; $drawn:ty; $penalized:ty) => {{
                 type I = Chat<$c, $q, $narrowest, $d>;
                 if gpu.is::<$d>() && <I as Inference>::is(&config) {
                     let files = crate::factory::files(&dir).expect("the checkpoint's files");
@@ -1156,7 +1196,7 @@ mod tests {
         let config: serde_json::Value = serde_json::from_slice(&config).expect("JSON");
         let gpu = Gpu::system().expect("a Metal 4 GPU");
         macro_rules! at {
-            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
+            ($c:ty, $q:ty, $d:ty; ($narrowest:ty, $own:expr) $(, ($wider:ty, $owns:expr))*; $drawn:ty; $penalized:ty) => {{
                 type I = Chat<$c, $q, $narrowest, $d>;
                 type Drawn = Chat<$c, $q, $drawn, $d>;
                 if gpu.is::<$d>() && <I as Inference>::is(&config) {
@@ -1179,7 +1219,47 @@ mod tests {
             prompt: &[],
             generated: &[],
         };
-        rows.first().0
+        rows.first(usize::MAX).0
+    }
+
+    /// The rows of its sequence that step is at, of the `every` a sequence may hold.
+    fn reached(count: usize, position: u32, every: usize) -> usize {
+        let tokens = vec![OTHER; count];
+        let rows = Rows {
+            tokens: &tokens,
+            position,
+            pages: &[],
+            draw: Draw::of(&SamplingParams::default()),
+            prompt: &[],
+            generated: &[],
+        };
+        rows.first(every).1
+    }
+
+    /// A step is at the narrowest rung of the rows it reaches that holds them: through the
+    /// last row it runs, which is past the last of its own where its rung is wider than
+    /// they and the sequence holds too few before them. Past the last rung, and at a step
+    /// of too few rows to have one, it is at every row a sequence may hold.
+    #[test]
+    fn a_step_is_at_the_rung_of_the_rows_it_reaches() {
+        let every = 131_072;
+        // Forty-three rows at a sequence's start: 64 rows run, 64 reached.
+        assert_eq!(reached(43, 0, every), 64);
+        assert_eq!(reached(43, 32, every), 1024);
+        // Eleven rows after 6,000: 16 run, five of them held before, through row 6,011.
+        assert_eq!(reached(11, 6000, every), 16_384);
+        assert_eq!(reached(11, 1000, every), 1024);
+        assert_eq!(reached(11, 1020, every), 16_384);
+        assert_eq!(reached(11, 20_000, every), every);
+        // Six hundred rows after six hundred: 1,024 run, through row 1,200.
+        assert_eq!(reached(600, 600, every), 16_384);
+        assert_eq!(reached(600, 0, every), 1024);
+        // A step of fewer than 16 rows has no rung of it.
+        assert_eq!(reached(5, 32, every), every);
+        assert_eq!(reached(1, 0, every), every);
+        // A rung no fewer than a sequence may hold is those.
+        assert_eq!(reached(11, 6000, 8192), 8192);
+        assert_eq!(reached(43, 32, 512), 512);
     }
 
     /// Rows that are no rung's count run on the rung Metal's workload covers them with,

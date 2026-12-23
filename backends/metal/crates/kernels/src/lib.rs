@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Metal's kernels: the device they run on, and each kernel of `shaders/` as a `kernel!`
 //! declaration, one module per shader.
+//!
+//! A point of the workload reaches no fewer rows of its sequence than it runs: here 64 rows
+//! run of 1,024 reached.
+//!
+//! ```
+//! use scratchy_target_metal_kernels::{Step, Workload};
+//! const _: u64 = <Step<64, 64, 1, 128, 1024, 0, 0> as Workload>::REACHED;
+//! ```
+//!
+//! A point that runs 64 rows and reaches 32 is no step, and does not build:
+//!
+//! ```compile_fail,E0080
+//! use scratchy_target_metal_kernels::{Step, Workload};
+//! const _: u64 = <Step<64, 64, 1, 128, 32, 0, 0> as Workload>::REACHED;
+//! ```
 
 mod affine;
 pub mod argmax;
@@ -55,6 +70,16 @@ scratchy_inference_macros::device! {
 // those rows a step runs: only how far a launch's grid goes reads it, so a count of rows
 // runs the kernels of the rung that holds it, whichever of `LIVE`'s rungs it runs at. Those
 // double: a count is one step of fewer than twice its rows.
+//
+// `REACHED` is the rows of its sequence a step reaches: through the last row it runs. Only
+// how far the grid of a launch over a sequence's pages goes reads it (the launches that
+// stage a sequence's keys and values for a step of many rows, and rotate them), so such a
+// launch runs over the pages a step reaches and not over all a sequence may hold. A step of
+// 16 rows or more is at a rung of it, or at as many rows as a sequence may hold; a step of
+// fewer launches nothing over a sequence's pages, and is at as many as it may hold. The
+// rungs are set by hand, 16 times apart from the narrowest step that stages a sequence's
+// pages: each is an instantiation more of every such step of no more rows than it, and a
+// launch over a page no row of the step reaches costs on the order of a microsecond.
 scratchy_inference_macros::workload! {
     Step {
         TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096],
@@ -62,6 +87,7 @@ scratchy_inference_macros::workload! {
             of TOKENS cover FewestRows,
         SEQUENCES,
         SEQUENCE_PAGES,
+        REACHED: [64, 1024, 16384] over LIVE from 16 cover FewestRows,
         DRAWN: [0, 1],
         PENALIZED: [0, 1],
         PAGE_ROWS = 16,

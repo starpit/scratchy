@@ -328,7 +328,7 @@ const _: () = {
 };
 
 /// The embedding's rows at one token a step, as the forward's first add reads them.
-type Embedded = EmbedY<Weave<Step<1, 1, 1, 128, 0, 0>>, Table, Table, Absent, Absent>;
+type Embedded = EmbedY<Weave<Step<1, 1, 1, 128, 2048, 0, 0>>, Table, Table, Absent, Absent>;
 
 // A row program reads rows a step computed. The add of the embedded rows is the fused
 // kernel's at any count of rows, as it is on main's tape: exactly one at that use too.
@@ -622,13 +622,13 @@ impl Value for Mlp {
 /// The embedding gathers a row of 576 a token of the step, of the table's element.
 #[test]
 fn embed_gathers_the_tables_rows() {
-    type Ids = Weave<Step<1, 1, 1, 128, 0, 0>>;
+    type Ids = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
     type Y = EmbedY<Ids, Table, Table, Absent, Absent>;
     assert_eq!(
         (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
         (1, 576)
     );
-    type Wide = EmbedY<Weave<Step<64, 64, 1, 128, 0, 0>>, Table, Table, Absent, Absent>;
+    type Wide = EmbedY<Weave<Step<64, 64, 1, 128, 2048, 0, 0>>, Table, Table, Absent, Absent>;
     assert_eq!(<Wide as Value>::ROWS.get(), 64);
     type Use = Embed<Ids, Table, Table, Absent, Absent, Y, D>;
     baked::<Use>();
@@ -861,6 +861,7 @@ impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W>
     const LIVE: u64 = W::LIVE;
     const SEQUENCES: u64 = W::SEQUENCES;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
+    const REACHED: u64 = W::REACHED;
     const PAGE_ROWS: u64 = W::PAGE_ROWS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::SamplingFacts for Weave<W> {
@@ -880,7 +881,7 @@ impl<W: Workload> scratchy_target_metal_kernels::state::KvFacts for Weave<W> {
 }
 
 /// Eight rows of one sequence, as main runs it: pages of 16 rows, 128 pages a sequence.
-type Woven = Weave<Step<8, 8, 1, 128, 0, 0>>;
+type Woven = Weave<Step<8, 8, 1, 128, 2048, 0, 0>>;
 
 /// A step of eight rows: each projection's output.
 struct Rows8<const COLS: u64, E>(std::marker::PhantomData<E>);
@@ -954,7 +955,7 @@ impl<const COLS: u64> Value for Row<COLS> {
 #[test]
 fn one_row_is_roped_written_and_attended_in_two_launches() {
     // One row of one sequence.
-    type Woven = Weave<Step<1, 1, 1, 128, 0, 0>>;
+    type Woven = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
     // Type parameters: the state, the raw keys, the positions, the rope table, the raw values,
     // the slots, the queries and the blocks; then the output and the partials.
     type Q = Row<576>;
@@ -1040,13 +1041,13 @@ impl<const ROWS: u64, const COLS: u64> Value for Rows<ROWS, COLS> {
 /// the blocks; then the roped queries and keys, the output and the partials.
 type RowsUse<const ROWS: u64, const SEQUENCES: u64> = AttentionDecodeRows<
     Rows<ROWS, 576>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rotary,
     Rows<ROWS, 192>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rows<ROWS, 192>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rows<ROWS, 576>,
     Rows<ROWS, 192>,
     Rows<ROWS, 576>,
@@ -1245,13 +1246,13 @@ const _: () = {
 /// `GEN`. Type parameters as the rows attention's, the scratch being the roped keys.
 type PrefillUse<const ROWS: u64, const SEQUENCES: u64, const GEN: u32> = AttentionPrefillNax<
     Rows<ROWS, 576>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rotary,
     Rows<ROWS, 192>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rows<ROWS, 192>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
-    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
+    Weave<Step<ROWS, ROWS, SEQUENCES, 128, 2048, 0, 0>>,
     Rows<ROWS, 576>,
     Rows<ROWS, 192>,
     Rows<ROWS, 576>,
@@ -1263,10 +1264,11 @@ type PrefillUse<const ROWS: u64, const SEQUENCES: u64, const GEN: u32> = Attenti
 /// pages a sequence: the rows roped and appended, the stored keys and values staged from their
 /// codes, the keys roped once into a scratch, and the matrix unit's attention. Main bakes the
 /// staging's and the roping's page extents as placeholders and sets them each step to the
-/// pages the sequence holds; here they are the pages a sequence may hold.
+/// pages the sequence holds; here they are the pages of the rows the step's point reaches,
+/// which are all a sequence may hold at this one.
 #[test]
 fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
-    type W = Weave<Step<512, 512, 1, 128, 0, 0>>;
+    type W = Weave<Step<512, 512, 1, 128, 2048, 0, 0>>;
     type Q = Rows<512, 576>;
     type K = Rows<512, 192>;
     type Roped = AttentionPrefillNaxRoped<Q, W, Rotary, K, W, K, W, W>;
@@ -1390,6 +1392,55 @@ fn a_chunk_of_one_sequence_is_attended_in_five_launches() {
     );
 }
 
+/// A step that reaches fewer rows of its sequence than the sequence may hold stages and
+/// ropes the pages of those rows alone: the launches over a sequence's pages go as far as
+/// the step reaches, and are the same kernels built from the same constants.
+#[test]
+fn a_step_stages_and_ropes_the_pages_it_reaches() {
+    type Whole = Weave<Step<512, 512, 1, 128, 2048, 0, 0>>;
+    type Reaches = Weave<Step<512, 512, 1, 128, 1024, 0, 0>>;
+    type Q = Rows<512, 576>;
+    type K = Rows<512, 192>;
+    type Roped<W> = AttentionPrefillNaxRoped<Q, W, Rotary, K, W, K, W, W>;
+    type StagedKeys<W> = AttentionPrefillNaxThen<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped<W>, D>;
+    type StagedValues<W> =
+        AttentionPrefillNaxThen3<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped<W>, D>;
+    type RopedOnce<W> = AttentionPrefillNaxThen4<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped<W>, D>;
+    type Attended<W> = AttentionPrefillNaxThen5<Q, W, Rotary, K, W, K, W, W, Q, K, Q, Roped<W>, D>;
+    // 1,024 rows are 64 pages of the 128.
+    assert_eq!(
+        <StagedKeys<Reaches> as Kernel>::GRID.instances(),
+        [64, 3, 1]
+    );
+    assert_eq!(
+        <StagedValues<Reaches> as Kernel>::GRID.instances(),
+        [64, 3, 1]
+    );
+    assert_eq!(
+        <RopedOnce<Reaches> as Kernel>::GRID.instances(),
+        [24, 64, 1]
+    );
+    assert_eq!(<StagedKeys<Whole> as Kernel>::GRID.instances(), [128, 3, 1]);
+    assert_eq!(<RopedOnce<Whole> as Kernel>::GRID.instances(), [24, 128, 1]);
+    // Nothing else of them reads how far the step reaches.
+    assert!(<StagedKeys<Reaches> as Kernel>::KEY.same(&<StagedKeys<Whole> as Kernel>::KEY));
+    assert!(<StagedValues<Reaches> as Kernel>::KEY.same(&<StagedValues<Whole> as Kernel>::KEY));
+    assert!(<RopedOnce<Reaches> as Kernel>::KEY.same(&<RopedOnce<Whole> as Kernel>::KEY));
+    assert!(<Attended<Reaches> as Kernel>::KEY.same(&<Attended<Whole> as Kernel>::KEY));
+    assert_eq!(
+        <StagedKeys<Reaches> as Kernel>::GRID.lanes(),
+        <StagedKeys<Whole> as Kernel>::GRID.lanes()
+    );
+    assert_eq!(
+        <Attended<Reaches> as Kernel>::GRID.instances(),
+        <Attended<Whole> as Kernel>::GRID.instances()
+    );
+    assert_eq!(
+        <Roped<Reaches> as Value>::ROWS.get(),
+        <Roped<Whole> as Value>::ROWS.get()
+    );
+}
+
 /// Which steps the prefill attention claims: more rows than the rows attention takes whatever
 /// their sequences, of one sequence, on a chip with the matrix unit. Each step of this workload
 /// that some attention claims is claimed by one.
@@ -1422,7 +1473,7 @@ impl<const ROWS: u64> Value for Logits<ROWS> {
 /// group of 1024 threads a row, as main encodes it after the forward.
 #[test]
 fn a_step_that_samples_every_row_is_one_argmax() {
-    type Sampled = Weave<Step<1, 1, 1, 128, 0, 0>>;
+    type Sampled = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
     type Tokens = ArgmaxTokens<Logits<1>, Sampled>;
     type Use = Argmax<Logits<1>, Sampled, Tokens, D>;
     baked::<Use>();
@@ -1451,7 +1502,7 @@ fn a_step_that_samples_every_row_is_one_argmax() {
     const {
         assert!(<Use as Kernel>::REQUIRES);
         // Four sequences of a row each sample every row too; eight rows of one do not.
-        type Four = Weave<Step<4, 4, 4, 128, 0, 0>>;
+        type Four = Weave<Step<4, 4, 4, 128, 2048, 0, 0>>;
         type FourTokens = ArgmaxTokens<Logits<4>, Four>;
         assert!(<Argmax<Logits<4>, Four, FourTokens, D> as Kernel>::REQUIRES);
         assert!(
@@ -1492,7 +1543,7 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
         (<Then as Kernel>::KEY.library, <Then as Kernel>::KEY.symbol),
         ("argmax", "argmax_bf16")
     );
-    type Alone = Argmax<Logits<1>, Weave<Step<1, 1, 1, 128, 0, 0>>, Tokens, D>;
+    type Alone = Argmax<Logits<1>, Weave<Step<1, 1, 1, 128, 2048, 0, 0>>, Tokens, D>;
     baked::<Alone>();
     assert_eq!(<Then as Kernel>::KEY.uints, <Alone as Kernel>::KEY.uints);
     assert_eq!(<Then as Kernel>::KEY.ints, <Alone as Kernel>::KEY.ints);
@@ -1540,7 +1591,7 @@ macro_rules! stage {
 /// the 32 slices the last has lanes for, a group a slice; the last runs a group a row.
 #[test]
 fn a_drawn_row_is_the_argmax_then_the_samplers_six_launches() {
-    type Point = Weave<Step<1, 1, 1, 128, 1, 0>>;
+    type Point = Weave<Step<1, 1, 1, 128, 2048, 1, 0>>;
     type Tokens = DrawnTokens<Logits<1>, Point>;
     type Probs = DrawnProbs<Logits<1>, Point>;
     type Partials = DrawnPartials<Logits<1>, Point>;
@@ -1619,7 +1670,7 @@ fn a_drawn_row_is_the_argmax_then_the_samplers_six_launches() {
         // The row is not `argmax`'s alone here, and a step that draws none is not this
         // kernel's.
         assert!(!<Argmax<Logits<1>, Point, Tokens, D> as Kernel>::REQUIRES);
-        type Largest = Weave<Step<1, 1, 1, 128, 0, 0>>;
+        type Largest = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
         assert!(
             !<Drawn<
                 Logits<1>,
@@ -1640,7 +1691,7 @@ fn a_drawn_row_is_the_argmax_then_the_samplers_six_launches() {
 /// are swapped to the front, `argmax` reads them there, and so does the sampler.
 #[test]
 fn a_drawn_row_of_a_wider_step_is_read_where_it_is_gathered() {
-    type Point = Weave<Step<8, 8, 1, 128, 1, 0>>;
+    type Point = Weave<Step<8, 8, 1, 128, 2048, 1, 0>>;
     type Tokens = DrawnSampledRowsTokens<Logits<8>, Point>;
     type Gathered = DrawnSampledRowsGathered<Logits<8>, Point>;
     type Probs = DrawnSampledRowsProbs<Logits<8>, Point>;
@@ -1733,9 +1784,9 @@ fn a_drawn_row_of_a_wider_step_is_read_where_it_is_gathered() {
 /// of each history. Only a point whose penalties read a history counts one.
 #[test]
 fn what_the_sampler_reads_of_a_point_is_fixed_by_it() {
-    type Largest = Weave<Step<1, 1, 1, 128, 0, 0>>;
-    type Drew = Weave<Step<1, 1, 1, 128, 1, 0>>;
-    type Penalized = Weave<Step<1, 1, 1, 128, 1, 1>>;
+    type Largest = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
+    type Drew = Weave<Step<1, 1, 1, 128, 2048, 1, 0>>;
+    type Penalized = Weave<Step<1, 1, 1, 128, 2048, 1, 1>>;
     let entries = |entry: fn(u64) -> u64| [entry(0), entry(1), entry(2), entry(3)];
     assert_eq!(entries(SamplingConsts::<Largest>::entry), [32, 0, 0, 0]);
     assert_eq!(entries(SamplingConsts::<Drew>::entry), [32, 1, 0, 0]);
@@ -1917,7 +1968,7 @@ mod affine {
     /// bytes a row of 2048 entries.
     #[test]
     fn the_embedding_gathers_rows_of_codes() {
-        type Ids = Weave<Step<1, 1, 1, 128, 0, 0>>;
+        type Ids = Weave<Step<1, 1, 1, 128, 2048, 0, 0>>;
         type Table = Of<{ C::VOCAB_SIZE }, { C::HIDDEN_SIZE }, Act>;
         type TableCodes = Codes<256, { C::VOCAB_SIZE }>;
         type TableGroups = Groups<32, { C::VOCAB_SIZE }>;

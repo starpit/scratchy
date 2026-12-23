@@ -12,6 +12,7 @@
 //!     const LIVE: u64 = 8;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
+//!     const REACHED: u64 = 128 * 16;
 //!     const PAGE_ROWS: u64 = 16;
 //! }
 //! fn step(blocks: &mut BlocksHeld<At>) {
@@ -29,6 +30,7 @@
 //!     const LIVE: u64 = 8;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
+//!     const REACHED: u64 = 128 * 16;
 //!     const PAGE_ROWS: u64 = 16;
 //! }
 //! fn step(blocks: &mut BlocksHeld<At>) {
@@ -348,6 +350,7 @@ mod tests {
         const LIVE: u64 = W::LIVE;
         const SEQUENCES: u64 = W::SEQUENCES;
         const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
+        const REACHED: u64 = W::REACHED;
         const PAGE_ROWS: u64 = W::PAGE_ROWS;
     }
 
@@ -365,7 +368,7 @@ mod tests {
     fn the_host_writes_a_steps_values_where_they_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
         let mut blocks =
-            BlocksHeld::<At<Step<8, 8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+            BlocksHeld::<At<Step<8, 8, 2, 128, 2048, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(blocks.write_used_rows().len(), 2);
         assert_eq!(blocks.write_pages_table().len(), 2 * 128);
         assert_eq!(blocks.write_spans_ids().len(), 128 * 16);
@@ -381,11 +384,14 @@ mod tests {
     #[test]
     fn a_steps_bounds_are_placed_when_its_blocks_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
-        let mut one = BlocksHeld::<At<Step<8, 8, 1, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut one =
+            BlocksHeld::<At<Step<8, 8, 1, 128, 2048, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut one), [0, 8]);
-        let mut each = BlocksHeld::<At<Step<8, 8, 8, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut each =
+            BlocksHeld::<At<Step<8, 8, 8, 128, 2048, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut each), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut lanes = BlocksHeld::<At<Step<8, 8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut lanes =
+            BlocksHeld::<At<Step<8, 8, 2, 128, 2048, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut lanes), [0, 4, 8]);
     }
 }

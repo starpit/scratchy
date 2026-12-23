@@ -70,6 +70,7 @@ impl BlocksFacts for Llama {
     const LIVE: u64 = 8;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
+    const REACHED: u64 = 128 * 16;
     const PAGE_ROWS: u64 = 16;
 }
 impl SeatsFacts for Llama {
@@ -369,6 +370,7 @@ impl BlocksFacts for Two {
     const LIVE: u64 = 2;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
+    const REACHED: u64 = 128 * 16;
     const PAGE_ROWS: u64 = 16;
 }
 

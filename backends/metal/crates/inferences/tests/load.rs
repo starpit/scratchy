@@ -20,7 +20,7 @@ use scratchy_target_metal_kernels::{AppleGpu, Layered, Step};
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
 type Held = Weights<C, Dense, D>;
-type At = Chat<C, Dense, Step<1, 1, 1, 128, 0, 0>, D>;
+type At = Chat<C, Dense, Step<1, 1, 1, 128, 2048, 0, 0>, D>;
 
 const REPO: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
 

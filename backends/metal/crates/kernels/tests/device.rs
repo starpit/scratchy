@@ -2,7 +2,8 @@
 //! `device!` and `workload!`: the Metal device's facts, and its workload's.
 
 use scratchy_target_metal_kernels::{
-    AppleGpu, Device, LIVE_COVER, LIVE_RUNGS, Step, TOKENS_RUNGS, Workload,
+    AppleGpu, Device, LIVE_COVER, LIVE_RUNGS, REACHED_RUNGS, Step, TOKENS_RUNGS, Workload,
+    reached_cover,
 };
 
 /// A simdgroup is 32 lanes and a threadgroup at most 1024 threads, on every chip.
@@ -43,11 +44,11 @@ const _: () = {
 /// step's kernels are those of its rung of rows, one of the nine main bakes a tape at; the
 /// rows it runs of them double, from one row to the widest rung, so each lies in a rung.
 const _: () = {
-    assert!(<Step<64, 16, 1, 128, 0, 0> as Workload>::TOKENS == 64);
-    assert!(<Step<64, 16, 1, 128, 0, 0> as Workload>::LIVE == 16);
-    assert!(<Step<64, 64, 1, 128, 0, 0> as Workload>::SEQUENCES == 1);
-    assert!(<Step<64, 64, 1, 128, 0, 0> as Workload>::SEQUENCE_PAGES == 128);
-    assert!(<Step<64, 64, 1, 128, 0, 0> as Workload>::PAGE_ROWS == 16);
+    assert!(<Step<64, 16, 1, 128, 2048, 0, 0> as Workload>::TOKENS == 64);
+    assert!(<Step<64, 16, 1, 128, 2048, 0, 0> as Workload>::LIVE == 16);
+    assert!(<Step<64, 64, 1, 128, 2048, 0, 0> as Workload>::SEQUENCES == 1);
+    assert!(<Step<64, 64, 1, 128, 2048, 0, 0> as Workload>::SEQUENCE_PAGES == 128);
+    assert!(<Step<64, 64, 1, 128, 2048, 0, 0> as Workload>::PAGE_ROWS == 16);
     let main = [1, 2, 4, 8, 64, 512, 1024, 2048, 4096];
     assert!(TOKENS_RUNGS.len() == main.len());
     let mut rung = 0;
@@ -63,4 +64,24 @@ const _: () = {
     }
     // A count of rows is one step, of the narrowest rung of rows run that holds it.
     assert!(LIVE_COVER[11] == 16 && LIVE_COVER[16] == 16 && LIVE_COVER[17] == 32);
+    // A step of 16 rows or more is at the narrowest rung of the rows it reaches that holds
+    // them and its own, short of every row there is to reach; any other step is at those.
+    assert!(REACHED_RUNGS.len() == 3 && REACHED_RUNGS[0] == 64);
+    assert!(REACHED_RUNGS[1] == 1024 && REACHED_RUNGS[2] == 16_384);
+    assert!(reached_cover(64, 64, 131_072) == 64);
+    assert!(reached_cover(64, 65, 131_072) == 1024);
+    assert!(reached_cover(128, 128, 131_072) == 1024);
+    assert!(reached_cover(16, 1025, 131_072) == 16_384);
+    assert!(reached_cover(2048, 2048, 131_072) == 16_384);
+    assert!(reached_cover(16, 16_385, 131_072) == 131_072);
+    assert!(reached_cover(64, 65, 512) == 512);
+    assert!(reached_cover(8, 8, 131_072) == 131_072);
+};
+
+/// The rows a step reaches are a fact of its point, and what is kept from step to step is
+/// held at one point whatever a step reaches.
+const _: () = {
+    assert!(<Step<64, 16, 1, 128, 1024, 0, 0> as Workload>::REACHED == 1024);
+    assert!(<<Step<64, 16, 1, 128, 1024, 0, 0> as Workload>::Kept as Workload>::REACHED == 64);
+    assert!(<<Step<64, 16, 1, 128, 2048, 0, 0> as Workload>::Kept as Workload>::REACHED == 64);
 };

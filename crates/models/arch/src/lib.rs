@@ -91,9 +91,11 @@ pub mod state {
     // rows from `bounds[s]` to `bounds[s + 1]`). A step is exactly its point, so the rows it
     // runs are its sequences' in equal shares and the point fixes `bounds`: they end at the
     // last row the step runs, at every step. `spans` marks, a row of a lone sequence, the span it attends
-    // within: its first row and one, or zero where it attends every row.
+    // within: its first row and one, or zero where it attends every row. Of the pages a
+    // sequence may hold, a step reaches the first so many: those of the rows it reaches.
     scratchy_inference_macros::state! {
         Blocks: Step {
+            live: (reached + page_rows - 1) / page_rows of sequence_pages,
             parts: {
                 pages: [sequences, sequence_pages],
                 used: [sequences],

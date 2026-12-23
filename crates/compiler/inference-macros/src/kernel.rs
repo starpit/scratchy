@@ -81,7 +81,9 @@
 //!   Nothing else a kernel states reads the rows a step runs: its symbol, its constants and
 //!   whether it claims a use are of the rows its values have. A value written from no
 //!   value's rows states whose it runs in its shape: `y = [s.ids[0], n] of elem(t) live s`,
-//!   `s` a state of a kind that says how many of its rows a step runs.
+//!   `s` a state of a kind that says how many of its rows a step runs. An axis may cover a
+//!   state instead, `live: [s]`, of a kind that says how many a step runs of how many
+//!   (`state!`'s `live: <n> of <m>`): it launches the instances that cover the first `n`.
 //! - **`holds`**, optional, of a launch: a law of its grid, which a build that launches the
 //!   kernel where it is false fails by. It alone reads the rows a step runs, `live(x)`, and
 //!   `blocks.bounds(n)`, entry `n` of a part of a step's value its point fixes: `holds:
@@ -2346,6 +2348,15 @@ fn expand_stage(
         .map(|(e, live)| {
             let every = decl.expr(stage, e)?;
             match live {
+                // A state's: as many as cover what a step reaches of it.
+                Some(of) if decl.operand(of) == Some(Operand::State) => {
+                    let state = decl.state(of)?;
+                    let (ty, _) = decl.generic(&state.operand, Operand::State)?;
+                    let kind = &state.kind;
+                    Ok(quote! {
+                        ((#every) * <#kind<#ty>>::LIVE).div_ceil(<#kind<#ty>>::LIVE_OF)
+                    })
+                }
                 Some(of) => {
                     let ty = decl.value(of)?;
                     Ok(quote! {
