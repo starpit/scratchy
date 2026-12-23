@@ -12,7 +12,7 @@ use scratchy_target_metal_kernels::state::{
     KvWindowValuesScales, KvWindowValuesStaged, LatentFacts, LatentRowHigh, LatentRowLow,
     LatentStores, PositionsAt, PositionsFacts, RecurrentConvCheckpoints, RecurrentConvRing,
     RecurrentFacts, RecurrentSsmMatrix, RecurrentSsmRecords, RecurrentStores, SeatsFacts,
-    SeatsRecordIndices, SeatsRecordStep, SeatsStores, SlotsFacts, SlotsRows, SlotsStores,
+    SeatsRecordIndices, SeatsRecordStep, SeatsStores, SlotsFacts, SlotsRows, SlotsStores, Tokens,
     TokensFacts, TokensIds, TokensStores,
 };
 
@@ -66,6 +66,7 @@ impl SlotsFacts for Llama {
     const TOKENS: u64 = 8;
 }
 impl BlocksFacts for Llama {
+    const TOKENS: u64 = 8;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;
@@ -364,6 +365,7 @@ impl KvFacts for Two {
     const SEQUENCES: u64 = 2;
 }
 impl BlocksFacts for Two {
+    const TOKENS: u64 = 2;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;
@@ -371,6 +373,22 @@ impl BlocksFacts for Two {
 
 /// A state is held for every sequence of a step: a paged one's pages' rows for each, each
 /// layer its own. A step's value is held once, whole.
+/// A step is exactly its point, so the point fixes which rows are each sequence's: equal
+/// shares that end at the step's last row. `Blocks` has that one fixed part, and the others
+/// have none.
+#[test]
+fn a_steps_bounds_are_its_points() {
+    const {
+        assert!(Blocks::<Llama>::FIXED == 1);
+        assert!(Blocks::<Llama>::bounds(0) == 0);
+        assert!(Blocks::<Llama>::bounds(1) == 4);
+        assert!(Blocks::<Llama>::bounds(2) == 8);
+        assert!(Blocks::<Two>::bounds(Blocks::<Two>::BOUNDS[0] - 1) == 2);
+        assert!(Tokens::<Llama>::FIXED == 0);
+        assert!(Kv::<Llama>::FIXED == 0);
+    };
+}
+
 #[test]
 fn a_kind_says_how_much_of_it_is_held() {
     assert_eq!(<Kv<Two>>::HELD, 2 * 128 * 16);

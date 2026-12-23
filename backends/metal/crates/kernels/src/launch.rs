@@ -288,15 +288,20 @@ impl<Of> Buffer<Of> {
     /// kernels read it.
     pub fn place<T: crate::Layered<Of>>(&mut self, layer: Layer, bytes: &[u8]) {
         let at = (T::AT.0 + layer.0 * T::STRIDE.0) as usize;
+        self.bytes()[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// What the buffer holds, for the host to write: what is placed at load, and what the
+    /// point of a step fixes.
+    pub fn bytes(&mut self) -> &mut [u8] {
         // SAFETY: the buffer's contents are `length` bytes of shared memory, and this buffer's
         // alone for as long as it is borrowed mutably.
-        let held = unsafe {
+        unsafe {
             std::slice::from_raw_parts_mut(
                 self.buffer.contents().as_ptr().cast::<u8>(),
                 self.buffer.length(),
             )
-        };
-        held[at..at + bytes.len()].copy_from_slice(bytes);
+        }
     }
 
     /// Have `fill` write `T`'s bytes where they lie: what is computed at load is written once,
@@ -304,14 +309,7 @@ impl<Of> Buffer<Of> {
     pub fn fill<T: crate::Layered<Of> + crate::Value>(&mut self, fill: impl FnOnce(&mut [u8])) {
         let at = T::AT.0 as usize;
         let bytes = (T::ROWS.get() * T::COLS.get()) as usize * size_of::<T::Elem>();
-        // SAFETY: as in `place`.
-        let held = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.buffer.contents().as_ptr().cast::<u8>(),
-                self.buffer.length(),
-            )
-        };
-        fill(&mut held[at..at + bytes]);
+        fill(&mut self.bytes()[at..at + bytes]);
     }
 
     /// The buffer itself, for the host to write and read.

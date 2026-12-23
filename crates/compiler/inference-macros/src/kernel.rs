@@ -62,7 +62,8 @@
 //!   that declaration gives them, `read kv.keys.codes` or `write next.keys.codes`, each the
 //!   type `state!` emits for it (`KvKeysCodes`), and a part held in one buffer by the part
 //!   alone, `read positions.at`: a kind with no such buffer does not compile here. In an
-//!   expression `kv.keys[1]` is an extent of a part and `kv.page` a unit of its paging. The
+//!   expression `kv.keys[1]` is an extent of a part, `kv.page` a unit of its paging, and
+//!   `blocks.bounds(n)` entry `n` of a part of a step's value its point fixes. The
 //!   kernel's type takes what the kind is woven with (`KvAt: KvFacts`) where a value operand's
 //!   type would stand, and its `STORES` lists each buffer it binds.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
@@ -1217,6 +1218,27 @@ impl Decl {
                 Ok(quote!(#lhs #op #rhs))
             }
             Expr::Field(_) | Expr::Index(_) => self.of_state(e),
+            // `blocks.bounds(n)`: entry `n` of a part the point of a step fixes.
+            Expr::MethodCall(call) => {
+                let args: Vec<&Expr> = call.args.iter().collect();
+                let (Expr::Path(base), [entry]) = (&*call.receiver, args.as_slice()) else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
+                    ));
+                };
+                let Some(name) = base.path.get_ident() else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
+                    ));
+                };
+                let state = self.state(name)?;
+                let (ty, _) = self.generic(&state.operand, Operand::State)?;
+                let (kind, part) = (&state.kind, &call.method);
+                let entry = self.expr(stage, entry)?;
+                Ok(quote!(<#kind<#ty>>::#part(#entry)))
+            }
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;

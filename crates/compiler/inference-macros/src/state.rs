@@ -24,6 +24,11 @@
 //!   sequence; or `Step`, a value the host writes each step (the step's tokens, where a state's
 //!   rows are written). A `Step` states its parts and nothing else.
 //! - **Parts:** each part's shape: one row's for `Rows`, the whole value's otherwise.
+//! - **A part the point fixes**, of a `Step`: `bounds: [sequences + 1] = at * tokens /
+//!   sequences` states the part's value, entry `at` of it as an expression of the kind's facts.
+//!   A step is exactly its point, so such a part is the same at every step of it: it is placed
+//!   once, when the kind is held, and nothing writes it after. The kind has it as a const
+//!   function of the entry, by the part's name (`bounds(at)`).
 //! - **Elem:** the name of the element its values have before a storage narrows them. The state
 //!   is woven with it (`act`: `KvFacts::Act`), and a target's buffers may be `of` it.
 //! - **Paging** of a `Rows` state, `paging: { page: <rows>, sequence: <pages> }`: its rows are
@@ -71,6 +76,10 @@
 //! - A buffer stated `by chunks of <rows>` (`scratch staged: [num_key_value_heads, head_dim] of
 //!   act by chunks of 128 * page_rows`) is one a kernel binds as the table of its chunks'
 //!   addresses, that many rows to a chunk, rather than as the buffer itself.
+//! - A buffer stated `fixed` (`bounds: { fixed rows: [sequences + 1] of u32 }`) holds a part
+//!   the point fixes: it is filled when the kind is held, from the kind's own function of the
+//!   entry, and the host is given no way to write it. It is a build error unless the buffers
+//!   stated `fixed` are exactly those of the parts the kind fixes.
 //! - A buffer is kept from one step to the next, each layer its own. A `scratch` one holds the
 //!   part within one layer of one step: that layer's kernels write and read it, and the next
 //!   layer is free to take its place, so coloring places it with the forward's values. A `Step`
@@ -103,6 +112,8 @@ struct Decl {
     kind: Ident,
     /// Each part and its shape.
     parts: Vec<(Ident, Vec<Expr>)>,
+    /// Each part of a `Step` the point fixes, with entry `at` of it.
+    fixed: Vec<(Ident, Expr)>,
     /// What a state states beside its parts. A `Step` states none of it.
     state: Option<StateDecl>,
 }
@@ -138,6 +149,8 @@ struct Group {
 struct StoreDecl {
     name: Ident,
     scratch: bool,
+    /// It holds a part the point fixes: filled when the kind is held, never written after.
+    fixed: bool,
     shape: Vec<Expr>,
     elem: Ident,
     /// The rows of a chunk, where a kernel binds it as the table of its chunks.
@@ -157,9 +170,11 @@ fn parse_shape(input: ParseStream, of: &Ident) -> Result<Vec<Expr>> {
 impl Parse for StoreDecl {
     fn parse(input: ParseStream) -> Result<Self> {
         let first: Ident = input.parse()?;
-        let (name, scratch) = match first == "scratch" && input.peek(Ident) {
-            true => (input.parse()?, true),
-            false => (first, false),
+        let stated = |word: &str| first == word && input.peek(Ident);
+        let (scratch, fixed) = (stated("scratch"), stated("fixed"));
+        let name = match scratch || fixed {
+            true => input.parse()?,
+            false => first,
         };
         input.parse::<Token![:]>()?;
         let shape = parse_shape(input, &name)?;
@@ -183,6 +198,7 @@ impl Parse for StoreDecl {
         Ok(Self {
             name,
             scratch,
+            fixed,
             shape,
             elem,
             chunks,
@@ -285,6 +301,7 @@ impl Parse for Decl {
         let (mut layers, mut elem, mut parts, mut storage, mut retention, mut rollback) =
             (None, None, None, None, None, None);
         let mut paging: Option<Vec<(Ident, Expr)>> = None;
+        let mut fixed: Vec<(Ident, Expr)> = Vec::new();
         while !body.is_empty() {
             let key: Ident = body.parse()?;
             body.parse::<Token![:]>()?;
@@ -322,6 +339,18 @@ impl Parse for Decl {
                         }
                         inner.parse::<Token![:]>()?;
                         let shape = parse_shape(&inner, &name)?;
+                        // `= <entry>`: a part the point fixes.
+                        if inner.peek(Token![=]) {
+                            let eq: Token![=] = inner.parse()?;
+                            if kind != "Step" {
+                                return Err(Error::new(
+                                    eq.span,
+                                    "a state's parts are what its steps write: only a `Step` \
+                                     states a part the point fixes",
+                                ));
+                            }
+                            fixed.push((name.clone(), inner.parse()?));
+                        }
                         found.push((name, shape));
                         if !inner.is_empty() {
                             inner.parse::<Token![,]>()?;
@@ -403,6 +432,7 @@ impl Parse for Decl {
             name,
             kind,
             parts,
+            fixed,
             state,
         })
     }
@@ -454,6 +484,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "SEQUENCE",
             "WINDOW",
             "CHECKPOINTS",
+            "FIXED",
         ];
         if own.iter().any(|own| ident == own) {
             return Err(Error::new(
@@ -472,6 +503,21 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         });
     }
     let parts = decl.parts.len();
+    // A part the point fixes is a function of its entry, by the part's name.
+    for (part, entry) in &decl.fixed {
+        let at = format_ident!("at");
+        let value = of_facts_at(entry, &quote!(F), &mut reads, Some(&at))?;
+        let doc = format!(
+            "Entry `at` of part `{part}`, which the point fixes: the same at every step of it."
+        );
+        named.push(quote! {
+            #[doc = #doc]
+            pub const fn #part(at: u64) -> u64 {
+                #value
+            }
+        });
+    }
+    let fixed = decl.fixed.len();
 
     let mut elems: Vec<Ident> = Vec::new();
     // A step's value is held once, whole.
@@ -609,6 +655,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             #(#named)*
             /// How many parts it has.
             pub const PARTS: usize = #parts;
+            /// How many of them the point fixes: no step writes those.
+            pub const FIXED: usize = #fixed;
             /// How many layers each hold one. A step's value is held once.
             pub const LAYERS: u64 = #layers;
             /// The most rows of it that are held: for a state, every sequence's of a step (a
@@ -675,8 +723,25 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     // The buffers themselves: a field each, how each is made, and where a kernel binds it.
     let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
+    // The parts whose buffer is stated `fixed`: those the kind's point fixes, or the build fails.
+    let mut fixed: Vec<&Ident> = Vec::new();
     for group in &stores.groups {
         let (part, buffers) = (&group.name, &group.stores);
+        if let Some(store) = buffers.iter().find(|store| store.fixed) {
+            let alone = buffers.len() == 1 && group.parts.len() == 1 && group.parts[0] == *part;
+            let whole = !store.scratch && store.chunks.is_none();
+            let counted = ["u32", "i32"].contains(&store.elem.to_string().as_str());
+            if !(alone && whole && counted) {
+                return Err(Error::new(
+                    store.name.span(),
+                    format!(
+                        "`{part}` is fixed by the point: it is held alone, in one buffer of \
+                         `u32` or `i32`, kept and unchunked"
+                    ),
+                ));
+            }
+            fixed.push(part);
+        }
         for held_part in &group.parts {
             let ident = format_ident!(
                 "{}",
@@ -813,7 +878,24 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         }
                     });
                     fields.push(quote!(#field: crate::launch::Buffer<#ty<F>>));
-                    made.push(quote!(#field: crate::launch::Buffer::hold::<#ty<F>>(gpu)?));
+                    made.push(match store.fixed {
+                        false => quote!(#field: crate::launch::Buffer::hold::<#ty<F>>(gpu)?),
+                        // What the point fixes is placed once, here: each entry is the kind's
+                        // own function of it, and nothing writes the buffer after.
+                        true => quote! {
+                            #field: {
+                                let mut held = crate::launch::Buffer::hold::<#ty<F>>(gpu)?;
+                                let each = ::core::mem::size_of::<#elem>();
+                                let entries = (<#ty<F>>::BYTES as usize) / each;
+                                let placed = held.bytes().chunks_exact_mut(each).take(entries);
+                                for (at, entry) in placed.enumerate() {
+                                    let value = <#name<F>>::#part(at as u64) as #elem;
+                                    entry.copy_from_slice(&value.to_ne_bytes());
+                                }
+                                held
+                            }
+                        },
+                    });
                     bound.push(quote! {
                         #[doc = #doc]
                         pub fn #field(&self, layer: crate::launch::Layer) -> crate::launch::Address {
@@ -844,6 +926,10 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     );
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
+    let fixed_count = fixed.len();
+    let unfixed = format!(
+        "the buffers stated `fixed` are those of the parts `{name}`'s point fixes, each of them"
+    );
     Ok(quote! {
         #again
 
@@ -859,6 +945,9 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 // Each part held is one of the kind's, and every one of the kind's is held.
                 let _ = (#(#held,)*);
                 assert!(<#name<F>>::PARTS == #count, #short);
+                // Each buffer stated `fixed` is of a part the kind has a function of, and
+                // every part the point fixes is held in one.
+                assert!(<#name<F>>::FIXED == #fixed_count, #unfixed);
                 0 #(+ #kept)*
             };
         }
@@ -886,7 +975,19 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
 /// An expression of a kind's facts: a bare name is `NAME` of `woven`, recorded in `reads`;
 /// integer literals, `+ - * /` and parentheses pass through.
 fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<TokenStream> {
+    of_facts_at(e, woven, reads, None)
+}
+
+/// [`of_facts`], of one entry of a part: `entry` is the name the expression calls it by,
+/// which is the entry itself.
+fn of_facts_at(
+    e: &Expr,
+    woven: &TokenStream,
+    reads: &mut Vec<Ident>,
+    entry: Option<&Ident>,
+) -> Result<TokenStream> {
     match e {
+        Expr::Path(p) if entry.is_some_and(|entry| p.path.is_ident(entry)) => Ok(quote!(#p)),
         Expr::Path(p) if p.qself.is_none() && p.path.get_ident().is_some() => {
             let name = &p.path.segments[0].ident;
             let fact = Ident::new(&name.to_string().to_uppercase(), name.span());
@@ -899,7 +1000,7 @@ fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<Tok
         Expr::Path(p) if p.qself.is_none() && p.path.segments.len() > 1 => Ok(quote!(#p)),
         Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Int(_)) => Ok(quote!(#lit)),
         Expr::Paren(inner) => {
-            let inner = of_facts(&inner.expr, woven, reads)?;
+            let inner = of_facts_at(&inner.expr, woven, reads, entry)?;
             Ok(quote!((#inner)))
         }
         Expr::Binary(b)
@@ -909,8 +1010,8 @@ fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<Tok
             ) =>
         {
             let (lhs, rhs) = (
-                of_facts(&b.left, woven, reads)?,
-                of_facts(&b.right, woven, reads)?,
+                of_facts_at(&b.left, woven, reads, entry)?,
+                of_facts_at(&b.right, woven, reads, entry)?,
             );
             let op = &b.op;
             Ok(quote!(#lhs #op #rhs))
@@ -919,5 +1020,55 @@ fn of_facts(e: &Expr, woven: &TokenStream, reads: &mut Vec<Ident>) -> Result<Tok
             other,
             "an extent is a name, a const's path, an integer, or `+ - * /` over them",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(tokens: TokenStream) -> String {
+        expand(tokens)
+            .expect_err("the declaration is refused")
+            .to_string()
+    }
+
+    /// Only a step's value has a part its point fixes: a state's parts are what steps write.
+    #[test]
+    fn a_states_part_is_never_fixed_by_the_point() {
+        let fixed = expand(quote! {
+            Blocks: Step { parts: { bounds: [sequences + 1] = at * tokens / sequences } }
+        })
+        .expect("a step's part the point fixes")
+        .to_string();
+        assert!(fixed.contains("pub const fn bounds (at : u64) -> u64"));
+        assert!(fixed.contains("pub const FIXED : usize = 1usize"));
+        let refused = said(quote! {
+            Kv: Rows {
+                layers: num_hidden_layers,
+                elem: act,
+                parts: { keys: [head_dim] = at },
+                paging: { page: page_rows, sequence: sequence_pages },
+                storage: Narrowest,
+                retention: All,
+                rollback: Truncate,
+            }
+        });
+        assert!(refused.contains("only a `Step` states a part the point fixes"));
+    }
+
+    /// A fixed buffer is its part's alone, of whole numbers, kept and unchunked.
+    #[test]
+    fn a_fixed_buffer_is_its_parts_one_buffer() {
+        let refused = said(quote! {
+            stores of Blocks { bounds: { fixed rows: [sequences + 1] of f32 } }
+        });
+        assert!(refused.contains("`bounds` is fixed by the point"));
+        let refused = said(quote! {
+            stores of Blocks {
+                bounds: { fixed rows: [sequences + 1] of u32, more: [sequences] of u32 },
+            }
+        });
+        assert!(refused.contains("`bounds` is fixed by the point"));
     }
 }

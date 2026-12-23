@@ -575,6 +575,7 @@ impl<W: Workload> scratchy_target_metal_kernels::state::SlotsFacts for Weave<W> 
     const TOKENS: u64 = W::TOKENS;
 }
 impl<W: Workload> scratchy_target_metal_kernels::state::BlocksFacts for Weave<W> {
+    const TOKENS: u64 = W::TOKENS;
     const SEQUENCES: u64 = W::SEQUENCES;
     const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
     const PAGE_ROWS: u64 = W::PAGE_ROWS;
@@ -766,6 +767,36 @@ type RowsUse<const ROWS: u64, const SEQUENCES: u64> = AttentionDecodeRows<
     Rows<ROWS, 4752>,
     D,
 >;
+
+/// The rows attention walks the step's bounds for each row's sequence, so it takes a use only
+/// where they end at the step's rows: at bounds of another point the build has no kernel for
+/// the use, whichever way they miss.
+#[test]
+fn rows_whose_bounds_end_elsewhere_are_no_use_the_rows_attention_takes() {
+    type Blocked<const ROWS: u64, const BOUNDED: u64> = AttentionDecodeRows<
+        Rows<ROWS, 576>,
+        Weave<Step<ROWS, 1, 128>>,
+        Rotary,
+        Rows<ROWS, 192>,
+        Weave<Step<ROWS, 1, 128>>,
+        Rows<ROWS, 192>,
+        Weave<Step<ROWS, 1, 128>>,
+        Weave<Step<BOUNDED, 1, 128>>,
+        Rows<ROWS, 576>,
+        Rows<ROWS, 192>,
+        Rows<ROWS, 576>,
+        Rows<ROWS, 4752>,
+        D,
+    >;
+    const {
+        assert!(<Blocked<8, 8> as Kernel>::REQUIRES);
+        // One live row in a step of eight: the walk `shaders/attention.metal` makes for rows
+        // 1 to 7 never ends.
+        assert!(!<Blocked<8, 1> as Kernel>::REQUIRES);
+        assert!(!<Blocked<8, 4> as Kernel>::REQUIRES);
+        assert!(!<Blocked<8, 64> as Kernel>::REQUIRES);
+    };
+}
 
 /// Eight rows, as main's eight-row tape dispatches them at 128 pages a sequence, read directly:
 /// the rows roped and appended, each scored over its sequence's coded keys in eight splits, and

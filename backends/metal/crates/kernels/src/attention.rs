@@ -224,8 +224,13 @@ scratchy_inference_macros::kernel! {
         kv_codes_v = write next.values.codes,
         kv_scales_v = write next.values.scales,
     },
+    // Each row finds its sequence by walking the step's bounds until one is past it
+    // (`shaders/attention.metal`'s `while (cu_seqlens_q[seq_idx + 1] <= row)`), so the walk
+    // ends only where the bounds end at the step's rows: a use they fall short of is none this
+    // kernel takes, and nothing else takes it either.
     requires: rows(q) > 1
         && (rows(q) <= VERIFY_ROWS || rows(q) == blocks.used[0])
+        && blocks.bounds(blocks.bounds[0] - 1) == rows(q)
         && kv.keys[1] >= CODED_HEAD_MIN
         && kv.keys[1] <= CODED_HEAD_MAX
         && next_power_of_two(kv.keys[1]) == kv.keys[1],
@@ -396,8 +401,11 @@ scratchy_inference_macros::kernel! {
         kv_codes_v = write next.values.codes,
         kv_scales_v = write next.values.scales,
     },
+    // Its launches attend the rows the step's bounds give its one sequence, so the bounds end
+    // at the step's rows.
     requires: rows(q) > VERIFY_ROWS
         && blocks.used[0] == 1
+        && blocks.bounds(blocks.bounds[0] - 1) == rows(q)
         && D::NAX
         && kv.keys[1] >= CODED_HEAD_MIN
         && kv.keys[1] <= NAX_TILE_HEAD

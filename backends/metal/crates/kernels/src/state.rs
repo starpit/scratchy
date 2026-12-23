@@ -122,12 +122,13 @@ scratchy_inference_macros::state! {
     }
 }
 
-// A sequence's pages, `sequence_pages` to each; its rows used; and the step's bounds.
+// A sequence's pages, `sequence_pages` to each; its rows used; and the step's bounds, which
+// the point fixes: no step writes them.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Blocks {
         pages: { table: [sequences, sequence_pages] of u32 },
         used: { rows: [sequences] of u32 },
-        bounds: { rows: [sequences + 1] of u32 },
+        bounds: { fixed rows: [sequences + 1] of u32 },
         spans: { ids: [sequence_pages, page_rows] of u32 },
     }
 }
