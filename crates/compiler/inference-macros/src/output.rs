@@ -240,6 +240,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         facts: Vec::new(),
         takes: Vec::new(),
         launches: Vec::new(),
+        claims: Vec::new(),
+        covers: Vec::new(),
+        choices: Vec::new(),
         accesses: Vec::new(),
         values: Vec::new(),
         // The values it takes are the region's first: each lies where it was written, live
@@ -248,9 +251,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             .map(|ty| Held {
                 ty: quote!(#ty),
                 held: vec![quote!(true)],
-                written: 0,
+                writes: Vec::new(),
                 reads: Vec::new(),
-                until: 0,
+                until: None,
                 beyond: Vec::new(),
             })
             .collect(),
@@ -261,8 +264,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         fills: Vec::new(),
         carried: Vec::new(),
         clock: 0,
+        tables: format_ident!("Region"),
     };
-    let emitted = body.block(&name, &cover.before, &HashMap::new())?;
+    let emitted = body.block(&name, &cover.cuts[0].before, &HashMap::new())?;
     if let Some(fact) = body.scalars.first() {
         return Err(fail(format!(
             "`{name}` reads `{fact}`, a fact of a checkpoint: an output is of no checkpoint"
@@ -284,7 +288,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 format!("`{name}` returns `{ty}`, and `{local}` is no value a kernel writes"),
             ));
         };
-        body.buffers[*buffer].until = body.clock - 1;
+        body.buffers[*buffer].until = Some(body.clock - 1);
         let doc = format!("`{local}`, which `{name}` returns.");
         aliases.push(quote! {
             #[doc = #doc]
@@ -321,7 +325,14 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     });
     let values = body.values(&bounds);
     let blocks = [(emitted.from, emitted.to)];
-    let region = body.region(&name, &bounds, &HashMap::new(), &blocks, &HashMap::new())?;
+    let region = body.region(
+        &name,
+        &bounds,
+        &HashMap::new(),
+        &blocks,
+        &HashMap::new(),
+        None,
+    )?;
 
     // A change to any file read here is a change to what is emitted.
     let tracked = (crate::scan::sources(&kernels_dir)?)

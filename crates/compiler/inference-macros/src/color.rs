@@ -258,6 +258,28 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         },
     };
     quote! {
+        /// The uses each value is live over, a bit a use: each stretch `(value, needs, from,
+        /// until)` of it whose uses `needs` the instantiation all runs.
+        const fn lives<const N: usize>(
+            stretches: &[(usize, u128, u32, u32)],
+            selected: u128,
+        ) -> [u128; N] {
+            let mut live = [0u128; N];
+            let mut at = 0;
+            while at < stretches.len() {
+                let (value, needs, from, until) = stretches[at];
+                if needs & !selected == 0 {
+                    let mut used = from;
+                    while used <= until {
+                        live[value] |= 1 << used;
+                        used += 1;
+                    }
+                }
+                at += 1;
+            }
+            live
+        }
+
         #classes
 
         #place
@@ -293,7 +315,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         /// The uses that wait, a bit a use. What is launched without a wait between may run
         /// together, so a use waits where it reads or writes bytes a launch since the last
         /// wait wrote, or writes bytes one read; the same for a kind one of them steps. The
-        /// first use of each block in `firsts` waits for the block before it.
+        /// first use that runs of each block in `firsts` waits for the block before it.
         const fn barriers<const N: usize>(
             placed: &[u64; N],
             buffers: &[(u64, u128, bool); N],
@@ -303,13 +325,24 @@ pub(crate) fn functions(region: Region) -> TokenStream {
             let mut waits = 0u128;
             // What has been read and written since the last wait: values, and kinds.
             let (mut read, mut wrote, mut kinds, mut stepped) = (0u128, 0u128, 0u128, 0u128);
+            // Whether a block has begun since the last use that ran, and the use before.
+            let (mut first, mut before) = (false, 0u32);
             let mut at = 0;
             while at < accesses.len() {
                 let used = accesses[at].0;
+                let mut block = 0;
+                while block < firsts.len() {
+                    first = first
+                        || (firsts[block] <= used && (at == 0 || firsts[block] > before));
+                    block += 1;
+                }
+                before = used;
                 // The use's kernels follow one another: what the ones that run read and write.
                 let (mut reads, mut writes, mut of, mut steps) = (0u128, 0u128, 0u128, 0u128);
+                let mut runs = false;
                 while at < accesses.len() && accesses[at].0 == used {
                     if accesses[at].1 {
+                        runs = true;
                         reads |= accesses[at].2;
                         writes |= accesses[at].3;
                         of |= accesses[at].4;
@@ -317,11 +350,8 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                     }
                     at += 1;
                 }
-                let mut first = false;
-                let mut block = 0;
-                while block < firsts.len() {
-                    first = first || firsts[block] == used;
-                    block += 1;
+                if !runs {
+                    continue;
                 }
                 let waited = first
                     || Self::meets(placed, buffers, reads | writes, wrote)
@@ -332,6 +362,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                     waits |= 1 << used;
                     (read, wrote, kinds, stepped) = (0, 0, 0, 0);
                 }
+                first = false;
                 read |= reads;
                 wrote |= writes;
                 kinds |= of;

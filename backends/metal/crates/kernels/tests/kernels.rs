@@ -1491,7 +1491,8 @@ mod affine {
     use scratchy_target_metal_kernels::gemm::Gemv;
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
     use scratchy_target_metal_kernels::quantized_qmv::{
-        AffineQmvFast, AffineQmvFastY, AffineQmvGatedFast, AffineQmvGatedFastY,
+        AffineQmvFast, AffineQmvFastAdded, AffineQmvFastNormed, AffineQmvFastY, AffineQmvGatedFast,
+        AffineQmvGatedFastNormed, AffineQmvGatedFastY,
     };
     use scratchy_target_metal_kernels::{Elem, Kernel, Step, Value};
     use std::marker::PhantomData;
@@ -1656,6 +1657,115 @@ mod affine {
                 <Use as Kernel>::GRID.lanes()
             ),
             ([4, 1, 1], [256, 1, 1])
+        );
+    }
+
+    /// A norm's gain as main's tape reads it, f16, and its epsilon.
+    type Gain = Of<1, { C::HIDDEN_SIZE }, half::f16>;
+    struct Eps;
+    impl scratchy_target_metal_kernels::Scalar for Eps {
+        const VALUE: f64 = C::RMS_NORM_EPS;
+    }
+
+    /// `K` compiles, with these floats and bools among its constants.
+    fn ends<K: Kernel>(floats: &[(&str, f64)], bools: &[(&str, bool)]) {
+        const { assert!(K::REQUIRES) }
+        baked::<K>();
+        assert_eq!((K::KEY.library, K::KEY.uints), ("quantized_qmv", &[][..]));
+        assert_eq!((K::KEY.floats, K::KEY.bools), (floats, bools));
+    }
+
+    const NORMED: [(&str, f64); 2] = [("QMV_NORM_EPS", 1e-5), ("QMV_NORM_W_OFFSET", 0.0)];
+
+    /// The same matvec computes the norm of what it reads, with the norm's epsilon compiled
+    /// in and its gain bound, and adds into the residual stream it writes: the constants
+    /// main's tape sets for `q_proj` and for `o_proj`.
+    #[test]
+    fn a_matvec_computes_the_norm_it_reads_and_adds_where_it_writes() {
+        type W = Weight<2048, 2048>;
+        type Normed = AffineQmvFastNormed<
+            Hidden,
+            Gain,
+            Eps,
+            W,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Hidden,
+            D,
+        >;
+        ends::<Normed>(&NORMED, &[]);
+        assert_eq!(<Normed as Kernel>::KEY.symbol, MATVEC);
+        assert_eq!(
+            <Normed as Kernel>::KEY.ints,
+            [("IN_VEC_SIZE", 2048), ("OUT_VEC_SIZE", 2048)]
+        );
+        assert_eq!(<Normed as Kernel>::GRID.instances(), [1, 512, 1]);
+        type Added = AffineQmvFastAdded<
+            Hidden,
+            W,
+            Hidden,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Hidden,
+            D,
+        >;
+        ends::<Added>(&[], &[("QMV_RESIDUAL", true)]);
+        assert_eq!(<Added as Kernel>::KEY.symbol, MATVEC);
+        assert_eq!(<Added as Kernel>::GRID.instances(), [1, 512, 1]);
+        // A residual stream of another width is not one this row adds into.
+        type Narrow = AffineQmvFastAdded<
+            Hidden,
+            W,
+            Of<1, 512, Act>,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Of<1, 512, Act>,
+            D,
+        >;
+        const { assert!(!<Narrow as Kernel>::REQUIRES) }
+    }
+
+    /// The gated MLP's kernel computes the norm both its projections read.
+    #[test]
+    fn the_gated_mlp_computes_the_norm_it_reads() {
+        type W = Weight<2048, 8192>;
+        type Use = AffineQmvGatedFastNormed<
+            Hidden,
+            Gain,
+            Eps,
+            W,
+            W,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            Mlp,
+            D,
+        >;
+        ends::<Use>(&NORMED, &[]);
+        assert_eq!(
+            <Use as Kernel>::KEY.symbol,
+            "affine_qmv_gated_fast_bf16_s_f16_gs_64_b_4"
+        );
+        assert_eq!(
+            <Use as Kernel>::KEY.ints,
+            [
+                ("IN_VEC_SIZE", 2048),
+                ("OUT_VEC_SIZE", 8192),
+                ("GATED_ACT", 0)
+            ]
+        );
+        assert_eq!(
+            (
+                <Use as Kernel>::GRID.instances(),
+                <Use as Kernel>::GRID.lanes()
+            ),
+            ([1, 2048, 1], [32, 4, 1])
         );
     }
 

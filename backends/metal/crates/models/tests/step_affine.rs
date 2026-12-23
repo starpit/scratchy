@@ -20,10 +20,11 @@ device!(
 /// A clause as the prompt, a token a step, then each step's own sample, 24 tokens: the text
 /// main at `10100a03ac` writes after it, greedy, on an M5, built with
 /// `quant/mlx-affine-b4-g64` and handed the clause as its whole prompt
-/// (`--chat-template "{{ messages[0]['content'] }}"`, which states no start token). Main
-/// reaches that text by other launches: it takes the clause in one step, and each of its
-/// matvecs computes the norm of what it reads and adds into the residual stream, where a
-/// norm and an add here are launches of their own.
+/// (`--chat-template "{{ messages[0]['content'] }}"`, which states no start token). Each
+/// step here launches what main's one-row step launches (`tests/forward.rs` pins them): a
+/// matvec computes the norm of what it reads and adds into the residual stream it writes.
+/// Main takes the clause in one step of ten rows, by its many-row kernels, where this takes
+/// it a token a step.
 #[test]
 fn a_sequence_decodes_what_main_writes() {
     const PROMPT: &str = "The history of France begins with the Gauls,";

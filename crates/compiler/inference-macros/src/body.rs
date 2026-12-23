@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A body of ops as launches: what `forward!` and `output!` share. A body's ops are covered by
-//! the inventory's claims; each use becomes a launch of the kernels that claim it, each under
-//! its `REQUIRES`, and each value they write a type, with where it lies in the region.
+//! the inventory's claims; each use that may cover them becomes a launch of the kernels that
+//! claim it, each under its `REQUIRES`, where the instantiation's cover has the use
+//! (`SELECTED`); and each value they write a type, with where it lies in the region.
 
 use std::collections::{HashMap, HashSet};
 
@@ -98,15 +99,18 @@ pub(crate) struct Emitted {
 /// A value that may lie in a buffer of its own.
 pub(crate) struct Held {
     pub(crate) ty: TokenStream,
-    /// The `REQUIRES` of the kernels that write it: the instantiation has it under any.
+    /// Where the kernels that write it run: the instantiation has it under any.
     pub(crate) held: Vec<TokenStream>,
-    /// The use that writes it, and the uses that read it.
-    pub(crate) written: u32,
+    /// The uses that write it, none for a value the body takes; and the uses of its block
+    /// that read it. It is live from a write that runs to each read that does.
+    pub(crate) writes: Vec<u32>,
     pub(crate) reads: Vec<u32>,
     /// The use it is live until whatever reads it: its block's last, for a value carried on.
-    pub(crate) until: u32,
-    /// The stretches of later blocks it is read over.
-    pub(crate) beyond: Vec<(u32, u32)>,
+    pub(crate) until: Option<u32>,
+    /// The other stretches it is live over, each where every one of some uses runs: from a
+    /// write to its block's end for a read past the block, and the uses of a later block it
+    /// is read over.
+    pub(crate) beyond: Vec<(u32, u32, Vec<u32>)>,
 }
 
 /// Where a value written in place lies: in a value's buffer, or in that of a value the block
@@ -127,12 +131,19 @@ pub(crate) struct Share {
     pub(crate) kernel: Option<String>,
 }
 
+/// One cover of a choice of a body: the choice, the uses it is (a bit a use), and its cost.
+pub(crate) struct Covers {
+    pub(crate) choice: u32,
+    pub(crate) uses: u128,
+    pub(crate) cost: u64,
+}
+
 /// One kernel at one use: what it reads and writes, where it runs. What a launch must wait
 /// for is read off these, as what lies where is read off the values' lives.
 pub(crate) struct Access {
     /// The use it claims.
     pub(crate) at: u32,
-    /// Its `REQUIRES`.
+    /// Where it runs: the instantiation's cover has its use, and its `REQUIRES` holds.
     pub(crate) runs: TokenStream,
     /// The region's values it reads, and those it writes.
     pub(crate) reads: Vec<Place>,
@@ -173,8 +184,14 @@ pub(crate) struct Body<'a> {
     /// Each kind its function takes: the name it has in the body, and the target's held
     /// buffers of it, a type over what the kind is woven with.
     pub(crate) takes: Vec<(Ident, TokenStream)>,
-    /// Each kernel of each use, in order: its `REQUIRES`, and the type of each of its launches.
+    /// Each kernel of each use, in order: where it runs, and the type of each of its
+    /// launches.
     pub(crate) launches: Vec<(TokenStream, Vec<TokenStream>)>,
+    /// Each use, in order: whether a kernel claims it, the `REQUIRES` of any of its kernels.
+    pub(crate) claims: Vec<TokenStream>,
+    /// Every cover of every choice, a choice's together, and what a message calls each choice.
+    pub(crate) covers: Vec<Covers>,
+    pub(crate) choices: Vec<String>,
     /// What each of them reads and writes.
     pub(crate) accesses: Vec<Access>,
     /// Each value a kernel writes: its type, the shape it has, what wrote it, and which of the
@@ -196,6 +213,35 @@ pub(crate) struct Body<'a> {
     pub(crate) carried: Vec<(Name, u32)>,
     /// The uses emitted so far.
     pub(crate) clock: u32,
+    /// The type whose consts say where its values lie and which of its uses run: `Region`, or
+    /// the cut's, for a forward an instantiation runs one of several cuts of.
+    pub(crate) tables: Ident,
+}
+
+/// What one cut of a forward's loop states, where the forward has several: its uses, its
+/// values and what they are covered by. A body states one cut at a time.
+#[derive(Default)]
+pub(crate) struct Stated {
+    launches: Vec<(TokenStream, Vec<TokenStream>)>,
+    claims: Vec<TokenStream>,
+    covers: Vec<Covers>,
+    choices: Vec<String>,
+    accesses: Vec<Access>,
+    values: Vec<(Ident, TokenStream, String, usize)>,
+    buffers: Vec<Held>,
+    shared: Vec<Share>,
+    scratch: Vec<(Ident, TokenStream, usize)>,
+    carried: Vec<(Name, u32)>,
+    clock: u32,
+    tables: Option<Ident>,
+}
+
+/// A cut among several: which of them it is, the uses of its iteration (the first, and the
+/// one past the last), and which use of the body, however it is cut, each of those is.
+pub(crate) struct Among {
+    pub(crate) cut: usize,
+    pub(crate) iteration: (u32, u32),
+    pub(crate) uncut: Vec<u32>,
 }
 
 /// The name a claim's pattern gives each name of a kernel's own claim: the two differ only in
@@ -227,6 +273,50 @@ impl<'a> Body<'a> {
         Error::new(self.span, message)
     }
 
+    /// What it has stated of the cut `tables` names, which it gives up: it states the next
+    /// from its first use.
+    pub(crate) fn stated(&mut self) -> Stated {
+        use std::mem::take;
+        Stated {
+            launches: take(&mut self.launches),
+            claims: take(&mut self.claims),
+            covers: take(&mut self.covers),
+            choices: take(&mut self.choices),
+            accesses: take(&mut self.accesses),
+            values: take(&mut self.values),
+            buffers: take(&mut self.buffers),
+            shared: take(&mut self.shared),
+            scratch: take(&mut self.scratch),
+            carried: take(&mut self.carried),
+            clock: take(&mut self.clock),
+            tables: Some(self.tables.clone()),
+        }
+    }
+
+    /// Take up what was stated of a cut, to emit its values and its tables.
+    pub(crate) fn resume(&mut self, cut: Stated) {
+        self.launches = cut.launches;
+        self.claims = cut.claims;
+        self.covers = cut.covers;
+        self.choices = cut.choices;
+        self.accesses = cut.accesses;
+        self.values = cut.values;
+        self.buffers = cut.buffers;
+        self.shared = cut.shared;
+        self.scratch = cut.scratch;
+        self.carried = cut.carried;
+        self.clock = cut.clock;
+        if let Some(tables) = cut.tables {
+            self.tables = tables;
+        }
+    }
+
+    /// How many launches its uses state, of every kernel of each, and how many kernels.
+    pub(crate) fn launched(&self) -> (usize, usize) {
+        let launches = self.launches.iter().map(|(_, stages)| stages.len()).sum();
+        (launches, self.launches.len())
+    }
+
     /// The value the body takes that a name is, where it is one.
     fn input(&self, name: &Name) -> Option<&(String, Ident, usize)> {
         let [only] = name.path.as_slice() else {
@@ -241,25 +331,22 @@ impl<'a> Body<'a> {
         quote!(#ty<#generics>)
     }
 
-    /// The kernels that claim a use: each kernel of its pattern, then of each other claim of
-    /// the same ops.
+    /// The kernels that claim a use: each kernel of its pattern.
     fn alternatives(&self, used: &'a Use) -> Result<Vec<Alternative<'a>>> {
         let (inventory, patterns) = (self.inventory, self.patterns);
-        let mut out = Vec::new();
-        for used in std::iter::once(used).chain(&used.others) {
-            let pattern = used.pattern(patterns);
-            for kernel in &pattern.kernels {
+        let pattern = used.pattern(patterns);
+        (pattern.kernels.iter())
+            .map(|kernel| {
                 let decl = (inventory.iter())
                     .find(|decl| decl.name == kernel)
                     .ok_or_else(|| self.fail(format!("no kernel `{kernel}` is declared")))?;
-                out.push(Alternative {
+                Ok(Alternative {
                     decl,
                     used,
                     names: renamed(&decl.claim, &pattern.claim),
-                });
-            }
-        }
-        Ok(out)
+                })
+            })
+            .collect()
     }
 
     /// The weight an op of a block fills at load, by the kernel `decl` that fills it: a weight
@@ -641,15 +728,31 @@ impl<'a> Body<'a> {
         let mut shaped: HashSet<usize> = HashSet::new();
         let from = self.clock;
         self.layered = false;
+        // The block's choices, their uses numbered as the body's.
+        for choice in &covered.choices {
+            let named = u32::try_from(self.choices.len()).unwrap_or(u32::MAX);
+            self.choices.push(choice.what.clone());
+            for (uses, cost) in &choice.covers {
+                let uses = (uses.iter()).fold(0u128, |all, at| all | 1 << (from as usize + at));
+                self.covers.push(Covers {
+                    choice: named,
+                    uses,
+                    cost: *cost,
+                });
+            }
+        }
         // The state each op steps on: the body's name for it, and its layer.
         let mut stepped: HashMap<usize, (Ident, TokenStream)> = HashMap::new();
         // Which of the region's values each op's is.
         let mut buffer_of: Vec<Option<usize>> = vec![None; ops.len()];
         let kernels = self.kernels;
         let generics = self.generics.clone();
-        for alternatives in &uses {
+        for (at, alternatives) in uses.iter().enumerate() {
             let now = self.clock;
             self.clock += 1;
+            // Whether the instantiation's cover has the use.
+            let tables = self.tables.clone();
+            let selected = quote!((#tables::<#generics>::SELECTED >> #now & 1 == 1));
             let first = alternatives[0].used.ops[0];
             let what = match ops[first].line {
                 Some(line) => format!("`{}` at line {line}", ops[first].op),
@@ -687,18 +790,35 @@ impl<'a> Body<'a> {
                     args.push(quote!(#weight_ty<C, Q>));
                     let ty = decl.type_ident();
                     let requires = quote!(<#module::#ty<#(#args),*>>::REQUIRES);
-                    self.fills.push(Fill {
-                        weight,
-                        requires: requires.clone(),
-                        fills: quote!(<#module::#ty<#(#args),*>>::fill),
-                    });
+                    // One fill a kernel that claims it, however many cuts of a loop state
+                    // the use.
+                    let fills = quote!(<#module::#ty<#(#args),*>>::fill);
+                    let stated = (self.fills.iter())
+                        .any(|f| f.weight == weight && f.fills.to_string() == fills.to_string());
+                    if !stated {
+                        self.fills.push(Fill {
+                            weight,
+                            requires: requires.clone(),
+                            fills,
+                        });
+                    }
                     claims.push(requires);
                     named.push(decl.name.to_string());
+                }
+                // What is filled at load is filled whatever covers the rest.
+                let always = (covered.choices.iter())
+                    .filter(|choice| choice.covers.iter().any(|(uses, _)| uses.contains(&at)))
+                    .all(|choice| choice.covers.iter().all(|(uses, _)| uses.contains(&at)));
+                if !always {
+                    return Err(self.fail(format!(
+                        "{what} is filled at load, and another claim covers it too"
+                    )));
                 }
                 let message = match named.as_slice() {
                     [only] => format!("`{only}` claims {what}"),
                     several => format!("exactly one of {} claims {what}", several.join(", ")),
                 };
+                self.claims.push(quote!((false #(|| #claims)*)));
                 body.push(quote! {
                     const { assert!(0 #(+ #claims as u32)* == 1, #message); }
                 });
@@ -848,14 +968,17 @@ impl<'a> Body<'a> {
                             self.buffers.push(Held {
                                 ty: self.value(&ty),
                                 held: Vec::new(),
-                                written: now,
+                                writes: Vec::new(),
                                 reads: Vec::new(),
-                                until: now,
+                                until: None,
                                 beyond: Vec::new(),
                             });
                             *buffer_of[op].insert(self.buffers.len() - 1)
                         }
                     };
+                    if !self.buffers[buffer].writes.contains(&now) {
+                        self.buffers[buffer].writes.push(now);
+                    }
                     own.push((value.clone(), buffer));
                     match shaped.insert(op) {
                         true => {
@@ -895,9 +1018,9 @@ impl<'a> Body<'a> {
                     self.buffers.push(Held {
                         ty: self.value(&ty),
                         held: Vec::new(),
-                        written: now,
+                        writes: vec![now],
                         reads: Vec::new(),
-                        until: now,
+                        until: None,
                         beyond: Vec::new(),
                     });
                     self.scratch
@@ -923,12 +1046,13 @@ impl<'a> Body<'a> {
                 }
                 let (ty, function) = (decl.type_ident(), &decl.name);
                 let requires = quote!(<#module::#ty<#(#args,)* D> as #kernels::Kernel>::REQUIRES);
-                access.runs = requires.clone();
+                let runs = quote!((#selected && #requires));
+                access.runs = runs.clone();
                 access.writes = own.iter().map(|(_, buffer)| *buffer).collect();
                 // The instantiation has what this kernel writes where it runs, and a value it
                 // writes in place lies where it says.
                 for (_, buffer) in &own {
-                    self.buffers[*buffer].held.push(requires.clone());
+                    self.buffers[*buffer].held.push(runs.clone());
                 }
                 for (value, place) in decl.in_place() {
                     let Some((_, value)) = own.iter().find(|(name, _)| *name == value) else {
@@ -950,7 +1074,7 @@ impl<'a> Body<'a> {
                     self.shared.push(Share {
                         value: *value,
                         with,
-                        holds: requires.clone(),
+                        holds: runs.clone(),
                         at: now,
                         kernel: Some(decl.name.to_string()),
                     });
@@ -960,7 +1084,7 @@ impl<'a> Body<'a> {
                         "`{}` shapes what it writes for {what} as the kernel before it does",
                         decl.name
                     );
-                    agree.push(quote!(assert!(!#requires || (#(#shapes)&&*), #message);));
+                    agree.push(quote!(assert!(!#runs || (#(#shapes)&&*), #message);));
                 }
                 // Its launches' pipelines are the next of those the instantiation runs.
                 let place = self.launches.len();
@@ -968,7 +1092,7 @@ impl<'a> Body<'a> {
                     .map(|stage| quote!(#module::#stage<#(#args,)* D>))
                     .collect();
                 let pipelines = (0..stages.len())
-                    .map(|stage| quote!(&pipelines[Region::<#generics>::PLACES[#place] + #stage]));
+                    .map(|stage| quote!(&pipelines[#tables::<#generics>::PLACES[#place] + #stage]));
                 let (lies, fields) = (decl.lies_ident(), decl.lies());
                 if fields.len() != of.len() {
                     return Err(self.fail(format!(
@@ -985,24 +1109,27 @@ impl<'a> Body<'a> {
                         #module::#lies { #(#fields: #of),* },
                     );
                 });
-                self.launches.push((requires.clone(), stages));
+                self.launches.push((runs, stages));
                 self.accesses.push(access);
                 held.push(requires);
                 named.push(decl.name.to_string());
             }
             let message = match named.as_slice() {
                 [only] => format!("`{only}` claims {what}"),
-                several => format!("exactly one of {} claims {what}", several.join(", ")),
+                several => format!("at most one of {} claims {what}", several.join(", ")),
             };
+            self.claims.push(quote!((false #(|| #held)*)));
             body.push(quote! {
                 const {
-                    assert!(0 #(+ #held as u32)* == 1, #message);
+                    assert!(!#selected || 0 #(+ #held as u32)* == 1, #message);
                     #(#agree)*
                 }
-                if Region::<#generics>::BARRIERS & (1u128 << #now) != 0 {
-                    on.barrier();
+                if #selected {
+                    if #tables::<#generics>::BARRIERS & (1u128 << #now) != 0 {
+                        on.barrier();
+                    }
+                    #(if #held { #calls })*
                 }
-                #(if #held { #calls })*
             });
         }
 
@@ -1040,7 +1167,7 @@ impl Body<'_> {
         let written =
             (self.values.iter()).map(|(ty, shape, doc, buffer)| (ty, shape, doc.clone(), buffer));
         let kernels = self.kernels;
-        let within = self.within();
+        let (within, tables) = (self.within(), &self.tables);
         let values = written.chain(own).map(|(ty, shape, doc, buffer)| {
             quote! {
                 #[doc = #doc]
@@ -1066,7 +1193,7 @@ impl Body<'_> {
                 {
                     type In = #within;
                     const AT: #kernels::launch::Bytes = #kernels::launch::Bytes::new(
-                        Region::<#generics>::PLACED.0[#buffer],
+                        #tables::<#generics>::PLACED.0[#buffer],
                     );
                 }
             }
@@ -1077,7 +1204,9 @@ impl Body<'_> {
     /// The region `Region`: every value that may lie in a buffer of its own, the values that
     /// share one, and where each lies. `first` is which value each name the block before a
     /// loop named is, `blocks` each block's uses, and `around` the values an iteration hands
-    /// the next. A body that takes values another wrote places its own among them.
+    /// the next. A body that takes values another wrote places its own among them. `among` is
+    /// which cut of several this is, where an instantiation runs one of them: the others'
+    /// uses are none it runs, and their values none it has.
     pub(crate) fn region(
         &self,
         name: &str,
@@ -1085,6 +1214,7 @@ impl Body<'_> {
         first: &HashMap<Name, usize>,
         blocks: &[(u32, u32)],
         around: &HashMap<Name, usize>,
+        among: Option<&Among>,
     ) -> Result<TokenStream> {
         let (generics, what) = (&self.generics, self.what);
         let block_of = |at: u32| (blocks.iter()).position(|(from, to)| (*from..*to).contains(&at));
@@ -1105,21 +1235,29 @@ impl Body<'_> {
             };
             if let Some(kernel) = &share.kernel {
                 // What it writes over is read again: later in its block, in a later block, or
-                // by the next iteration, which is handed nothing new in its place.
-                let later = self.buffers[with].reads.iter().any(|read| read > at)
-                    || (self.carried.iter()).any(|(name, when)| {
+                // by the next iteration, which is handed nothing new in its place. The uses
+                // that read it again, a bit a use: it is read where one of them runs.
+                let block = self.buffers[with].reads.iter().filter(|read| *read > at);
+                let carried = (self.carried.iter())
+                    .filter(|(name, when)| {
                         first.get(name) == Some(&with)
                             && when > at
                             && (block_of(*at) == Some(0) || block_of(*when) == block_of(*at))
-                    });
+                    })
+                    .map(|(_, when)| when);
+                let later = block
+                    .chain(carried)
+                    .fold(0u128, |all, read| all | 1 << read);
                 let again = matches!(
                     &share.with,
                     Place::Carried(name) if block_of(*at) == Some(1) && !around.contains_key(name)
                 );
-                if later || again {
+                if later != 0 || again {
                     let message =
                         format!("`{kernel}` writes over a value the {what} reads after it");
-                    sound.push(quote!(assert!(!#holds, #message);));
+                    sound.push(quote! {
+                        assert!(!(#holds && (#again || Self::SELECTED & #later != 0)), #message);
+                    });
                 }
             }
             let in_place = share.kernel.is_some();
@@ -1134,22 +1272,46 @@ impl Body<'_> {
                 self.clock
             )));
         }
-        let held = self.buffers.iter().map(|held| {
-            let until = (held.reads.iter().copied())
-                .chain([held.written, held.until])
-                .max()
-                .unwrap_or(held.written);
-            let live = std::iter::once((held.written, until))
-                .chain(held.beyond.iter().copied())
-                .flat_map(|(from, until)| from..=until)
-                .fold(0u128, |live, at| live | 1 << at);
+        // Each stretch a value is live over, and the uses it is live over it where each runs:
+        // from a write to itself, to each read of its block, and to the use it is live until;
+        // and the stretches it is carried over. A value the body takes is written before its
+        // first use.
+        let bits = |uses: &[u32]| uses.iter().fold(0u128, |all, at| all | 1 << at);
+        let mut stretches = Vec::new();
+        for (value, held) in self.buffers.iter().enumerate() {
+            let mut stretch = |from: u32, until: u32, needs: u128| {
+                if from <= until {
+                    stretches.push(quote!((#value, #needs, #from, #until)));
+                }
+            };
+            let taken = [(0, 0u128)];
+            let written: Vec<(u32, u128)> = held.writes.iter().map(|w| (*w, 1 << w)).collect();
+            let writes = match written.is_empty() {
+                true => &taken[..],
+                false => &written[..],
+            };
+            for (from, needs) in writes {
+                stretch(*from, *from, *needs);
+                for read in &held.reads {
+                    stretch(*from, *read, needs | 1 << read);
+                }
+                if let Some(until) = held.until {
+                    stretch(*from, until, *needs);
+                }
+            }
+            for (from, until, needs) in &held.beyond {
+                stretch(*from, *until, bits(needs));
+            }
+        }
+        let stretched = stretches.len();
+        let held = self.buffers.iter().enumerate().map(|(value, held)| {
             let (ty, conditions) = (&held.ty, &held.held);
             quote! {
                 (
                     <#ty as #kernels::Value>::ROWS.get()
                         * <#ty as #kernels::Value>::COLS.get()
                         * ::core::mem::size_of::<<#ty as #kernels::Value>::Elem>() as u64,
-                    #live,
+                    live[#value],
                     false #(|| #conditions)*,
                 )
             }
@@ -1240,16 +1402,113 @@ impl Body<'_> {
             true => crate::color::Region::Own,
             false => crate::color::Region::Taken,
         });
+        let parsed = |source: &str, file: &str| {
+            (source.parse::<TokenStream>()).map_err(|e| self.fail(format!("{file}: {e}")))
+        };
+        let selection = parsed(include_str!("selection.rs"), "selection.rs")?;
+        // Which uses a kernel claims, every cover of every choice, and what is said where a
+        // choice has no cover or two.
+        if self.choices.len() > 128 {
+            return Err(self.fail(format!(
+                "`{name}` has {} choices: a {what} of at most 128 is covered",
+                self.choices.len()
+            )));
+        }
+        let claimed = (self.claims.iter().enumerate()).map(|(at, claims)| {
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            quote!(((#claims as u128) << #at))
+        });
+        let covers = self.covers.iter().map(|cover| {
+            let Covers { choice, uses, cost } = cover;
+            quote!((#choice, #uses, #cost))
+        });
+        let covering = self.covers.len();
+        let chosen = self.choices.iter().enumerate().map(|(choice, ops)| {
+            let none = format!(
+                "no kernels of this checkpoint, quant, weave and device cover {ops} of `{name}`"
+            );
+            let tied = format!(
+                "two covers of {ops} of `{name}` cost the same at this checkpoint, quant, weave \
+                 and device: the {what}'s objective does not say which runs"
+            );
+            quote! {
+                assert!(none >> #choice & 1 == 0, #none);
+                assert!(tied >> #choice & 1 == 0, #tied);
+            }
+        });
+        let tables = &self.tables;
+        // The uses it runs: those of its covers, and none where the instantiation runs
+        // another cut.
+        let selected = match among {
+            None => quote! {
+                /// The uses this instantiation runs, a bit a use: of each choice, the cover of
+                /// the least cost whose uses each have a kernel that claims them. A choice
+                /// with no such cover, or two of the least cost, fails the build here.
+                pub const SELECTED: u128 = {
+                    let (uses, none, tied, _) = Self::selected(&Self::COVERS, Self::CLAIMS, 0);
+                    #(#chosen)*
+                    uses
+                };
+            },
+            Some(Among {
+                cut,
+                iteration: (from, to),
+                uncut,
+            }) => {
+                let within = (*from..*to).fold(0u128, |all, at| all | 1 << at);
+                let iteration = parsed(include_str!("iteration.rs"), "iteration.rs")?;
+                let generics = &self.generics;
+                quote! {
+                    /// What this instantiation's kernels claim of the cut: of each choice, the
+                    /// cover of the least cost whose uses each have a kernel that claims
+                    /// them. Its uses (a bit a use), the choices with no such cover and those
+                    /// with two of the least cost (a bit a choice), and what an iteration's
+                    /// cost.
+                    pub const CLAIMED: (u128, u128, u128, u64) =
+                        Self::selected(&Self::COVERS, Self::CLAIMS, #within);
+                    /// The cut as the instantiation chooses among the loop's: whether every
+                    /// choice of it has a cover, what an iteration's cost, and an iteration's
+                    /// uses however the loop is cut (a bit a use).
+                    pub const COVERED: (bool, u64, u128) = (
+                        Self::CLAIMED.1 == 0,
+                        Self::CLAIMED.3,
+                        Self::iteration(Self::CLAIMED.0, #from, &[#(#uncut),*]),
+                    );
+                    /// The uses this instantiation runs, a bit a use: the cut's, where it is
+                    /// the one the instantiation runs, and else none. A choice of the cut it
+                    /// runs with no cover, or two of the least cost, fails the build here.
+                    pub const SELECTED: u128 = if Region::<#generics>::CUT == #cut {
+                        let (uses, none, tied, _) = Self::CLAIMED;
+                        #(#chosen)*
+                        uses
+                    } else {
+                        0
+                    };
+
+                    #iteration
+                }
+            }
+        };
         Ok(quote! {
             #[doc = #doc]
-            pub struct Region<#generics>(::core::marker::PhantomData<(#generics,)>);
+            pub struct #tables<#generics>(::core::marker::PhantomData<(#generics,)>);
 
-            impl<#generics> Region<#generics>
+            impl<#generics> #tables<#generics>
             where
                 #bounds
             {
+                /// The uses a kernel of this instantiation claims, a bit a use.
+                pub const CLAIMS: u128 = 0 #(| #claimed)*;
+                /// Every cover of every choice, a choice's covers together: the choice, its
+                /// uses (a bit a use), and what the objective costs it.
+                pub const COVERS: [(u32, u128, u64); #covering] = [#(#covers),*];
+                #selected
                 #[doc = #listed]
-                pub const BUFFERS: [(u64, u128, bool); #values_held] = [#(#held),*];
+                pub const BUFFERS: [(u64, u128, bool); #values_held] = {
+                    let stretches: [(usize, u128, u32, u32); #stretched] = [#(#stretches),*];
+                    let live = Self::lives::<#values_held>(&stretches, Self::SELECTED);
+                    [#(#held),*]
+                };
                 /// The values that lie in one buffer: one written in place over another by the
                 /// kernel that runs, or one name carried around the loop. Each is the value,
                 /// the one it lies with, whether it does at this instantiation, and whether a
@@ -1290,6 +1549,8 @@ impl Body<'_> {
                     &Self::ACCESSES,
                     &[#(#firsts),*],
                 );
+
+                #selection
 
                 #coloring
             }

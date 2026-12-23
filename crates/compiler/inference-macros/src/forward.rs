@@ -95,7 +95,7 @@ use syn::{Error, Expr, Ident, LitStr, Result, Token};
 
 use scratchy_forward_compiler_frontend::parse_python::parse_python_file;
 
-use crate::body::{Body, Fill, Place, Share, Weight};
+use crate::body::{Among, Body, Fill, Place, Share, Stated, Weight};
 use crate::checkpoint::type_name;
 use crate::cover::{self, Name};
 use crate::kernel::Kept;
@@ -781,6 +781,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         facts: Vec::new(),
         takes: Vec::new(),
         launches: Vec::new(),
+        claims: Vec::new(),
+        covers: Vec::new(),
+        choices: Vec::new(),
         accesses: Vec::new(),
         values: Vec::new(),
         buffers: Vec::new(),
@@ -791,6 +794,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         fills: Vec::new(),
         carried: Vec::new(),
         clock: 0,
+        tables: format_ident!("Region"),
     };
     forward.weights(
         &stated,
@@ -799,12 +803,6 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     )?;
 
     let (checkpoint, kernels) = (&invocation.checkpoint, &invocation.kernels);
-    let before = forward.block("Before", &cover.before, &HashMap::new())?;
-    // The values the block before the loop named, and each block's uses.
-    let first = before.buffers.clone();
-    let mut blocks = vec![(before.from, before.to)];
-    // The values an iteration hands the next.
-    let mut around = HashMap::new();
     // How many times the loop runs: how many layers a weight read a layer at a time has.
     let layers = cover
         .looped
@@ -816,136 +814,175 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 quote!(<C as #checkpoint>::#fact)
             }
         });
-    let (body, named, buffers) = match &cover.looped {
-        None => (before.body, before.named, before.buffers),
-        Some(looped) => {
-            let each = forward.block("Each", &looped.each, &before.named)?;
-            let last = forward.block("Last", &looped.last, &before.named)?;
-            blocks.extend([(each.from, each.to), (last.from, last.to)]);
-            // A value an iteration hands the next lies where the first was handed, live to
-            // the iteration's end.
-            for (name, value) in &each.buffers {
-                if let Some(handed) = first.get(name) {
-                    forward.shared.push(Share {
-                        value: *value,
-                        with: Place::Buffer(*handed),
-                        holds: quote!(true),
-                        at: each.to - 1,
-                        kernel: None,
-                    });
-                    forward.buffers[*value].until = each.to - 1;
-                    around.insert(name.clone(), *value);
-                }
-            }
-            // A value read past the block that wrote it is live to that block's end, and in
-            // each later block from its start to its last read there. One the iterations do
-            // not hand on anew is the same value in every one of them: it is live over them
-            // all.
-            for (name, at) in forward.carried.clone() {
-                let Some(handed) = first.get(&name) else {
-                    continue;
-                };
-                let held = &mut forward.buffers[*handed];
-                held.until = before.to - 1;
-                let iterations = (each.from, each.to - 1);
-                let mut live = Vec::new();
-                match (at < each.to, around.contains_key(&name)) {
-                    (true, true) => live.push((each.from, at)),
-                    (true, false) => live.push(iterations),
-                    (false, true) => live.push((last.from, at)),
-                    (false, false) => live.extend([iterations, (last.from, at)]),
-                }
-                for (from, until) in live {
-                    match held.beyond.iter_mut().find(|(start, _)| *start == from) {
-                        Some((_, end)) => *end = until.max(*end),
-                        None => held.beyond.push((from, until)),
+    // Each cut of the loop an instantiation may run, as its own uses and values: one for a
+    // forward with no loop, and for a loop every cover of which one cut keeps whole.
+    struct Emitted {
+        stated: Stated,
+        body: Vec<TokenStream>,
+        /// The values the block before the loop named, each block's uses, and the values an
+        /// iteration hands the next.
+        first: HashMap<Name, usize>,
+        blocks: Vec<(u32, u32)>,
+        around: HashMap<Name, usize>,
+        among: Option<Among>,
+        /// The type of each value the forward returns, in order.
+        returns: Vec<Option<TokenStream>>,
+        launched: (usize, usize),
+    }
+    let several = cover.cuts.len() > 1;
+    let mut cuts: Vec<Emitted> = Vec::new();
+    for (at, cut) in cover.cuts.iter().enumerate() {
+        forward.tables = match several {
+            true => format_ident!("Cut{}", cut.head.to_string()),
+            false => format_ident!("Region"),
+        };
+        let tag = |block: &str| match several {
+            true => format!("Cut{}{block}", cut.head),
+            false => block.to_string(),
+        };
+        let before = forward.block(&tag("Before"), &cut.before, &HashMap::new())?;
+        // The values the block before the loop named, and each block's uses.
+        let first = before.buffers.clone();
+        let mut blocks = vec![(before.from, before.to)];
+        // The values an iteration hands the next.
+        let mut around = HashMap::new();
+        let mut iteration = (0, 0);
+        let (body, named, buffers) = match (&cover.looped, &cut.around) {
+            (Some(looped), Some((each, last))) => {
+                let each = forward.block(&tag("Each"), each, &before.named)?;
+                let last = forward.block(&tag("Last"), last, &before.named)?;
+                blocks.extend([(each.from, each.to), (last.from, last.to)]);
+                iteration = (each.from, each.to);
+                // A value an iteration hands the next lies where the first was handed, live to
+                // the iteration's end.
+                for (name, value) in &each.buffers {
+                    if let Some(handed) = first.get(name) {
+                        forward.shared.push(Share {
+                            value: *value,
+                            with: Place::Buffer(*handed),
+                            holds: quote!(true),
+                            at: each.to - 1,
+                            kernel: None,
+                        });
+                        forward.buffers[*value].until = Some(each.to - 1);
+                        around.insert(name.clone(), *value);
                     }
                 }
-            }
-            let bound = layers.clone().unwrap_or_default();
-            // A value an iteration hands the next has the shape the first was handed.
-            let carried = each.named.iter().filter_map(|(name, around)| {
-                let first = before.named.get(name)?;
-                let message = format!(
-                    "`{}` has one shape around the loop over `{}`",
-                    name.path.join("."),
-                    looped.ivar
-                );
-                Some(quote! {
-                    assert!(
-                        <#around as #kernels::Value>::ROWS.get()
-                            == <#first as #kernels::Value>::ROWS.get()
-                            && <#around as #kernels::Value>::COLS.get()
-                                == <#first as #kernels::Value>::COLS.get()
-                            && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
-                                == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS,
-                        #message
+                // A value read past the block that wrote it is live to that block's end, and in
+                // each later block from its start to its read there: where the use that reads it
+                // runs. One the iterations do not hand on anew is the same value in every one of
+                // them: it is live over them all.
+                for (name, at) in forward.carried.clone() {
+                    let Some(handed) = first.get(&name) else {
+                        continue;
+                    };
+                    let held = &mut forward.buffers[*handed];
+                    let iterations = (each.from, each.to - 1);
+                    let mut live: Vec<(u32, u32, Vec<u32>)> = (held.writes.iter())
+                        .map(|written| (*written, before.to - 1, vec![*written, at]))
+                        .collect();
+                    match (at < each.to, around.contains_key(&name)) {
+                        (true, true) => live.push((each.from, at, vec![at])),
+                        (true, false) => live.push((iterations.0, iterations.1, vec![at])),
+                        (false, true) => live.push((last.from, at, vec![at])),
+                        (false, false) => live.extend([
+                            (iterations.0, iterations.1, vec![at]),
+                            (last.from, at, vec![at]),
+                        ]),
+                    }
+                    held.beyond.extend(live);
+                }
+                let bound = layers.clone().unwrap_or_default();
+                // A value an iteration hands the next has the shape the first was handed.
+                let carried = each.named.iter().filter_map(|(name, around)| {
+                    let first = before.named.get(name)?;
+                    let message = format!(
+                        "`{}` has one shape around the loop over `{}`",
+                        name.path.join("."),
+                        looped.ivar
                     );
-                })
-            });
-            let (ahead, each_body, last_body) = (&before.body, &each.body, &last.body);
-            let first = before.layered.then(|| quote!(let layer: u64 = 0;));
-            let every = match each.layered {
-                true => quote!(layer),
-                false => quote!(_),
-            };
-            let end = last.layered.then(|| quote!(let layer: u64 = #bound - 1;));
-            let ran = format!("the loop over `{}` runs at least once", looped.ivar);
-            let body = vec![quote! {
-                const {
-                    assert!(#bound >= 1, #ran);
-                    #(#carried)*
-                }
-                // The first layer's head, each layer's rest with the next one's head, and the
-                // last layer's rest.
-                {
-                    #first
-                    #(#ahead)*
-                }
-                for #every in 0..#bound - 1 {
-                    #(#each_body)*
-                }
-                {
-                    #end
-                    #(#last_body)*
-                }
-            }];
-            let (mut named, mut buffers) = (before.named, before.buffers);
-            named.extend(last.named);
-            buffers.extend(last.buffers);
-            (body, named, buffers)
-        }
-    };
-
-    // What it returns: a value's type by its name, or a state it took.
-    let mut returned = Vec::new();
-    for name in &ast.returns {
-        let name_of = Name {
-            path: vec![name.to_string()],
-            at: None,
-        };
-        // What it returns is live to its end: the output reads it.
-        if let Some(buffer) = buffers.get(&name_of) {
-            forward.buffers[*buffer].until = forward.clock - 1;
-        }
-        let value = named.get(&name_of);
-        match value {
-            Some(value) => {
-                let alias = format_ident!("{}", type_name(&name.to_string()));
-                let doc = format!("`{name}`, which `{arch}` returns.");
-                returned.push(quote! {
-                    #[doc = #doc]
-                    pub type #alias<C, Q, S, D> = #value;
+                    Some(quote! {
+                        assert!(
+                            <#around as #kernels::Value>::ROWS.get()
+                                == <#first as #kernels::Value>::ROWS.get()
+                                && <#around as #kernels::Value>::COLS.get()
+                                    == <#first as #kernels::Value>::COLS.get()
+                                && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
+                                    == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS,
+                            #message
+                        );
+                    })
                 });
+                let (ahead, each_body, last_body) = (&before.body, &each.body, &last.body);
+                let first = before.layered.then(|| quote!(let layer: u64 = 0;));
+                let every = match each.layered {
+                    true => quote!(layer),
+                    false => quote!(_),
+                };
+                let end = last.layered.then(|| quote!(let layer: u64 = #bound - 1;));
+                let ran = format!("the loop over `{}` runs at least once", looped.ivar);
+                let body = vec![quote! {
+                    const {
+                        assert!(#bound >= 1, #ran);
+                        #(#carried)*
+                    }
+                    // The first layer's head, each layer's rest with the next one's head, and the
+                    // last layer's rest.
+                    {
+                        #first
+                        #(#ahead)*
+                    }
+                    for #every in 0..#bound - 1 {
+                        #(#each_body)*
+                    }
+                    {
+                        #end
+                        #(#last_body)*
+                    }
+                }];
+                let (mut named, mut buffers) = (before.named, before.buffers);
+                named.extend(last.named);
+                buffers.extend(last.buffers);
+                (body, named, buffers)
             }
-            None if forward.params.iter().any(|(param, _)| name == param) => {}
-            None => {
+            _ => (before.body, before.named, before.buffers),
+        };
+
+        // What it returns: a value's type by its name, or a state it took.
+        let mut returns = Vec::new();
+        for name in &ast.returns {
+            let name_of = Name {
+                path: vec![name.to_string()],
+                at: None,
+            };
+            // What it returns is live to its end: the output reads it.
+            if let Some(buffer) = buffers.get(&name_of) {
+                forward.buffers[*buffer].until = Some(forward.clock - 1);
+            }
+            let value = named.get(&name_of);
+            if value.is_none() && !forward.params.iter().any(|(param, _)| name == param) {
                 return Err(fail(format!(
                     "{}: `{arch}` returns `{name}`, which it neither writes nor takes",
                     source.display()
                 )));
             }
+            returns.push(value.cloned());
         }
+        let among = several.then(|| Among {
+            cut: at,
+            iteration,
+            uncut: cut.uncut.clone(),
+        });
+        cuts.push(Emitted {
+            launched: forward.launched(),
+            stated: forward.stated(),
+            body,
+            first,
+            blocks,
+            around,
+            among,
+            returns,
+        });
     }
 
     let quant = &invocation.quant;
@@ -1342,7 +1379,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         layers.as_ref(),
         &of_weights,
     )?;
-    let scalars = forward.scalars.iter().map(|fact| {
+    let scalars = (forward.scalars.iter()).map(|fact| {
         let ty = format_ident!("{}", type_name(fact));
         let named = format_ident!("{}", fact.to_uppercase());
         let doc = format!("The checkpoint's `{fact}`, compiled into the kernels that read it.");
@@ -1355,6 +1392,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             }
         }
     });
+    let scalars: Vec<TokenStream> = scalars.collect();
     let number = forward.number.then(|| {
         quote! {
             /// A number the forward writes, by its bits.
@@ -1370,8 +1408,165 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         #woven
         D: #kernels::Device,
     };
-    let values = forward.values(&bounds);
-    let region = forward.region(&arch, &bounds, &first, &blocks, &around)?;
+    // Each cut's values and its tables; and of several, the region the instantiation's runs
+    // in.
+    let (mut values, mut regions, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut tables, mut returns, mut launched) = (Vec::new(), Vec::new(), Vec::new());
+    for cut in cuts {
+        forward.resume(cut.stated);
+        values.push(forward.values(&bounds));
+        regions.push(forward.region(
+            &arch,
+            &bounds,
+            &cut.first,
+            &cut.blocks,
+            &cut.around,
+            cut.among.as_ref(),
+        )?);
+        tables.push(forward.tables.clone());
+        bodies.push(cut.body);
+        returns.push(cut.returns);
+        launched.push(cut.launched);
+    }
+    // The value of the cut the instantiation runs: `stated` is it of each cut.
+    let of_cut = |stated: &dyn Fn(usize) -> TokenStream| {
+        let last = stated(tables.len() - 1);
+        (0..tables.len() - 1).rev().fold(last, |otherwise, cut| {
+            let of = stated(cut);
+            quote!(if Region::<C, Q, S, D>::CUT == #cut { #of } else { #otherwise })
+        })
+    };
+    // What it returns: each value under its name. Of several cuts, the one of the cut the
+    // instantiation runs: one shape in each, lying where that cut places it.
+    let mut returned = Vec::new();
+    for (at, name) in ast.returns.iter().enumerate() {
+        let Some(value) = &returns[0][at] else {
+            continue;
+        };
+        let alias = format_ident!("{}", type_name(&name.to_string()));
+        let doc = format!("`{name}`, which `{arch}` returns.");
+        if !several {
+            returned.push(quote! {
+                #[doc = #doc]
+                pub type #alias<C, Q, S, D> = #value;
+            });
+            continue;
+        }
+        let of = |cut: usize| returns[cut][at].clone().unwrap_or_default();
+        let rows = of_cut(&|cut| {
+            let of = of(cut);
+            quote!(<#of as #kernels::Value>::ROWS)
+        });
+        let cols = of_cut(&|cut| {
+            let of = of(cut);
+            quote!(<#of as #kernels::Value>::COLS)
+        });
+        let lies = of_cut(&|cut| {
+            let of = of(cut);
+            quote!(<#of as #kernels::Placed>::AT)
+        });
+        let same = of_cut(&|cut| {
+            let of = of(cut);
+            quote! {
+                <<#of as #kernels::Value>::Elem as #kernels::Elem>::IS
+                    == <<#value as #kernels::Value>::Elem as #kernels::Elem>::IS
+            }
+        });
+        let message = format!("`{name}` has one element however the loop of `{arch}` is cut");
+        returned.push(quote! {
+            #[doc = #doc]
+            pub struct #alias<C, Q, S, D>(::core::marker::PhantomData<(C, Q, S, D)>);
+
+            impl<C, Q, S, D> #kernels::Value for #alias<C, Q, S, D>
+            where
+                #bounds
+            {
+                type Elem = <#value as #kernels::Value>::Elem;
+                const ROWS: #kernels::Rows = #rows;
+                const COLS: #kernels::Cols = #cols;
+            }
+
+            impl<C, Q, S, D> #kernels::Placed for #alias<C, Q, S, D>
+            where
+                #bounds
+            {
+                type In = Region<C, Q, S, D>;
+                const AT: #kernels::launch::Bytes = {
+                    assert!(#same, #message);
+                    #lies
+                };
+            }
+        });
+    }
+    let values = quote!(#(#values)*);
+    let region = match several {
+        false => quote!(#(#regions)*),
+        true => {
+            let cut = (include_str!("cut.rs").parse::<TokenStream>())
+                .map_err(|e| fail(format!("cut.rs: {e}")))?;
+            let ivar = cover
+                .looped
+                .as_ref()
+                .map_or("", |looped| looped.ivar.as_str());
+            let heads: Vec<String> = (cover.cuts.iter())
+                .map(|cut| cut.head.to_string())
+                .collect();
+            let doc = format!(
+                "The one region of `{arch}` at one instantiation, which runs one cut of the \
+                 loop over `{ivar}`: after {} of its statements. Each cut's values lie in it \
+                 where that cut's consts say, and it is as large as the cut it runs.",
+                heads.join(" or ")
+            );
+            let tied = format!(
+                "two cuts of the loop over `{ivar}` of `{arch}` cost the same at this \
+                 checkpoint, quant, weave and device and are two covers: the forward's \
+                 objective does not say which runs"
+            );
+            let size = of_cut(&|cut| {
+                let of = &tables[cut];
+                quote!(#of::<C, Q, S, D>::PLACED.1)
+            });
+            let places = of_cut(&|cut| {
+                let (of, (_, kernels)) = (&tables[cut], launched[cut]);
+                quote!(#of::<C, Q, S, D>::PLACES[#kernels])
+            });
+            let launches = (tables.iter().zip(&launched)).flat_map(|(of, (launches, _))| {
+                (0..*launches).map(move |at| quote!(#of::<C, Q, S, D>::LAUNCHES[#at]))
+            });
+            let total: usize = launched.iter().map(|(launches, _)| launches).sum();
+            quote! {
+                #(#regions)*
+
+                #[doc = #doc]
+                pub struct Region<C, Q, S, D>(::core::marker::PhantomData<(C, Q, S, D)>);
+
+                impl<C, Q, S, D> Region<C, Q, S, D>
+                where
+                    #bounds
+                {
+                    /// Which cut of the loop this instantiation runs: the one whose
+                    /// iteration its kernels cover at the least cost, and of those that are
+                    /// one cover the shortest. Two covers of the least cost fail the build
+                    /// here.
+                    pub const CUT: usize = {
+                        let (cut, tied) = Self::cut(&[#(#tables::<C, Q, S, D>::COVERED),*]);
+                        assert!(!tied, #tied);
+                        cut
+                    };
+                    /// The region's size: that of the cut it runs.
+                    pub const PLACED: ([u64; 0], u64) = ([], #size);
+                    /// Every launch of every cut, in order: whether this instantiation runs
+                    /// it, and what the device's compiler builds it from. Those that run are
+                    /// the launches of its cut.
+                    pub const LAUNCHES: [(bool, #kernels::Key); #total] = [#(#launches),*];
+                    /// How many launches this instantiation runs.
+                    pub const PLACES: [usize; 1] = [#places];
+
+                    #cut
+                }
+            }
+        }
+    };
 
     // A change to any file read here is a change to what is emitted.
     let read = [source.clone(), shapes]
@@ -1386,6 +1581,16 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         )
     });
 
+    let body = match several {
+        false => quote!(#(#(#bodies)*)*),
+        true => {
+            let cuts = bodies
+                .iter()
+                .enumerate()
+                .map(|(cut, body)| quote!(if Region::<C, Q, S, D>::CUT == #cut { #(#body)* }));
+            quote!(#(#cuts)*)
+        }
+    };
     let name = &invocation.name;
     let doc = format!(
         "The forward `{arch}`: its kernels, launched in order, at one checkpoint, quant, \
@@ -1428,7 +1633,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #woven
             D: #kernels::Device,
         {
-            #(#body)*
+            #body
         }
     };
     Ok(Expanded {
