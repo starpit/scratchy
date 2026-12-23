@@ -405,23 +405,38 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         /// launch the instantiation does not run. Evaluated in a const, an instantiation that
         /// runs a launch the build compiled nothing for fails the build: it is not one of the
         /// build's.
+        ///
+        /// A launch's key is sought first among those its instantiation's earlier launches
+        /// found, in the order they were: its layers launch the same few kernels over, and
+        /// the build holds those of every instantiation.
         pub const fn built<B: Built, const N: usize>(
             launches: &[(bool, Key); N],
         ) -> [crate::launch::Library; N] {
             let mut built = [crate::launch::Library::NONE; N];
+            // Where in the build's keys each distinct key found so far is.
+            let (mut found, mut distinct) = ([0usize; N], 0);
             let mut launch = 0;
             while launch < N {
                 if launches[launch].0 {
-                    let mut at = 0;
-                    while at < B::KERNELS.len() && !B::KERNELS[at].0.same(&launches[launch].1) {
-                        at += 1;
+                    let key = &launches[launch].1;
+                    let mut seen = 0;
+                    while seen < distinct && !B::KERNELS[found[seen]].0.same(key) {
+                        seen += 1;
                     }
-                    assert!(
-                        at < B::KERNELS.len(),
-                        "the build compiled nothing for a launch of this instantiation: it is \
-                         not one the build names",
-                    );
-                    built[launch] = B::KERNELS[at].1;
+                    if seen == distinct {
+                        let mut at = 0;
+                        while at < B::KERNELS.len() && !B::KERNELS[at].0.same(key) {
+                            at += 1;
+                        }
+                        assert!(
+                            at < B::KERNELS.len(),
+                            "the build compiled nothing for a launch of this instantiation: it \
+                             is not one the build names",
+                        );
+                        found[distinct] = at;
+                        distinct += 1;
+                    }
+                    built[launch] = B::KERNELS[found[seen]].1;
                 }
                 launch += 1;
             }

@@ -138,41 +138,27 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                 let (class, live) = Self::classes(buffers, shared);
                 let mut offsets = [0u64; N];
                 let mut region = 0u64;
+                // Each place taken so far, lowest first: its offset, its size, and the uses
+                // the buffers placed there are live over.
+                let (mut places, mut taken) = ([(0u64, 0u64, [0u64; U]); N], 0);
                 let mut at = 0;
                 while at < N {
                     if class[at] == at && buffers[at].2 {
-                        let mut taken = u64::MAX;
-                        let mut held = 0;
-                        while held < at {
-                            let candidate = class[held] == held
-                                && buffers[held].2
-                                && buffers[held].0 == buffers[at].0
-                                && offsets[held] < taken;
-                            if candidate {
-                                let place = offsets[held];
-                                let mut free = true;
-                                let mut other = 0;
-                                while other < at {
-                                    if class[other] == other
-                                        && buffers[other].2
-                                        && offsets[other] == place
-                                        && Self::any_of(&live[other], &live[at])
-                                    {
-                                        free = false;
-                                    }
-                                    other += 1;
-                                }
-                                if free {
-                                    taken = place;
-                                }
-                            }
-                            held += 1;
+                        let mut place = 0;
+                        while place < taken
+                            && (places[place].1 != buffers[at].0
+                                || Self::any_of(&places[place].2, &live[at]))
+                        {
+                            place += 1;
                         }
-                        if taken == u64::MAX {
-                            taken = region.div_ceil(align) * align;
-                            region = taken + buffers[at].0;
+                        if place == taken {
+                            let end = region.div_ceil(align) * align;
+                            region = end + buffers[at].0;
+                            places[taken] = (end, buffers[at].0, [0; U]);
+                            taken += 1;
                         }
-                        offsets[at] = taken;
+                        places[place].2 = Self::either(places[place].2, live[at]);
+                        offsets[at] = places[place].0;
                     }
                     at += 1;
                 }
@@ -333,11 +319,20 @@ pub(crate) fn functions(region: Region) -> TokenStream {
             a: &[u64; W],
             b: &[u64; W],
         ) -> bool {
+            // A word of a set that holds no value is passed over whole.
             let mut i = 0;
             while i < N {
+                if a[i / 64] >> (i % 64) == 0 {
+                    i = (i / 64 + 1) * 64;
+                    continue;
+                }
                 if a[i / 64] >> (i % 64) & 1 == 1 && buffers[i].2 {
                     let mut j = 0;
                     while j < N {
+                        if b[j / 64] >> (j % 64) == 0 {
+                            j = (j / 64 + 1) * 64;
+                            continue;
+                        }
                         if b[j / 64] >> (j % 64) & 1 == 1
                             && buffers[j].2
                             && placed[i] < placed[j] + buffers[j].0

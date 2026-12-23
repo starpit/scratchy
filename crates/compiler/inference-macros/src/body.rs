@@ -1498,6 +1498,47 @@ impl Body<'_> {
             }
         });
         let tables = &self.tables;
+        // What a cut's tables are where the instantiation runs another: nothing is worked out
+        // for it. Each instantiation evaluates every cut's tables, and runs one.
+        let run = |of: TokenStream, otherwise: TokenStream| match among {
+            None => of,
+            Some(Among { cut, .. }) => {
+                let generics = &self.generics;
+                quote!(if Region::<#generics>::CUT == #cut { #of } else { #otherwise })
+            }
+        };
+        let buffers = run(
+            quote!({
+                let stretches: [(usize, [u64; #used], u32, u32); #stretched] = [#(#stretches),*];
+                let live = Self::lives::<#values_held, #used>(&stretches, &Self::SELECTED);
+                [#(#held),*]
+            }),
+            quote!({ [(0, [0; #used], false); #values_held] }),
+        );
+        let placed = run(
+            quote!({
+                #(#sound)*
+                #placed
+            }),
+            quote!({ ([0; #values_held], 0) }),
+        );
+        let barriers = run(
+            quote!({
+                Self::barriers(&Self::LIES, &Self::BUFFERS, &Self::ACCESSES, &[#(#firsts),*])
+            }),
+            quote!({ [0; #used] }),
+        );
+        let unrun = match among {
+            None => "",
+            Some(_) => " Of a cut the instantiation does not run: none.",
+        };
+        let listed = format!("{listed}{unrun}");
+        let placing = format!("Each value's offset, and the region's size.{unrun}");
+        let waiting = format!(
+            "The uses that wait for what was launched before them, a bit a use: a use that \
+             reads or writes what a launch since the last wait wrote, or writes what one \
+             read, by where the values lie.{unrun}"
+        );
         // The uses it runs: those of its covers, and none where the instantiation runs
         // another cut.
         let selected = match among {
@@ -1570,12 +1611,7 @@ impl Body<'_> {
                 pub const COVERS: [(u32, [u64; #used], u64); #covering] = [#(#covers),*];
                 #selected
                 #[doc = #listed]
-                pub const BUFFERS: [(u64, [u64; #used], bool); #values_held] = {
-                    let stretches: [(usize, [u64; #used], u32, u32); #stretched] =
-                        [#(#stretches),*];
-                    let live = Self::lives::<#values_held, #used>(&stretches, &Self::SELECTED);
-                    [#(#held),*]
-                };
+                pub const BUFFERS: [(u64, [u64; #used], bool); #values_held] = #buffers;
                 /// The values as the region holds them: each but those the output returns,
                 /// which lie in the buffer of what a step returns.
                 pub const LAIN: [(u64, [u64; #used], bool); #values_held] = {
@@ -1606,11 +1642,8 @@ impl Body<'_> {
                 /// the one it lies with, whether it does at this instantiation, and whether a
                 /// kernel writes it there.
                 pub const SHARED: [(usize, usize, bool, bool); #values_shared] = [#(#shared),*];
-                /// Each value's offset, and the region's size.
-                pub const PLACED: ([u64; #values_held], u64) = {
-                    #(#sound)*
-                    #placed
-                };
+                #[doc = #placing]
+                pub const PLACED: ([u64; #values_held], u64) = #placed;
                 /// Every launch of every kernel of every use, in order: whether this
                 /// instantiation runs it, and what the device's compiler builds it from. What
                 /// a build compiles is the ones that run.
@@ -1633,15 +1666,8 @@ impl Body<'_> {
                 pub const ACCESSES: [(u32, bool, [u64; #words], [u64; #words], u128, u128);
                     #accessed] =
                     [#(#accesses),*];
-                /// The uses that wait for what was launched before them, a bit a use: a use
-                /// that reads or writes what a launch since the last wait wrote, or writes
-                /// what one read, by where the values lie.
-                pub const BARRIERS: [u64; #used] = Self::barriers(
-                    &Self::LIES,
-                    &Self::BUFFERS,
-                    &Self::ACCESSES,
-                    &[#(#firsts),*],
-                );
+                #[doc = #waiting]
+                pub const BARRIERS: [u64; #used] = #barriers;
 
                 #selection
 
