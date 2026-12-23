@@ -2869,6 +2869,7 @@ dependencies = [
  "scratchy-golden-hash",
  "scratchy-hf-hub-downloader",
  "scratchy-inference-macros",
+ "scratchy-layers",
  "scratchy-models",
  "scratchy-quantizations",
  "scratchy-target-metal-kernels",

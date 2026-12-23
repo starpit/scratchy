@@ -31,6 +31,8 @@ scratchy-vision = { workspace = true, optional = true }
 anyhow = { workspace = true }
 
 [dev-dependencies]
+# tests/step.rs: the int8 KV codec's host reference, which the math of a step's coded rows uses.
+scratchy-layers = { workspace = true }
 # tests/forward.rs instantiates the forward at a real checkpoint's config.
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m"] }
 # bf16 readback in the parity tests and the vision towers' green gates.
