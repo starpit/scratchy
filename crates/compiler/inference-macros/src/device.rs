@@ -224,6 +224,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Elem: Elem;
             const ROWS: Rows;
             const COLS: Cols;
+            /// Whether its rows are gathered from a table, a row a token: rows no kernel
+            /// computed from other rows. The kernel that writes it says so (`gathers`).
+            const GATHERED: bool = false;
         }
 
         /// A value that lies in a region: whose buffer it is, and where from its start.

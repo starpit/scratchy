@@ -21,6 +21,7 @@ scratchy_inference_macros::kernel! {
     state: { ids: crate::state::Tokens },
     stored: { table: table },
     claims: { y = embed(ids, table) },
+    gathers: y,
     shape: { y = [ids.ids[0], cols(table)] of elem(table) },
     const: {
         AFFINE_EMBED_HIDDEN_SIZE = cols(table),

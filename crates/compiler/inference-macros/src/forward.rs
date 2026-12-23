@@ -35,14 +35,18 @@
 //!   for the launches before it where the region's `BARRIERS` says so, a const of the
 //!   instantiation. A loop runs its iterations after its first
 //!   layer's head and before its last layer's tail, as the cover cut it, so an iteration's
-//!   launches read this layer's weights and, past the cut, the next one's;
+//!   launches read this layer's weights and, past the cut, the next one's. Its first iteration
+//!   is a block of its own (`First`): it is handed what the forward wrote before the loop, and
+//!   every other what an iteration hands on, so the kernels that claim the one need not be
+//!   those that claim the other;
 //! - **alternatives under a const condition.** Where several kernels claim the same ops, each
 //!   is called under its `REQUIRES`, a const of the instantiation, and the build fails unless
 //!   exactly one holds;
 //! - **a type per value** a kernel writes (`Each7<C, Q, S, D>`), whose element and extents are
 //!   the shape the kernel states of it, one per value of a kernel's own, and an alias per value
 //!   the forward returns (`Logits`). A value the forward carries around its loop has one
-//!   shape: the build fails where an iteration writes another;
+//!   shape, and past the first iteration is one kind of value: the build fails where an
+//!   iteration writes another;
 //! - **a type per weight** it reads (`SelfAttnQProj<C, Q>`), with the extents `weights.json`
 //!   states. What it is stored as is what the kernels that read it say it is (`stored`):
 //!   - a norm's gain is one tensor at the element the checkpoint states its gains in
@@ -888,43 +892,67 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         let mut iteration = (0, 0);
         let (body, named, buffers) = match (&cover.looped, &cut.around) {
             (Some(looped), Some((each, last))) => {
-                let each = forward.block(&tag("Each"), each, &before.named)?;
-                let last = forward.block(&tag("Last"), last, &before.named)?;
-                blocks.extend([(each.from, each.to), (last.from, last.to)]);
+                // The first iteration is handed what the block before the loop wrote, and every
+                // other what an iteration hands on: two kinds of value, where a kernel's facts
+                // of the one are not the other's. So the first is a block of its own, typed by
+                // what it is handed, and the others are typed by what it hands on.
+                let opening = forward.block(&tag("First"), each, &before.named)?;
+                let mut handed = before.named.clone();
+                for (name, value) in &opening.named {
+                    if before.named.contains_key(name) {
+                        handed.insert(name.clone(), value.clone());
+                    }
+                }
+                let each = forward.block(&tag("Each"), each, &handed)?;
+                let last = forward.block(&tag("Last"), last, &handed)?;
+                blocks.extend([
+                    (opening.from, opening.to),
+                    (each.from, each.to),
+                    (last.from, last.to),
+                ]);
                 iteration = (each.from, each.to);
                 // A value an iteration hands the next lies where the first was handed, live to
                 // the iteration's end.
-                for (name, value) in &each.buffers {
-                    if let Some(handed) = first.get(name) {
-                        forward.shared.push(Share {
-                            value: *value,
-                            with: Place::Buffer(*handed),
-                            holds: quote!(true),
-                            at: each.to - 1,
-                            kernel: None,
-                        });
-                        forward.buffers[*value].until = Some(each.to - 1);
-                        around.insert(name.clone(), *value);
+                for block in [&opening, &each] {
+                    for (name, value) in &block.buffers {
+                        if let Some(handed) = first.get(name) {
+                            forward.shared.push(Share {
+                                value: *value,
+                                with: Place::Buffer(*handed),
+                                holds: quote!(true),
+                                at: block.to - 1,
+                                kernel: None,
+                            });
+                            forward.buffers[*value].until = Some(block.to - 1);
+                            around.insert(name.clone(), *value);
+                        }
                     }
                 }
                 // A value read past the block that wrote it is live to that block's end, and in
                 // each later block from its start to its read there: where the use that reads it
                 // runs. One the iterations do not hand on anew is the same value in every one of
-                // them: it is live over them all.
+                // them: it is live over them all, and over the blocks between its write and its
+                // read.
                 for (name, at) in forward.carried.clone() {
                     let Some(handed) = first.get(&name) else {
                         continue;
                     };
                     let held = &mut forward.buffers[*handed];
-                    let iterations = (each.from, each.to - 1);
+                    let iterations = (opening.from, each.to - 1);
                     let mut live: Vec<(u32, u32, Vec<u32>)> = (held.writes.iter())
                         .map(|written| (*written, before.to - 1, vec![*written, at]))
                         .collect();
-                    match (at < each.to, around.contains_key(&name)) {
-                        (true, true) => live.push((each.from, at, vec![at])),
-                        (true, false) => live.push((iterations.0, iterations.1, vec![at])),
-                        (false, true) => live.push((last.from, at, vec![at])),
-                        (false, false) => live.extend([
+                    let block = match at {
+                        at if at < opening.to => &opening,
+                        at if at < each.to => &each,
+                        _ => &last,
+                    };
+                    match (around.contains_key(&name), at < opening.to, at < each.to) {
+                        // Handed on anew: what the block reads is what it was handed.
+                        (true, _, _) => live.push((block.from, at, vec![at])),
+                        (false, true, _) => live.push((opening.from, at, vec![at])),
+                        (false, false, true) => live.push((iterations.0, iterations.1, vec![at])),
+                        (false, false, false) => live.extend([
                             (iterations.0, iterations.1, vec![at]),
                             (last.from, at, vec![at]),
                         ]),
@@ -932,46 +960,72 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                     held.beyond.extend(live);
                 }
                 let bound = layers.clone().unwrap_or_default();
-                // A value an iteration hands the next has the shape the first was handed.
-                let carried = each.named.iter().filter_map(|(name, around)| {
-                    let first = before.named.get(name)?;
-                    let message = format!(
-                        "`{}` has one shape around the loop over `{}`",
-                        name.path.join("."),
+                // A value the first iteration hands on has the shape it was handed, and one
+                // every other iteration hands on is the kind of value it was handed.
+                let shaped = |around: &TokenStream, first: &TokenStream| {
+                    quote! {
+                        <#around as #kernels::Value>::ROWS.get()
+                            == <#first as #kernels::Value>::ROWS.get()
+                            && <#around as #kernels::Value>::COLS.get()
+                                == <#first as #kernels::Value>::COLS.get()
+                            && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
+                                == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS
+                    }
+                };
+                let carried = each.named.iter().filter_map(|(name, again)| {
+                    let (first, opened) = (before.named.get(name)?, opening.named.get(name)?);
+                    let named = name.path.join(".");
+                    let shape = format!(
+                        "`{named}` has one shape around the loop over `{}`",
                         looped.ivar
                     );
+                    let kind = format!(
+                        "`{named}` is one kind of value around the loop over `{}`, after its \
+                         first iteration",
+                        looped.ivar
+                    );
+                    let (once, every) = (shaped(opened, first), shaped(again, opened));
                     Some(quote! {
+                        assert!(#once, #shape);
+                        assert!(#every, #shape);
                         assert!(
-                            <#around as #kernels::Value>::ROWS.get()
-                                == <#first as #kernels::Value>::ROWS.get()
-                                && <#around as #kernels::Value>::COLS.get()
-                                    == <#first as #kernels::Value>::COLS.get()
-                                && <<#around as #kernels::Value>::Elem as #kernels::Elem>::IS
-                                    == <<#first as #kernels::Value>::Elem as #kernels::Elem>::IS,
-                            #message
+                            <#again as #kernels::Value>::GATHERED
+                                == <#opened as #kernels::Value>::GATHERED,
+                            #kind
                         );
                     })
                 });
-                let (ahead, each_body, last_body) = (&before.body, &each.body, &last.body);
+                let (ahead, last_body) = (&before.body, &last.body);
+                let (opening_body, each_body) = (&opening.body, &each.body);
                 let first = before.layered.then(|| quote!(let layer: u64 = 0;));
+                let opens = opening.layered.then(|| quote!(let layer: u64 = 0;));
                 let every = match each.layered {
                     true => quote!(layer),
                     false => quote!(_),
                 };
                 let end = last.layered.then(|| quote!(let layer: u64 = #bound - 1;));
-                let ran = format!("the loop over `{}` runs at least once", looped.ivar);
+                let ran = format!(
+                    "the loop over `{}` runs at least twice: its first iteration is handed what \
+                     the forward wrote before it, and its last what an iteration hands on",
+                    looped.ivar
+                );
                 let body = vec![quote! {
                     const {
-                        assert!(#bound >= 1, #ran);
+                        assert!(#bound >= 2, #ran);
                         #(#carried)*
                     }
-                    // The first layer's head, each layer's rest with the next one's head, and the
-                    // last layer's rest.
+                    // The first layer's head; the first layer's rest with the second one's head;
+                    // each later layer's rest with the next one's head; and the last layer's
+                    // rest.
                     {
                         #first
                         #(#ahead)*
                     }
-                    for #every in 0..#bound - 1 {
+                    {
+                        #opens
+                        #(#opening_body)*
+                    }
+                    for #every in 1..#bound - 1 {
                         #(#each_body)*
                     }
                     {

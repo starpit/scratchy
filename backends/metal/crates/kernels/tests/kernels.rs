@@ -319,6 +319,22 @@ const _: () = {
     assert!(<AddNorm as Kernel>::REQUIRES);
 };
 
+/// The embedding's rows at one token a step, as the forward's first add reads them.
+type Embedded = EmbedY<Weave<Step<1, 1, 128>>, Table, Table, Absent, Absent>;
+
+// A row program reads rows a step computed. The add of the embedded rows is the fused
+// kernel's at any count of rows, as it is on main's tape: exactly one at that use too.
+const _: () = {
+    assert!(<Embedded as Value>::GATHERED);
+    assert!(!<Stream<1> as Value>::GATHERED);
+    assert!(
+        !<AddRmsnormRows<Stream<1>, Embedded, Gain, Eps, Stream<1>, Stream<1>, D> as Kernel>::REQUIRES
+    );
+    assert!(
+        <AddRmsnorm<Stream<1>, Embedded, Gain, Eps, Stream<1>, Stream<1>, D> as Kernel>::REQUIRES
+    );
+};
+
 /// A few rows' add and norm are one program of six instructions: both rows loaded, summed,
 /// normed, the sum stored over the residual and the norm in a buffer of its own.
 #[test]

@@ -36,6 +36,10 @@
 //!   none has the shape and element of its op's first argument. An extent is an expression of
 //!   the claimed values' extents: arithmetic, a const of the declaration's file, or a
 //!   `const fn` of it.
+//! - **`gathers`**, optional: `gathers: y` says the rows of `y`, which it writes, are gathered
+//!   from a table, a row a token: rows no kernel computed from other rows. `gathered(v)` in an
+//!   expression is whether a value operand's are, so a kernel that reads only rows a step
+//!   computed says so in its `requires`.
 //! - **`stored`**, optional: `w: weight` says the operand `w` is a weight a checkpoint stores,
 //!   and how its storage is read, in the words a quant preset's scheme states storage by. A
 //!   `weight` (a matmul's) or a `table` (an embedding's) is stored as its scheme's tensors,
@@ -440,6 +444,8 @@ pub(crate) struct Decl {
     /// tensor of, and its role. Each is a value the use hands it, after the claim's.
     roles: Vec<(Ident, Ident, Ident)>,
     requires: Option<Expr>,
+    /// The value it writes whose rows are gathered from a table.
+    gathers: Option<Ident>,
     /// The shapes it states of the values it writes.
     shapes: Vec<Shape>,
     /// The values of its own that one launch writes and a later one reads.
@@ -1029,6 +1035,7 @@ impl Parse for Decl {
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
         let mut states = None;
         let mut stored = None;
+        let mut gathers: Option<Ident> = None;
         let mut fills: Option<Fills> = None;
         let mut first = StageParts::default();
         let mut then: Vec<(Ident, LitStr, StageParts)> = Vec::new();
@@ -1068,6 +1075,10 @@ impl Parse for Decl {
                     "requires" => {
                         twice(requires.is_some())?;
                         requires = Some(input.parse()?);
+                    }
+                    "gathers" => {
+                        twice(gathers.is_some())?;
+                        gathers = Some(input.parse()?);
                     }
                     "fills" => {
                         twice(fills.is_some())?;
@@ -1139,7 +1150,8 @@ impl Parse for Decl {
                             key.span(),
                             format!(
                                 "`{key}` is not part of a kernel: symbols, claims, state, stored, \
-                                 shape, scratch, const, bind, requires, grid, then, fills"
+                                 gathers, shape, scratch, const, bind, requires, grid, then, \
+                                 fills"
                             ),
                         ));
                     }
@@ -1340,6 +1352,7 @@ impl Parse for Decl {
             roles,
             claim,
             requires,
+            gathers,
             shapes,
             scratch: names,
             states,
@@ -1845,6 +1858,11 @@ impl Decl {
                         let extent = format_ident!("{}", extent.to_uppercase());
                         Ok(quote!(<#ty as crate::Value>::#extent.get()))
                     }
+                    // Whether a value's rows are gathered from a table.
+                    ("gathered", [v]) if value_ref(v).is_some() => {
+                        let ty = self.value(&value_ref(v).expect("it names a value"))?;
+                        Ok(quote!(<#ty as crate::Value>::GATHERED))
+                    }
                     // A count as a float, for a constant the kernel reads as one.
                     ("float", [n]) => {
                         let n = self.expr(stage, n)?;
@@ -1879,11 +1897,12 @@ impl Decl {
                             .collect::<Result<Vec<_>>>()?;
                         math(func, &args)
                     }
-                    ("rows" | "cols" | "float" | "min" | "max" | "round_up" | "div_ceil", _)
-                    | ("next_power_of_two" | "rsqrt" | "clamp" | "select", _) => {
+                    ("rows" | "cols" | "gathered" | "float" | "min" | "max" | "round_up", _)
+                    | ("div_ceil" | "next_power_of_two" | "rsqrt" | "clamp" | "select", _) => {
                         Err(Error::new_spanned(
                             call,
-                            "expected `rows(v)`, `cols(v)`, `float(n)`, `rsqrt(n)`, `min(a, b)`, \
+                            "expected `rows(v)`, `cols(v)`, `gathered(v)`, `float(n)`, \
+                             `rsqrt(n)`, `min(a, b)`, \
                              `max(a, b)`, `round_up(n, to)`, `div_ceil(n, by)`, \
                              `next_power_of_two(n)`, `clamp(n, low, high)` or \
                              `select(condition, a, b)`",
@@ -2487,6 +2506,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 )
             }
         };
+        let gathered = decl.gathers.as_ref() == Some(written);
         let doc = format!("The shape of `{written}`, which `{name}` writes, from what it reads.");
         shapes.push(quote! {
             #[doc = #doc]
@@ -2499,8 +2519,16 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 type Elem = #elem;
                 const ROWS: crate::Rows = crate::Rows::new(#rows);
                 const COLS: crate::Cols = crate::Cols::new(#cols);
+                const GATHERED: bool = #gathered;
             }
         });
+    }
+    if let Some(stray) = (decl.gathers.iter()).find(|g| !decl.claim.iter().any(|s| s.writes == **g))
+    {
+        return Err(Error::new(
+            stray.span(),
+            format!("`{stray}` is gathered and the kernel's claim does not write it"),
+        ));
     }
     if let Some(stray) = (decl.shapes.iter()).find(|s| !decl.written().any(|w| *w == s.value)) {
         return Err(Error::new(

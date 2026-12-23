@@ -114,9 +114,10 @@ fn the_region_is_the_forwards_and_the_outputs_among_it() {
 }
 
 /// What a build compiles for an instantiation is the kernel of each launch of its step that
-/// runs. Thirty layers launch the same kernels: a decode step compiles eleven. The four
+/// runs. Thirty layers launch the same kernels: a decode step compiles twelve. The four
 /// matmuls differ in their extents: the queries' and the output projection's, the keys' and
-/// the values', the MLP's down projection and the head.
+/// the values', the MLP's down projection and the head. The first layer's add of the embedded
+/// row and its norm are the fused kernel, every later add and norm a row program.
 #[test]
 fn an_instantiations_kernels_are_its_steps() {
     let mut compiled: Vec<Key> = Vec::new();
@@ -140,12 +141,16 @@ fn an_instantiations_kernels_are_its_steps() {
                 "attention",
                 "attention_via_cache_v2_combine_bf16_specialized"
             ),
-            ("row_program", "row_program_bf16_s_f16"),
+            (
+                "fused_add_rmsnorm",
+                "fused_add_rmsnorm_bf16_s_f16_specialized"
+            ),
             (
                 "fused_gate_up_silu_mul",
                 "fused_gate_up_silu_mul_decode_bf16_specialized"
             ),
             ("gemm", "gemv_bf16_specialized"),
+            ("row_program", "row_program_bf16_s_f16"),
             ("gemm", "gemv_bf16_specialized"),
             ("argmax", "argmax_bf16"),
         ]

@@ -19,7 +19,9 @@ const fn word(op: u64, dst: u64, a: u64, b: u64, gain: u64) -> u64 {
 
 // A residual add and the norm of its sum, a few rows: both rows loaded, summed, normed, the sum
 // stored over the residual and the norm in a buffer of its own. The add's first operand is the
-// delta, its second the residual.
+// delta, its second the residual. A program reads rows a step computed: main groups a row-wise
+// op into one only where what it reads is another op's or a weight, so the add of the embedded
+// rows stays `fused_add_rmsnorm`'s.
 scratchy_inference_macros::kernel! {
     add_rmsnorm_rows in "row_program",
     symbols: {
@@ -60,6 +62,6 @@ scratchy_inference_macros::kernel! {
         out1 = write y,
         g0 @ 7 = read w,
     },
-    requires: rows(a) <= ROW_PROGRAM_ROWS,
+    requires: rows(a) <= ROW_PROGRAM_ROWS && !gathered(a) && !gathered(b),
     grid: [rows(a), 1, 1] of [D::MAX_THREADS, 1, 1],
 }

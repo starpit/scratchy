@@ -12,8 +12,8 @@
 //! a use is a const of them too. So the offsets, and the waits that follow from them, are
 //! computed by rustc at each instantiation: there is no arena, and nothing runs at run time.
 //!
-//! A value is `(bytes, live, held)`: its size, the uses it is live over (a bit a use), and
-//! whether the instantiation has it. Two values that lie in one buffer are
+//! A value is `(bytes, live, held)`: its size, the uses it is live over (a bit a use, 64 a
+//! word, of as many words as hold the body's uses), and whether the instantiation has it. Two values that lie in one buffer are
 //! `(value, with, holds, in_place)`.
 
 use proc_macro2::TokenStream;
@@ -33,10 +33,10 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         /// The buffer each value lies in, as the first value of it, and the uses each buffer
         /// is live over. Two values lie in one where a kernel that runs writes one over the
         /// other, or where they are one name around a loop.
-        const fn classes<const N: usize>(
-            buffers: &[(u64, u128, bool); N],
+        const fn classes<const N: usize, const U: usize>(
+            buffers: &[(u64, [u64; U], bool); N],
             shared: &[(usize, usize, bool, bool)],
-        ) -> ([usize; N], [u128; N]) {
+        ) -> ([usize; N], [[u64; U]; N]) {
             let mut class = [0usize; N];
             let mut at = 0;
             while at < N {
@@ -62,7 +62,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                 }
                 at += 1;
             }
-            let (mut own, mut live) = ([0u128; N], [0u128; N]);
+            let (mut own, mut live) = ([[0u64; U]; N], [[0u64; U]; N]);
             let mut at = 0;
             while at < N {
                 let mut first = at;
@@ -76,7 +76,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                         "the values of one buffer have one size"
                     );
                     own[at] = buffers[at].1;
-                    live[first] |= own[at];
+                    live[first] = Self::either(live[first], own[at]);
                 }
                 at += 1;
             }
@@ -86,8 +86,13 @@ pub(crate) fn functions(region: Region) -> TokenStream {
             while a < N {
                 let mut b = a + 1;
                 while b < N {
-                    let mut together = own[a] & own[b];
-                    if class[a] == class[b] && together != 0 {
+                    if class[a] == class[b] && Self::any_of(&own[a], &own[b]) {
+                        let mut together = [0u64; U];
+                        let mut word = 0;
+                        while word < U {
+                            together[word] = own[a][word] & own[b][word];
+                            word += 1;
+                        }
                         let mut at = 0;
                         while at < shared.len() {
                             let (value, with, holds, in_place) = shared[at];
@@ -96,12 +101,20 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                                 && ((value == a && with == b) || (value == b && with == a))
                             {
                                 // The launch that writes it: the first it is live at.
-                                together &= !(own[value] & own[value].wrapping_neg());
+                                let mut word = 0;
+                                while word < U {
+                                    let first = own[value][word] & own[value][word].wrapping_neg();
+                                    if first != 0 {
+                                        together[word] &= !first;
+                                        break;
+                                    }
+                                    word += 1;
+                                }
                             }
                             at += 1;
                         }
                         assert!(
-                            together == 0,
+                            !Self::any_of(&together, &together),
                             "two values of one buffer are live together only where a kernel \
                              writes one over the other"
                         );
@@ -117,8 +130,8 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         Region::Own => quote! {
             /// Each value's offset and the region's size: a buffer takes the lowest place of
             /// its size that nothing live beside it holds, else the region's end.
-            const fn place<const N: usize>(
-                buffers: &[(u64, u128, bool); N],
+            const fn place<const N: usize, const U: usize>(
+                buffers: &[(u64, [u64; U], bool); N],
                 shared: &[(usize, usize, bool, bool)],
                 align: u64,
             ) -> ([u64; N], u64) {
@@ -143,7 +156,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                                     if class[other] == other
                                         && buffers[other].2
                                         && offsets[other] == place
-                                        && live[other] & live[at] != 0
+                                        && Self::any_of(&live[other], &live[at])
                                     {
                                         free = false;
                                     }
@@ -180,9 +193,9 @@ pub(crate) fn functions(region: Region) -> TokenStream {
             /// `given` where another body placed them; each other buffer takes the lowest
             /// place that meets nothing live beside it: the region's start, or where a value
             /// placed before it ends.
-            const fn place_among<const N: usize>(
+            const fn place_among<const N: usize, const U: usize>(
                 given: &[u64],
-                buffers: &[(u64, u128, bool); N],
+                buffers: &[(u64, [u64; U], bool); N],
                 shared: &[(usize, usize, bool, bool)],
                 align: u64,
             ) -> ([u64; N], u64) {
@@ -216,7 +229,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                                 while other < at {
                                     if class[other] == other
                                         && buffers[other].2
-                                        && live[other] & live[at] != 0
+                                        && Self::any_of(&live[other], &live[at])
                                         && candidate < offsets[other] + buffers[other].0
                                         && offsets[other] < candidate + bytes
                                     {
@@ -258,20 +271,37 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         },
     };
     quote! {
-        /// The uses each value is live over, a bit a use: each stretch `(value, needs, from,
-        /// until)` of it whose uses `needs` the instantiation all runs.
-        const fn lives<const N: usize>(
-            stretches: &[(usize, u128, u32, u32)],
-            selected: u128,
-        ) -> [u128; N] {
-            let mut live = [0u128; N];
+        /// Whether a use is one of both sets: a set of uses is a bit a use, 64 a word.
+        const fn any_of<const U: usize>(a: &[u64; U], b: &[u64; U]) -> bool {
+            let mut word = 0;
+            while word < U {
+                if a[word] & b[word] != 0 {
+                    return true;
+                }
+                word += 1;
+            }
+            false
+        }
+
+        /// The uses each value is live over: each stretch `(value, needs, from, until)` of it
+        /// whose uses `needs` the instantiation all runs.
+        const fn lives<const N: usize, const U: usize>(
+            stretches: &[(usize, [u64; U], u32, u32)],
+            selected: &[u64; U],
+        ) -> [[u64; U]; N] {
+            let mut live = [[0u64; U]; N];
             let mut at = 0;
             while at < stretches.len() {
                 let (value, needs, from, until) = stretches[at];
-                if needs & !selected == 0 {
+                let (mut runs, mut word) = (true, 0);
+                while word < U {
+                    runs = runs && needs[word] & !selected[word] == 0;
+                    word += 1;
+                }
+                if runs {
                     let mut used = from;
                     while used <= until {
-                        live[value] |= 1 << used;
+                        live[value][used as usize / 64] |= 1 << (used % 64);
                         used += 1;
                     }
                 }
@@ -297,9 +327,9 @@ pub(crate) fn functions(region: Region) -> TokenStream {
 
         /// Whether a value of `a` and a value of `b` share a byte of the region, among the
         /// values the instantiation has.
-        const fn meets<const N: usize, const W: usize>(
+        const fn meets<const N: usize, const W: usize, const U: usize>(
             placed: &[u64; N],
-            buffers: &[(u64, u128, bool); N],
+            buffers: &[(u64, [u64; U], bool); N],
             a: &[u64; W],
             b: &[u64; W],
         ) -> bool {
@@ -327,13 +357,13 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         /// together, so a use waits where it reads or writes bytes a launch since the last
         /// wait wrote, or writes bytes one read; the same for a kind one of them steps. The
         /// first use that runs of each block in `firsts` waits for the block before it.
-        const fn barriers<const N: usize, const W: usize>(
+        const fn barriers<const N: usize, const W: usize, const U: usize>(
             placed: &[u64; N],
-            buffers: &[(u64, u128, bool); N],
+            buffers: &[(u64, [u64; U], bool); N],
             accesses: &[(u32, bool, [u64; W], [u64; W], u128, u128)],
             firsts: &[u32],
-        ) -> u128 {
-            let mut waits = 0u128;
+        ) -> [u64; U] {
+            let mut waits = [0u64; U];
             // What has been read and written since the last wait: values, and kinds.
             let (mut read, mut wrote) = ([0u64; W], [0u64; W]);
             let (mut kinds, mut stepped) = (0u128, 0u128);
@@ -372,7 +402,7 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                     || (of | steps) & stepped != 0
                     || steps & kinds != 0;
                 if waited {
-                    waits |= 1 << used;
+                    waits[used as usize / 64] |= 1 << (used % 64);
                     (read, wrote, kinds, stepped) = ([0; W], [0; W], 0, 0);
                 }
                 first = false;

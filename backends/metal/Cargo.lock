@@ -2852,6 +2852,7 @@ dependencies = [
  "scratchy-quantizations",
  "scratchy-target-metal-kernels",
  "serde_json",
+ "sha2",
  "tokenizers",
 ]
 

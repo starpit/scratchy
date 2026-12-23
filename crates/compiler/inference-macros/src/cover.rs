@@ -22,7 +22,8 @@
 //! - **A loop** runs its body once a layer, so a claim may reach from the end of one iteration
 //!   into the start of the next (an add and the next layer's norm). The body is cut after its
 //!   first `head` statements: the head of layer 0 runs before the loop, each iteration runs the
-//!   rest and the next layer's head, and the last runs the rest and what follows the loop. A
+//!   rest and the next layer's head, and the last runs the rest and what follows the loop. The
+//!   first iteration is covered as the others are and emitted apart from them (`forward`). A
 //!   cut keeps whole the uses it does not split, so which cut an instantiation runs is its
 //!   own too: the one whose iteration costs least, and of those of one cover the shortest.
 //!   The cuts settled here are those with a cover no shorter cut has.
@@ -987,6 +988,9 @@ mod tests {
     include!("iteration.rs");
     include!("cut.rs");
 
+    /// The words of a set of a block's uses here: a bit a use, 64 a word.
+    const WORDS: usize = 4;
+
     /// A block's tables as its region has them, and what an instantiation takes of them
     /// where the kernels `claims` holds of claim their uses: the uses it runs (a bit a use),
     /// the choices none of whose covers is claimed, those two of whose claimed covers cost
@@ -995,10 +999,18 @@ mod tests {
         covered: &Covered,
         patterns: &[Pattern],
         claims: &dyn Fn(&str) -> bool,
-    ) -> (u128, u128, u128, u64) {
-        let bits =
-            |uses: &mut dyn Iterator<Item = usize>| uses.fold(0u128, |all, at| all | 1 << at);
-        let choices: Vec<(u32, u128, u64)> = (covered.choices.iter().enumerate())
+    ) -> ([u64; WORDS], u128, u128, u64) {
+        assert!(
+            covered.uses.len() <= 64 * WORDS,
+            "a block's uses fit the set"
+        );
+        let bits = |uses: &mut dyn Iterator<Item = usize>| {
+            uses.fold([0u64; WORDS], |mut all, at| {
+                all[at / 64] |= 1 << (at % 64);
+                all
+            })
+        };
+        let choices: Vec<(u32, [u64; WORDS], u64)> = (covered.choices.iter().enumerate())
             .flat_map(|(choice, of)| {
                 (of.covers.iter()).map(move |(uses, cost)| {
                     (choice as u32, bits(&mut uses.iter().copied()), *cost)
@@ -1008,7 +1020,11 @@ mod tests {
         let claimed = (covered.uses.iter().enumerate())
             .filter(|(_, used)| claims(&patterns[used.pattern].kernels[0]))
             .map(|(at, _)| at);
-        selected(&choices, bits(&mut claimed.into_iter()), u128::MAX)
+        selected(
+            &choices,
+            &bits(&mut claimed.into_iter()),
+            &[u64::MAX; WORDS],
+        )
     }
 
     /// The kernels of the uses an instantiation runs of a block, in order, with the choices
@@ -1020,7 +1036,7 @@ mod tests {
     ) -> (Vec<String>, u128, u128) {
         let (uses, none, tied, _) = chosen(covered, patterns, &claims);
         let run = (covered.uses.iter().enumerate())
-            .filter(|(at, _)| uses >> at & 1 == 1)
+            .filter(|(at, _)| uses[at / 64] >> (at % 64) & 1 == 1)
             .map(|(_, used)| patterns[used.pattern].kernels[0].clone())
             .collect();
         (run, none, tied)
@@ -1047,7 +1063,7 @@ mod tests {
                     .iter()
                     .all(|block| chosen(block, patterns, &claims).1 == 0);
                 let (uses, _, _, cost) = chosen(each, patterns, &claims);
-                (claimed, cost, iteration(uses, 0, &cut.uncut))
+                (claimed, cost, iteration(&uses, 0, &cut.uncut))
             })
             .collect();
         let (at, tied) = cut(&cuts);

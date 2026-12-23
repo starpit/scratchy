@@ -9,6 +9,7 @@
 
 use safetensors::tensor::SafeTensors;
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
+use sha2::{Digest, Sha256};
 
 #[macro_use]
 mod device;
@@ -374,5 +375,132 @@ fn a_step_of_several_rows_samples_its_last() {
     assert!(
         decided > 0,
         "no step's largest logit leads by more than the device is off"
+    );
+}
+
+/// The sha256 of the sampled row's logits, as the device holds them.
+fn hashed<const ROWS: u64>(device: &Device<ROWS>) -> String {
+    let logits = &device.region.read::<Logits<ROWS>>()[..C::VOCAB_SIZE as usize];
+    let bytes: Vec<u8> = (logits.iter())
+        .flat_map(|logit| logit.to_bits().to_le_bytes())
+        .collect();
+    (Sha256::digest(&bytes).iter())
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Main at `10100a03ac` on an M5, greedy from "Hi" (token 26843) as a whole prompt, a row a
+/// step: the token each of seventeen steps samples and the sha256 of its logits row, as main's
+/// oracle prints them (`metal_o2_logits`, `o2_smollm2_135m`, its first prompt).
+const MAINS_ROWS: [(u32, &str); 17] = [
+    (
+        28,
+        "e8bdceb9f84b8924fa8c95e5b34f1f3c5f9355d519d9bbc60228f81c81fee472",
+    ),
+    (
+        284,
+        "235e897d8da8abbadc3e198a5ee6af3e0d03c9294f4e2ffc8e9bf6fadd8d7a0f",
+    ),
+    (
+        339,
+        "a2d986441688a1446dfc25b659fd33b80f571c39bef37cc1c081a0ef19e25c21",
+    ),
+    (
+        5248,
+        "095e48041cf06ae54b881b82ca8bd3936d63907199aeca05ec5f5d86c31d41e0",
+    ),
+    (
+        8916,
+        "474fac58d49546c29d43f7295ff5534968e6ab25674724354d86d0e95547d181",
+    ),
+    (
+        288,
+        "9099782fdf1281d40ae3793e13d1c69800d49ee0d34ccdf18987c739d6ef6378",
+    ),
+    (
+        963,
+        "7a7e84ff3459c112156a01fe4bc729f5429e5e5240ff4a875cea240b0a81c05d",
+    ),
+    (
+        732,
+        "856a167bce986df325196dac8e9f8efeb0ddcdad1a3cf9ce3b3a927eec5bc111",
+    ),
+    (
+        346,
+        "4461f76ff4254bf0f256fe40be05d50cce33d8de8ce01e3923ca556a6b56431b",
+    ),
+    (
+        3543,
+        "8f6737c5dcfab81ac8c2510bb8b494a7824f191d469b0814f1460ca321aa8744",
+    ),
+    (
+        3363,
+        "57d982c1e43d2b5cacc84b083bd19b8d315cf9634f002d42824faf6786af7ba3",
+    ),
+    (
+        30,
+        "e63a605648f0c66c4dabd0c88d098da8d28edc6898a2832ff5388fb270c58421",
+    ),
+    (
+        198,
+        "644eb4980cef9bab8c2646f0bc73fbab7c6bcf6bc7b8004d20e5ee14007d9544",
+    ),
+    (
+        198,
+        "5587a31c5fa77c685e07f6ec364df30e43fafcf72dda969e33aab496cae485a4",
+    ),
+    (
+        57,
+        "28d66343fbcf182dde6dd0fafcd25afa4fe2e76a41b5032d74a67c099cf3a140",
+    ),
+    (
+        3060,
+        "8baf21015ee1f49906a57aa5d2ea3b695725c8573a42ce77325bfbb0b204bdfc",
+    ),
+    (
+        325,
+        "5e75cbdc64d7ed15c6df7ed97f14776e12675dc3eb3be8a182bb7e5d84138f5b",
+    ),
+];
+
+/// The tokens of main's oracle's third prompt.
+const MAINS_PROMPT: [u32; 28] = [
+    36971, 281, 1296, 1890, 8545, 1701, 260, 6376, 5117, 4461, 981, 260, 1194, 564, 2382, 418,
+    21822, 28, 284, 732, 1791, 13739, 43464, 24484, 4566, 281, 1062, 30,
+];
+
+/// A step's logits are main's, bit for bit. A row a step, main's forward runs layer 0's add of
+/// the embedded row and its norm as one kernel and every later add and norm as a row program,
+/// which round apart: seventeen steps of a sequence. And a whole rung of rows is one step
+/// there as here: the first eight tokens of a prompt, and sixty-four (the prompt, over again).
+#[test]
+fn a_step_writes_the_logits_main_does() {
+    let file = checkpoint();
+    let mut device = Device::<1>::new(&file);
+    let mut token = 26843;
+    for (position, (sampled, logits)) in MAINS_ROWS.iter().enumerate() {
+        let next = device.launch(&[token], position as u32);
+        assert_eq!(
+            (next, hashed(&device).as_str()),
+            (*sampled, *logits),
+            "step {position}"
+        );
+        token = next;
+    }
+    drop(device);
+
+    let tokens: Vec<u32> = MAINS_PROMPT.iter().copied().cycle().take(64).collect();
+    let mut eight = Device::<8>::new(&file);
+    assert_eq!(eight.launch(&tokens[..8], 0), 314);
+    assert_eq!(
+        hashed(&eight),
+        "62900e5b345e8bec903d3a2f716a7444fcf7449cb9d38f5b6de9852316a831e9"
+    );
+    drop(eight);
+    let mut prefill = Device::<64>::new(&file);
+    assert_eq!(prefill.launch(&tokens, 0), 5117);
+    assert_eq!(
+        hashed(&prefill),
+        "1af63d37c9faa7d375437b88eb85a883af4d8b70766a0f814c2de828fc83ca53"
     );
 }

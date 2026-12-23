@@ -31,6 +31,8 @@ scratchy-models = { path = "../../../../crates/models/arch", default-features = 
 scratchy-quantizations = { workspace = true, features = ["mlx-affine-b4-g64"] }
 # tests/load.rs reads the buffer the weights are held in.
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }
+# tests/step.rs: main's logits are recorded as the sha256 of each row.
+sha2 = "0.11"
 # The device tests: the checkpoint from the local Hub cache, and its tokenizer.
 hf-hub-downloader = { workspace = true }
 tokenizers = { workspace = true }

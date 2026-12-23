@@ -62,7 +62,7 @@ fn a_prefill_step_gathers_its_sampled_row_first() {
 #[test]
 fn the_outputs_values_lie_in_the_forwards_region() {
     // One token: the gather does not run, so its value lies nowhere.
-    let held = |buffers: [(u64, u128, bool); 3]| buffers.map(|(_, _, held)| held);
+    let held = |buffers: [(u64, [u64; 1], bool); 3]| buffers.map(|(_, _, held)| held);
     assert_eq!(held(Region::<1, 1>::BUFFERS), [true, true, false]);
     assert_eq!(Region::<1, 1>::PLACED.0, [26_304, 0, 124_608]);
     // Eight rows: the gathered logits lie where the forward's do.

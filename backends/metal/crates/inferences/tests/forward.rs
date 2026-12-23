@@ -3,9 +3,8 @@
 //! order, against the tapes main bakes for the same steps (main at `10100a03ac`, an M5).
 //!
 //! Where a launch differs from main's command, the test says so where it expects it:
-//! - on a step of up to five rows, layer 0's first add and norm run as a row program like the
-//!   other 59, where main's fold leaves that one pair to the fused kernel; and the last
-//!   program stores its sum, which main's leaves out.
+//! - on a step of up to five rows, the last row program stores its sum, which main's leaves
+//!   out.
 
 use scratchy_models::llama::Smollm2_135m;
 use scratchy_quantizations::Dense;
@@ -22,7 +21,8 @@ type At<const TOKENS: u64, const GEN: u32> =
     Region<C, Dense, Weave<Step<TOKENS, 1, 128>>, AppleGpu<GEN, false>>;
 
 /// The symbols of the launches that run at a step, in the forward's order: the first layer's
-/// head, a layer's rest with the next one's head, and the last layer's rest.
+/// head, the first layer's rest with the second one's head, a later layer's rest with the next
+/// one's head, and the last layer's rest.
 fn launched<const TOKENS: u64, const GEN: u32>() -> Vec<&'static str> {
     (At::<TOKENS, GEN>::LAUNCHES.iter())
         .filter(|(runs, _)| *runs)
@@ -30,13 +30,15 @@ fn launched<const TOKENS: u64, const GEN: u32>() -> Vec<&'static str> {
         .collect()
 }
 
-/// The embedding and layer 0's norm, then `layer` twice (a layer and the last), then the head.
-fn expect(all: &[&str], layer: &[&str], head: &str) {
-    assert_eq!(all.len(), 2 + 2 * layer.len() + 1, "{all:?}");
+/// The embedding and layer 0's norm, then the first layer as `first`, then `layer` twice (a
+/// later layer and the last), then the head.
+fn expect(all: &[&str], first: &[&str], layer: &[&str], head: &str) {
+    assert_eq!(all.len(), 2 + 3 * layer.len() + 1, "{all:?}");
     assert_eq!(all[0], "embed_bf16_specialized");
     assert_eq!(all[1], "rmsnorm_bf16_s_f16_specialized");
-    for (at, launches) in all[2..all.len() - 1].chunks(layer.len()).enumerate() {
-        assert_eq!(launches, layer, "block {at}");
+    let blocks = all[2..all.len() - 1].chunks(layer.len());
+    for (at, (launches, expected)) in blocks.zip([first, layer, layer]).enumerate() {
+        assert_eq!(launches, expected, "block {at}");
     }
     assert_eq!(all[all.len() - 1], head);
 }
@@ -44,10 +46,11 @@ fn expect(all: &[&str], layer: &[&str], head: &str) {
 /// One token: main's decode commands. A layer is ten: three projections, the attention over
 /// the coded cache and its combine, the output projection, the add and norm as a row program,
 /// the gated MLP as one kernel, its output projection, and the add with the next layer's norm
-/// (the last layer's with the final norm).
+/// (the last layer's with the final norm). The first layer's first add reads the embedded row,
+/// which no row program reads: it and its norm are the fused kernel, as on main.
 #[test]
 fn one_token_launches_mains_decode_tape() {
-    let layer = [
+    let later = [
         "gemv_bf16_specialized",
         "gemv_bf16_specialized",
         "gemv_bf16_specialized",
@@ -59,7 +62,14 @@ fn one_token_launches_mains_decode_tape() {
         "gemv_bf16_specialized",
         "row_program_bf16_s_f16",
     ];
-    expect(&launched::<1, 17>(), &layer, "gemv_bf16_specialized");
+    let mut first = later;
+    first[6] = "fused_add_rmsnorm_bf16_s_f16_specialized";
+    expect(
+        &launched::<1, 17>(),
+        &first,
+        &later,
+        "gemv_bf16_specialized",
+    );
 }
 
 /// Eight rows: main's commands. The rows are roped and appended by a launch of their own and
@@ -79,7 +89,12 @@ fn eight_rows_launch_mains_tape() {
         "gemv_bf16_specialized",
         "fused_add_rmsnorm_bf16_s_f16_specialized",
     ];
-    expect(&launched::<8, 17>(), &layer, "gemv_bf16_specialized");
+    expect(
+        &launched::<8, 17>(),
+        &layer,
+        &layer,
+        "gemv_bf16_specialized",
+    );
 }
 
 /// A chunk of 512 rows of one sequence on a chip with the matrix unit: the commands of main's
@@ -102,7 +117,12 @@ fn a_chunk_launches_mains_prefill_tape() {
         "gemm_nax_bf16_dense",
         "fused_add_rmsnorm_bf16_s_f16_specialized",
     ];
-    expect(&launched::<512, 17>(), &layer, "gemm_nax_bf16_dense");
+    expect(
+        &launched::<512, 17>(),
+        &layer,
+        &layer,
+        "gemm_nax_bf16_dense",
+    );
 }
 
 /// The rotary table is a weight no tensor of the checkpoint is: a row a position the
@@ -223,14 +243,16 @@ mod affine {
     ];
     const ENDS: [&str; 3] = [MATVEC, GATED, MATVEC];
 
-    /// Eight launches a layer, as main's: the first layer's attention before the loop, each
-    /// iteration a layer's ends and the next one's attention, then the last layer's ends and
-    /// the head.
+    /// Eight launches a layer, as main's: the first layer's attention before the loop, the
+    /// first iteration and each later one a layer's ends and the next one's attention, then
+    /// the last layer's ends and the head.
     #[test]
     fn one_token_launches_mains_kernels() {
         let all: Vec<&str> = launched().iter().map(|key| key.symbol).collect();
         let step = [
             &["affine_embed_bf16_s_f16_gs_64_b_4"][..],
+            &ATTENTION,
+            &ENDS,
             &ATTENTION,
             &ENDS,
             &ATTENTION,
@@ -307,13 +329,16 @@ mod affine {
             NORMED,
             &[],
         );
-        // The first layer's projections, then an iteration: a layer's ends and the next
-        // layer's projections.
+        // The first layer's projections, then an iteration, the first and a later one: a
+        // layer's ends and the next layer's projections.
         assert_eq!([1, 2, 3].map(|at| ends(&all[at])), [q, k, k]);
-        assert_eq!([6, 7, 8].map(|at| ends(&all[at])), [o, gated, down]);
-        assert_eq!([9, 10, 11].map(|at| ends(&all[at])), [q, k, k]);
-        assert_eq!([14, 15, 16].map(|at| ends(&all[at])), [o, gated, down]);
-        assert_eq!(ends(&all[17]), head);
+        for iteration in [6, 14] {
+            let at = |of: usize| ends(&all[iteration + of]);
+            assert_eq!([0, 1, 2].map(at), [o, gated, down]);
+            assert_eq!([3, 4, 5].map(at), [q, k, k]);
+        }
+        assert_eq!([22, 23, 24].map(|at| ends(&all[at])), [o, gated, down]);
+        assert_eq!(ends(&all[25]), head);
         assert!(signed(&all));
     }
 
@@ -345,16 +370,16 @@ mod affine {
     /// Two rows and four: main's commands. A projection is the wide kernel, which decodes the
     /// weight once for the step's rows; the two that end a half add into the residual stream,
     /// so each norm is a launch of its own; and the MLP's two projections are followed by
-    /// their product. Thirteen launches a layer, an iteration a layer, with the final norm
-    /// and the head after the last.
+    /// their product. Thirteen launches a layer, an iteration a layer (the first, a later one
+    /// and the last), with the final norm and the head after the last.
     #[test]
     fn a_few_rows_launch_mains_kernels() {
         fn check<const ROWS: u64>(vectors: u32) {
             let all = rows::<ROWS, 17>();
-            assert_eq!(all.len(), 1 + 2 * 13 + 2, "{ROWS} rows");
+            assert_eq!(all.len(), 1 + 3 * 13 + 2, "{ROWS} rows");
             assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
             let m = ROWS as i64;
-            for layer in [&all[1..14], &all[14..27]] {
+            for layer in [&all[1..14], &all[14..27], &all[27..40]] {
                 assert_eq!(layer[0].symbol, NORM);
                 assert_eq!(
                     [1, 2, 3].map(|at| wide(&layer[at], vectors)),
@@ -374,8 +399,8 @@ mod affine {
                 assert_eq!(layer[11].symbol, "silu_mul_bf16");
                 assert_eq!(wide(&layer[12], vectors), (8192, 2048, m, true));
             }
-            assert_eq!(all[27].symbol, NORM);
-            assert_eq!(wide(&all[28], vectors), (2048, 128_256, m, false));
+            assert_eq!(all[40].symbol, NORM);
+            assert_eq!(wide(&all[41], vectors), (2048, 128_256, m, false));
             assert!(signed(&all));
             assert_eq!(Rows::<ROWS, 17>::CUT, 0);
         }
@@ -390,10 +415,10 @@ mod affine {
     #[test]
     fn eight_rows_launch_mains_kernels_for_a_chip_without_the_matrix_unit() {
         let all = rows::<8, 16>();
-        assert_eq!(all.len(), 2 + 2 * 13 + 1);
+        assert_eq!(all.len(), 2 + 3 * 13 + 1);
         assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
         assert_eq!(all[1].symbol, NORM);
-        for layer in [&all[2..15], &all[15..28]] {
+        for layer in [&all[2..15], &all[15..28], &all[28..41]] {
             assert_eq!(
                 [0, 1, 2].map(|at| wide(&layer[at], 4)),
                 [
@@ -413,7 +438,7 @@ mod affine {
             assert_eq!(wide(&layer[11], 4), (8192, 2048, 8, false));
             assert_eq!(layer[12].symbol, ADD_NORM);
         }
-        assert_eq!(wide(&all[28], 4), (2048, 128_256, 8, false));
+        assert_eq!(wide(&all[41], 4), (2048, 128_256, 8, false));
         // It holds the codes as their checkpoint stores them, and its kernels read them so.
         assert!(!signed(&all));
         assert_eq!(Rows::<8, 16>::CUT, 1);
@@ -446,11 +471,11 @@ mod affine {
     #[test]
     fn eight_rows_launch_the_matrix_units_small_tile() {
         let all = rows::<8, 17>();
-        assert_eq!(all.len(), 2 + 2 * 13 + 1);
+        assert_eq!(all.len(), 2 + 3 * 13 + 1);
         assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
         assert!(signed(&all));
         assert_eq!(all[1].symbol, NORM);
-        for layer in [&all[2..15], &all[15..28]] {
+        for layer in [&all[2..15], &all[15..28], &all[28..41]] {
             assert_eq!(
                 [0, 1, 2].map(|at| small(&layer[at], 8)),
                 [(2048, 2048, 8), (2048, 512, 8), (2048, 512, 8)]
@@ -463,7 +488,7 @@ mod affine {
             assert_eq!(small(&layer[11], 8), (8192, 2048, 8));
             assert_eq!(layer[12].symbol, ADD_NORM);
         }
-        assert_eq!(small(&all[28], 8), (2048, 128_256, 8));
+        assert_eq!(small(&all[41], 8), (2048, 128_256, 8));
         assert_eq!(Rows::<8, 17>::CUT, 1);
         // Ten rows and sixteen are a tile of sixteen, the rest of the step the same; five are
         // one threadgroup of the wide kernel, which reads the weight once for them.
@@ -508,6 +533,7 @@ mod affine {
         .concat();
         let step = [
             &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
+            &layer,
             &layer,
             &layer,
             &[MATMUL],
@@ -598,6 +624,7 @@ mod affine {
                 &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
                 &layer,
                 &layer,
+                &layer,
                 &[matmul],
             ]
             .concat()
@@ -658,6 +685,7 @@ mod affine {
             &["affine_embed_bf16_s_f16_gs_64_b_4", NORM_QUANT][..],
             &layer,
             &layer,
+            &layer,
             &[MATMUL],
         ]
         .concat();
@@ -713,13 +741,15 @@ mod affine {
             .filter(|(runs, _)| *runs)
             .map(|(_, key)| key.symbol)
             .collect();
-        assert_eq!(dense.len(), 23);
+        assert_eq!(dense.len(), 33);
+        let count = |of: &str| dense.iter().filter(|symbol| **symbol == of).count();
+        // The first layer's first add reads the embedded row, and is the fused kernel's.
         assert_eq!(
-            dense
-                .iter()
-                .filter(|symbol| **symbol == "row_program_bf16_s_f16")
-                .count(),
-            4
+            (
+                count("fused_add_rmsnorm_bf16_s_f16_specialized"),
+                count("row_program_bf16_s_f16")
+            ),
+            (1, 5)
         );
         assert!(dense.iter().all(|symbol| !symbol.starts_with("affine_")));
         // The loop is cut after its first norm where a kernel adds and norms at once, and not
