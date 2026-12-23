@@ -27,8 +27,9 @@
 //! are woven with, `S` (the checkpoint's and the workload point's facts, by each kind's
 //! `<Kind>Facts`), and the device `D`:
 //! - **the function `llama`**, which launches the cover's kernels in order on the target's
-//!   launcher. It takes the pipelines of the launches that run, the region, the weights'
-//!   buffer and its `Kinds`, the held buffers of each kind it reads. Each call names a
+//!   launcher. It takes the pipelines of the launches that run, the region as the target
+//!   holds it (`launch::Holding`), the weights' buffer and its `Kinds`, the held buffers of
+//!   each kind it reads. Each call names a
 //!   kernel's own function with the types of what it reads and writes, and hands it where
 //!   each operand lies: a value at its const offset of the region, a weight at its layer's
 //!   place in the weights' buffer, a state's held buffers with the layer read. A use waits
@@ -843,6 +844,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         carried: Vec::new(),
         clock: 0,
         tables: format_ident!("Region"),
+        answered: Vec::new(),
     };
     forward.weights(
         &stated,
@@ -1726,11 +1728,26 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
         #kinds
 
+        /// Of the two buffers a step's values lie in, the region's values lie in the
+        /// region, whatever holds it.
+        impl<'r, C, Q, S, D, RegionHeld, Returned>
+            #kernels::launch::Among<#kernels::launch::Lain<'r, RegionHeld, Returned>>
+            for Region<C, Q, S, D>
+        where
+            RegionHeld: #kernels::launch::Holding<Region<C, Q, S, D>>,
+        {
+            fn of<T: #kernels::Placed<In = Self>>(
+                of: &#kernels::launch::Lain<'r, RegionHeld, Returned>,
+            ) -> #kernels::launch::Address {
+                #kernels::launch::Holding::of::<T>(of.region())
+            }
+        }
+
         #[doc = #doc]
-        pub fn #name<C, Q, S, D>(
+        pub fn #name<C, Q, S, D, RegionHeld>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &mut #kernels::launch::Buffer<Region<C, Q, S, D>>,
+            region: &mut RegionHeld,
             weights: &#kernels::launch::Buffer<Weights<C, Q, D>>,
             #takes_kinds
         )
@@ -1738,6 +1755,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #of_weights
             #woven
             D: #kernels::Device,
+            RegionHeld: #kernels::launch::Holding<Region<C, Q, S, D>>,
         {
             #body
         }

@@ -23,17 +23,19 @@
 //! are woven with, `S`, and the device `D`:
 //! - **the function `generate`**, which launches the cover's kernels in order, each alternative
 //!   under its `REQUIRES`, as a forward's are. It takes the target's launcher, the pipelines of
-//!   the launches that run, the region, and its `Kinds`: the held buffers of each kind it
-//!   reads (`params: &SamplingHeld<S>`);
+//!   the launches that run, the region, the buffer of what it returns, and its `Kinds`: the
+//!   held buffers of each kind it reads (`params: &SamplingHeld<S>`);
+//! - **the buffer `Answer<Logits, S, D>`** of what it returns: each value it returns lies
+//!   there, one after another, where the host reads it. The region is its kernels' alone;
 //! - **the struct `Returned`** and the function `returned`: each value it returns, read from
-//!   the region under its name (`tokens`), at its own element;
+//!   that buffer under its name (`tokens`), at its own element;
 //! - **a type per value** a kernel writes (`Generate0<Logits, S, D>`) and per value of a
 //!   kernel's own, and an alias per value it returns (`Tokens`);
 //! - **the region `Region<Logits, S, D>`**: where each of its values lies in the region of the
 //!   forward whose values it takes. Those lie where the forward placed them (the target's
 //!   `Placed`), live for as long as the output reads them; the forward's other values are dead
 //!   by then, so the output's own lie among them, from the region's start. A value a kernel
-//!   writes over one it takes lies there. Beside it, as a forward's: every launch as the
+//!   writes over one it takes lies there. A value it returns lies in no region: in `Answer`. Beside it, as a forward's: every launch as the
 //!   device's compiler builds it, and the uses that wait for the launches before them.
 
 use std::collections::HashMap;
@@ -218,7 +220,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
     let mut inputs = Vec::new();
     for (at, taken) in invocation.takes.iter().enumerate() {
         let ty = format_ident!("{}", type_name(&taken.to_string()), span = taken.span());
-        if ["S", "D", "L"].contains(&ty.to_string().as_str()) {
+        if ["S", "D", "L", "RegionHeld"].contains(&ty.to_string().as_str()) {
             return Err(Error::new(
                 taken.span(),
                 format!("`{taken}` is `{ty}` as a type, which the output's own generics are"),
@@ -269,6 +271,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         carried: Vec::new(),
         clock: 0,
         tables: format_ident!("Region"),
+        answered: Vec::new(),
     };
     let emitted = body.block(&name, &cover.cuts[0].before, &HashMap::new())?;
     if let Some(fact) = body.scalars.first() {
@@ -293,6 +296,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             ));
         };
         body.buffers[*buffer].until = Some(body.clock - 1);
+        body.answered.push(*buffer);
         let doc = format!("`{local}`, which `{name}` returns.");
         aliases.push(quote! {
             #[doc = #doc]
@@ -364,7 +368,17 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             pub #field: &'r [<#ty<#generics> as #kernels::Value>::Elem],
         }
     });
-    let reads = (read.iter()).map(|(field, ty)| quote!(#field: region.read::<#ty<#generics>>(),));
+    let reads = (read.iter()).map(|(field, ty)| quote!(#field: answer.read::<#ty<#generics>>(),));
+    // What it returns lies in a buffer of its own, one value after another.
+    let answered = &body.answered;
+    let answers = answered.len();
+    let unshared = format!(
+        "a value `{name}` returns lies in a buffer of its own: no kernel writes it over another"
+    );
+    let answer_doc = format!(
+        "The buffer of what a step of `{name}` returns: each value it returns, one after \
+         another, where the host reads it."
+    );
     let launches = &emitted.body;
     let (kinds, takes_kinds) = body.kinds();
     let doc = format!(
@@ -382,6 +396,52 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
         #region
 
+        #[doc = #answer_doc]
+        pub struct Answer<#generics>(::core::marker::PhantomData<(#generics,)>);
+
+        impl<#generics> Answer<#generics>
+        where
+            #bounds
+        {
+            /// Each returned value's offset, in the order they are returned, and the
+            /// buffer's size.
+            pub const PLACED: ([u64; #answers], u64) = {
+                // A value written over another lies where that one does: in the region.
+                let (returned, shared) = ([#(#answered),*], Region::<#generics>::SHARED);
+                let (mut at, mut with) = (0, 0);
+                while at < #answers {
+                    while with < shared.len() {
+                        let (value, over, holds, _) = shared[with];
+                        assert!(!(holds && (value == returned[at] || over == returned[at])), #unshared);
+                        with += 1;
+                    }
+                    (at, with) = (at + 1, 0);
+                }
+                let sizes = Region::<#generics>::BUFFERS;
+                let align = <D as #kernels::Device>::ALIGN;
+                let (mut placed, mut end, mut at) = ([0u64; #answers], 0u64, 0);
+                while at < #answers {
+                    placed[at] = end.div_ceil(align) * align;
+                    end = placed[at] + sizes[returned[at]].0;
+                    at += 1;
+                }
+                (placed, end)
+            };
+        }
+
+        /// Of the two buffers a step's values lie in, what it returns lies in the one the
+        /// host reads.
+        impl<'r, #generics, RegionHeld>
+            #kernels::launch::Among<#kernels::launch::Lain<'r, RegionHeld, Answer<#generics>>>
+            for Answer<#generics>
+        {
+            fn of<T: #kernels::Placed<In = Self>>(
+                of: &#kernels::launch::Lain<'r, RegionHeld, Answer<#generics>>,
+            ) -> #kernels::launch::Address {
+                of.returned().of::<T>()
+            }
+        }
+
         #kinds
 
         #[doc = #returned_doc]
@@ -392,9 +452,9 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #(#fields)*
         }
 
-        /// What the step last launched in `region` returned.
+        /// What the step last launched with `answer` returned.
         pub fn returned<#generics>(
-            region: &#kernels::launch::Buffer<#within>,
+            answer: &#kernels::launch::Buffer<Answer<#generics>>,
         ) -> Returned<'_, #generics>
         where
             #bounds
@@ -403,15 +463,21 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         }
 
         #[doc = #doc]
-        pub fn #function<#generics>(
+        pub fn #function<#generics, RegionHeld>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &mut #kernels::launch::Buffer<#within>,
+            region: &mut RegionHeld,
+            answer: &mut #kernels::launch::Buffer<Answer<#generics>>,
             #takes_kinds
         )
         where
             #bounds
+            RegionHeld: #kernels::launch::Holding<#within>,
+            for<'r> #within: #kernels::launch::Among<
+                #kernels::launch::Lain<'r, RegionHeld, Answer<#generics>>,
+            >,
         {
+            let lain = #kernels::launch::Lain::new(&*region, &*answer);
             #(#launches)*
         }
     };

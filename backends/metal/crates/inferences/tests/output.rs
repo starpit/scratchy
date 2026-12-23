@@ -20,6 +20,8 @@ type Logits<const TOKENS: u64, const SEQUENCES: u64, const DRAWN: u64> =
     llama::Logits<C, Dense, Woven<TOKENS, SEQUENCES, DRAWN>, D>;
 type Region<const TOKENS: u64, const SEQUENCES: u64, const DRAWN: u64> =
     generate::Region<Logits<TOKENS, SEQUENCES, DRAWN>, Woven<TOKENS, SEQUENCES, DRAWN>, D>;
+type Answer<const TOKENS: u64, const SEQUENCES: u64, const DRAWN: u64> =
+    generate::Answer<Logits<TOKENS, SEQUENCES, DRAWN>, Woven<TOKENS, SEQUENCES, DRAWN>, D>;
 
 /// The symbols of the output's launches that run at a step.
 fn launched<const TOKENS: u64, const SEQUENCES: u64, const DRAWN: u64>() -> Vec<&'static str> {
@@ -40,8 +42,8 @@ const STAGES: [&str; 6] = [
 ];
 
 /// One token: the output is the one `argmax` main encodes after its decode tape. It reads the
-/// logits where the forward wrote them and writes the token at the region's start, over values
-/// of the forward that are dead: the inference's region is the forward's.
+/// logits where the forward wrote them and writes the token in the buffer of what the step
+/// returns: the inference's region is the forward's.
 #[test]
 fn a_decode_step_samples_with_one_argmax() {
     assert_eq!(launched::<1, 1, 0>(), ["argmax_bf16"]);
@@ -87,9 +89,10 @@ fn a_drawn_row_is_the_argmax_then_the_samplers_stages() {
     );
 }
 
-/// The values the output takes and writes: the logits it reads, the tokens, live to its end,
-/// and the sampled rows' logits, written over the forward's where the gather runs. A step
-/// that draws no row holds none of the sampler's own values.
+/// The values the output takes and writes: the logits it reads and the sampled rows' logits,
+/// written over the forward's where the gather runs, lie in the forward's region. The tokens,
+/// live to its end, lie in the buffer of what the step returns, alone there: four bytes. A
+/// step that draws no row holds none of the sampler's own values.
 #[test]
 fn the_outputs_values_lie_in_the_forwards_region() {
     // One token: the gather does not run, so its value lies nowhere.
@@ -97,19 +100,24 @@ fn the_outputs_values_lie_in_the_forwards_region() {
     let greedy = held(Region::<1, 1, 0>::BUFFERS);
     assert_eq!(greedy[..3], [true, true, false]);
     assert!(greedy[3..].iter().all(|held| !held));
-    assert_eq!(Region::<1, 1, 0>::PLACED.0[..3], [26_304, 0, 124_608]);
+    // Of the two that are held, the region holds the logits alone.
+    assert_eq!(held(Region::<1, 1, 0>::LAIN)[..3], [true, false, false]);
+    assert_eq!(Region::<1, 1, 0>::PLACED.0[0], 26_304);
+    assert_eq!(Answer::<1, 1, 0>::PLACED, ([0], 4));
     // Eight rows: the gathered logits lie where the forward's do.
     let prefill = Region::<8, 1, 0>::PLACED.0;
     let greedy = held(Region::<8, 1, 0>::BUFFERS);
     assert_eq!(greedy[..3], [true, true, true]);
     assert!(greedy[3..].iter().all(|held| !held));
+    assert_eq!(held(Region::<8, 1, 0>::LAIN)[..3], [true, false, true]);
     assert_eq!(prefill[0], prefill[2]);
-    assert_eq!(prefill[1], 0);
+    assert_eq!(Answer::<8, 1, 0>::PLACED, ([0], 4));
 }
 
 /// A drawn row's values of the sampler's own: its probabilities, each slice's partials, the
 /// histograms, the slices' counts and their staged candidates, each live from the launch
-/// that writes it to the last that reads it, none over the logits or the tokens.
+/// that writes it to the last that reads it, none over the logits. The tokens lie in the
+/// buffer of what the step returns.
 #[test]
 fn a_drawn_rows_values_are_the_samplers_own() {
     let held = Region::<1, 1, 1>::BUFFERS.map(|(_, _, held)| held);
@@ -117,10 +125,16 @@ fn a_drawn_rows_values_are_the_samplers_own() {
     assert_eq!(held[..3], [true, true, false]);
     assert_eq!(held[3..8], [true; 5]);
     assert_eq!(held[8..], [false; 6]);
+    // The region holds each of them but the tokens.
+    let lain = Region::<1, 1, 1>::LAIN.map(|(_, _, held)| held);
+    assert_eq!(lain[..3], [true, false, false]);
+    assert_eq!(lain[3..], held[3..]);
+    assert_eq!(Answer::<1, 1, 1>::PLACED, ([0], 4));
     let (placed, end) = Region::<1, 1, 1>::PLACED;
+    // What each takes of the region.
     let bytes = [
         C::VOCAB_SIZE * 2,
-        4,
+        0,
         0,
         C::VOCAB_SIZE * 4,
         32 * 3 * 4,

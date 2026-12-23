@@ -23,9 +23,9 @@ use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use scratchy_serving_worker::error::{ExecutorError, ExecutorResult};
 use scratchy_serving_worker::input_batch::{InputBatch, ReqSlice};
 use scratchy_serving_worker::worker::{SequenceState, Worker};
-use scratchy_target_metal_kernels::launch::Failure;
+use scratchy_target_metal_kernels::launch::{Failure, Widest};
 
-use crate::rungs::{Chained, Draw, Rows, Rungs, Sampled, Scoring, Shared, Top};
+use crate::rungs::{Chained, Draw, Rows, Rungs, Sampled, Scoring, Shared, Sharing, Top};
 
 /// How a request has the row it emits sampled: which of the build's rungs run that row.
 #[derive(Clone, Copy)]
@@ -58,9 +58,9 @@ struct Ahead<Flight> {
 /// Read the token of the oldest step of `ahead`, once the device has finished it: the
 /// request's next, and its step's answer, which fails where the device failed the step.
 /// Whether there was one.
-fn land<Ru: Chained>(
+fn land<Ru: Chained, M: Widest>(
     rungs: &mut Ru,
-    on: &Shared<Ru::Weights, Ru::Kept>,
+    on: &Shared<Ru::Weights, Ru::Kept, M>,
     batch: &mut InputBatch,
     ahead: &mut VecDeque<Ahead<Ru::Flight>>,
 ) -> bool {
@@ -78,9 +78,9 @@ fn land<Ru: Chained>(
 }
 
 /// Read the token of every step of `ahead`, waiting for each.
-fn land_all<Ru: Chained>(
+fn land_all<Ru: Chained, M: Widest>(
     rungs: &mut Ru,
-    on: &Shared<Ru::Weights, Ru::Kept>,
+    on: &Shared<Ru::Weights, Ru::Kept, M>,
     batch: &mut InputBatch,
     ahead: &mut VecDeque<Ahead<Ru::Flight>>,
 ) {
@@ -89,9 +89,9 @@ fn land_all<Ru: Chained>(
 
 /// Read the token of each step of `ahead` the device has finished, oldest first, waiting
 /// for none.
-fn land_finished<Ru: Chained>(
+fn land_finished<Ru: Chained, M: Widest>(
     rungs: &mut Ru,
-    on: &Shared<Ru::Weights, Ru::Kept>,
+    on: &Shared<Ru::Weights, Ru::Kept, M>,
     batch: &mut InputBatch,
     ahead: &mut VecDeque<Ahead<Ru::Flight>>,
 ) {
@@ -102,9 +102,9 @@ fn land_finished<Ru: Chained>(
 
 /// Leave of `ahead` only the newest step, and only where it is `request`'s: the one a step
 /// of `request` handed to the device now comes after.
-fn keep_newest<Ru: Chained>(
+fn keep_newest<Ru: Chained, M: Widest>(
     rungs: &mut Ru,
-    on: &Shared<Ru::Weights, Ru::Kept>,
+    on: &Shared<Ru::Weights, Ru::Kept, M>,
     batch: &mut InputBatch,
     ahead: &mut VecDeque<Ahead<Ru::Flight>>,
     request: RequestId,
@@ -120,9 +120,9 @@ fn keep_newest<Ru: Chained>(
 /// Hand the device a step of `rows`, one row of `request`, and keep it in `ahead`: after the
 /// newest step there, whose token it reads on the device, or the first of a chain, whose
 /// token is `rows`' own.
-fn hand<Ru: Chained>(
+fn hand<Ru: Chained, M: Widest>(
     rungs: &mut Ru,
-    on: &mut Shared<Ru::Weights, Ru::Kept>,
+    on: &mut Shared<Ru::Weights, Ru::Kept, M>,
     ahead: &mut VecDeque<Ahead<Ru::Flight>>,
     rows: Rows<'_>,
     request: RequestId,
@@ -152,20 +152,32 @@ struct Asked {
 
 /// Run `rows` but the last on `rungs`, and the last, the row its request emits, as a step of
 /// its own on `emits`: the token that step sampled.
-fn emit<R, Emits>(
+fn emit<R, Emits, M>(
     rungs: &mut R,
     emits: &mut Emits,
-    on: &mut Shared<R::Weights, R::Kept>,
+    on: &mut Shared<R::Weights, R::Kept, M>,
     rows: Rows<'_>,
 ) -> Result<Option<Sampled>, Failure>
 where
     R: Rungs,
     Emits: Rungs<Weights = R::Weights, Kept = R::Kept>,
+    M: Widest,
 {
     let (before, last) = rows.last();
     let largest = rungs.run(on, before)?;
     Ok(emits.run(on, last)?.or(largest))
 }
+
+/// What the rungs of a worker step on: the one device, weights, pool, and buffer of regions,
+/// which is as large as the largest region among them all.
+pub type On<R, Drawn, Penalized, Largest, Draws, Penalizes> = Shared<
+    <R as Rungs>::Weights,
+    <R as Rungs>::Kept,
+    Sharing<
+        R,
+        Sharing<Drawn, Sharing<Penalized, Sharing<Largest, Sharing<Draws, Sharing<Penalizes>>>>>,
+    >,
+>;
 
 /// The worker of one model on one chip, generic over its rungs: each a `Rung<I: Inference>`
 /// the build names. It holds the model once, and a step of the engine's is each scheduled
@@ -174,7 +186,7 @@ where
 /// logprobs, that row runs on the one of `scored` that samples it so (its largest logit,
 /// drawn, drawn under penalties), which scores it too.
 pub struct GpuWorker<R: Chained, Drawn: Chained, Penalized, Largest, Draws, Penalizes> {
-    on: Shared<R::Weights, R::Kept>,
+    on: On<R, Drawn, Penalized, Largest, Draws, Penalizes>,
     rungs: R,
     drawn: Drawn,
     penalized: Penalized,
@@ -210,10 +222,14 @@ impl<R, Drawn, Penalized, Largest, Draws, Penalizes>
 where
     R: Chained,
     Drawn: Chained<Weights = R::Weights, Kept = R::Kept>,
+    Penalized: Rungs,
+    Largest: Rungs,
+    Draws: Rungs,
+    Penalizes: Rungs,
 {
     /// The worker of a model held on a device, serving blocks of `block` rows.
     pub fn new(
-        on: Shared<R::Weights, R::Kept>,
+        on: On<R, Drawn, Penalized, Largest, Draws, Penalizes>,
         (rungs, drawn, penalized): (R, Drawn, Penalized),
         scored: (Largest, Draws, Penalizes),
         block: scratchy_core_common::KvBlockTokens,
@@ -339,7 +355,7 @@ where
     Penalizes: Scoring<Weights = R::Weights, Kept = R::Kept> + Send,
     R::Flight: Send,
     Drawn::Flight: Send,
-    Shared<R::Weights, R::Kept>: Send,
+    On<R, Drawn, Penalized, Largest, Draws, Penalizes>: Send,
 {
     /// The factory made the device and loaded the model: a worker exists only loaded.
     fn init_device(&mut self) -> ExecutorResult<()> {

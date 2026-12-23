@@ -52,12 +52,13 @@ pub mod scored {
 /// use scratchy_models::llama::Smollm2_135m;
 /// use scratchy_quantizations::Dense;
 /// use scratchy_target_metal_inferences::{chat, generate, llama};
+/// use scratchy_target_metal_kernels::launch::Buffer;
 /// use scratchy_target_metal_kernels::{AppleGpu, Step};
 ///
 /// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
 /// type D = AppleGpu<17, false>;
-/// let output = generate::generate::<llama::Logits<Smollm2_135m, Dense, S, D>, S, D>;
-/// std::hint::black_box(output as fn(_, _, _, _));
+/// let output = generate::generate::<llama::Logits<Smollm2_135m, Dense, S, D>, S, D, Buffer<_>>;
+/// std::hint::black_box(output as fn(_, _, _, _, _));
 /// ```
 ///
 /// An output that takes a value its forward does not return does not compile: `llama`
@@ -67,12 +68,13 @@ pub mod scored {
 /// use scratchy_models::llama::Smollm2_135m;
 /// use scratchy_quantizations::Dense;
 /// use scratchy_target_metal_inferences::{chat, generate, llama};
+/// use scratchy_target_metal_kernels::launch::Buffer;
 /// use scratchy_target_metal_kernels::{AppleGpu, Step};
 ///
 /// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
 /// type D = AppleGpu<17, false>;
-/// let output = generate::generate::<llama::Hidden<Smollm2_135m, Dense, S, D>, S, D>;
-/// std::hint::black_box(output as fn(_, _, _, _));
+/// let output = generate::generate::<llama::Hidden<Smollm2_135m, Dense, S, D>, S, D, Buffer<_>>;
+/// std::hint::black_box(output as fn(_, _, _, _, _));
 /// ```
 pub mod chat {
     scratchy_inference_macros::infer! { Chat = llama o Generate }

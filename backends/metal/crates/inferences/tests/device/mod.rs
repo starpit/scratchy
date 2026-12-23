@@ -14,12 +14,15 @@ use scratchy_target_metal_kernels::state::{
 };
 use scratchy_target_metal_kernels::{Inference, Key, Workload, bake};
 
-/// The device, holding one sequence of the inference `I`: its weights, its region, what it
-/// keeps from step to step, the buffers of a step's values and the pipelines of a step.
+/// The device, holding one sequence of the inference `I`: its weights, its region, what a
+/// step returns, what it keeps from step to step, the buffers of a step's values and the
+/// pipelines of a step. The region is a buffer the host shares, so a test reads the values
+/// of a step its kernels alone read.
 pub struct Device<I: Inference> {
     gpu: Gpu,
     weights: Buffer<I::Weights>,
     pub region: Buffer<I::Region>,
+    pub answer: Buffer<I::Answer>,
     kept: I::Kept,
     pub held: I::Held,
     pipelines: Vec<Pipeline>,
@@ -54,6 +57,7 @@ impl<I: Inference> Device<I> {
         let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
         I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
         let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
+        let answer = Buffer::<I::Answer>::hold::<I>(&gpu).expect("what a step returns");
         let kept = I::keep(&mut gpu).expect("the kept states' buffers");
         let held = I::hold(&gpu).expect("the buffers of a step's values");
         let pipelines = pipelines::<I>(&gpu);
@@ -62,6 +66,7 @@ impl<I: Inference> Device<I> {
             gpu,
             weights,
             region,
+            answer,
             kept,
             held,
             pipelines,
@@ -84,7 +89,7 @@ where
     /// One step, exactly its point: `tokens`, a row each, from `position` of the sequence,
     /// which holds the rows before them and keeps row `r` at its place of page
     /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled. What the
-    /// step returns lies in the region.
+    /// step returns lies in `answer`.
     pub fn run(&mut self, tokens: &[u32], position: u32) {
         let rows = <I::Point as Workload>::TOKENS as u32;
         self.run_over(tokens, position, 0, rows - 1);
@@ -134,9 +139,9 @@ where
         let through = Reach::new(u64::from(pages) * u64::from(page_rows));
         I::reach(&mut self.gpu, &mut self.kept, through).expect("the rows the step reaches");
         let (pipelines, region, weights) = (&self.pipelines, &mut self.region, &self.weights);
-        let (kept, held) = (&self.kept, &self.held);
+        let (answer, kept, held) = (&mut self.answer, &self.kept, &self.held);
         (self.gpu)
-            .step(|on| I::step(on, pipelines, region, weights, kept, held))
+            .step(|on| I::step(on, pipelines, region, answer, weights, kept, held))
             .expect("a step");
     }
 }
@@ -191,7 +196,7 @@ macro_rules! device {
             /// One step, as `run`: the sampled row's token, as the inference returns it.
             fn launch(&mut self, tokens: &[u32], position: u32) -> u32 {
                 self.run(tokens, position);
-                <At<ROWS> as ::scratchy_target_metal_kernels::Inference>::returned(&self.region)
+                <At<ROWS> as ::scratchy_target_metal_kernels::Inference>::returned(&self.answer)
                     .tokens[0]
             }
         }

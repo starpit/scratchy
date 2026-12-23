@@ -160,8 +160,10 @@ fn the_rotary_table_is_a_weight_the_loader_fills() {
 #[test]
 fn the_forward_and_its_loader_are_functions_of_the_instantiation() {
     use scratchy_target_metal_inferences::llama::{Weights, llama};
+    use scratchy_target_metal_kernels::launch::Buffer;
     type D = AppleGpu<17, false>;
-    let forward = llama::<C, Dense, Weave<Step<1, 1, 128, 0, 0>>, D> as fn(_, _, _, _, _);
+    let forward =
+        llama::<C, Dense, Weave<Step<1, 1, 128, 0, 0>>, D, Buffer<_>> as fn(_, _, _, _, _);
     let load = Weights::<C, Dense, D>::load as fn(_, _) -> _;
     std::hint::black_box((forward, load));
 }
@@ -174,6 +176,7 @@ fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_i
     use scratchy_models::llama::Llama3_2_1b;
     use scratchy_target_metal_inferences::chat::Woven;
     use scratchy_target_metal_inferences::llama::{Rotary, Weights, llama};
+    use scratchy_target_metal_kernels::launch::Buffer;
     use scratchy_target_metal_kernels::{Cols, Rows, Value};
     type D = AppleGpu<17, false>;
     type Table = Rotary<Llama3_2_1b, Dense>;
@@ -181,7 +184,7 @@ fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_i
         (<Table as Value>::ROWS, <Table as Value>::COLS),
         (Rows::new(131072), Cols::new(64))
     );
-    let forward = llama::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128, 0, 0>>, D>
+    let forward = llama::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128, 0, 0>>, D, Buffer<_>>
         as fn(_, _, _, _, _);
     let load = Weights::<Llama3_2_1b, Dense, D>::load as fn(_, _) -> _;
     std::hint::black_box((forward, load));

@@ -362,11 +362,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         /// One inference at one checkpoint, quant, point of the workload and device: what a
         /// worker holds for it, and the one call that runs a step of it. `infer!` implements
         /// it, so a worker is generic over it and names no arch.
-        pub trait Inference: Holds<Self::Region> + Holds<Self::Weights> {
+        pub trait Inference:
+            Holds<Self::Region> + Holds<Self::Answer> + Holds<Self::Weights>
+        {
             /// The point of the workload it runs a step at.
             type Point: crate::Workload;
-            /// Its one region: where its forward's and its output's values lie.
+            /// Its one region: where its forward's and its output's values lie, but those
+            /// a step returns. Its kernels alone read and write it.
             type Region;
+            /// The buffer of what a step returns, which the host reads: each value its
+            /// output returns lies there.
+            type Answer;
             /// Its weights' one buffer.
             type Weights;
             /// What its kinds are woven with: each kind's facts, from its checkpoint and its
@@ -379,7 +385,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// `AsRef` and `AsMut`, so what writes a step's values names the kinds it writes
             /// and no field.
             type Held;
-            /// What it returns, which lies in its region: the one value, or each of several.
+            /// What it returns, which lies in its answer: the one value, or each of several.
             type Returns;
             /// What the host reads of a step: each value its output returns, under the
             /// value's name, where the kernels wrote it.
@@ -430,15 +436,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 into: &mut crate::launch::Buffer<Self::Weights>,
             ) -> Result<(), Self::Refused>;
 
-            /// What the step last launched in `region` returned.
-            fn returned(region: &crate::launch::Buffer<Self::Region>) -> Self::Returned<'_>;
+            /// What the step last launched with `answer` returned.
+            fn returned(answer: &crate::launch::Buffer<Self::Answer>) -> Self::Returned<'_>;
 
             /// One step: the forward's launches, then the output's, over the pipelines of
-            /// the launches that run.
-            fn step(
+            /// the launches that run. Its values lie in `region`, whatever holds it, and
+            /// what it returns in `answer`.
+            fn step<RegionHeld: crate::launch::Holding<Self::Region>>(
                 on: &mut crate::launch::Launcher<'_>,
                 pipelines: &[crate::launch::Pipeline],
-                region: &mut crate::launch::Buffer<Self::Region>,
+                region: &mut RegionHeld,
+                answer: &mut crate::launch::Buffer<Self::Answer>,
                 weights: &crate::launch::Buffer<Self::Weights>,
                 kept: &Self::Kept,
                 held: &Self::Held,

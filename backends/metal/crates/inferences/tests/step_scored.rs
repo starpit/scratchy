@@ -42,7 +42,7 @@ struct Slot {
 /// The row's scores as the step wrote them, read as the inference returns them: the sampled
 /// token's slot, then the top ones.
 fn scores(device: &Device<1>) -> Vec<Slot> {
-    let returned = At::<1>::returned(&device.region);
+    let returned = At::<1>::returned(&device.answer);
     (0..SLOTS as usize)
         .map(|slot| Slot {
             token: returned.top_tokens[slot],
@@ -76,7 +76,7 @@ fn expected(logits: &[f64], token: usize) -> Vec<Slot> {
 
 /// The scores the step wrote are those of the logits it wrote, at the token it sampled.
 fn check(device: &Device<1>, why: &str) -> Slot {
-    let token = At::<1>::returned(&device.region).tokens[0];
+    let token = At::<1>::returned(&device.answer).tokens[0];
     let (wrote, of) = (scores(device), expected(&logits(device), token as usize));
     assert_eq!(wrote.len(), of.len());
     for (slot, (wrote, of)) in wrote.iter().zip(&of).enumerate() {

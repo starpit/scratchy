@@ -25,8 +25,10 @@
 //!   forward does not return does not compile. The output's first use waits for the forward's
 //!   launches: that is its own region's `BARRIERS`, nothing stated here;
 //! - **the type `Chat<C, Q, W, D>`**: it holds the forward's region (at the larger of where
-//!   the forward's values end and where the output's do among them) and the weights' buffer,
-//!   the target's `Holds` of each, so a buffer of either is held at that size and no other.
+//!   the forward's values end and where the output's do among them), the buffer of what the
+//!   output returns and the weights' buffer, the target's `Holds` of each, so a buffer of any
+//!   is held at that size and no other. The region is whatever the target holds it in
+//!   (`launch::Holding`): a buffer of its own, or one the inferences of a model share.
 //!   Its consts are how many launches the forward runs, and `LAUNCHES`, every launch of the
 //!   two as the device's compiler builds it: the build's instance list. `built` reads, in a
 //!   const, what a build's table holds for each of them. It implements the target's
@@ -307,7 +309,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let function_doc = format!(
         "The inference `{name}`: the forward `{}`, then the output `{}` on the values it \
          returns. It takes the target's launcher, the pipelines of the launches that run (the \
-         forward's, then the output's), the region, the weights' buffer and the held kinds.",
+         forward's, then the output's), the region, the buffer of what the step returns, the \
+         weights' buffer and the held kinds.",
         forward.name, output.name
     );
     let type_doc = format!("`{name}` at one checkpoint, quant, point of the workload and device.");
@@ -331,6 +334,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
     let forward_weights = quote!(#forward_mod::Weights::<C, Q, D>);
     let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
+    let output_answer = quote!(#output_mod::Answer::<#(#taken,)* Woven<C, W>, D>);
     // What it returns: the output's one value, or each of several.
     let returned: Vec<TokenStream> = (output.returns.iter())
         .map(|returned| quote!(#output_mod::#returned<#(#taken,)* Woven<C, W>, D>))
@@ -382,29 +386,32 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         )*
 
         #[doc = #function_doc]
-        pub fn #function<C, Q, W, D>(
+        pub fn #function<C, Q, W, D, RegionHeld>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &mut #kernels::launch::Buffer<#forward_region>,
+            region: &mut RegionHeld,
+            answer: &mut #kernels::launch::Buffer<#output_answer>,
             weights: &#kernels::launch::Buffer<#forward_weights>,
             kept: &#forward_mod::Kept<C, W::Kept>,
             held: &Held<C, W>,
         )
         where
             #bounds
+            RegionHeld: #kernels::launch::Holding<#forward_region>,
         {
             let (forward, output) = pipelines.split_at(#name::<C, Q, W, D>::FORWARD);
-            #forward_mod::#forward_fn::<C, Q, Woven<C, W>, D>(
+            #forward_mod::#forward_fn::<C, Q, Woven<C, W>, D, RegionHeld>(
                 on,
                 forward,
                 region,
                 weights,
                 #forward_kinds
             );
-            #output_mod::#output_fn::<#(#taken,)* Woven<C, W>, D>(
+            #output_mod::#output_fn::<#(#taken,)* Woven<C, W>, D, RegionHeld>(
                 on,
                 output,
                 region,
+                answer,
                 #output_kinds
             );
         }
@@ -445,6 +452,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         {
             type Point = W;
             type Region = #forward_region;
+            type Answer = #output_answer;
             type Weights = #forward_weights;
             type Woven = Woven<C, W>;
             type Kept = #forward_mod::Kept<C, W::Kept>;
@@ -496,21 +504,32 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
 
             fn returned(
-                region: &#kernels::launch::Buffer<Self::Region>,
+                answer: &#kernels::launch::Buffer<Self::Answer>,
             ) -> Self::Returned<'_> {
-                #output_mod::returned::<#(#taken,)* Woven<C, W>, D>(region)
+                #output_mod::returned::<#(#taken,)* Woven<C, W>, D>(answer)
             }
 
-            fn step(
+            fn step<RegionHeld: #kernels::launch::Holding<Self::Region>>(
                 on: &mut #kernels::launch::Launcher<'_>,
                 pipelines: &[#kernels::launch::Pipeline],
-                region: &mut #kernels::launch::Buffer<Self::Region>,
+                region: &mut RegionHeld,
+                answer: &mut #kernels::launch::Buffer<Self::Answer>,
                 weights: &#kernels::launch::Buffer<Self::Weights>,
                 kept: &Self::Kept,
                 held: &Self::Held,
             ) {
-                #function::<C, Q, W, D>(on, pipelines, region, weights, kept, held)
+                #function::<C, Q, W, D, RegionHeld>(on, pipelines, region, answer, weights, kept, held)
             }
+        }
+
+        /// It holds what a step returns at where the last of the output's returned values
+        /// ends.
+        impl<C, Q, W, D> #kernels::Holds<#output_answer> for #name<C, Q, W, D>
+        where
+            #bounds
+        {
+            const BYTES: #kernels::launch::Bytes =
+                #kernels::launch::Bytes::new(#output_answer::PLACED.1);
         }
 
         /// It holds its one region at where the last of the forward's values ends, or the

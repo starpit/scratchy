@@ -10,7 +10,7 @@ use scratchy_serving_worker::error::ExecutorError;
 use scratchy_serving_worker::worker_factory::{
     Served, WorkerCreateConfig, WorkerCreationResult, WorkerFactory, resolve_model_path,
 };
-use scratchy_target_metal_kernels::launch::Gpu;
+use scratchy_target_metal_kernels::launch::{Gpu, Regions};
 use scratchy_target_metal_kernels::{Step, Workload};
 use scratchy_target_metal_models::chat::Chat;
 use scratchy_target_metal_models::chat_scored::ChatScored;
@@ -73,6 +73,7 @@ where
 {
     let weights = R::load(&gpu, files)?;
     let kept = R::keep(&mut gpu).context("holding the pool")?;
+    let regions = Regions::hold(&gpu).context("holding the regions")?;
     let mut built = Vec::new();
     let rungs = R::hold(&gpu, &mut built).context("holding the rungs")?;
     let drawn = Drawn::hold(&gpu, &mut built).context("holding the rungs that draw")?;
@@ -85,7 +86,12 @@ where
             .context("holding the rung that draws under penalties and scores")?,
     );
     gpu.wire(&weights);
-    let on = Shared { gpu, weights, kept };
+    let on = Shared {
+        gpu,
+        weights,
+        kept,
+        regions,
+    };
     Ok(GpuWorker::new(on, (rungs, drawn, penalized), scored, block))
 }
 

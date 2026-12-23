@@ -8,6 +8,7 @@ use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 use scratchy_quantizations::Dense;
 use scratchy_target_metal_inferences::chat::{Chat, Woven, chat};
 use scratchy_target_metal_inferences::{generate, llama};
+use scratchy_target_metal_kernels::launch::Buffer;
 use scratchy_target_metal_kernels::state::{BlocksFacts, KvFacts, SamplingFacts, TokensFacts};
 use scratchy_target_metal_kernels::{AppleGpu, Holds, Inference, Key, Step};
 
@@ -51,7 +52,7 @@ fn a_step_is_the_forward_then_the_output() {
     );
 
     // The function the step is, at the instantiation.
-    let step = chat::<C, Dense, Point<8>, D> as fn(_, _, _, _, _, _);
+    let step = chat::<C, Dense, Point<8>, D, Buffer<_>> as fn(_, _, _, _, _, _, _);
     std::hint::black_box(step);
 }
 

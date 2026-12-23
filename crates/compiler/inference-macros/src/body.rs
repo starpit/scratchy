@@ -231,6 +231,10 @@ pub(crate) struct Body<'a> {
     /// The type whose consts say where its values lie and which of its uses run: `Region`, or
     /// the cut's, for a forward an instantiation runs one of several cuts of.
     pub(crate) tables: Ident,
+    /// The values an output returns, each as which of the region's values it is, in the
+    /// order it returns them: they lie in the buffer of what a step returns (`Answer`),
+    /// which the host reads, where every other value lies in the region.
+    pub(crate) answered: Vec<usize>,
 }
 
 /// What one cut of a forward's loop states, where the forward has several: its uses, its
@@ -508,9 +512,15 @@ impl<'a> Body<'a> {
         (kinds, quote!(kinds: Kinds<'_, S>,))
     }
 
-    /// Where a value of the region lies: its place in the region's buffer.
+    /// Where a value lies. A forward's lie in its region, whatever holds it. An output's
+    /// lie in the buffer their type says: the region of the forward whose values it takes,
+    /// or what a step returns.
     fn lies(&self, value: &TokenStream) -> TokenStream {
-        quote!(region.of::<#value>())
+        let kernels = self.kernels;
+        match self.inputs.is_empty() {
+            true => quote!(#kernels::launch::Holding::of::<#value>(&*region)),
+            false => quote!(lain.of::<#value>()),
+        }
     }
 
     /// Which layer `[layer]` is where a block's launch reads it: the loop's, the one after
@@ -1183,8 +1193,9 @@ impl<'a> Body<'a> {
 
 impl Body<'_> {
     /// A type per value its kernels write, and per value of a kernel's own: its element and
-    /// extents as its kernel shapes it, and where it lies in the region. `bounds` is what the
-    /// body's generics are bound by.
+    /// extents as its kernel shapes it, and where it lies: in the region, or, for a value an
+    /// output returns, in the buffer of what a step returns. `bounds` is what the body's
+    /// generics are bound by.
     pub(crate) fn values(&self, bounds: &TokenStream) -> TokenStream {
         let generics = &self.generics;
         let own = self.scratch.iter().map(|(ty, shape, buffer)| {
@@ -1196,6 +1207,16 @@ impl Body<'_> {
         let kernels = self.kernels;
         let (within, tables) = (self.within(), &self.tables);
         let values = written.chain(own).map(|(ty, shape, doc, buffer)| {
+            let (lies_in, at) = match self.answered.iter().position(|held| held == buffer) {
+                Some(at) => (
+                    quote!(Answer<#generics>),
+                    quote!(Answer::<#generics>::PLACED.0[#at]),
+                ),
+                None => (
+                    quote!(#within),
+                    quote!(#tables::<#generics>::PLACED.0[#buffer]),
+                ),
+            };
             quote! {
                 #[doc = #doc]
                 pub struct #ty<#generics>(::core::marker::PhantomData<(#generics,)>);
@@ -1219,10 +1240,8 @@ impl Body<'_> {
                 where
                     #bounds
                 {
-                    type In = #within;
-                    const AT: #kernels::launch::Bytes = #kernels::launch::Bytes::new(
-                        #tables::<#generics>::PLACED.0[#buffer],
-                    );
+                    type In = #lies_in;
+                    const AT: #kernels::launch::Bytes = #kernels::launch::Bytes::new(#at);
                 }
             }
         });
@@ -1352,11 +1371,14 @@ impl Body<'_> {
             (self.inputs.iter()).map(|(_, ty, _)| quote!(<#ty as #kernels::Placed>::AT.get()));
         let align = quote!(<D as #kernels::Device>::ALIGN);
         let placed = match self.inputs.is_empty() {
-            true => quote!(Self::place(&Self::BUFFERS, &Self::SHARED, #align)),
+            true => quote!(Self::place(&Self::LAIN, &Self::SHARED, #align)),
             false => quote! {
-                Self::place_among(&[#(#given),*], &Self::BUFFERS, &Self::SHARED, #align)
+                Self::place_among(&[#(#given),*], &Self::LAIN, &Self::SHARED, #align)
             },
         };
+        // The values an output returns lie in no region: in the buffer of what a step
+        // returns.
+        let (answered, answers) = (&self.answered, self.answered.len());
 
         // Each kernel of each use: whether it runs, and every launch of it as the device's
         // compiler builds it.
@@ -1553,6 +1575,31 @@ impl Body<'_> {
                     let live = Self::lives::<#values_held, #used>(&stretches, &Self::SELECTED);
                     [#(#held),*]
                 };
+                /// The values as the region holds them: each but those the output returns,
+                /// which lie in the buffer of what a step returns.
+                pub const LAIN: [(u64, [u64; #used], bool); #values_held] = {
+                    let returned: [usize; #answers] = [#(#answered),*];
+                    let (mut lain, mut at) = (Self::BUFFERS, 0);
+                    while at < #answers {
+                        lain[returned[at]].2 = false;
+                        at += 1;
+                    }
+                    lain
+                };
+                /// Where each value lies among them all: in the region, and a value the
+                /// output returns past the region's end, one after another, as they lie in a
+                /// buffer of their own that no value of the region shares a byte with.
+                pub const LIES: [u64; #values_held] = {
+                    let returned: [usize; #answers] = [#(#answered),*];
+                    let (mut lies, mut end) = Self::PLACED;
+                    let mut at = 0;
+                    while at < #answers {
+                        lies[returned[at]] = end;
+                        end += Self::BUFFERS[returned[at]].0;
+                        at += 1;
+                    }
+                    lies
+                };
                 /// The values that lie in one buffer: one written in place over another by the
                 /// kernel that runs, or one name carried around the loop. Each is the value,
                 /// the one it lies with, whether it does at this instantiation, and whether a
@@ -1589,7 +1636,7 @@ impl Body<'_> {
                 /// that reads or writes what a launch since the last wait wrote, or writes
                 /// what one read, by where the values lie.
                 pub const BARRIERS: [u64; #used] = Self::barriers(
-                    &Self::PLACED.0,
+                    &Self::LIES,
                     &Self::BUFFERS,
                     &Self::ACCESSES,
                     &[#(#firsts),*],

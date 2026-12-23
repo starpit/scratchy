@@ -513,7 +513,7 @@ fn a_step_writes_the_logits_main_does() {
     let mut rows = MAINS_PROMPT.to_vec();
     rows.resize(64, MAINS_PROMPT[27]);
     short.run_beside(&rows, 0, 0..28, 127, 27);
-    let sampled = <At<64> as scratchy_target_metal_kernels::Inference>::returned(&short.region);
+    let sampled = <At<64> as scratchy_target_metal_kernels::Inference>::returned(&short.answer);
     assert_eq!(sampled.tokens[0], 2);
     assert_eq!(
         hashed(&short),

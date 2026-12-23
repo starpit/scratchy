@@ -24,7 +24,7 @@
 use anyhow::Context as _;
 use scratchy_core_common::{LogprobsOutput, SamplingParams, TokenLogprob};
 use scratchy_target_metal_kernels::launch::{
-    Buffer, Bytes, Committed, Failure, Gpu, Pipeline, Reach,
+    Buffer, Bytes, Committed, Failure, Gpu, Pipeline, Reach, Regions, Widest,
 };
 use scratchy_target_metal_kernels::logprobs::TOP;
 use scratchy_target_metal_kernels::sampling::{
@@ -36,16 +36,33 @@ use scratchy_target_metal_kernels::state::{
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{
-    Device, Inference, Key, Placed, TOKENS_COVER, Value, Workload,
+    Device, Holds, Inference, Key, Placed, TOKENS_COVER, Value, Workload,
 };
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
 /// What every rung of a model steps on: the device, the weights and what is kept from step to
 /// step.
-pub struct Shared<Weights, Kept> {
+pub struct Shared<Weights, Kept, M> {
     pub gpu: Gpu,
     pub weights: Buffer<Weights>,
     pub kept: Kept,
+    /// The one buffer every rung's region lies in.
+    pub regions: Regions<M>,
+}
+
+/// The rungs that step one pool, one after another: their regions share one buffer, as
+/// large as the largest region among them.
+pub struct Sharing<First, Rest = ()>(std::marker::PhantomData<(First, Rest)>);
+
+impl<First: Rungs> Widest for Sharing<First> {
+    const REGION: Bytes = First::REGION;
+}
+
+impl<First: Rungs, Next, Rest> Widest for Sharing<First, Sharing<Next, Rest>>
+where
+    Sharing<Next, Rest>: Widest,
+{
+    const REGION: Bytes = First::REGION.or_more(<Sharing<Next, Rest> as Widest>::REGION);
 }
 
 /// What a request asks of a row drawn from its distribution, as the sampler's kernels read
@@ -212,10 +229,10 @@ pub trait Paged: Inference {
     /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
     /// what a step of `From` samples, the next step of this reads where it was written. It
     /// builds only where what `From` returns is a step's tokens of this: a row each.
-    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Region>);
+    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Answer>);
 
     /// The token the step sampled, as the inference returns it.
-    fn sampled(region: &Buffer<Self::Region>) -> Sampled;
+    fn sampled(answer: &Buffer<Self::Answer>) -> Sampled;
 }
 
 impl<I> Paged for I
@@ -331,20 +348,21 @@ where
         Reach::new((u64::from(last) + 1) * u64::from(page_rows))
     }
 
-    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Region>) {
+    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Answer>) {
         *AsMut::<TokensHeld<I::Woven>>::as_mut(held) = TokensHeld::fed::<From::Returns>(from);
     }
 
-    fn sampled(region: &Buffer<Self::Region>) -> Sampled {
-        I::returned(region).sampled()
+    fn sampled(answer: &Buffer<Self::Answer>) -> Sampled {
+        I::returned(answer).sampled()
     }
 }
 
-/// A text inference whose step returns its tokens alone, a value in its region: what the next
-/// step's tokens are held at, so that one reads them where this one's kernels wrote them.
-pub trait Fed: Paged<Returns: Placed<In = <Self as Inference>::Region, Elem = u32>> {}
+/// A text inference whose step returns its tokens alone, the one value of what it returns:
+/// what the next step's tokens are held at, so that one reads them where this one's kernels
+/// wrote them.
+pub trait Fed: Paged<Returns: Placed<In = <Self as Inference>::Answer, Elem = u32>> {}
 
-impl<I> Fed for I where I: Paged<Returns: Placed<In = <I as Inference>::Region, Elem = u32>> {}
+impl<I> Fed for I where I: Paged<Returns: Placed<In = <I as Inference>::Answer, Elem = u32>> {}
 
 /// What the engine is answered of a step, from what the step returned: the token its sampled
 /// row emitted. Each output a text inference ends in answers it from the value it returns
@@ -422,10 +440,11 @@ where
     }
 }
 
-/// One rung: an inference at its point, held. Its region, the buffers of a step's values, and
-/// the pipeline of each launch of a step that runs, in order.
+/// One rung: an inference at its point, held. What a step of it returns, the buffers of a
+/// step's values, and the pipeline of each launch of a step that runs, in order. Its region
+/// is the model's one ([`Shared`]).
 pub struct Rung<I: Inference> {
-    region: Buffer<I::Region>,
+    answer: Buffer<I::Answer>,
     held: I::Held,
     pipelines: Vec<Pipeline>,
 }
@@ -461,7 +480,7 @@ impl<I: Paged> Rung<I> {
     /// Hold the rung on `gpu`, its pipelines among those `built` so far.
     fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
         Ok(Self {
-            region: Buffer::<I::Region>::hold::<I>(gpu)?,
+            answer: Buffer::<I::Answer>::hold::<I>(gpu)?,
             held: I::hold(gpu)?,
             pipelines: pipelines::<I>(gpu, built)?,
         })
@@ -469,25 +488,41 @@ impl<I: Paged> Rung<I> {
 
     /// One step of exactly the rung's rows, the last of which are `rows`, and the token it
     /// sampled at the last of them.
-    fn step(
+    fn step<M: Widest>(
         &mut self,
-        on: &mut Shared<I::Weights, I::Kept>,
+        on: &mut Shared<I::Weights, I::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
         I::tokens(&mut self.held, rows);
         let through = I::write(&mut self.held, rows);
-        let Shared { gpu, weights, kept } = on;
+        let Shared {
+            gpu,
+            weights,
+            kept,
+            regions,
+        } = on;
         I::reach(gpu, kept, through)?;
-        let (pipelines, region, held) = (&self.pipelines, &mut self.region, &self.held);
-        gpu.step(|launcher| I::step(launcher, pipelines, region, weights, kept, held))?;
-        Ok(I::sampled(&self.region))
+        let mut region = regions.of::<I>(gpu)?;
+        let (pipelines, answer, held) = (&self.pipelines, &mut self.answer, &self.held);
+        gpu.step(|launcher| {
+            I::step(
+                launcher,
+                pipelines,
+                &mut region,
+                answer,
+                weights,
+                kept,
+                held,
+            )
+        })?;
+        Ok(I::sampled(&self.answer))
     }
 }
 
-/// One of a chain's two sets: a region, the buffers of a step's values, and the step last
-/// handed to the device on them.
+/// One of a chain's two sets: what a step returns, the buffers of a step's values, and the
+/// step last handed to the device on them.
 struct Set<I: Inference> {
-    region: Buffer<I::Region>,
+    answer: Buffer<I::Answer>,
     held: I::Held,
     last: Committed,
 }
@@ -519,31 +554,48 @@ impl<I: Fed> Chain<I> {
     fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
         let set = || -> Result<Set<I>, Failure> {
             Ok(Set {
-                region: Buffer::<I::Region>::hold::<I>(gpu)?,
+                answer: Buffer::<I::Answer>::hold::<I>(gpu)?,
                 held: I::hold(gpu)?,
                 last: Committed::NONE,
             })
         };
         let [mut first, mut second] = [set()?, set()?];
-        I::feed::<I>(&mut first.held, &second.region);
-        I::feed::<I>(&mut second.held, &first.region);
+        I::feed::<I>(&mut first.held, &second.answer);
+        I::feed::<I>(&mut second.held, &first.answer);
         Ok(Self {
             sets: [first, second],
             pipelines: pipelines::<I>(gpu, built)?,
         })
     }
 
-    /// Hand the device a step on the set `at`, whose values are written.
-    fn commit(
+    /// Hand the device a step on the set `at`, whose values are written. The device runs the
+    /// steps it is handed one after another, so the two sets' steps share the one region:
+    /// what a step leaves the next to read is what it returns, which is the set's own.
+    fn commit<M: Widest>(
         &mut self,
-        on: &mut Shared<I::Weights, I::Kept>,
+        on: &mut Shared<I::Weights, I::Kept, M>,
         at: usize,
     ) -> Result<Flight<I>, Failure> {
-        let Shared { gpu, weights, kept } = on;
+        let Shared {
+            gpu,
+            weights,
+            kept,
+            regions,
+        } = on;
+        let mut region = regions.of::<I>(gpu)?;
         let set = &mut self.sets[at];
-        let (pipelines, region, held) = (&self.pipelines, &mut set.region, &set.held);
-        set.last =
-            gpu.commit(|launcher| I::step(launcher, pipelines, region, weights, kept, held))?;
+        let (pipelines, answer, held) = (&self.pipelines, &mut set.answer, &set.held);
+        set.last = gpu.commit(|launcher| {
+            I::step(
+                launcher,
+                pipelines,
+                &mut region,
+                answer,
+                weights,
+                kept,
+                held,
+            )
+        })?;
         Ok(Flight {
             step: set.last,
             set: at,
@@ -561,28 +613,28 @@ pub trait Chained: Rungs {
     /// Hand the device a step of `rows`, exactly one, whose token is the host's. The token
     /// is written where the chain's other set writes the ones it samples, so the device has
     /// finished every step of the chain before it is.
-    fn start(
+    fn start<M: Widest>(
         &mut self,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Self::Flight, Failure>;
 
     /// Hand the device the step after `after`, of `rows`, exactly one: its token is the one
     /// `after` samples, read where `after` writes it, and `rows`' own is not read.
-    fn follow(
+    fn follow<M: Widest>(
         &mut self,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         after: &Self::Flight,
         rows: Rows<'_>,
     ) -> Result<Self::Flight, Failure>;
 
     /// Whether the device has finished the step, without waiting for it.
-    fn landed(on: &Shared<Self::Weights, Self::Kept>, flight: &Self::Flight) -> bool;
+    fn landed<M: Widest>(on: &Shared<Self::Weights, Self::Kept, M>, flight: &Self::Flight) -> bool;
 
     /// The token the step sampled, once the device has finished it.
-    fn land(
+    fn land<M: Widest>(
         &mut self,
-        on: &Shared<Self::Weights, Self::Kept>,
+        on: &Shared<Self::Weights, Self::Kept, M>,
         flight: Self::Flight,
     ) -> Result<Sampled, Failure>;
 }
@@ -590,9 +642,9 @@ pub trait Chained: Rungs {
 impl<I: Fed> Chained for Chain<I> {
     type Flight = Flight<I>;
 
-    fn start(
+    fn start<M: Widest>(
         &mut self,
-        on: &mut Shared<I::Weights, I::Kept>,
+        on: &mut Shared<I::Weights, I::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Flight<I>, Failure> {
         for set in &self.sets {
@@ -605,9 +657,9 @@ impl<I: Fed> Chained for Chain<I> {
         self.commit(on, 0)
     }
 
-    fn follow(
+    fn follow<M: Widest>(
         &mut self,
-        on: &mut Shared<I::Weights, I::Kept>,
+        on: &mut Shared<I::Weights, I::Kept, M>,
         after: &Flight<I>,
         rows: Rows<'_>,
     ) -> Result<Flight<I>, Failure> {
@@ -619,17 +671,17 @@ impl<I: Fed> Chained for Chain<I> {
         self.commit(on, at)
     }
 
-    fn landed(on: &Shared<I::Weights, I::Kept>, flight: &Flight<I>) -> bool {
+    fn landed<M: Widest>(on: &Shared<I::Weights, I::Kept, M>, flight: &Flight<I>) -> bool {
         on.gpu.finished(flight.step)
     }
 
-    fn land(
+    fn land<M: Widest>(
         &mut self,
-        on: &Shared<I::Weights, I::Kept>,
+        on: &Shared<I::Weights, I::Kept, M>,
         flight: Flight<I>,
     ) -> Result<Sampled, Failure> {
         on.gpu.finish(flight.step)?;
-        Ok(I::sampled(&self.sets[flight.set].region))
+        Ok(I::sampled(&self.sets[flight.set].answer))
     }
 }
 
@@ -642,6 +694,8 @@ pub trait Rungs: Sized {
 
     /// The rows of the widest rung's step.
     const WIDEST: usize;
+    /// The size of the largest region among the rungs'.
+    const REGION: Bytes;
     /// The size of what is kept: the pool's.
     const KEPT: Bytes;
     /// The sequences the pool holds, its pages, the rows of a page, and the rows a sequence
@@ -667,19 +721,19 @@ pub trait Rungs: Sized {
 
     /// One step of the rung of `width` rows, whose last rows are `rows`, and the token it
     /// sampled at the last of them.
-    fn step_of(
+    fn step_of<M: Widest>(
         &mut self,
         width: Width,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure>;
 
     /// Run `rows` as steps, each exactly a rung's rows, as Metal's workload covers their
     /// count: the steps that cost the least, by its stated objective. The token the last
     /// step sampled, at the last of `rows`: none where `rows` is none.
-    fn run(
+    fn run<M: Widest>(
         &mut self,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         mut rows: Rows<'_>,
     ) -> Result<Option<Sampled>, Failure> {
         let mut sampled = None;
@@ -699,6 +753,7 @@ impl<I: Paged> Rungs for Rung<I> {
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REGION: Bytes = <I as Holds<I::Region>>::BYTES;
     const KEPT: Bytes = I::KEPT;
     const SEQUENCES: usize = <I::Point as Workload>::SEQUENCES as usize;
     const PAGES: usize =
@@ -726,10 +781,10 @@ impl<I: Paged> Rungs for Rung<I> {
         Self::hold_on(gpu, built)
     }
 
-    fn step_of(
+    fn step_of<M: Widest>(
         &mut self,
         _: Width,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
         const { assert!(I::ROWS == 1, "the narrowest rung is a step of one row") };
@@ -774,7 +829,7 @@ where
     for<'r> I::Returned<'r>: Scores,
 {
     fn scores(&self, top: Top) -> LogprobsOutput {
-        I::returned(&self.region).scores(top)
+        I::returned(&self.answer).scores(top)
     }
 }
 
@@ -784,6 +839,7 @@ impl<I: Fed> Rungs for Chain<I> {
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REGION: Bytes = <Rung<I> as Rungs>::REGION;
     const KEPT: Bytes = I::KEPT;
     const SEQUENCES: usize = <Rung<I> as Rungs>::SEQUENCES;
     const PAGES: usize = <Rung<I> as Rungs>::PAGES;
@@ -808,10 +864,10 @@ impl<I: Fed> Rungs for Chain<I> {
     }
 
     /// The step is handed to the device and waited for.
-    fn step_of(
+    fn step_of<M: Widest>(
         &mut self,
         _: Width,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
         const { assert!(I::ROWS == 1, "the narrowest rung is a step of one row") };
@@ -836,6 +892,7 @@ where
     type Kept = I::Kept;
 
     const WIDEST: usize = I::ROWS;
+    const REGION: Bytes = <Rung<I> as Rungs>::REGION.or_more(Below::REGION);
     const KEPT: Bytes = Below::KEPT;
     const SEQUENCES: usize = Below::SEQUENCES;
     const PAGES: usize = Below::PAGES;
@@ -861,10 +918,10 @@ where
         Ok(Self { rung, below })
     }
 
-    fn step_of(
+    fn step_of<M: Widest>(
         &mut self,
         width: Width,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
         const {
@@ -888,30 +945,30 @@ where
 {
     type Flight = Below::Flight;
 
-    fn start(
+    fn start<M: Widest>(
         &mut self,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         rows: Rows<'_>,
     ) -> Result<Self::Flight, Failure> {
         self.below.start(on, rows)
     }
 
-    fn follow(
+    fn follow<M: Widest>(
         &mut self,
-        on: &mut Shared<Self::Weights, Self::Kept>,
+        on: &mut Shared<Self::Weights, Self::Kept, M>,
         after: &Self::Flight,
         rows: Rows<'_>,
     ) -> Result<Self::Flight, Failure> {
         self.below.follow(on, after, rows)
     }
 
-    fn landed(on: &Shared<Self::Weights, Self::Kept>, flight: &Self::Flight) -> bool {
+    fn landed<M: Widest>(on: &Shared<Self::Weights, Self::Kept, M>, flight: &Self::Flight) -> bool {
         Below::landed(on, flight)
     }
 
-    fn land(
+    fn land<M: Widest>(
         &mut self,
-        on: &Shared<Self::Weights, Self::Kept>,
+        on: &Shared<Self::Weights, Self::Kept, M>,
         flight: Self::Flight,
     ) -> Result<Sampled, Failure> {
         self.below.land(on, flight)
@@ -961,9 +1018,9 @@ mod tests {
     /// The tokens `STEPS` steps sample from `FIRST`, each waited for: the step at each
     /// position after the first is handed `token(sampled)` of the one before it, and each
     /// one's row is drawn as `draw` asks, where its point draws it.
-    fn waited<I: Fed>(
+    fn waited<I: Fed, M: Widest>(
         chain: &mut Chain<I>,
-        on: &mut Shared<I::Weights, I::Kept>,
+        on: &mut Shared<I::Weights, I::Kept, M>,
         draw: Draw,
         token: impl Fn(u32) -> u32,
     ) -> Vec<u32> {
@@ -986,8 +1043,14 @@ mod tests {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
         let kept = I::keep(&mut gpu).expect("the pool");
         let mut chain = Chain::<I>::hold(&gpu, &mut Vec::new()).expect("the chain");
+        let regions = Regions::<Sharing<Chain<I>>>::hold(&gpu).expect("the regions");
         gpu.wire(&weights);
-        let mut on = Shared { gpu, weights, kept };
+        let mut on = Shared {
+            gpu,
+            weights,
+            kept,
+            regions,
+        };
 
         // Each step waited for, its token the one before it sampled, written by the host.
         let asks = Draw::of(&Default::default());
@@ -1036,8 +1099,15 @@ mod tests {
         let mut built = Vec::new();
         let mut largest = Chain::<I>::hold(&gpu, &mut built).expect("the chain");
         let mut drawing = Chain::<Drawn>::hold(&gpu, &mut built).expect("the chain that draws");
+        let regions =
+            (Regions::<Sharing<Chain<I>, Sharing<Chain<Drawn>>>>::hold(&gpu)).expect("the regions");
         gpu.wire(&weights);
-        let mut on = Shared { gpu, weights, kept };
+        let mut on = Shared {
+            gpu,
+            weights,
+            kept,
+            regions,
+        };
 
         let all = SamplingParams::default();
         let one = SamplingParams {

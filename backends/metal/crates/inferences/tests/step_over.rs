@@ -41,7 +41,7 @@ fn hashed<const ROWS: u64>(device: &Device<ROWS>) -> String {
 
 /// The token a step sampled, as the inference returns it.
 fn sampled<const ROWS: u64>(device: &Device<ROWS>) -> u32 {
-    <At<ROWS> as scratchy_target_metal_kernels::Inference>::returned(&device.region).tokens[0]
+    <At<ROWS> as scratchy_target_metal_kernels::Inference>::returned(&device.answer).tokens[0]
 }
 
 /// `rows` tokens: a passage as the checkpoint's own tokenizer reads it, again and again.

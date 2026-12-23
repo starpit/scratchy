@@ -2,7 +2,7 @@
 //! Metal's launch primitive: the one piece of this target written by hand. A generated shim
 //! sets a kernel's pipeline, binds each buffer of its signature to an address and runs it over
 //! a grid ([`Launcher`]); a generated state holds its buffers here ([`Buffer`], [`Sparse`],
-//! [`Chunked`]).
+//! [`Chunked`]), and the inferences of one model their regions ([`Regions`]).
 //! Everything that says which kernel, which address and which grid is generated.
 
 use std::marker::PhantomData;
@@ -81,6 +81,14 @@ impl Bytes {
 
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    /// The larger of two sizes.
+    pub const fn or_more(self, other: Self) -> Self {
+        match self.0 < other.0 {
+            true => other,
+            false => self,
+        }
     }
 }
 
@@ -660,6 +668,12 @@ impl Mapped {
         Growth(self.rows..to.min(held.get()))
     }
 
+    /// The rows a growth places for a step that reaches `through`, and no more: none where
+    /// they are placed already, and no more than the `held` rows there are.
+    pub fn exactly(&self, through: Reach, held: crate::Rows) -> Growth {
+        Growth(self.rows..through.0.min(held.get()).max(self.rows))
+    }
+
     /// The growth `placing` backs is in place.
     pub fn took(&mut self, placing: Placing, growth: Growth) {
         self.heaps.push(placing.heap);
@@ -882,6 +896,138 @@ impl<Of> Buffer<Of> {
     /// The buffer itself, for the host to write and read.
     pub fn shared(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer
+    }
+}
+
+/// What holds the values that lie in `Of`'s region, each at its place: a buffer the host
+/// shares, or the region the inferences of a model share ([`Region`]). A kernel is bound a
+/// value's address, whichever holds it.
+pub trait Holding<Of> {
+    /// Where the value `T` lies.
+    fn of<T: crate::Placed<In = Of>>(&self) -> Address;
+}
+
+impl<Of> Holding<Of> for Buffer<Of> {
+    fn of<T: crate::Placed<In = Of>>(&self) -> Address {
+        Buffer::of::<T>(self)
+    }
+}
+
+/// The two buffers the values of a step lie in: the region, which its kernels alone read
+/// and write, and what the step returns, which the host reads. A value lies in the one its
+/// type says (`Placed::In`).
+pub struct Lain<'r, Held, Returned> {
+    region: &'r Held,
+    returned: &'r Buffer<Returned>,
+}
+
+impl<'r, Held, Returned> Lain<'r, Held, Returned> {
+    pub fn new(region: &'r Held, returned: &'r Buffer<Returned>) -> Self {
+        Self { region, returned }
+    }
+
+    /// What holds the region.
+    pub fn region(&self) -> &'r Held {
+        self.region
+    }
+
+    /// What the step returns.
+    pub fn returned(&self) -> &'r Buffer<Returned> {
+        self.returned
+    }
+
+    /// Where the value `T` lies: in the buffer of `T::In`.
+    pub fn of<T: crate::Placed<In: Among<Self>>>(&self) -> Address {
+        <T::In as Among<Self>>::of::<T>(self)
+    }
+}
+
+/// The buffer of a step's two (`L`) that the values lying in `Self` are held in. A region
+/// and what a step returns each say which is theirs.
+pub trait Among<L>: Sized {
+    /// Where the value `T` lies.
+    fn of<T: crate::Placed<In = Self>>(of: &L) -> Address;
+}
+
+/// What says how large the largest region is among the inferences that share one buffer
+/// of regions.
+pub trait Widest {
+    const REGION: Bytes;
+}
+
+/// The whole of the buffer the inferences `W` names share their regions in: its bytes, which
+/// read zero until a kernel writes them, as a buffer held whole does.
+pub struct Whole<W>(PhantomData<W>);
+
+impl<W: Widest> crate::Reached for Whole<W> {
+    const LAYERS: Layers = Layers(1);
+    const ROWS: crate::Rows = crate::Rows::new(W::REGION.0);
+    const ROW: Bytes = Bytes(1);
+    const ZEROED: bool = true;
+}
+
+/// The regions of the inferences `W` names, in one buffer its kernels alone read and write:
+/// each inference's values lie from its start, so what the widest of them takes is all that
+/// is ever placed, and it is placed only as far as the inferences that have run reach. A
+/// step's values are dead when the step ends, but what it returns, which lies in a buffer
+/// of its own ([`Lain`]): so the steps of every inference, one after another on the
+/// device, share this one.
+pub struct Regions<W> {
+    held: Sparse<Whole<W>>,
+    mapped: Mapped,
+}
+
+impl<W: Widest> Regions<W> {
+    /// The buffer on `gpu`, none of it placed.
+    pub fn hold(gpu: &Gpu) -> Result<Self, Failure> {
+        Ok(Self {
+            held: Sparse::hold(gpu)?,
+            mapped: Mapped::none(),
+        })
+    }
+
+    /// The region of `I`, placed: what `I`'s region takes is in place, wired and, where a
+    /// step first reaches it, zeroed when this returns. No step the device still runs names
+    /// a byte placed here. An inference whose region is larger than the widest `W` names
+    /// does not build.
+    pub fn of<I: crate::Inference>(
+        &mut self,
+        gpu: &mut Gpu,
+    ) -> Result<Region<'_, I::Region>, Failure> {
+        const {
+            assert!(
+                <I as crate::Holds<I::Region>>::BYTES.0 <= W::REGION.0,
+                "an inference's region is no larger than the widest of those it shares one with"
+            )
+        };
+        let through = Reach(<I as crate::Holds<I::Region>>::BYTES.0);
+        let growth = self.mapped.exactly(through, crate::Rows::new(W::REGION.0));
+        if !growth.places_none() {
+            let mut placing = gpu.placing(self.held.tiles(&growth))?;
+            self.held.place(gpu, &mut placing, &growth);
+            gpu.place(|on| self.held.zero(on, &growth))?;
+            self.mapped.took(placing, growth);
+        }
+        Ok(Region {
+            address: self.held.address,
+            placed: PhantomData,
+            of: PhantomData,
+        })
+    }
+}
+
+/// The region of one inference, in the buffer it shares with the others of its model, for
+/// one step of it: placed as far as the inference's values lie.
+pub struct Region<'r, Of> {
+    address: u64,
+    /// The buffer of regions is its alone while it lasts.
+    placed: PhantomData<&'r mut ()>,
+    of: PhantomData<fn() -> Of>,
+}
+
+impl<Of> Holding<Of> for Region<'_, Of> {
+    fn of<T: crate::Placed<In = Of>>(&self) -> Address {
+        Address(self.address + T::AT.0)
     }
 }
 
