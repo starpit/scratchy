@@ -7,8 +7,10 @@
 //! [`Over`] is a rung over the narrower ones, and the narrowest, a step of one row, is a
 //! [`Rung`] alone. A sequence's rows run as steps of exactly a rung's rows, the steps Metal's
 //! workload covers their count with: the ones that cost the least by the objective it states.
-//! A step wider than the rows left runs over the rows before them too, which the sequence
-//! holds: no step runs a row that is not the sequence's.
+//! A step wider than the rows left runs rows beside them too, each written nowhere: the rows
+//! before them, as many as the sequence holds, and past them rows that are no sequence's.
+//! Main runs a prompt of fewer rows than a rung so: on the rung's own kernels, whose rows
+//! past the prompt's it leaves as they lie. A row's logits are then main's, bit for bit.
 //!
 //! What a request asks of the row a step samples selects the rungs its rows run on: those
 //! whose sampled row takes its largest logit, or those that draw it ([`Draw`]). A rung's point
@@ -32,7 +34,7 @@ use scratchy_target_metal_kernels::state::{
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{
-    Device, Inference, Key, Placed, TOKENS_COVER_AMONG, TOKENS_COVER_WITHIN, Value, Workload,
+    Device, Inference, Key, Placed, TOKENS_COVER, Value, Workload,
 };
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
@@ -103,7 +105,7 @@ impl Draw {
 pub struct Width(usize);
 
 /// The slot of a row a step runs and writes nowhere: the kernels' write-skip, a row whose key
-/// is the one the sequence holds (`shaders/rope.metal`, `shaders/attention.metal`).
+/// is the one the sequence's store holds (`shaders/rope.metal`, `shaders/attention.metal`).
 const WRITE_SKIP: u32 = u32::MAX;
 
 /// Rows of one sequence, for a step or several to run: their tokens, the first one's position
@@ -127,16 +129,16 @@ impl<'s> Rows<'s> {
     }
 
     /// The rung of the first step that runs them, as Metal's workload covers their count
-    /// (`TOKENS_COVER_AMONG`). A rung wider than them runs over the rows before them too,
-    /// where the sequence holds that many; where it does not, they are run by rungs no
-    /// wider than they are (`TOKENS_COVER_WITHIN`).
+    /// (`TOKENS_COVER`). A rung wider than them runs rows beside them too.
     fn first(&self) -> Width {
-        let count = self.tokens.len().min(TOKENS_COVER_AMONG.len() - 1);
-        let among = TOKENS_COVER_AMONG[count] as usize;
-        match among <= count || among - count <= self.position as usize {
-            true => Width(among),
-            false => Width(TOKENS_COVER_WITHIN[count] as usize),
-        }
+        let count = self.tokens.len().min(TOKENS_COVER.len() - 1);
+        Width(TOKENS_COVER[count] as usize)
+    }
+
+    /// Of the rows a step of `step` rows runs beside these, how many are the sequence's
+    /// rows before them: as many as it holds. The rest are rows past these.
+    fn held(&self, step: usize) -> usize {
+        (step - self.tokens.len()).min(self.position as usize)
     }
 
     /// The tokens of the `rows` rows of the sequence before these, which it holds: the
@@ -185,15 +187,20 @@ pub trait Paged: Inference {
     /// The size of an element of its activations.
     const ELEM: usize;
 
-    /// Write a step's tokens where its kernels read them: `rows`' own, the last of a step's.
-    /// A step is exactly its point: where `rows` are fewer, it runs over the rows of the
-    /// sequence before them too, whose tokens are the request's own.
+    /// Write a step's tokens where its kernels read them: `rows`' own. A step is exactly its
+    /// point: where `rows` are fewer, it runs rows beside them too. Those are the rows of the
+    /// sequence before them, as many as it holds, whose tokens are the request's own; and
+    /// past `rows`, rows that are no sequence's, their tokens those of `rows` over again.
     fn tokens(held: &mut Self::Held, rows: Rows<'_>);
 
     /// Write what the host states of a step beside its tokens where its kernels read it:
-    /// `rows`, the last of a step's. The rows before them that the step runs over are held
-    /// already: each is run again and written nowhere, its slot the kernels' write-skip
-    /// (`shaders/rope.metal`, `shaders/attention.metal`: the row's key is the stored one).
+    /// `rows`, and the last of them the row sampled. Every row the step runs beside them is
+    /// written nowhere, its slot the kernels' write-skip (`shaders/rope.metal`,
+    /// `shaders/attention.metal`): a row before them is run again, its key the stored one,
+    /// and a row past them reads keys of a page the sequence does not hold, where its own
+    /// pages end (`kv_stage` stages a row written nowhere from the store, into the staged
+    /// keys of the page its table names: a page of the sequence's own would lose the keys
+    /// the step just wrote there).
     fn write(held: &mut Self::Held, rows: Rows<'_>);
 
     /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
@@ -223,16 +230,20 @@ where
     /// of a chain after its first, whose token is the device's already.
     fn tokens(held: &mut Self::Held, rows: Rows<'_>) {
         let ids = AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids();
-        let already = Self::ROWS - rows.tokens.len();
-        let (before, own) = ids.split_at_mut(already);
+        let already = rows.held(Self::ROWS);
+        let (before, rest) = ids.split_at_mut(already);
+        let (own, past) = rest.split_at_mut(rows.tokens.len());
         for (id, token) in before.iter_mut().zip(rows.before(already)) {
             *id = token;
         }
         own.copy_from_slice(rows.tokens);
+        for (id, token) in past.iter_mut().zip(rows.tokens.iter().cycle()) {
+            *id = *token;
+        }
     }
 
     /// What else reaches the device from the host each step, copied: a position and a slot
-    /// for each row (8 bytes a row), the sequence's pages (4 bytes a page it holds), its
+    /// for each row (8 bytes a row), the pages of the step's rows (4 bytes a page), the
     /// rows used (4 bytes), and the sampled row and the count of them (8 bytes). At a point
     /// that draws its sampled row, also which row that is, its record and its penalties (80
     /// bytes), and at one whose penalties read a history, the prompt's ids and those
@@ -247,10 +258,15 @@ where
                 <I::Point as Workload>::DRAWN <= 1,
                 "a step draws no row but the one it samples"
             );
+            assert!(
+                <I::Point as Workload>::TOKENS
+                    <= <I::Point as Workload>::SEQUENCE_PAGES * <I::Point as Workload>::PAGE_ROWS,
+                "a step's rows are no more than a sequence holds"
+            );
         };
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let step = Self::ROWS as u32;
-        let already = Self::ROWS - rows.tokens.len();
+        let (already, own) = (rows.held(Self::ROWS), rows.tokens.len());
         let first = rows.position - already as u32;
         let at = (first..).take(Self::ROWS);
         let positions = AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows();
@@ -258,18 +274,29 @@ where
             *row = at;
         }
         let slots = AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping();
-        let (held_rows, written) = slots.split_at_mut(already);
-        held_rows.fill(WRITE_SKIP);
-        for (slot, at) in written.iter_mut().zip(at.skip(already)) {
+        slots.fill(WRITE_SKIP);
+        for (slot, at) in slots[already..][..own].iter_mut().zip(at.skip(already)) {
             *slot = rows.pages[(at / page_rows) as usize] as u32 * page_rows + at % page_rows;
         }
         let blocks = AsMut::<BlocksHeld<I::Woven>>::as_mut(held);
-        for (entry, page) in blocks.write_pages_table().iter_mut().zip(rows.pages) {
+        let table = &mut blocks.write_pages_table()[..(first + step).div_ceil(page_rows) as usize];
+        for (entry, page) in table.iter_mut().zip(rows.pages) {
             *entry = *page as u32;
+        }
+        // Rows past the sequence's last page lie in a page it does not hold: the first of
+        // the pool's it has none of, which is one of the pool's while its own are fewer
+        // than a step's.
+        let (_, past) = table.split_at_mut(rows.pages.len().min(table.len()));
+        if !past.is_empty() {
+            let mut apart = 0;
+            while rows.pages.contains(&apart) {
+                apart += 1;
+            }
+            past.fill(apart as u32);
         }
         blocks.write_used_rows()[0] = first + step;
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
-        sampling.write_rows_indices()[0] = step - 1;
+        sampling.write_rows_indices()[0] = (already + own) as u32 - 1;
         sampling.write_count_rows()[0] = 1;
         // What the drawn row's kernels read of the request: the row is the one sampled, the
         // first. A point that draws none holds no entry of these, so nothing is written.
@@ -1071,22 +1098,19 @@ mod tests {
         rows.first().0
     }
 
-    /// Rows that are no rung's count run on the rung Metal's workload covers them with: the
-    /// next wider one, over the rows before them, where the sequence holds those, and the
-    /// widest within them where it does not.
+    /// Rows that are no rung's count run on the rung Metal's workload covers them with,
+    /// wherever they are in their sequence.
     #[test]
     fn rows_run_first_on_the_rung_the_workload_covers_them_with() {
-        // Five rows after thirty-two: one step of the rung of 8, over three rows held.
+        // Five rows: one step of the rung of 8, after thirty-two rows or after two.
         assert_eq!(first(5, 32), 8);
-        // Five rows of a sequence that holds two: no rung of 8 fits behind them.
-        assert_eq!(first(5, 2), 4);
-        assert_eq!(first(5, 3), 8);
-        // A rung's own count is that rung, wherever the rows are.
+        assert_eq!(first(5, 2), 8);
+        // A rung's own count is that rung.
         assert_eq!(first(8, 0), 8);
         assert_eq!(first(64, 0), 64);
-        // Sixty-three rows after one: the rung of 64. At the sequence's start, rungs of 8.
-        assert_eq!(first(63, 1), 64);
-        assert_eq!(first(63, 0), 8);
+        // Sixty-three rows: the rung of 64, at a sequence's start too. Nine: 8, then 1.
+        assert_eq!(first(63, 0), 64);
+        assert_eq!(first(9, 0), 8);
         // More rows than the widest rung's run on it first.
         let widest = *TOKENS_RUNGS.last().expect("a rung");
         assert_eq!(first(widest as usize + 5, 0), widest as usize);

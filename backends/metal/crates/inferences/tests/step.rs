@@ -473,6 +473,7 @@ const MAINS_PROMPT: [u32; 28] = [
 /// the embedded row and its norm as one kernel and every later add and norm as a row program,
 /// which round apart: seventeen steps of a sequence. And a whole rung of rows is one step
 /// there as here: the first eight tokens of a prompt, and sixty-four (the prompt, over again).
+/// A prompt of fewer rows than a rung is one step of that rung there too: twenty-eight.
 #[test]
 fn a_step_writes_the_logits_main_does() {
     let file = checkpoint();
@@ -502,5 +503,20 @@ fn a_step_writes_the_logits_main_does() {
     assert_eq!(
         hashed(&prefill),
         "1af63d37c9faa7d375437b88eb85a883af4d8b70766a0f814c2de828fc83ca53"
+    );
+    drop(prefill);
+
+    // The prompt's own twenty-eight rows, as a whole prompt, main runs on its rung of 64
+    // too, on that rung's kernels, the rows past them left as they lie: here they are no
+    // sequence's, written nowhere, on a page the sequence does not hold (the pool's last).
+    let mut short = Device::<64>::new(&file);
+    let mut rows = MAINS_PROMPT.to_vec();
+    rows.resize(64, MAINS_PROMPT[27]);
+    short.run_beside(&rows, 0, 0..28, 127, 27);
+    let sampled = <At<64> as scratchy_target_metal_kernels::Inference>::returned(&short.region);
+    assert_eq!(sampled.tokens[0], 2);
+    assert_eq!(
+        hashed(&short),
+        "0945899ee1112d3619c4db47dc8cd4293bab80978b56f25ac3898b53eac5eded"
     );
 }

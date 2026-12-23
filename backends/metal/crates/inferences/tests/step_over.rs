@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A step run over rows its sequence already holds, on the device at smollm2-135m's own
+//! A step run over rows beside a request's own, on the device at smollm2-135m's own
 //! checkpoint. A step is exactly its point; where a request has fewer rows left than a rung,
-//! the rung's step runs the rows before them too, each written nowhere (its slot is the
-//! kernels' write-skip: the row's key is the one the sequence holds). The row it samples is
-//! then, bit for bit, the row an exact step samples.
+//! the rung's step runs rows beside them too, each written nowhere (its slot is the kernels'
+//! write-skip): the rows the sequence holds before them, whose keys are the stored ones, and
+//! past them rows that are no sequence's, on a page the sequence does not hold. The row it
+//! samples is then, bit for bit, the row an exact step samples.
 //!
 //! It needs a Metal 4 GPU and the checkpoint in the local Hub cache (`scr model pull`).
 
@@ -100,4 +101,61 @@ fn a_step_over_rows_its_sequence_holds_samples_what_an_exact_one_does() {
     over_as_exact::<64>(&file, 13);
     over_as_exact::<64>(&file, 63);
     over_as_exact::<512>(&file, 400);
+}
+
+/// A page of the pool no sequence here holds: its last.
+const APART: u32 = 127;
+
+/// At the rung of `ROWS` rows, a sequence that holds `ROWS` rows runs `own` more, the step's
+/// rows from `before` rows before them. Once with the rows past them no sequence's, each the
+/// last one's token; once as the first rows of an exact step, which samples that same row of
+/// the sequence. The token and the logits of the two are the same bits. With no row before
+/// them and none held, the sequence's first rows: and then a whole step after them samples
+/// the same on both, so what the short step kept of its own rows is what the exact one kept.
+fn beside_as_exact<const ROWS: u64>(file: &[u8], held: u32, before: u32, own: u32)
+where
+    Device<ROWS>: Launch,
+{
+    assert!(before <= held && [0, ROWS as u32].contains(&held));
+    let tokens = passage(3 * ROWS as usize);
+    let (first, new) = ((held - before) as usize, held as usize);
+    let mut step = tokens[first..][..ROWS as usize].to_vec();
+    step[(before + own) as usize..].fill(tokens[new + own as usize - 1]);
+
+    let mut short = Device::<ROWS>::new(file);
+    let mut exact = Device::<ROWS>::new(file);
+    if held > 0 {
+        let sampled = short.launch(&tokens[..new], 0);
+        assert_eq!(exact.launch(&tokens[..new], 0), sampled, "{ROWS} rows held");
+    }
+    short.run_beside(
+        &step,
+        first as u32,
+        before..before + own,
+        APART,
+        before + own - 1,
+    );
+    exact.run_over(&tokens[new..][..ROWS as usize], held, 0, own - 1);
+    let (token, logits) = (sampled(&short), hashed(&short));
+    println!("{ROWS} rows, {before} before {own}: token {token}, logits {logits}");
+    assert_eq!(token, sampled(&exact), "{ROWS} rows, {before} before {own}");
+    assert_eq!(logits, hashed(&exact), "{ROWS} rows, {before} before {own}");
+
+    let after = &tokens[new + own as usize..][..ROWS as usize];
+    let then = short.launch(after, held + own);
+    assert_eq!(exact.launch(after, held + own), then, "the step after");
+    assert_eq!(hashed(&short), hashed(&exact), "the step after");
+}
+
+/// At each kind of step, at a sequence's start and after rows it holds.
+#[test]
+fn a_step_of_rows_past_its_sequences_last_samples_what_an_exact_one_does() {
+    let file = checkpoint();
+    beside_as_exact::<2>(&file, 0, 0, 1);
+    beside_as_exact::<8>(&file, 0, 0, 5);
+    beside_as_exact::<8>(&file, 8, 2, 3);
+    beside_as_exact::<64>(&file, 0, 0, 28);
+    beside_as_exact::<64>(&file, 0, 0, 37);
+    beside_as_exact::<64>(&file, 64, 24, 17);
+    beside_as_exact::<512>(&file, 0, 0, 100);
 }

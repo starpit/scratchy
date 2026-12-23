@@ -94,17 +94,36 @@ where
     /// the first `already`: those are run again and written nowhere (their slot is the kernels'
     /// write-skip), and row `sampled` is the one sampled.
     pub fn run_over(&mut self, tokens: &[u32], position: u32, already: u32, sampled: u32) {
+        let rows = <I::Point as Workload>::TOKENS as u32;
+        self.run_beside(tokens, position, already..rows, 0, sampled);
+    }
+
+    /// One step, exactly its point, as `run`, of whose rows only `own` are written: the rows
+    /// before them are run again, the sequence holding them already, and the rows past them
+    /// are no sequence's. Each of those is written nowhere (its slot is the kernels'
+    /// write-skip), and the pages past the one of the last row of `own` are page `apart`, one
+    /// the sequence does not hold. Row `sampled` is the one sampled.
+    pub fn run_beside(
+        &mut self,
+        tokens: &[u32],
+        position: u32,
+        own: std::ops::Range<u32>,
+        apart: u32,
+        sampled: u32,
+    ) {
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let rows = <I::Point as Workload>::TOKENS as u32;
+        let last_page = (position + own.end - 1) / page_rows;
         let held = &mut self.held;
         (AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()).copy_from_slice(tokens);
         for row in 0..rows {
             let at = position + row;
             AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows()[row as usize] = at;
             AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping()[row as usize] =
-                if row < already { u32::MAX } else { at };
-            AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_pages_table()
-                [(at / page_rows) as usize] = at / page_rows;
+                if own.contains(&row) { at } else { u32::MAX };
+            let page = at / page_rows;
+            AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_pages_table()[page as usize] =
+                if page <= last_page { page } else { apart };
         }
         AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_used_rows()[0] = position + rows;
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);

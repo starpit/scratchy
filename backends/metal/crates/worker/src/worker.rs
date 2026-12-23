@@ -768,16 +768,17 @@ mod tests {
         (client, calls)
     }
 
-    /// Run a request of `PROMPT` under `params` to its end: each token it emitted, and the
+    /// Run a request of `prompt` under `params` to its end: each token it emitted, and the
     /// scores it was answered beside that token.
     fn generate(
         client: &mut InprocClient,
+        prompt: &[u32],
         params: SamplingParams,
     ) -> Vec<(u32, Option<LogprobsOutput>)> {
-        let bound = (client.engine().token_window()).bound(PROMPT.len(), params.max_tokens, false);
+        let bound = (client.engine().token_window()).bound(prompt.len(), params.max_tokens, false);
         client.engine_mut().add_request(Request::new(
             RequestId::mint(),
-            PROMPT.to_vec(),
+            prompt.to_vec(),
             params,
             0.0,
             0,
@@ -814,7 +815,7 @@ mod tests {
             max_tokens: Some(GENERATED),
             ..Default::default()
         };
-        let generated = generate(&mut client, params);
+        let generated = generate(&mut client, &PROMPT, params);
         drop(client);
         assert_eq!(generated.len(), GENERATED as usize);
         assert!(generated.iter().all(|(_, scores)| scores.is_none()));
@@ -834,6 +835,33 @@ mod tests {
         );
     }
 
+    /// A prompt of fewer rows than a rung is answered as main answers it. Main at
+    /// `10100a03ac` on an M5, greedy, handed these twenty-eight tokens as a whole prompt,
+    /// emits these seventeen (`metal_o2_logits`, `o2_smollm2_135m`, its third prompt): it
+    /// runs the prompt as one step of its rung of 64, on that rung's kernels, which round
+    /// apart from those of the narrower rungs. Here the prompt is that step too, the rows
+    /// past its last no sequence's.
+    #[test]
+    fn a_prompt_of_fewer_rows_than_a_rung_is_answered_as_main_answers_it() {
+        const MAINS_PROMPT: [u32; 28] = [
+            36971, 281, 1296, 1890, 8545, 1701, 260, 6376, 5117, 4461, 981, 260, 1194, 564, 2382,
+            418, 21822, 28, 284, 732, 1791, 13739, 43464, 24484, 4566, 281, 1062, 30,
+        ];
+        const MAINS_TOKENS: [u32; 17] = [
+            2, 198, 1, 520, 9531, 198, 504, 6376, 4541, 4461, 981, 260, 1194, 975, 282, 13739,
+            43464,
+        ];
+        let (mut client, _) = serving();
+        let params = SamplingParams {
+            max_tokens: Some(MAINS_TOKENS.len() as u32),
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let generated = generate(&mut client, &MAINS_PROMPT, params);
+        let tokens: Vec<u32> = generated.iter().map(|(token, _)| *token).collect();
+        assert_eq!(tokens, MAINS_TOKENS);
+    }
+
     /// A request that asks for logprobs is answered, beside each token it emits, that token's
     /// score and those of the row's most likely tokens, as many as it asks for: the same
     /// tokens an unscored request emits, each the likeliest of its row where the request
@@ -847,9 +875,10 @@ mod tests {
             temperature: 0.0,
             ..Default::default()
         };
-        let plain = generate(&mut client, largest.clone());
+        let plain = generate(&mut client, &PROMPT, largest.clone());
         let scored = generate(
             &mut client,
+            &PROMPT,
             SamplingParams {
                 logprobs: Some(TOP as i32),
                 ..largest
@@ -879,6 +908,7 @@ mod tests {
         // request asks for none.
         let drawn = generate(
             &mut client,
+            &PROMPT,
             SamplingParams {
                 max_tokens: Some(GENERATED),
                 temperature: 1.5,

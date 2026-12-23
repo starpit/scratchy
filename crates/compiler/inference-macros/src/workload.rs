@@ -18,8 +18,8 @@
 //!   as steps at its rungs, as the objective of an optimisation solved here, at expansion:
 //!   the steps that run the fewest rows, a step counted as so many rows more (what a step
 //!   costs whatever its rows). A step is exactly a rung. One wider than what is left runs
-//!   over what came before it too, where the target's kernels run a row again without
-//!   writing it; where nothing came before, the count is run by rungs no wider than it;
+//!   rows beside them too, which the target's kernels run without writing: those that came
+//!   before, and where they are too few, rows past the last;
 //! - `SEQUENCES` is an axis the target states no rungs of;
 //! - `PAGE_ROWS = 16` is the same at every point, and may be an expression of the axes.
 //!
@@ -27,8 +27,7 @@
 //! `Step<const TOKENS: u64, const SEQUENCES: u64, const SEQUENCE_PAGES: u64>` over its axes in
 //! the order stated, which implements it, and each axis's rungs as `TOKENS_RUNGS` and, as
 //! literals, by the macro `tokens_rungs!`. An axis that states its cover has, for each count
-//! up to its widest rung, the rung of the first step that runs it: `TOKENS_COVER_WITHIN`
-//! among the rungs no wider than the count, and `TOKENS_COVER_AMONG` among them all.
+//! up to its widest rung, the rung of the first step that runs it: `TOKENS_COVER`.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -124,40 +123,29 @@ fn cover(body: ParseStream) -> Result<u64> {
 }
 
 /// For each count up to the widest rung, the rung of the first step of its cheapest cover:
-/// among covers of rungs no wider than what is left (the first of the two lists), and among
-/// those whose last step may be the rung next wider than what is left (the second). A cover
-/// costs the rows its steps run and `a_step` rows more a step; of two that cost the same, the
-/// one whose first step is wider. A count no rung is narrow enough for has no cover within,
-/// and its entry is 0.
-pub(crate) fn covers(rungs: &[u64], a_step: u64) -> (Vec<u64>, Vec<u64>) {
+/// steps of rungs no wider than what is left, the last of which may be the rung next wider
+/// than what is left. A cover costs the rows its steps run and `a_step` rows more a step; of
+/// two that cost the same, the one whose first step is wider.
+pub(crate) fn covered(rungs: &[u64], a_step: u64) -> Vec<u64> {
     let widest = rungs.last().map_or(0, |widest| *widest as usize);
     // The cost of a count's cheapest cover, and its first step's rung.
-    let mut within = vec![(0u64, 0u64); widest + 1];
-    let mut among = vec![(0u64, 0u64); widest + 1];
+    let mut covers = vec![(0u64, 0u64); widest + 1];
     for count in 1..=widest {
-        let (mut cheapest, mut cheapest_among) = ((u64::MAX, 0u64), (u64::MAX, 0u64));
+        let mut cheapest = (u64::MAX, 0u64);
         for rung in rungs.iter().filter(|rung| **rung as usize <= count) {
-            let left = count - *rung as usize;
-            let step = rung + a_step;
-            let cost = step.saturating_add(within[left].0);
+            let cost = (rung + a_step).saturating_add(covers[count - *rung as usize].0);
             if cost <= cheapest.0 {
                 cheapest = (cost, *rung);
             }
-            let cost = step.saturating_add(among[left].0);
-            if cost <= cheapest_among.0 {
-                cheapest_among = (cost, *rung);
-            }
         }
         if let Some(rung) = rungs.iter().find(|rung| **rung as usize > count)
-            && rung + a_step < cheapest_among.0
+            && rung + a_step < cheapest.0
         {
-            cheapest_among = (rung + a_step, *rung);
+            cheapest = (rung + a_step, *rung);
         }
-        within[count] = cheapest;
-        among[count] = cheapest_among;
+        covers[count] = cheapest;
     }
-    let first = |covers: &[(u64, u64)]| covers.iter().map(|(_, rung)| *rung).collect();
-    (first(&within), first(&among))
+    covers.iter().map(|(_, rung)| *rung).collect()
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -182,29 +170,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let widths: Vec<u64> = (rungs.iter())
                 .map(|rung| rung.base10_parse().unwrap_or(0))
                 .collect();
-            let (within, among) = covers(&widths, a_step);
-            let counts = within.len();
-            let (within_table, among_table) = (
-                format_ident!("{axis}_COVER_WITHIN"),
-                format_ident!("{axis}_COVER_AMONG"),
-            );
-            let within_doc = format!(
-                "How a count of `{axis}` is run as steps at its rungs, each no wider than what \
-                 is left: for each count up to the widest rung, the rung of the first step. \
-                 The cover that runs the fewest rows, a step counted as {a_step} rows more."
-            );
-            let among_doc = format!(
-                "How a count of `{axis}` is run as steps at its rungs, where the last may be \
-                 the rung next wider than what is left, run over what came before it too: for \
+            let cover = covered(&widths, a_step);
+            let (table, counts) = (format_ident!("{axis}_COVER"), cover.len());
+            let doc = format!(
+                "How a count of `{axis}` is run as steps at its rungs, the last of which may \
+                 be the rung next wider than what is left, run over rows beside them too: for \
                  each count up to the widest rung, the rung of the first step. The cover that \
                  runs the fewest rows, a step counted as {a_step} rows more."
             );
             quote! {
-                #[doc = #within_doc]
-                pub const #within_table: [u64; #counts] = [#(#within),*];
-
-                #[doc = #among_doc]
-                pub const #among_table: [u64; #counts] = [#(#among),*];
+                #[doc = #doc]
+                pub const #table: [u64; #counts] = [#(#cover),*];
             }
         });
         let (list, count) = (format_ident!("{axis}_RUNGS"), rungs.len());
@@ -276,35 +252,33 @@ pub(crate) fn facts(dir: &std::path::Path) -> Result<Vec<Ident>> {
 
 #[cfg(test)]
 mod tests {
-    use super::covers;
+    use super::covered;
 
     /// Metal's rungs, a step counted as 32 rows: the first step of each count's cover.
     #[test]
     fn a_count_is_covered_by_the_steps_that_cost_the_least() {
         let rungs = [1, 2, 4, 8, 64, 512];
-        let (within, among) = covers(&rungs, 32);
-        // A rung's own count is one step of it, either way.
+        let cover = covered(&rungs, 32);
+        // A rung's own count is one step of it.
         for rung in rungs {
-            assert_eq!(within[rung as usize], rung);
-            assert_eq!(among[rung as usize], rung);
+            assert_eq!(cover[rung as usize], rung);
         }
-        // Five rows: 4 then 1 within them (70), or the rung of 8 over three held rows (40).
-        assert_eq!((within[5], among[5]), (4, 8));
-        // Nine rows: 8 then 1 (73), cheaper than the rung of 64 over 55 held rows (96).
-        assert_eq!((within[9], among[9]), (8, 8));
-        // Sixty-three rows: seven of 8, then 4, 2, 1 within them, or the rung of 64 once.
-        assert_eq!((within[63], among[63]), (8, 64));
+        // Five rows: the rung of 8 once (40), cheaper than 4 then 1 (69).
+        assert_eq!(cover[5], 8);
+        // Nine rows: 8 then 1 (73), cheaper than the rung of 64 once (96).
+        assert_eq!(cover[9], 8);
+        // Seventeen: 8, 8 and 1 (113), dearer than the rung of 64 once.
+        assert_eq!(cover[17], 64);
         // Sixty-five: 64 then 1 (129), cheaper than the rung of 512 once (544).
-        assert_eq!((within[65], among[65]), (64, 64));
+        assert_eq!(cover[65], 64);
         // Four hundred: six of 64 and two of 8 (656), dearer than the rung of 512 once.
-        assert_eq!((within[400], among[400]), (64, 512));
+        assert_eq!(cover[400], 512);
     }
 
-    /// Where no rung is one row, a count narrower than every rung has no cover within.
+    /// A count narrower than every rung is one step of the narrowest.
     #[test]
-    fn a_count_narrower_than_every_rung_is_covered_by_the_narrowest_over_what_is_held() {
-        let (within, among) = covers(&[4, 8], 32);
-        assert_eq!((within[3], among[3]), (0, 4));
-        assert_eq!((within[4], among[4]), (4, 4));
+    fn a_count_narrower_than_every_rung_is_one_step_of_the_narrowest() {
+        let cover = covered(&[4, 8], 32);
+        assert_eq!((cover[3], cover[4], cover[5]), (4, 4, 8));
     }
 }
