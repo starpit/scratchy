@@ -453,7 +453,7 @@ fn layout(
 
         impl<C, Q, D> Weights<C, Q, D>
         where
-            C: #checkpoint<Elem: #kernels::Elem>,
+            C: #checkpoint<Elem: #kernels::Real>,
             Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
             D: #kernels::Device,
         {
@@ -860,7 +860,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
 
     let quant = &invocation.quant;
     let of_checkpoint = quote! {
-        C: #checkpoint<Elem: #kernels::Elem>,
+        C: #checkpoint<Elem: #kernels::Real>,
     };
     let of_quant = quote!(Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,);
     let facts = &forward.facts;

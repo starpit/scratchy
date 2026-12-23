@@ -6,11 +6,9 @@
 //! methods (kernel-calling `forward`, `GpuWeights`-bound `load`) stay in the
 //! target crates as extension traits — this crate names no backend.
 
-pub mod kv_cache;
 pub mod kv_int8;
 pub mod layers;
 pub mod load_time;
-pub mod rotary;
 pub mod stored;
 pub mod weights;
 
@@ -23,6 +21,5 @@ pub mod weights;
 // re-exports) is sufficient.
 pub use scratchy_tensors::{device_allocator, dtype, tensor};
 
-pub use kv_cache::KvCachePool;
 pub use layers::{LayerNorm, RmsNorm};
 pub use weights::{GpuWeights, TensorRefs};

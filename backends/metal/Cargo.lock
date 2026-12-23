@@ -2850,6 +2850,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "rayon",
  "scratchy-inference-macros",
  "scratchy-layers",
  "scratchy-models",

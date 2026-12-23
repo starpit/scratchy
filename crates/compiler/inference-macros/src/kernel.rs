@@ -281,6 +281,21 @@ struct Stage {
     binds: Vec<Bind>,
     instances: Vec<Expr>,
     lanes: Vec<Expr>,
+    /// The names an entry reads, where what is translated is of an entry of what the kernel
+    /// fills: its row, its column, a fact of its column. Nothing a launch states reads them.
+    entry: Option<Vec<Ident>>,
+}
+
+/// What a declaration fills at load: the value, the names it gives an entry's row and column,
+/// each fact of a column the entries of the column share (its name, the name it gives the
+/// column, and the fact), and the entry, as real arithmetic over them and the checkpoint's
+/// facts.
+pub(crate) struct Fills {
+    pub value: Ident,
+    row: Ident,
+    col: Ident,
+    of_col: Vec<(Ident, Ident, Expr)>,
+    entry: Expr,
 }
 
 pub(crate) struct Decl {
@@ -301,10 +316,10 @@ pub(crate) struct Decl {
     states: Vec<StateOf>,
     /// Its launches, in order: the first, then each `then`. None where it fills what it claims.
     stages: Vec<Stage>,
-    /// The function of its file that fills what it claims once, at load: it launches nothing,
-    /// and states what it claims as `[rows, cols] of act`, over the checkpoint's facts,
-    /// and what it reads are facts of the checkpoint.
-    pub fills: Option<Ident>,
+    /// What it fills once, at load, an entry at a time: it launches nothing, it states what it
+    /// claims as `[rows, cols] of act`, over the checkpoint's facts, and what it reads are
+    /// facts of the checkpoint.
+    pub fills: Option<Fills>,
 }
 
 /// The parts of a launch, as a declaration or its `then` states them.
@@ -388,6 +403,7 @@ impl StageParts {
             binds: self.binds.ok_or_else(|| need("bind"))?,
             instances,
             lanes,
+            entry: None,
         })
     }
 }
@@ -741,7 +757,7 @@ impl Parse for Decl {
 
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
         let mut states = None;
-        let mut fills: Option<Ident> = None;
+        let mut fills: Option<Fills> = None;
         let mut first = StageParts::default();
         let mut then: Vec<(Ident, LitStr, StageParts)> = Vec::new();
         while !input.is_empty() {
@@ -777,7 +793,34 @@ impl Parse for Decl {
                     }
                     "fills" => {
                         twice(fills.is_some())?;
-                        fills = Some(input.parse()?);
+                        let body;
+                        braced!(body in input);
+                        // `fact[col] = e;`, a fact of a column, any number of them; then
+                        // `value[row, col] = e`, the entry.
+                        let mut of_col = Vec::new();
+                        fills = Some(loop {
+                            let at;
+                            let value: Ident = body.parse()?;
+                            bracketed!(at in body);
+                            let first: Ident = at.parse()?;
+                            if at.is_empty() {
+                                body.parse::<Token![=]>()?;
+                                of_col.push((value, first, body.parse()?));
+                                body.parse::<Token![;]>()?;
+                                continue;
+                            }
+                            at.parse::<Token![,]>()?;
+                            let col: Ident = at.parse()?;
+                            body.parse::<Token![=]>()?;
+                            let entry: Expr = body.parse()?;
+                            break Fills {
+                                value,
+                                row: first,
+                                col,
+                                of_col,
+                                entry,
+                            };
+                        });
                     }
                     "shape" => {
                         twice(shapes.is_some())?;
@@ -841,17 +884,19 @@ impl Parse for Decl {
                 let shaped = match (claim.as_slice(), shapes.as_deref()) {
                     ([claimed], Some([shape])) => {
                         shape.value == claimed.writes
+                            && fills.value == claimed.writes
                             && matches!(&shape.elem, ElemOf::Type(elem) if elem == "act")
                     }
                     _ => false,
                 };
                 if launches || more || !shaped {
                     return Err(Error::new(
-                        fills.span(),
+                        fills.value.span(),
                         format!(
                             "`{name}` fills what it claims at load: it states one claim, its \
                              shape (`[rows, cols] of act`, over the checkpoint's facts), \
-                             `fills` and `requires`, and nothing else"
+                             `fills` (an entry of what it claims) and `requires`, and nothing \
+                             else"
                         ),
                     ));
                 }
@@ -1242,6 +1287,10 @@ impl Decl {
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
+                    // What an entry reads by name: its row, its column, a fact of its column.
+                    if stage.entry.as_ref().is_some_and(|read| read.contains(name)) {
+                        return Ok(quote!(#name));
+                    }
                     match stage.constants.iter().find(|c| c.name == *name) {
                         Some(Const { value: Some(_), .. }) => return Ok(quote!(Self::#name)),
                         Some(Const { value: None, .. }) => {
@@ -1294,6 +1343,27 @@ impl Decl {
                         let n = self.expr(stage, n)?;
                         Ok(quote!(((#n) as f64)))
                     }
+                    // One of two, by a condition.
+                    ("select", [condition, a, b]) => {
+                        let condition = self.expr(stage, condition)?;
+                        let (a, b) = (self.expr(stage, a)?, self.expr(stage, b)?);
+                        Ok(quote!(if #condition { #a } else { #b }))
+                    }
+                    // Real functions, which no constant is made with: an entry of what a
+                    // kernel fills at load is.
+                    ("cos" | "sin", [x]) if stage.entry.is_some() => {
+                        let x = self.expr(stage, x)?;
+                        Ok(quote!(f64::#func(#x)))
+                    }
+                    ("pow", [x, y]) if stage.entry.is_some() => {
+                        let (x, y) = (self.expr(stage, x)?, self.expr(stage, y)?);
+                        Ok(quote!(f64::powf(#x, #y)))
+                    }
+                    ("cos" | "sin" | "pow", _) => Err(Error::new_spanned(
+                        call,
+                        "`cos(x)`, `sin(x)` and `pow(x, y)` are of an entry a kernel fills at \
+                         load: no constant is made with them",
+                    )),
                     ("min" | "max" | "round_up" | "div_ceil", [_, _])
                     | ("next_power_of_two" | "rsqrt", [_])
                     | ("clamp", [_, _, _]) => {
@@ -1303,12 +1373,15 @@ impl Decl {
                         math(func, &args)
                     }
                     ("rows" | "cols" | "float" | "min" | "max" | "round_up" | "div_ceil", _)
-                    | ("next_power_of_two" | "rsqrt" | "clamp", _) => Err(Error::new_spanned(
-                        call,
-                        "expected `rows(v)`, `cols(v)`, `float(n)`, `rsqrt(n)`, `min(a, b)`, \
-                         `max(a, b)`, `round_up(n, to)`, `div_ceil(n, by)`, \
-                         `next_power_of_two(n)` or `clamp(n, low, high)`",
-                    )),
+                    | ("next_power_of_two" | "rsqrt" | "clamp" | "select", _) => {
+                        Err(Error::new_spanned(
+                            call,
+                            "expected `rows(v)`, `cols(v)`, `float(n)`, `rsqrt(n)`, `min(a, b)`, \
+                             `max(a, b)`, `round_up(n, to)`, `div_ceil(n, by)`, \
+                             `next_power_of_two(n)`, `clamp(n, low, high)` or \
+                             `select(condition, a, b)`",
+                        ))
+                    }
                     // Any other function is a `const fn` of the declaration's own file: a law
                     // of the target's that no expression here states.
                     _ => {
@@ -1656,14 +1729,14 @@ fn expand_stage(
 }
 
 /// What a declaration that fills its claim emits: its type at one use, which says whether it
-/// claims the use. The function that fills is its file's own.
-fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
+/// claims the use, and fills what it claims, each entry as the declaration states it.
+fn expand_fill(decl: &Decl, fills: &Fills) -> Result<TokenStream> {
     let Decl { name, library, .. } = decl;
     let ty = format_ident!("{}", type_name(&name.to_string()), span = name.span());
     let claimed: Vec<String> = decl.claim.iter().map(|s| spell(&s.writes, &s.op)).collect();
     let doc = format!(
-        "What `{name}` claims, `{}`, at one use: `{fills}` fills it once, at load, where the \
-         kernels of the library `{}` read it.",
+        "What `{name}` claims, `{}`, at one use: filled once, at load, where the kernels of the \
+         library `{}` read it.",
         claimed.join("; "),
         library.value()
     );
@@ -1673,8 +1746,8 @@ fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
         params.push(ty);
         bounds.push(bound);
     }
-    // It launches nothing, so its condition reads no constant of a launch.
-    let none = Stage {
+    // It launches nothing, so neither its condition nor an entry reads a constant of a launch.
+    let stage = |entry| Stage {
         library: library.clone(),
         build: None,
         symbols: Symbols {
@@ -1685,11 +1758,38 @@ fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
         binds: Vec::new(),
         instances: Vec::new(),
         lanes: Vec::new(),
+        entry,
     };
     let requires = match &decl.requires {
-        Some(condition) => decl.expr(&none, condition)?,
+        Some(condition) => decl.expr(&stage(None), condition)?,
         None => quote!(true),
     };
+    let Fills {
+        value,
+        row,
+        col,
+        of_col,
+        entry,
+    } = fills;
+    // A fact of a column reads the column alone; an entry reads its row, its column and
+    // each of the column's facts.
+    let (mut facts, mut shared) = (Vec::new(), Vec::new());
+    for (fact, column, of) in of_col {
+        facts.push(fact);
+        let of = decl.expr(&stage(Some(vec![column.clone()])), of)?;
+        shared.push(quote! {
+            let #fact: ::std::vec::Vec<f64> = (0..cols as u64).map(|#column| #of).collect();
+        });
+    }
+    let mut read = vec![row.clone(), col.clone()];
+    read.extend(facts.iter().map(|fact| (*fact).clone()));
+    let entry = decl.expr(&stage(Some(read)), entry)?;
+    let filled = decl.value(value)?;
+    let fill_doc = format!(
+        "Fill `{value}` where it lies: each entry as `{name}` states it of its row `{row}` and \
+         its column `{col}`, computed in double precision and cast once, through single, to \
+         the element. A column's facts are computed once, and the rows at once."
+    );
     Ok(quote! {
         #[doc = #doc]
         pub struct #ty<#(#params),*>(::core::marker::PhantomData<(#(#params,)*)>);
@@ -1700,6 +1800,26 @@ fn expand_fill(decl: &Decl, fills: &Ident) -> Result<TokenStream> {
         {
             /// Whether the use is one it claims.
             pub const REQUIRES: bool = #requires;
+
+            #[doc = #fill_doc]
+            pub fn fill(#value: &mut [<#filled as crate::Value>::Elem])
+            where
+                <#filled as crate::Value>::Elem: crate::Real,
+            {
+                use ::rayon::prelude::*;
+                let cols = <#filled as crate::Value>::COLS.get() as usize;
+                #(#shared)*
+                let rows = #value.par_chunks_exact_mut(cols).enumerate();
+                rows.for_each(|(#row, entries)| {
+                    let #row = #row as u64;
+                    for (at, entry) in entries.iter_mut().enumerate() {
+                        let #col = at as u64;
+                        #(let #facts = #facts[at];)*
+                        let real: f64 = #entry;
+                        *entry = <<#filled as crate::Value>::Elem as crate::Real>::of(real as f32);
+                    }
+                });
+            }
         }
     })
 }
@@ -2150,14 +2270,13 @@ mod tests {
                claims: { table = table_of(base, width) },
                shape: { table = [reach, head_dim / 2] of act },
                requires: width == 64.0,
-               fills: fill"#,
+               fills: {
+                   turn[lane] = pow(base, float(lane) / width);
+                   table[at, lane] = cos(float(at) * turn)
+               }"#,
         )
         .expect("parses");
         assert!(decl.stages.is_empty());
-        assert_eq!(
-            decl.fills.as_ref().map(Ident::to_string).as_deref(),
-            Some("fill")
-        );
         assert!(
             decl.operands
                 .iter()
@@ -2168,6 +2287,16 @@ mod tests {
         assert!(emitted.contains("pub struct TableOf < Base , Width , Table >"));
         assert!(emitted.contains("pub const REQUIRES : bool"));
         assert!(!emitted.contains("Launcher"));
+        // It fills what it claims itself: an entry is the declaration's expression.
+        assert!(
+            emitted.contains("pub fn fill (table : & mut [< Table as crate :: Value > :: Elem])")
+        );
+        // A fact of a column is computed once, and an entry reads its column's.
+        assert!(
+            emitted.contains("map (| lane | f64 :: powf (< Base as crate :: Scalar > :: VALUE")
+        );
+        assert!(emitted.contains("let turn = turn [at] ;"));
+        assert!(emitted.contains("let real : f64 = f64 :: cos (((at) as f64) * turn) ;"));
     }
 
     /// What is filled at load states one claim, `fills` and `requires`: a launch's part beside
@@ -2181,21 +2310,34 @@ mod tests {
         let says = "fills what it claims at load";
         let claims = "claims: { table = table_of(base) }";
         let shape = "shape: { table = [reach, head_dim] of act }";
+        let fills = "fills: { table[at, lane] = base }";
         // A launch's part, no shape, a second claim, and an element that is not the
         // activations'.
         for written in [
-            format!(r#"t in "lib", {claims}, {shape}, fills: fill, grid: [1, 1, 1] of [1, 1, 1]"#),
-            format!(r#"t in "lib", {claims}, fills: fill"#),
+            format!(r#"t in "lib", {claims}, {shape}, {fills}, grid: [1, 1, 1] of [1, 1, 1]"#),
+            format!(r#"t in "lib", {claims}, {fills}"#),
             format!(
                 r#"t in "lib", claims: {{ table = table_of(base); other = more(base) }},
-                   {shape}, fills: fill"#
+                   {shape}, {fills}"#
             ),
             format!(
                 r#"t in "lib", {claims}, shape: {{ table = [reach, head_dim] of bf16 }},
-                   fills: fill"#
+                   {fills}"#
             ),
+            // An entry of a value it does not claim.
+            format!(r#"t in "lib", {claims}, {shape}, fills: {{ other[at, lane] = base }}"#),
         ] {
             assert!(refused(&written).contains(says), "{written}");
         }
+        // A real function is of an entry alone: no condition is made with one.
+        let conditioned =
+            format!(r#"t in "lib", {claims}, {shape}, {fills}, requires: cos(base) == 1.0"#);
+        let decl: Decl = syn::parse_str(&conditioned).expect("parses");
+        let fills = decl.fills.as_ref().expect("it fills");
+        let refused = expand_fill(&decl, fills).expect_err("refused").to_string();
+        assert!(
+            refused.contains("no constant is made with them"),
+            "{refused}"
+        );
     }
 }

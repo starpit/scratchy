@@ -83,6 +83,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         let is = is as u64;
         quote!(impl Elem for #ty { const IS: u64 = #is; })
     });
+    let [f16, bf16, f32, ..] = crate::kernel::elems();
     Ok(quote! {
         /// The target's device: its hardware facts.
         pub trait Device {
@@ -97,6 +98,30 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
 
         #(#elems)*
+
+        /// An element a real number has: what a kernel fills at load is cast to it, from
+        /// single precision, rounded to the nearest and a tie to the even one.
+        pub trait Real: Elem + crate::launch::Plain + Send {
+            fn of(x: f32) -> Self;
+        }
+
+        impl Real for #f16 {
+            fn of(x: f32) -> Self {
+                <#f16>::from_f32(x)
+            }
+        }
+
+        impl Real for #bf16 {
+            fn of(x: f32) -> Self {
+                <#bf16>::from_f32(x)
+            }
+        }
+
+        impl Real for #f32 {
+            fn of(x: f32) -> Self {
+                x
+            }
+        }
 
         /// A count of a value's rows.
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]

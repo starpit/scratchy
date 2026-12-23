@@ -12,9 +12,10 @@ scratchy-inference-macros = { path = "../../../../crates/compiler/inference-macr
 half = "2.3"
 # The kinds of state a kernel claims (`scratchy_models::state`).
 scratchy-models = { path = "../../../../crates/models/arch", default-features = false }
-# The rope table's arithmetic, every target's (`scratchy_layers::rotary`): `rope_table` fills
-# with it.
+# The int8 KV codec's numbers (`scratchy_layers::kv_int8`), which the coded stores' kernels read.
 scratchy-layers = { path = "../../../../crates/layers" }
+# What a kernel fills at load is filled a row a thread.
+rayon = { workspace = true }
 # Metal itself, for the launch primitive (`launch`).
 objc2 = "0.6"
 objc2-metal = { version = "0.3", default-features = false, features = [

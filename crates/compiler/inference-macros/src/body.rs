@@ -44,7 +44,7 @@ enum Written {
 }
 
 /// A weight a kernel fills at load: which of the body's weights, the kernel's `REQUIRES`, and
-/// the function of the kernel's file that fills it, with its types.
+/// the fill its declaration emits, at the use's types.
 pub(crate) struct Fill {
     pub(crate) weight: usize,
     pub(crate) requires: TokenStream,
@@ -569,7 +569,7 @@ impl<'a> Body<'a> {
             if alternatives.iter().any(|a| a.decl.fills.is_some()) {
                 let mut claims = Vec::new();
                 for Alternative { decl, used, names } in alternatives {
-                    let (Some(fills), Some(Written::Filled(weight))) =
+                    let (Some(_), Some(Written::Filled(weight))) =
                         (&decl.fills, written[used.writes[0].1])
                     else {
                         return Err(self.fail(format!(
@@ -597,7 +597,7 @@ impl<'a> Body<'a> {
                     self.fills.push(Fill {
                         weight,
                         requires: requires.clone(),
-                        fills: quote!(#module::#fills::<#(#args),*>),
+                        fills: quote!(<#module::#ty<#(#args),*>>::fill),
                     });
                     claims.push(requires);
                     named.push(decl.name.to_string());

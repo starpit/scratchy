@@ -354,12 +354,25 @@ impl<Of> Buffer<Of> {
         }
     }
 
-    /// Have `fill` write `T`'s bytes where they lie: what is computed at load is written once,
-    /// where the kernels read it.
-    pub fn fill<T: crate::Layered<Of> + crate::Value>(&mut self, fill: impl FnOnce(&mut [u8])) {
+    /// Have `fill` write `T`'s entries where they lie: what is computed at load is written
+    /// once, where the kernels read it.
+    pub fn fill<T: crate::Layered<Of> + crate::Value>(&mut self, fill: impl FnOnce(&mut [T::Elem]))
+    where
+        T::Elem: Plain,
+    {
+        const {
+            assert!(
+                T::AT.0.is_multiple_of(align_of::<T::Elem>() as u64),
+                "a value lies where its element is aligned"
+            )
+        };
+        let entries = (T::ROWS.get() * T::COLS.get()) as usize;
         let at = T::AT.0 as usize;
-        let bytes = (T::ROWS.get() * T::COLS.get()) as usize * size_of::<T::Elem>();
-        fill(&mut self.bytes()[at..at + bytes]);
+        let held = &mut self.bytes()[at..at + entries * size_of::<T::Elem>()];
+        // SAFETY: `held` is `entries` of `T::Elem`, in page-aligned shared memory at a multiple
+        // of the element's alignment (asserted above), this buffer's alone while it is
+        // borrowed mutably, and every bit pattern is a `T::Elem` (`Plain`).
+        fill(unsafe { std::slice::from_raw_parts_mut(held.as_mut_ptr().cast(), entries) });
     }
 
     /// What the buffer holds as entries of `E`, for the host to write a step's in place.

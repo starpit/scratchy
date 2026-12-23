@@ -227,7 +227,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         span = name.span()
     );
     let bounds = quote! {
-        C: #checkpoint<Elem: #kernels::Elem>,
+        C: #checkpoint<Elem: #kernels::Real>,
         Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
         W: #kernels::Workload,
         D: #kernels::Device,
