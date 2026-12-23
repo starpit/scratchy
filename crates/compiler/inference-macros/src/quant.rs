@@ -991,6 +991,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let (ty, lit) = (kind.ty(), v.literal(kind));
             quote!(#[doc = #doc] pub const #ident: #ty = #lit;)
         });
+        // A config read at run time states this quant where its block states every number
+        // and boolean the preset's does.
+        let stated_alike = config.iter().map(|(path, v)| {
+            let within = path.split('.').skip(1);
+            let own = v.as_float();
+            quote! {
+                [#(#within),*]
+                    .iter()
+                    .try_fold(block, |at, key| at.get(key))
+                    .and_then(__number)
+                    == ::core::option::Option::Some(#own)
+            }
+        });
         quote! {
             #[doc = #doc]
             #[cfg(feature = #stem)]
@@ -1008,6 +1021,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 type SchemeModulesMap = #modules_map;
                 #(#own_overrides)*
                 #(#own_modules)*
+                fn is(config: &::serde_json::Value) -> bool {
+                    __block(config).is_some_and(|block| true #(&& #stated_alike)*)
+                }
                 #(#own_ignores)*
             }
 
@@ -1073,6 +1089,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         )
     });
 
+    let number = crate::checkpoint::number();
     Ok(quote! {
         /// A quant preset: its `scheme`, with every implicit value and every override resolved.
         pub trait Quant {
@@ -1100,7 +1117,24 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             #(#override_types)*
             #(#module_types)*
             #(#ignore_types)*
+
+            /// Whether a `config.json` read at run time states this quant: its
+            /// `quantization_config`, or the `quantization` MLX writes, states each number
+            /// and boolean the preset's block does; `Dense`, that it states neither. Presets
+            /// whose blocks agree are told apart by how the checkpoint stores its weights,
+            /// which loading it checks.
+            fn is(config: &::serde_json::Value) -> bool;
         }
+
+        /// The block a `config.json` read at run time states its quant in.
+        #[doc(hidden)]
+        pub fn __block(
+            config: &::serde_json::Value,
+        ) -> ::core::option::Option<&::serde_json::Value> {
+            (config.get("quantization_config")).or_else(|| config.get("quantization"))
+        }
+
+        #number
 
         /// How a weight is stored: the schemes, each with its parameters.
         pub mod storage {
@@ -1408,6 +1442,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             #(#dense_overrides)*
             #(#dense_modules)*
             #(#dense_ignores)*
+
+            fn is(config: &::serde_json::Value) -> bool {
+                __block(config).is_none()
+            }
         }
 
         #(#types)*

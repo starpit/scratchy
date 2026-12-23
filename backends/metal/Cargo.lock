@@ -2695,6 +2695,7 @@ dependencies = [
  "half",
  "scratchy-inference-macros",
  "scratchy-quantizations",
+ "serde_json",
 ]
 
 [[package]]
@@ -2710,6 +2711,7 @@ dependencies = [
  "rayon",
  "scratchy-inference-macros",
  "scratchy-tensors",
+ "serde_json",
 ]
 
 [[package]]
@@ -2850,6 +2852,7 @@ dependencies = [
  "scratchy-models",
  "scratchy-quantizations",
  "scratchy-target-metal-kernels",
+ "serde_json",
  "tokenizers",
 ]
 
@@ -2866,6 +2869,7 @@ dependencies = [
  "scratchy-inference-macros",
  "scratchy-layers",
  "scratchy-models",
+ "serde_json",
 ]
 
 [[package]]

@@ -80,6 +80,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let stated = facts
         .iter()
         .map(|(fact, ty, value)| quote!(const #fact: #ty = #value;));
+    // The facts the type is of, which a chip met at run time is matched by.
+    let (of, of_ty): (Vec<&Ident>, Vec<&Type>) = (generics.const_params())
+        .map(|param| (&param.ident, &param.ty))
+        .unzip();
+    let met: Vec<Ident> = (of.iter())
+        .map(|of| format_ident!("of_{}", of.to_string().to_lowercase()))
+        .collect();
     let doc = format!("The device `{name}`.");
     // Each element a value may have is told from the others by its place among them.
     let none = crate::kernel::elems().len() as u64;
@@ -129,6 +136,11 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         /// The target's device: its hardware facts.
         pub trait Device {
             #(#declared)*
+
+            /// Whether a chip met at run time is this type's: each fact the type is of is
+            /// the chip's. What loads a checkpoint matches the device against the build's
+            /// device types by this.
+            fn is(#(#met: #of_ty),*) -> bool;
         }
 
         /// An element of a value. A kernel's symbol is picked by the elements of what it
@@ -364,6 +376,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// and what the device's compiler builds it from.
             const LAUNCHES: [&'static [(bool, Key)]; 2];
 
+            /// Whether a `config.json` read at run time is this inference's: it states, as
+            /// the checkpoint's own config does, each field the inference reads of a
+            /// checkpoint, and it states the quant. What loads a checkpoint matches its
+            /// config against the build's instantiations by this.
+            fn is(config: &::serde_json::Value) -> bool;
+
             /// What the build `B` holds for each launch of `LAUNCHES`, read in a const: an
             /// inference the build does not name does not build.
             fn built<B: Built>() -> [&'static [crate::launch::Library]; 2];
@@ -402,6 +420,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         impl #impl_generics Device for #name #ty_generics #where_clause {
             #(#stated)*
+
+            fn is(#(#met: #of_ty),*) -> bool {
+                true #(&& #of == #met)*
+            }
         }
     })
 }

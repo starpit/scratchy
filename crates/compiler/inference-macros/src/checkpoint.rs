@@ -97,6 +97,16 @@ impl Stated {
         }
     }
 
+    /// The value as a float, a boolean as its 0 or 1: what a config read at run time is
+    /// compared with.
+    pub(crate) fn as_float(self) -> TokenStream {
+        match self {
+            Self::Bool(holds) => float(f64::from(u8::from(holds))),
+            Self::Int(whole) => float(whole as f64),
+            Self::Float(real) => float(real),
+        }
+    }
+
     pub(crate) fn kind(self) -> Kind {
         match self {
             Self::Bool(_) => Kind::Bool,
@@ -128,11 +138,13 @@ fn float(f: f64) -> TokenStream {
     quote!(#lit)
 }
 
-/// One checkpoint config: its stem, its file and its normalized JSON.
+/// One checkpoint config: its stem, its file, its normalized JSON, and the same before the
+/// arch's drift is merged onto it, which is what the checkpoint's own `config.json` states.
 struct Config {
     stem: String,
     path: PathBuf,
     json: Value,
+    verbatim: Value,
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -216,6 +228,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 path.display()
             )));
         }
+        let verbatim = normalize(json.clone(), &aliases);
         // The config as its own arch reads it, then as this arch does where it is a target's.
         let mut drifts = vec![home.join(format!("{stem}.overrides.json"))];
         if home != dir {
@@ -237,97 +250,23 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 continue;
             }
         }
-        configs.push(Config { stem, path, json });
+        configs.push(Config {
+            stem,
+            path,
+            json,
+            verbatim,
+        });
     }
     if configs.is_empty() {
         return Err(fail(format!("{}: no checkpoint config", dir.display())));
     }
 
-    // What each config states, field by field.
-    let mut stated: BTreeMap<&str, Vec<Option<Stated>>> = BTreeMap::new();
-    for (i, config) in configs.iter().enumerate() {
-        let Some(obj) = config.json.as_object() else {
-            return Err(fail(format!(
-                "{}: not a JSON object",
-                config.path.display()
-            )));
-        };
-        for (key, value) in obj {
-            if let Some(v) = Stated::of(value) {
-                stated
-                    .entry(key)
-                    .or_insert_with(|| vec![None; configs.len()])[i] = Some(v);
-            }
-        }
-    }
-
-    // The arch's `params`, in declaration order: a value read from the config is that config's
-    // (kept where the config states the name itself, unless the param replaces it); a literal or
-    // an expression is the arch's default.
-    let mut param_defaults: Vec<(&str, TokenStream)> = Vec::new();
-    for param in &params {
-        let name = param.name.as_str();
-        match &param.source {
-            Source::From { path, default } => {
-                for (i, config) in configs.iter().enumerate() {
-                    let slot = &mut stated
-                        .entry(name)
-                        .or_insert_with(|| vec![None; configs.len()])[i];
-                    if slot.is_some() && !param.replaces {
-                        continue;
-                    }
-                    let v = (path.split('.').try_fold(&config.json, at_segment))
-                        .and_then(Stated::of)
-                        .filter(|v| v.kind() != Kind::Bool)
-                        .or(default.map(Stated::Int))
-                        .ok_or_else(|| {
-                            fail(format!(
-                                "{}: `params` field `{name}`: the config has no number at \
-                                 `{path}`",
-                                config.path.display()
-                            ))
-                        })?;
-                    *slot = Some(v);
-                }
-            }
-            Source::LenOf(path) => {
-                for (i, config) in configs.iter().enumerate() {
-                    let slot = &mut stated
-                        .entry(name)
-                        .or_insert_with(|| vec![None; configs.len()])[i];
-                    if slot.is_some() && !param.replaces {
-                        continue;
-                    }
-                    let len = (path.split('.').try_fold(&config.json, at_segment))
-                        .and_then(Value::as_array)
-                        .map(Vec::len)
-                        .ok_or_else(|| {
-                            fail(format!(
-                                "{}: `params` field `{name}`: the config has no array `{path}`",
-                                config.path.display()
-                            ))
-                        })?;
-                    *slot = Some(Stated::Int(len as u64));
-                }
-            }
-            Source::Value(_) | Source::Expr(_) => {
-                let expr = match &param.source {
-                    Source::Value(v) => Stated::Int(*v).literal(Kind::Int),
-                    Source::Expr(e) => param_expr(e).map_err(|err| {
-                        fail(format!(
-                            "{}: `params` field `{name}`: {err}",
-                            arch_path.display()
-                        ))
-                    })?,
-                    _ => continue,
-                };
-                if param.replaces {
-                    stated.remove(name);
-                }
-                param_defaults.push((name, expr));
-            }
-        }
-    }
+    let merged: Vec<&Value> = configs.iter().map(|config| &config.json).collect();
+    let (stated, param_defaults) = stated_by(&configs, &merged, &params, &arch_path, &fail)?;
+    // The same reading of what each checkpoint's own `config.json` states: what a config read
+    // at run time is compared with.
+    let own: Vec<&Value> = configs.iter().map(|config| &config.verbatim).collect();
+    let (verbatim, _) = stated_by(&configs, &own, &params, &arch_path, &fail)?;
 
     // The arch's own defaults, then the derived ones over the fields the trait has.
     let mut defaults: BTreeMap<String, (Kind, TokenStream)> = BTreeMap::new();
@@ -399,6 +338,52 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     for (name, (kind, _)) in &defaults {
         fields.entry(name.clone()).or_insert(*kind);
     }
+
+    // What a config read at run time states for a field, as a number: read as the configs
+    // here are, its own value, then where a `params` entry reads it from.
+    let read_at_run_time = |name: &str| -> TokenStream {
+        let own = quote!(__at(config, &[#name]).and_then(__number));
+        let Some(param) = params.iter().find(|param| param.name == name) else {
+            return own;
+        };
+        let from = match &param.source {
+            Source::From { path, default } => {
+                let segments = path.split('.');
+                let default = default.map(|default| {
+                    let default = float(default as f64);
+                    quote!(.or(::core::option::Option::Some(#default)))
+                });
+                quote! {
+                    __at(config, &[#(#segments),*])
+                        .filter(|stated| !stated.is_boolean())
+                        .and_then(__number)
+                        #default
+                }
+            }
+            Source::LenOf(path) => {
+                let segments = path.split('.');
+                quote! {
+                    __at(config, &[#(#segments),*])
+                        .and_then(::serde_json::Value::as_array)
+                        .map(|list| list.len() as f64)
+                }
+            }
+            Source::Value(_) | Source::Expr(_) => quote!(::core::option::Option::<f64>::None),
+        };
+        match (param.replaces, &param.source) {
+            (true, _) => from,
+            (false, Source::Value(_) | Source::Expr(_)) => own,
+            (false, _) => quote!(#own.or_else(|| #from)),
+        }
+    };
+    let is_fns = fields.keys().map(|name| {
+        let ident = is_ident(name);
+        let doc = format!(
+            "Whether a `config.json` read at run time states `{name}` as this checkpoint's \
+             own does."
+        );
+        quote!(#[doc = #doc] fn #ident(config: &::serde_json::Value) -> bool;)
+    });
 
     let consts = fields.iter().map(|(name, kind)| {
         let ident = const_ident(name);
@@ -494,6 +479,40 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             let (ident, ty, lit) = (const_ident(name), kind.ty(), v.literal(*kind));
             Some(quote!(const #ident: #ty = #lit;))
         });
+        // Whether a config read at run time is this checkpoint's, field by field: what it
+        // states is what the checkpoint's own config states. A field neither states is the
+        // arch's default, which is this checkpoint's where the fields it reads are.
+        let is = fields.iter().map(|(name, kind)| {
+            let (ident, read) = (is_ident(name), read_at_run_time(name));
+            let own = verbatim.get(name.as_str()).and_then(|of| of[i]);
+            if let Some(own) = own {
+                let own = own.as_float();
+                return quote! {
+                    fn #ident(config: &::serde_json::Value) -> bool {
+                        #read == ::core::option::Option::Some(#own)
+                    }
+                };
+            }
+            let field = const_ident(name);
+            let this = match kind {
+                Kind::Bool => quote!(f64::from(u8::from(Self::#field))),
+                Kind::Int => quote!(Self::#field as f64),
+                Kind::Float => quote!(Self::#field),
+            };
+            let mut reads = BTreeSet::new();
+            if let Some((_, default)) = defaults.get(name) {
+                facts_read(default.clone(), "Self", &mut reads);
+            }
+            let reads = reads.iter().map(|read| is_ident(read));
+            quote! {
+                fn #ident(config: &::serde_json::Value) -> bool {
+                    match #read {
+                        ::core::option::Option::Some(stated) => stated == #this,
+                        ::core::option::Option::None => true #(&& Self::#reads(config))*,
+                    }
+                }
+            }
+        });
         // Whether the build selects it is this crate's to say: a macro that keeps what it is
         // given where it does, and drops it where it does not.
         let gate = format_ident!("__{module}_{}", snake(&config.stem));
@@ -526,6 +545,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 type Scale = #scale;
                 #(#whether)*
                 #(#values)*
+                #(#is)*
             }
         });
     }
@@ -553,7 +573,29 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
          asks of its checkpoint is checked at each type.",
         arch.value()
     );
+    let number = number();
     let all = format_ident!("__{module}_checkpoints");
+    // Where the arch's other name for a field is, for a config that states it there.
+    let aliased = match aliases.is_empty() {
+        true => quote!(hoisted(key)),
+        false => {
+            let standards = aliases.iter().map(|(standard, _)| standard);
+            let alternates = aliases.iter().map(|(_, alternate)| {
+                let segments = alternate.split('.');
+                quote!(#(#segments),*)
+            });
+            quote! {
+                hoisted(key).or_else(|| {
+                    let other: &[&str] = match key {
+                        #(#standards => &[#alternates],)*
+                        _ => return ::core::option::Option::None,
+                    };
+                    let (first, rest) = other.split_first()?;
+                    rest.iter().try_fold(hoisted(first)?, |at, segment| at.get(segment))
+                })
+            }
+        }
+    };
     Ok(quote! {
         #[doc = #trait_doc]
         pub trait Checkpoint {
@@ -565,7 +607,42 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Scale;
             #(#whether_types)*
             #(#consts)*
+            #(#is_fns)*
         }
+
+        /// What a `config.json` read at run time states under `key`, read as the arch's
+        /// configs are: at its top level, else in its `text_config`, else in its
+        /// `rope_parameters`, else where the arch's other name for `key` is.
+        #[doc(hidden)]
+        pub fn __stated<'a>(
+            config: &'a ::serde_json::Value,
+            key: &str,
+        ) -> ::core::option::Option<&'a ::serde_json::Value> {
+            let hoisted = |key: &str| {
+                config
+                    .get(key)
+                    .or_else(|| config.get("text_config")?.as_object()?.get(key))
+                    .or_else(|| config.get("rope_parameters")?.as_object()?.get(key))
+            };
+            #aliased
+        }
+
+        /// What a `config.json` read at run time states at a path: a key of an object or an
+        /// index of a list a step.
+        #[doc(hidden)]
+        pub fn __at<'a>(
+            config: &'a ::serde_json::Value,
+            path: &[&str],
+        ) -> ::core::option::Option<&'a ::serde_json::Value> {
+            let (first, rest) = path.split_first()?;
+            rest.iter()
+                .try_fold(__stated(config, first)?, |at, segment| match at {
+                    ::serde_json::Value::Array(list) => list.get(segment.parse::<usize>().ok()?),
+                    other => other.get(segment),
+                })
+        }
+
+        #number
 
         /// A fact of a checkpoint that holds, as a type.
         pub struct Yes;
@@ -589,6 +666,134 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #(#tracked)*
     })
+}
+
+/// What every config states for each field, a value a config, and the arch's own defaults.
+type Stating<'a> = (
+    BTreeMap<&'a str, Vec<Option<Stated>>>,
+    Vec<(&'a str, TokenStream)>,
+);
+
+/// What each config states, field by field, and the arch's own defaults: a config's numbers
+/// and booleans, then the arch's `params` in declaration order. `jsons` is what is read of
+/// each config: its normalized JSON, with or without the arch's drift.
+fn stated_by<'a>(
+    configs: &[Config],
+    jsons: &[&'a Value],
+    params: &'a [Param],
+    arch_path: &Path,
+    fail: &dyn Fn(String) -> Error,
+) -> Result<Stating<'a>> {
+    // What each config states, field by field.
+    let mut stated: BTreeMap<&str, Vec<Option<Stated>>> = BTreeMap::new();
+    for (i, (config, json)) in configs.iter().zip(jsons).enumerate() {
+        let Some(obj) = json.as_object() else {
+            return Err(fail(format!(
+                "{}: not a JSON object",
+                config.path.display()
+            )));
+        };
+        for (key, value) in obj {
+            if let Some(v) = Stated::of(value) {
+                stated
+                    .entry(key)
+                    .or_insert_with(|| vec![None; configs.len()])[i] = Some(v);
+            }
+        }
+    }
+
+    // The arch's `params`, in declaration order: a value read from the config is that config's
+    // (kept where the config states the name itself, unless the param replaces it); a literal or
+    // an expression is the arch's default.
+    let mut param_defaults: Vec<(&str, TokenStream)> = Vec::new();
+    for param in params {
+        let name = param.name.as_str();
+        match &param.source {
+            Source::From { path, default } => {
+                for (i, (config, json)) in configs.iter().zip(jsons).enumerate() {
+                    let slot = &mut stated
+                        .entry(name)
+                        .or_insert_with(|| vec![None; configs.len()])[i];
+                    if slot.is_some() && !param.replaces {
+                        continue;
+                    }
+                    let v = (path.split('.').try_fold(*json, at_segment))
+                        .and_then(Stated::of)
+                        .filter(|v| v.kind() != Kind::Bool)
+                        .or(default.map(Stated::Int))
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "{}: `params` field `{name}`: the config has no number at \
+                                 `{path}`",
+                                config.path.display()
+                            ))
+                        })?;
+                    *slot = Some(v);
+                }
+            }
+            Source::LenOf(path) => {
+                for (i, (config, json)) in configs.iter().zip(jsons).enumerate() {
+                    let slot = &mut stated
+                        .entry(name)
+                        .or_insert_with(|| vec![None; configs.len()])[i];
+                    if slot.is_some() && !param.replaces {
+                        continue;
+                    }
+                    let len = (path.split('.').try_fold(*json, at_segment))
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .ok_or_else(|| {
+                            fail(format!(
+                                "{}: `params` field `{name}`: the config has no array `{path}`",
+                                config.path.display()
+                            ))
+                        })?;
+                    *slot = Some(Stated::Int(len as u64));
+                }
+            }
+            Source::Value(_) | Source::Expr(_) => {
+                let expr = match &param.source {
+                    Source::Value(v) => Stated::Int(*v).literal(Kind::Int),
+                    Source::Expr(e) => param_expr(e).map_err(|err| {
+                        fail(format!(
+                            "{}: `params` field `{name}`: {err}",
+                            arch_path.display()
+                        ))
+                    })?,
+                    _ => continue,
+                };
+                if param.replaces {
+                    stated.remove(name);
+                }
+                param_defaults.push((name, expr));
+            }
+        }
+    }
+    Ok((stated, param_defaults))
+}
+
+/// The function a stated value is read as a number by, where a macro's types say whether a
+/// config read at run time states what they do: a boolean is its 0 or 1.
+pub(crate) fn number() -> TokenStream {
+    quote! {
+        /// The number a stated value is, a boolean as its 0 or 1: what a field is read as.
+        #[doc(hidden)]
+        pub fn __number(stated: &::serde_json::Value) -> ::core::option::Option<f64> {
+            match stated {
+                ::serde_json::Value::Bool(holds) => {
+                    ::core::option::Option::Some(f64::from(u8::from(*holds)))
+                }
+                ::serde_json::Value::Number(number) => match (number.as_u64(), number.is_f64()) {
+                    (::core::option::Option::Some(whole), _) => {
+                        ::core::option::Option::Some(whole as f64)
+                    }
+                    (::core::option::Option::None, true) => number.as_f64(),
+                    (::core::option::Option::None, false) => ::core::option::Option::None,
+                },
+                _ => ::core::option::Option::None,
+            }
+        }
+    }
 }
 
 impl Kind {
@@ -939,6 +1144,48 @@ fn normalize(mut json: Value, aliases: &[(String, String)]) -> Value {
     json
 }
 
+/// The function that says whether a config read at run time states a field as a checkpoint's
+/// own does: `is_<field>`.
+pub(crate) fn is_ident(field: &str) -> proc_macro2::Ident {
+    format_ident!("is_{}", field.to_lowercase())
+}
+
+/// The fields emitted code reads of a checkpoint named `through` there (`Self`, or the type
+/// parameter it is generic over): each const it names, `through::FIELD` or
+/// `<through as Trait>::FIELD`, by the field's name.
+pub(crate) fn facts_read(tokens: TokenStream, through: &str, out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let is = |at: usize, punct: char| matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == punct);
+    let named = |at: usize, name: &str| matches!(tokens.get(at), Some(TokenTree::Ident(ident)) if ident == name);
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => facts_read(group.stream(), through, out),
+            TokenTree::Ident(ident) if ident == through => {
+                // `through::FIELD`, or `through as Trait>::FIELD`.
+                let path = match named(at + 1, "as") {
+                    false => Some(at + 1),
+                    true => (at + 2..tokens.len())
+                        .find(|end| is(*end, '>'))
+                        .map(|end| end + 1),
+                };
+                let Some(path) = path.filter(|path| is(*path, ':') && is(path + 1, ':')) else {
+                    continue;
+                };
+                if let Some(TokenTree::Ident(field)) = tokens.get(path + 2) {
+                    let field = field.to_string();
+                    let shouted =
+                        |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+                    if field.chars().all(shouted) {
+                        out.insert(field.to_lowercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A field's const: its key in SCREAMING_SNAKE_CASE.
 fn const_ident(key: &str) -> proc_macro2::Ident {
     proc_macro2::Ident::new(&key.to_uppercase(), Span::call_site())
@@ -985,6 +1232,22 @@ mod tests {
         assert_eq!(type_name("smollm2-135m"), "Smollm2_135m");
         assert_eq!(type_name("llama-3.2-1b"), "Llama3_2_1b");
         assert_eq!(type_name("llama-2-13b-parity-tiny"), "Llama2_13bParityTiny");
+    }
+
+    /// The fields emitted code reads of a checkpoint are the consts it names through the
+    /// checkpoint, by either path and at any depth; a type it names there is none.
+    #[test]
+    fn the_fields_read_are_the_consts_named_through_the_checkpoint() {
+        let emitted = quote! {
+            const ROWS: u64 = C::HIDDEN_SIZE * W::TOKENS;
+            fn eps() -> f64 { [<C as path::Checkpoint>::RMS_NORM_EPS][0] }
+            type Elem = <C as path::Checkpoint>::Elem;
+            type Tied = C::WhetherTieWordEmbeddings;
+        };
+        let mut reads = BTreeSet::new();
+        facts_read(emitted, "C", &mut reads);
+        let reads: Vec<&str> = reads.iter().map(String::as_str).collect();
+        assert_eq!(reads, ["hidden_size", "rms_norm_eps"]);
     }
 
     /// gemma-3-12b-it's drift file adds one field to its verbatim config and changes no other.

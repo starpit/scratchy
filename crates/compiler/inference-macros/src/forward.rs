@@ -1663,6 +1663,21 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #body
         }
     };
+    // What a config read at run time is this forward's checkpoint by: each field of a
+    // checkpoint the emitted code reads.
+    let mut reads = std::collections::BTreeSet::new();
+    crate::checkpoint::facts_read(tokens.clone(), "C", &mut reads);
+    let reads = reads.iter().map(|read| crate::checkpoint::is_ident(read));
+    let tokens = quote! {
+        #tokens
+
+        /// Whether a `config.json` read at run time states, as the checkpoint `C`'s own does,
+        /// each field this forward and its weights read of a checkpoint. A field they do not
+        /// read may differ: a checkpoint that states another token id is the same forward.
+        pub fn is<C: #checkpoint>(config: &::serde_json::Value) -> bool {
+            true #(&& C::#reads(config))*
+        }
+    };
     Ok(Expanded {
         tokens,
         tying,

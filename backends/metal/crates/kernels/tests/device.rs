@@ -12,6 +12,16 @@ fn every_chip_has_the_same_simd_and_thread_limit() {
     assert_eq!(<AppleGpu<16, true> as Device>::MAX_THREADS, 1024);
 }
 
+/// A chip met at run time is a device type's where each fact the type is of is the chip's:
+/// its generation and whether it is an Ultra.
+#[test]
+fn a_chip_is_the_device_type_of_its_generation_and_class() {
+    assert!(<AppleGpu<17, false> as Device>::is(17, false));
+    assert!(!<AppleGpu<17, false> as Device>::is(17, true));
+    assert!(!<AppleGpu<17, false> as Device>::is(16, false));
+    assert!(<AppleGpu<14, true> as Device>::is(14, true));
+}
+
 /// `NAX = GEN >= 17`, checked where it is evaluated: at compile time.
 const _: () = {
     assert!(<AppleGpu<17, false> as Device>::NAX);

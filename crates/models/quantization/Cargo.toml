@@ -74,3 +74,5 @@ scratchy-tensors = { workspace = true }
 anyhow = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
+# A `config.json` read at run time: a quant says whether one states it.
+serde_json = { workspace = true }

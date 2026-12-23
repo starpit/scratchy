@@ -18,6 +18,8 @@ scratchy-quantizations = { workspace = true }
 # What the generated weight loader reads a checkpoint's files with, and the elements it checks.
 safetensors = { workspace = true }
 half = { workspace = true }
+# A `config.json` read at run time, which the generated match of a checkpoint's fields reads.
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # tests/step.rs: the int8 KV codec's host reference, which the math of a step's coded rows uses.

@@ -716,3 +716,5 @@ scratchy-quantizations = { workspace = true }
 scratchy-inference-macros = { path = "../../compiler/inference-macros" }
 # The element types a checkpoint's `Elem` names (`bf16`, `f16`).
 half = { workspace = true }
+# A `config.json` read at run time: a checkpoint says whether one states a field as its own does.
+serde_json = { workspace = true }

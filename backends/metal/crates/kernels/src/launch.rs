@@ -201,6 +201,18 @@ impl Gpu {
         })
     }
 
+    /// Whether this device is the chip `D`. Its architecture's name is
+    /// `applegpu_g<generation><variant>`, and an Ultra's variant is `d`: the two facts a chip
+    /// type is of.
+    pub fn is<D: crate::Device>(&self) -> bool {
+        let name = self.device.architecture().name().to_string();
+        let Some(chip) = name.strip_prefix("applegpu_g") else {
+            return false;
+        };
+        let generation = chip.trim_end_matches(|variant: char| !variant.is_ascii_digit());
+        (generation.parse()).is_ok_and(|generation| D::is(generation, chip.ends_with('d')))
+    }
+
     /// Wire every buffer held so far, and bind every place of the argument table to
     /// `resident`, one of them: a kernel's signature may leave a place unbound, and an unbound
     /// one faults on some drivers.

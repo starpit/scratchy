@@ -39,6 +39,40 @@ fn smollm2_135m_stores_bf16() {
     elem::<Smollm2_135m>();
 }
 
+/// A config read at run time states a field as the checkpoint's own does, field by field:
+/// its own config states every field alike, and one that restates a field states that one
+/// otherwise and no other.
+#[test]
+fn a_config_read_at_run_time_states_a_field_as_the_checkpoints_own_does() {
+    let own: serde_json::Value =
+        serde_json::from_str(include_str!("../configs/llama/smollm2-135m.json")).expect("JSON");
+    assert!(Smollm2_135m::is_hidden_size(&own));
+    assert!(Smollm2_135m::is_bos_token_id(&own));
+    assert!(Smollm2_135m::is_rope_scaling(&own));
+    assert!(Smollm2_135m::is_head_dim(&own));
+
+    let mut instruct = own.clone();
+    instruct["bos_token_id"] = serde_json::json!(1);
+    assert!(!Smollm2_135m::is_bos_token_id(&instruct));
+    assert!(Smollm2_135m::is_hidden_size(&instruct));
+
+    // A field the config leaves to the arch is this checkpoint's where the fields the arch
+    // derives it from are, or where the config states the value the arch derives.
+    let mut heads = own.clone();
+    heads["num_attention_heads"] = serde_json::json!(18);
+    assert!(!Smollm2_135m::is_head_dim(&heads));
+    heads["head_dim"] = serde_json::json!(64);
+    assert!(Smollm2_135m::is_head_dim(&heads));
+
+    // A nested `text_config` states a field its top level does not.
+    let mut nested = own.clone();
+    let hidden = nested
+        .as_object_mut()
+        .and_then(|top| top.remove("hidden_size"));
+    nested["text_config"] = serde_json::json!({ "hidden_size": hidden });
+    assert!(Smollm2_135m::is_hidden_size(&nested));
+}
+
 #[test]
 fn the_build_selects_each_config_under_its_feature() {
     // The hidden size of each checkpoint the build selects.

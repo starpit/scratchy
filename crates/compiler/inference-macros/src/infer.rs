@@ -171,6 +171,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let kinds = crate::state::kinds(&models)?;
     let of_point = crate::workload::facts(&kernels_dir)?;
     let mut weaves = Vec::new();
+    // The checkpoint's fields its kinds are woven with.
+    let mut woven_of_checkpoint = std::collections::BTreeSet::new();
     for facts in &woven {
         let path: syn::Path = syn::parse2(facts.clone())?;
         let last = path.segments.last().map(|last| last.ident.to_string());
@@ -183,6 +185,11 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 models.display()
             )));
         };
+        woven_of_checkpoint.extend(
+            (reads.facts.iter())
+                .filter(|fact| !of_point.contains(fact))
+                .map(|fact| fact.to_string()),
+        );
         let consts = reads
             .facts
             .iter()
@@ -272,6 +279,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         kinds(&forward_mod, &forward_kinds),
         kinds(&output_mod, &output_kinds),
     );
+    let woven_reads = woven_of_checkpoint
+        .iter()
+        .map(|read| crate::checkpoint::is_ident(read));
+    let quant = &forward.quant;
     let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
     let forward_weights = quote!(#forward_mod::Weights::<C, Q, D>);
     let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
@@ -396,6 +407,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
             const FORWARD: usize = Self::FORWARD;
             const LAUNCHES: [&'static [(bool, #kernels::Key)]; 2] = Self::LAUNCHES;
+
+            fn is(config: &::serde_json::Value) -> bool {
+                #forward_mod::is::<C>(config)
+                    #(&& <C as #checkpoint>::#woven_reads(config))*
+                    && <Q as #quant::Quant>::is(config)
+            }
 
             fn built<B: #kernels::Built>() -> [&'static [#kernels::launch::Library]; 2] {
                 Self::built::<B>()

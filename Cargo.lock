@@ -3053,6 +3053,7 @@ dependencies = [
  "half",
  "scratchy-inference-macros",
  "scratchy-quantizations",
+ "serde_json",
 ]
 
 [[package]]
@@ -3074,6 +3075,7 @@ dependencies = [
  "rayon",
  "scratchy-inference-macros",
  "scratchy-tensors",
+ "serde_json",
 ]
 
 [[package]]

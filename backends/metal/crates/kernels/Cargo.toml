@@ -16,6 +16,8 @@ scratchy-models = { path = "../../../../crates/models/arch", default-features = 
 scratchy-layers = { path = "../../../../crates/layers" }
 # What a kernel fills at load is filled a row a thread.
 rayon = { workspace = true }
+# A `config.json` read at run time: an inference says whether one is its own (`Inference::is`).
+serde_json = { workspace = true }
 # Metal itself, for the launch primitive (`launch`).
 objc2 = "0.6"
 objc2-metal = { version = "0.3", default-features = false, features = [
