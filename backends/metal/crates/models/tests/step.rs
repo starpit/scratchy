@@ -20,14 +20,14 @@ use scratchy_target_metal_models::{generate, llama};
 
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
-/// A step of one row of one sequence of 128 pages.
-type W = Step<1, 1, 128>;
-type At = Chat<C, Dense, W, D>;
-type Weave = Woven<C, W>;
-type Region = llama::Region<C, Dense, Weave, D>;
+/// A step of `ROWS` rows of one sequence of 128 pages.
+type W<const ROWS: u64> = Step<ROWS, 1, 128>;
+type At<const ROWS: u64> = Chat<C, Dense, W<ROWS>, D>;
+type Weave<const ROWS: u64> = Woven<C, W<ROWS>>;
+type Region<const ROWS: u64> = llama::Region<C, Dense, Weave<ROWS>, D>;
 type Weights = llama::Weights<C, Dense, D>;
-type Logits = llama::Logits<C, Dense, Weave, D>;
-type Tokens = generate::Tokens<Logits, Weave, D>;
+type Logits<const ROWS: u64> = llama::Logits<C, Dense, Weave<ROWS>, D>;
+type Tokens<const ROWS: u64> = generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
 
 const REPO: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
 
@@ -41,10 +41,10 @@ fn checkpoint() -> Vec<u8> {
 
 /// The pipeline of each launch of the step that runs, in order: each distinct kernel is baked
 /// and built once, and its launches share it.
-fn pipelines(gpu: &Gpu) -> Vec<Pipeline> {
+fn pipelines<const ROWS: u64>(gpu: &Gpu) -> Vec<Pipeline> {
     let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let mut built: Vec<(Key, Pipeline)> = Vec::new();
-    let running = (At::LAUNCHES.iter())
+    let running = (At::<ROWS>::LAUNCHES.iter())
         .flat_map(|body| body.iter())
         .filter(|(runs, _)| *runs);
     running
@@ -207,13 +207,13 @@ impl<'t> Math<'t> {
     }
 }
 
-/// The device, holding one sequence of `At`'s point: its weights, its region, its kinds and
-/// the pipelines of a step.
-struct Device {
+/// The device, holding one sequence at the point of `ROWS` rows a step: its weights, its
+/// region, its kinds and the pipelines of a step.
+struct Device<const ROWS: u64> {
     gpu: Gpu,
     weights: Buffer<Weights>,
-    region: Buffer<Region>,
-    held: Held<C, W>,
+    region: Buffer<Region<ROWS>>,
+    held: Held<C, W<ROWS>>,
     pipelines: Vec<Pipeline>,
 }
 
@@ -227,14 +227,14 @@ struct Stands {
     relative: f64,
 }
 
-impl Device {
+impl<const ROWS: u64> Device<ROWS> {
     fn new(file: &[u8]) -> Self {
         let gpu = Gpu::system().expect("a Metal 4 GPU");
-        let mut weights = Buffer::<Weights>::hold::<At>(&gpu).expect("the weights' buffer");
+        let mut weights = Buffer::<Weights>::hold::<At<ROWS>>(&gpu).expect("the weights' buffer");
         assert_eq!(Weights::load(&[file], &mut weights), Ok(()));
-        let region = Buffer::<Region>::hold::<At>(&gpu).expect("the region");
-        let held = Held::<C, W>::hold(&gpu).expect("the kinds' buffers");
-        let pipelines = pipelines(&gpu);
+        let region = Buffer::<Region<ROWS>>::hold::<At<ROWS>>(&gpu).expect("the region");
+        let held = Held::<C, W<ROWS>>::hold(&gpu).expect("the kinds' buffers");
+        let pipelines = pipelines::<ROWS>(&gpu);
         gpu.wire(&region);
         Self {
             gpu,
@@ -245,27 +245,34 @@ impl Device {
         }
     }
 
-    /// One step: `token` at `position` of the sequence, which holds the rows before it and
-    /// keeps this one at its place of page `position / PAGE_ROWS`, the pool's page of that
-    /// number; its row is sampled.
-    fn step(&mut self, token: u32, position: u32, exact: &[f64]) -> Stands {
-        let page_rows = <W as scratchy_target_metal_kernels::Workload>::PAGE_ROWS as u32;
+    /// One step, exactly its point: `tokens`, a row each, from `position` of the sequence,
+    /// which holds the rows before them and keeps row `r` at its place of page
+    /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled. `exact` is
+    /// the math's logits at that row.
+    fn step(&mut self, tokens: &[u32], position: u32, exact: &[f64]) -> Stands {
+        let page_rows = <W<ROWS> as scratchy_target_metal_kernels::Workload>::PAGE_ROWS as u32;
+        let rows = ROWS as u32;
         let held = &mut self.held;
-        held.tokens.write_ids_ids()[0] = token;
-        held.positions.write_at_rows()[0] = position;
-        held.slots.write_rows_mapping()[0] = position;
-        held.blocks.write_pages_table()[(position / page_rows) as usize] = position / page_rows;
-        held.blocks.write_used_rows()[0] = position + 1;
-        held.sampling.write_rows_indices()[0] = 0;
+        held.tokens.write_ids_ids().copy_from_slice(tokens);
+        for row in 0..rows {
+            let at = position + row;
+            held.positions.write_at_rows()[row as usize] = at;
+            held.slots.write_rows_mapping()[row as usize] = at;
+            held.blocks.write_pages_table()[(at / page_rows) as usize] = at / page_rows;
+        }
+        held.blocks.write_used_rows()[0] = position + rows;
+        held.sampling.write_rows_indices()[0] = rows - 1;
         held.sampling.write_count_rows()[0] = 1;
         let (pipelines, region, weights, held) =
             (&self.pipelines, &mut self.region, &self.weights, &self.held);
         (self.gpu)
-            .step(|on| chat::<C, Dense, W, D>(on, pipelines, region, weights, held))
+            .step(|on| chat::<C, Dense, W<ROWS>, D>(on, pipelines, region, weights, held))
             .expect("a step");
 
-        let logits = self.region.read::<Logits>();
-        let sampled = self.region.read::<Tokens>()[0] as usize;
+        // The sampled row's logits are the first: where the forward wrote a lone row's, and
+        // where the output's gather swaps the sampled row's to.
+        let logits = &self.region.read::<Logits<ROWS>>()[..exact.len()];
+        let sampled = self.region.read::<Tokens<ROWS>>()[0] as usize;
         // The device's own largest is what it sampled, the smallest index among equals.
         let most = (logits.iter())
             .map(|logit| logit.to_f64())
@@ -299,13 +306,13 @@ impl Device {
 fn a_step_samples_the_token_the_forwards_math_does() {
     let file = checkpoint();
     let tensors = SafeTensors::deserialize(&file).expect("a safetensors file");
-    let mut device = Device::new(&file);
+    let mut device = Device::<1>::new(&file);
     // `<|im_start|>`, which opens every chat, and tokens across the vocabulary. Each is the
     // first row of the sequence: the step overwrites the one before it.
     let mut decided = 0;
     for token in [1, 28, 198, 504, 2683, 9531, 20001, 49151] {
         let exact = Math::new(&tensors).step(token);
-        let stands = device.step(token, 0, &exact);
+        let stands = device.step(&[token], 0, &exact);
         println!(
             "token {token}: sampled {}, the math's {} (lead {:.3}); the device's logits are off \
              by {:.3} at most, {:.2}% of the math's in all",
@@ -342,13 +349,13 @@ fn a_step_samples_the_token_the_forwards_math_does() {
 fn a_sequence_decodes_a_step_a_token_over_its_coded_rows() {
     let file = checkpoint();
     let tensors = SafeTensors::deserialize(&file).expect("a safetensors file");
-    let mut device = Device::new(&file);
+    let mut device = Device::<1>::new(&file);
     let mut math = Math::new(&tensors);
     // `<|im_start|>`, then each step's own sample: eighteen rows, two past the first page.
     let (mut token, mut decided) = (1, 0);
     for position in 0..18 {
         let exact = math.step(token);
-        let stands = device.step(token, position, &exact);
+        let stands = device.step(&[token], position, &exact);
         println!(
             "position {position}, token {token}: sampled {}, the math's {} (lead {:.3}); off by \
              {:.3} at most, {:.2}% in all",
@@ -369,6 +376,64 @@ fn a_sequence_decodes_a_step_a_token_over_its_coded_rows() {
         }
         token = stands.sampled as u32;
     }
+    assert!(
+        decided > 0,
+        "no step's largest logit leads by more than the device is off"
+    );
+}
+
+/// The first rows of a passage as the checkpoint's own tokenizer reads it.
+fn passage(rows: usize) -> Vec<u32> {
+    const TEXT: &str = "The history of France begins with the Gauls, a Celtic people whom Rome \
+                        conquered in the first century before our era. After the fall of the \
+                        empire the Franks made a kingdom there, and from it grew the medieval \
+                        realm of the Capetian kings, who slowly gathered the great fiefs under \
+                        the crown.";
+    let root = hf_hub_downloader::cache::default_root();
+    let path = hf_hub_downloader::cache::cached_path(&root, REPO, "main", "tokenizer.json")
+        .unwrap_or_else(|| panic!("{REPO}: not in the local Hub cache (`scr model pull {REPO}`)"));
+    let tokenizer = tokenizers::Tokenizer::from_file(&path).expect("the checkpoint's tokenizer");
+    let ids = tokenizer.encode(TEXT, false).expect("the passage's tokens");
+    assert!(ids.get_ids().len() >= rows, "the passage is {rows} rows");
+    ids.get_ids()[..rows].to_vec()
+}
+
+/// Steps of several rows, each exactly its point: eight rows of an empty sequence and the
+/// eight after them (the rows attention, over the rows of its own step and the coded ones
+/// before), and sixty-four rows of an empty sequence (the matrix unit's prefill attention).
+/// Each samples its last row. As for a sequence a token a step, the math is a loose reference
+/// here: the device's sampled row stands to it as a decode step's does.
+#[test]
+fn a_step_of_several_rows_samples_its_last() {
+    let file = checkpoint();
+    let tensors = SafeTensors::deserialize(&file).expect("a safetensors file");
+    let tokens = passage(64);
+    // The math's logits at each row of the passage.
+    let mut math = Math::new(&tensors);
+    let exact: Vec<Vec<f64>> = tokens.iter().map(|token| math.step(*token)).collect();
+
+    let mut decided = 0;
+    let mut check = |what: &str, stands: Stands| {
+        println!(
+            "{what}: sampled {}, the math's {} (lead {:.3}); off by {:.3} at most, {:.2}% in all",
+            stands.sampled,
+            stands.largest,
+            stands.lead,
+            stands.off,
+            100.0 * stands.relative
+        );
+        assert!(stands.relative < 0.2, "{what}: {}", stands.relative);
+        if stands.lead > 2.0 * stands.off {
+            assert_eq!(stands.sampled, stands.largest, "{what}");
+            decided += 1;
+        }
+    };
+    let mut eight = Device::<8>::new(&file);
+    check("rows 0 to 7", eight.step(&tokens[..8], 0, &exact[7]));
+    check("rows 8 to 15", eight.step(&tokens[8..16], 8, &exact[15]));
+    drop(eight);
+    let mut prefill = Device::<64>::new(&file);
+    check("rows 0 to 63", prefill.step(&tokens, 0, &exact[63]));
     assert!(
         decided > 0,
         "no step's largest logit leads by more than the device is off"
