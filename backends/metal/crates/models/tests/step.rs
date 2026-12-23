@@ -7,60 +7,13 @@
 //!
 //! It needs a Metal 4 GPU and the checkpoint in the local Hub cache (`scr model pull`).
 
-use std::path::Path;
-
 use safetensors::tensor::SafeTensors;
 use scratchy_models::llama::{Checkpoint, Smollm2_135m};
-use scratchy_quantizations::Dense;
-use scratchy_target_metal_kernels::bake::bake;
-use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline};
-use scratchy_target_metal_kernels::{AppleGpu, Key, Step};
-use scratchy_target_metal_models::chat::{Chat, Held, Woven, chat};
-use scratchy_target_metal_models::{generate, llama};
 
-type C = Smollm2_135m;
-type D = AppleGpu<17, false>;
-/// A step of `ROWS` rows of one sequence of 128 pages.
-type W<const ROWS: u64> = Step<ROWS, 1, 128>;
-type At<const ROWS: u64> = Chat<C, Dense, W<ROWS>, D>;
-type Weave<const ROWS: u64> = Woven<C, W<ROWS>>;
-type Region<const ROWS: u64> = llama::Region<C, Dense, Weave<ROWS>, D>;
-type Weights = llama::Weights<C, Dense, D>;
-type Logits<const ROWS: u64> = llama::Logits<C, Dense, Weave<ROWS>, D>;
-type Tokens<const ROWS: u64> = generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
+#[macro_use]
+mod device;
 
-const REPO: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
-
-/// The checkpoint's one file, from the local Hub cache.
-fn checkpoint() -> Vec<u8> {
-    let root = hf_hub_downloader::cache::default_root();
-    let path = hf_hub_downloader::cache::cached_path(&root, REPO, "main", "model.safetensors")
-        .unwrap_or_else(|| panic!("{REPO}: not in the local Hub cache (`scr model pull {REPO}`)"));
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-/// The pipeline of each launch of the step that runs, in order: each distinct kernel is baked
-/// and built once, and its launches share it.
-fn pipelines<const ROWS: u64>(gpu: &Gpu) -> Vec<Pipeline> {
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let mut built: Vec<(Key, Pipeline)> = Vec::new();
-    let running = (At::<ROWS>::LAUNCHES.iter())
-        .flat_map(|body| body.iter())
-        .filter(|(runs, _)| *runs);
-    running
-        .map(
-            |(_, key)| match built.iter().find(|(seen, _)| seen == key) {
-                Some((_, pipeline)) => pipeline.clone(),
-                None => {
-                    let metallib = bake(key, scratch).expect("the kernel's metallib");
-                    let pipeline = gpu.pipeline(&metallib, key).expect("its pipeline");
-                    built.push((*key, pipeline.clone()));
-                    pipeline
-                }
-            },
-        )
-        .collect()
-}
+device!(Smollm2_135m, "HuggingFaceTB/SmolLM2-135M-Instruct");
 
 /// A tensor of the checkpoint, widened.
 fn tensor(tensors: &SafeTensors, name: &str) -> Vec<f64> {
@@ -207,16 +160,6 @@ impl<'t> Math<'t> {
     }
 }
 
-/// The device, holding one sequence at the point of `ROWS` rows a step: its weights, its
-/// region, its kinds and the pipelines of a step.
-struct Device<const ROWS: u64> {
-    gpu: Gpu,
-    weights: Buffer<Weights>,
-    region: Buffer<Region<ROWS>>,
-    held: Held<C, W<ROWS>>,
-    pipelines: Vec<Pipeline>,
-}
-
 /// How the device's logits stand to the math's: the token it sampled, the math's largest and
 /// its lead over the next, the most one logit is off, and all of them against the math's.
 struct Stands {
@@ -228,51 +171,13 @@ struct Stands {
 }
 
 impl<const ROWS: u64> Device<ROWS> {
-    fn new(file: &[u8]) -> Self {
-        let gpu = Gpu::system().expect("a Metal 4 GPU");
-        let mut weights = Buffer::<Weights>::hold::<At<ROWS>>(&gpu).expect("the weights' buffer");
-        assert_eq!(Weights::load(&[file], &mut weights), Ok(()));
-        let region = Buffer::<Region<ROWS>>::hold::<At<ROWS>>(&gpu).expect("the region");
-        let held = Held::<C, W<ROWS>>::hold(&gpu).expect("the kinds' buffers");
-        let pipelines = pipelines::<ROWS>(&gpu);
-        gpu.wire(&region);
-        Self {
-            gpu,
-            weights,
-            region,
-            held,
-            pipelines,
-        }
-    }
-
-    /// One step, exactly its point: `tokens`, a row each, from `position` of the sequence,
-    /// which holds the rows before them and keeps row `r` at its place of page
-    /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled. `exact` is
-    /// the math's logits at that row.
+    /// One step of `tokens` from `position` of the sequence ([`Device::launch`]), and how the
+    /// sampled row's logits stand to `exact`, the math's at that row.
     fn step(&mut self, tokens: &[u32], position: u32, exact: &[f64]) -> Stands {
-        let page_rows = <W<ROWS> as scratchy_target_metal_kernels::Workload>::PAGE_ROWS as u32;
-        let rows = ROWS as u32;
-        let held = &mut self.held;
-        held.tokens.write_ids_ids().copy_from_slice(tokens);
-        for row in 0..rows {
-            let at = position + row;
-            held.positions.write_at_rows()[row as usize] = at;
-            held.slots.write_rows_mapping()[row as usize] = at;
-            held.blocks.write_pages_table()[(at / page_rows) as usize] = at / page_rows;
-        }
-        held.blocks.write_used_rows()[0] = position + rows;
-        held.sampling.write_rows_indices()[0] = rows - 1;
-        held.sampling.write_count_rows()[0] = 1;
-        let (pipelines, region, weights, held) =
-            (&self.pipelines, &mut self.region, &self.weights, &self.held);
-        (self.gpu)
-            .step(|on| chat::<C, Dense, W<ROWS>, D>(on, pipelines, region, weights, held))
-            .expect("a step");
-
+        let sampled = self.launch(tokens, position) as usize;
         // The sampled row's logits are the first: where the forward wrote a lone row's, and
         // where the output's gather swaps the sampled row's to.
         let logits = &self.region.read::<Logits<ROWS>>()[..exact.len()];
-        let sampled = self.region.read::<Tokens<ROWS>>()[0] as usize;
         // The device's own largest is what it sampled, the smallest index among equals.
         let most = (logits.iter())
             .map(|logit| logit.to_f64())
@@ -401,10 +306,8 @@ fn passage(rows: usize) -> Vec<u32> {
                         empire the Franks made a kingdom there, and from it grew the medieval \
                         realm of the Capetian kings, who slowly gathered the great fiefs under \
                         the crown.";
-    let root = hf_hub_downloader::cache::default_root();
-    let path = hf_hub_downloader::cache::cached_path(&root, REPO, "main", "tokenizer.json")
-        .unwrap_or_else(|| panic!("{REPO}: not in the local Hub cache (`scr model pull {REPO}`)"));
-    let tokenizer = tokenizers::Tokenizer::from_file(&path).expect("the checkpoint's tokenizer");
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
     let ids = tokenizer.encode(TEXT, false).expect("the passage's tokens");
     assert!(ids.get_ids().len() >= rows, "the passage is {rows} rows");
     ids.get_ids()[..rows].to_vec()
