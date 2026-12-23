@@ -254,7 +254,23 @@ mod affine {
             (key.library, key.uints, key.ulongs),
             ("quantized_qmv", &[][..], &[][..])
         );
-        (key.ints, key.floats, key.bools)
+        assert_eq!(key.bools[0].0, "AFFINE_CODES_OFFSET8");
+        (key.ints, key.floats, &key.bools[1..])
+    }
+
+    /// Whether every kernel of a step that reads codes reads them signed, as a chip with the
+    /// matrix unit holds 4-bit codes and main's tape for it sets: a step's kernels agree.
+    fn signed(all: &[Key]) -> bool {
+        let reads: Vec<bool> = (all.iter())
+            .filter(|key| key.library.starts_with("quantized_"))
+            .map(|key| key.bools[0])
+            .map(|(name, signed)| {
+                assert_eq!(name, "AFFINE_CODES_OFFSET8");
+                signed
+            })
+            .collect();
+        assert!(reads.len() > 9 && reads.iter().all(|signed| *signed == reads[0]));
+        reads[0]
     }
 
     const NORMED: &[(&str, f64)] = &[("QMV_NORM_EPS", 1e-5), ("QMV_NORM_W_OFFSET", 0.0)];
@@ -297,6 +313,7 @@ mod affine {
         assert_eq!([9, 10, 11].map(|at| ends(&all[at])), [q, k, k]);
         assert_eq!([14, 15, 16].map(|at| ends(&all[at])), [o, gated, down]);
         assert_eq!(ends(&all[17]), head);
+        assert!(signed(&all));
     }
 
     /// A projection of a few rows, as the wide kernel is built for it: its symbol's rows a
@@ -358,6 +375,7 @@ mod affine {
             }
             assert_eq!(all[27].symbol, NORM);
             assert_eq!(wide(&all[28], vectors), (2048, 128_256, m, false));
+            assert!(signed(&all));
             assert_eq!(Rows::<ROWS, 17>::CUT, 0);
         }
         check::<2>(2);
@@ -397,6 +415,8 @@ mod affine {
             assert_eq!(layer[12].symbol, ADD_NORM);
         }
         assert_eq!(wide(&all[28], 4), (2048, 128_256, 8, false));
+        // It holds the codes as their checkpoint stores them, and its kernels read them so.
+        assert!(!signed(&all));
         assert_eq!(Rows::<8, 16>::CUT, 1);
         let symbols = |all: Vec<Key>| all.iter().map(|key| key.symbol).collect::<Vec<_>>();
         assert_eq!(symbols(rows::<8, 17>()), symbols(all));

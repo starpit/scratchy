@@ -26,6 +26,7 @@ scratchy_inference_macros::device! {
         MAX_THREADS: u64 = 1024,
         NAX: bool = GEN >= 17,
         WIDE_MATVEC: bool = GEN >= 15,
+        SIGNED_CODES: u64 = ((GEN >= 17) as u64) << 4,
         ALIGN: u64 = 16,
     }
 }
@@ -38,6 +39,14 @@ scratchy_inference_macros::workload! {
         SEQUENCE_PAGES,
         PAGE_ROWS = 16,
     }
+}
+
+/// Whether a chip holds a weight's codes of `bits` signed, each less half its range: its
+/// `SIGNED_CODES` has a bit a width. A chip with the matrix unit holds 4-bit codes so, as the
+/// unit's int8 by int4 product reads them, and every kernel that reads them from a register
+/// flips them back.
+pub(crate) const fn signed(held: u64, bits: u64) -> bool {
+    held >> bits & 1 == 1
 }
 
 /// The head dims a coded KV row has: the codec of `shaders/kv_int8.h` covers a head of this

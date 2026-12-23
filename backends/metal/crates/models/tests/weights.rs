@@ -127,6 +127,36 @@ mod affine {
         assert_eq!(stored::<Norm<C, Q>>(), (1, 2048, scale));
     }
 
+    /// A chip with the matrix unit holds a weight's 4-bit codes signed, each less eight, as
+    /// the unit's int8 by int4 product reads them: the loader flips the top bit of each code
+    /// of a word as it places it. A chip without holds them as the checkpoint stores them,
+    /// and scales, offsets and a norm's gain are held as stored on both.
+    #[test]
+    fn a_chip_with_the_matrix_unit_holds_the_codes_signed() {
+        use scratchy_target_metal_kernels::Held as HeldIn;
+        type Stored = Weights<C, Q, AppleGpu<16, false>>;
+        fn flips<V: HeldIn<Held> + HeldIn<Stored>>() -> (u32, u32) {
+            (
+                <V as HeldIn<Held>>::FLIP.get(),
+                <V as HeldIn<Stored>>::FLIP.get(),
+            )
+        }
+        assert_eq!(flips::<SelfAttnQProjCodes<C, Q>>(), (0x8888_8888, 0));
+        assert_eq!(flips::<MlpDownProjCodes<C, Q>>(), (0x8888_8888, 0));
+        assert_eq!(flips::<EmbedTokensCodes<C, Q>>(), (0x8888_8888, 0));
+        assert_eq!(flips::<LmHeadCodes<C, Q>>(), (0x8888_8888, 0));
+        assert_eq!(flips::<SelfAttnQProjScale<C, Q>>(), (0, 0));
+        assert_eq!(flips::<SelfAttnQProjOffset<C, Q>>(), (0, 0));
+        assert_eq!(flips::<InputLayernorm<C, Q>>(), (0, 0));
+        // Stored dense, a weight's one tensor is its values: none is flipped.
+        type Dense = scratchy_quantizations::Dense;
+        assert_eq!(
+            <SelfAttnQProjCodes<C, Dense> as HeldIn<Weights<C, Dense, AppleGpu<17, false>>>>::FLIP
+                .get(),
+            0
+        );
+    }
+
     /// The buffer is the checkpoint's 372 tensors, and the rotary table the loader fills: a row
     /// a position of 131072, 64 two-byte lanes.
     #[test]

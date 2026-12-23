@@ -290,6 +290,20 @@ struct Tensor {
     cast: TokenStream,
 }
 
+/// What each word of a tensor is XORed with as it is placed, a const of `C`, `Q` and `D`: the
+/// top bit of each of its codes where they pack into words and the device holds codes of
+/// their width signed (`Device::SIGNED_CODES`, a bit a width), else 0.
+fn flip(kernels: &syn::Path, packs: &TokenStream) -> TokenStream {
+    quote! {
+        match #packs.bits() != 0
+            && <D as #kernels::Device>::SIGNED_CODES >> #packs.bits() & 1 == 1
+        {
+            true => #packs.signs(),
+            false => 0,
+        }
+    }
+}
+
 /// A weight the arch ties to another under a fact of the checkpoint: which of the body's
 /// weights each is, and the fact, as the const it is.
 struct Tied {
@@ -568,8 +582,9 @@ fn layout(
             /// Take a tensor as a layer of `V`, one of the weights' tensors, and place it
             /// where the kernels read it: the forward has the layer, the tensor's extents
             /// are `V`'s rows and columns (its columns alone where it is one row), and its
-            /// element is `V`'s, whose bytes are copied as stored, or, where the checkpoint's
-            /// floats are cast to `V`'s, a float, each element cast as it is placed.
+            /// element is `V`'s, whose bytes are copied as the device holds them (as stored,
+            /// or each word XOR `V`'s flip), or, where the checkpoint's floats are cast to
+            /// `V`'s, a float, each element cast as it is placed.
             fn take<V>(
                 weight: &'static str,
                 tensor: &::safetensors::tensor::TensorView<'_>,
@@ -578,7 +593,9 @@ fn layout(
                 into: &mut #kernels::launch::Buffer<Self>,
             ) -> ::core::result::Result<(), Refused>
             where
-                V: #kernels::Value<Elem: #kernels::launch::Plain> + #kernels::Layered<Self>,
+                V: #kernels::Value<Elem: #kernels::launch::Plain>
+                    + #kernels::Layered<Self>
+                    + #kernels::Held<Self>,
             {
                 if layer >= layers {
                     return Err(Refused::Layer { weight });
@@ -1238,8 +1255,16 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             false => "its arch states it",
         };
         // One tensor's place: which of the tensors it is, and where it lies.
-        let placed = |tensor: &Ident, index: usize| {
+        let placed = |tensor: &Ident, index: usize, flip: TokenStream| {
             quote! {
+                impl<C, Q, D> #kernels::Held<Weights<C, Q, D>> for #tensor<C, Q>
+                where
+                    #of_weights
+                    D: #kernels::Device,
+                {
+                    const FLIP: #kernels::Flip = #kernels::Flip::new(#flip);
+                }
+
                 impl<C, Q> #tensor<C, Q>
                 where
                     #of_weights
@@ -1274,7 +1299,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 "The weight `{}`: `[{}]` as {states}, of {of}.",
                 weight.path, weight.stated
             );
-            let place = placed(ty, tensors.len());
+            let place = placed(ty, tensors.len(), quote!(0));
             weights.push(quote! {
                 #[doc = #doc]
                 pub struct #ty<C, Q>(::core::marker::PhantomData<(C, Q)>);
@@ -1339,7 +1364,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                  where the weight's storage states no `{role}`.",
                 weight.path
             );
-            let place = placed(&tensor, tensors.len());
+            let place = placed(&tensor, tensors.len(), flip(kernels, &quote!(#of::PACKS)));
             weights.push(quote! {
                 #[doc = #doc]
                 pub struct #tensor<C, Q>(::core::marker::PhantomData<(C, Q)>);

@@ -1180,6 +1180,30 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     Self { code: 1, word: 1 }
                 }
 
+                /// The bits of one element, where elements pack into a word: 0 where each
+                /// is held whole.
+                pub const fn bits(self) -> u64 {
+                    match self.word {
+                        1 => 0,
+                        _ => self.code,
+                    }
+                }
+
+                /// The top bit of each element of a word: what a word is XORed with to read
+                /// its unsigned elements as signed ones, each less half its range.
+                pub const fn signs(self) -> u32 {
+                    assert!(
+                        self.word == 32 && 32u64.is_multiple_of(self.code),
+                        "a word of 32 bits holds whole elements"
+                    );
+                    let (mut signs, mut top) = (0u32, self.code - 1);
+                    while top < 32 {
+                        signs |= 1 << top;
+                        top += self.code;
+                    }
+                    signs
+                }
+
                 /// What holds a row of `codes` elements: its words.
                 pub const fn words(self, codes: u64) -> u64 {
                     assert!(

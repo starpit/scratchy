@@ -203,6 +203,27 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const STRIDE: crate::launch::Bytes;
         }
 
+        /// The bits of a word that are flipped as it is placed: none where a tensor is held
+        /// as its checkpoint stores it.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct Flip(u32);
+
+        impl Flip {
+            pub const fn new(bits: u32) -> Self {
+                Self(bits)
+            }
+
+            pub const fn get(self) -> u32 {
+                self.0
+            }
+        }
+
+        /// How `In` holds a tensor of a weight: the bits of each of its words that are
+        /// flipped as it is placed.
+        pub trait Held<In> {
+            const FLIP: Flip;
+        }
+
         /// What holds the buffer of `Of`, and at what size.
         pub trait Holds<Of> {
             const BYTES: crate::launch::Bytes;

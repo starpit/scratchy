@@ -2,6 +2,8 @@
 //! The kernels of `shaders/quantized_dequantize.metal`: a gather from a table stored as
 //! MLX-affine codes, each row dequantized as it is gathered.
 
+use crate::signed;
+
 /// The inputs one scale covers: none where the table states no scale.
 const fn group(inputs: u64, scales: u64) -> u64 {
     match scales {
@@ -38,6 +40,8 @@ scratchy_inference_macros::kernel! {
     shape: { y = [ids.ids[0], cols(table)] of elem(table) },
     const: {
         AFFINE_EMBED_HIDDEN_SIZE = cols(table),
+        AFFINE_CODES_OFFSET8: bool =
+            signed(D::SIGNED_CODES, bits(cols(table), cols(table.codes))),
     },
     bind: {
         w = read table.codes,

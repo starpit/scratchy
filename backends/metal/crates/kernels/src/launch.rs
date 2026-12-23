@@ -342,11 +342,26 @@ impl<Of> Buffer<Of> {
         Address(self.address + T::AT.0 + layer.0 * T::STRIDE.0)
     }
 
-    /// Copy `bytes` to where `layer`'s `T` lies: the one copy that places a weight where the
-    /// kernels read it.
-    pub fn place<T: crate::Layered<Of>>(&mut self, layer: Layer, bytes: &[u8]) {
+    /// Copy `bytes` to where `layer`'s `T` lies, as the buffer holds `T`: as they are, or
+    /// each word of four XOR `T`'s flip. The one copy that places a weight where the kernels
+    /// read it, and as they read it.
+    pub fn place<T: crate::Layered<Of> + crate::Held<Of>>(&mut self, layer: Layer, bytes: &[u8]) {
         let at = (T::AT.0 + layer.0 * T::STRIDE.0) as usize;
-        self.bytes()[at..at + bytes.len()].copy_from_slice(bytes);
+        let held = &mut self.bytes()[at..at + bytes.len()];
+        if T::FLIP.get() == 0 {
+            held.copy_from_slice(bytes);
+            return;
+        }
+        const {
+            assert!(
+                T::STRIDE.0.is_multiple_of(4),
+                "a flipped tensor is whole words"
+            )
+        };
+        let (held, stored) = (held.as_chunks_mut::<4>().0, bytes.as_chunks::<4>().0);
+        for (held, stored) in held.iter_mut().zip(stored) {
+            *held = (u32::from_le_bytes(*stored) ^ T::FLIP.get()).to_le_bytes();
+        }
     }
 
     /// What the buffer holds, for the host to write: what is placed at load, and what the

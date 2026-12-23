@@ -1535,6 +1535,10 @@ mod affine {
             D,
         >;
 
+    /// What a kernel that reads codes is built with on a chip with the matrix unit, which
+    /// holds 4-bit codes signed: it flips each back as it reads it.
+    const SIGNED: (&str, bool) = ("AFFINE_CODES_OFFSET8", true);
+
     fn stated<K: Kernel>() -> (
         &'static str,
         &'static str,
@@ -1543,10 +1547,8 @@ mod affine {
     ) {
         const { assert!(K::REQUIRES) }
         baked::<K>();
-        assert_eq!(
-            K::KEY.uints.len() + K::KEY.floats.len() + K::KEY.bools.len(),
-            0
-        );
+        assert_eq!(K::KEY.uints.len() + K::KEY.floats.len(), 0);
+        assert_eq!(K::KEY.bools, [SIGNED]);
         (
             K::KEY.library,
             K::KEY.symbol,
@@ -1672,7 +1674,10 @@ mod affine {
         const { assert!(K::REQUIRES) }
         baked::<K>();
         assert_eq!((K::KEY.library, K::KEY.uints), ("quantized_qmv", &[][..]));
-        assert_eq!((K::KEY.floats, K::KEY.bools), (floats, bools));
+        assert_eq!(
+            (K::KEY.floats, K::KEY.bools),
+            (floats, &[&[SIGNED], bools].concat()[..])
+        );
     }
 
     const NORMED: [(&str, f64); 2] = [("QMV_NORM_EPS", 1e-5), ("QMV_NORM_W_OFFSET", 0.0)];
@@ -1832,7 +1837,17 @@ mod affine {
         // Four rows and five are one threadgroup of rows; eight are two of four.
         check::<Wide<4, 2048, 256, 32, 2048, 17>>(4, [2048, 2048, 4], [1, 256, 1]);
         check::<Wide<5, 8192, 1024, 128, 2048, 17>>(5, [8192, 2048, 5], [1, 256, 1]);
-        check::<Wide<8, 2048, 256, 32, 2048, 16>>(4, [2048, 2048, 8], [2, 256, 1]);
+        check::<Wide<8, 2048, 256, 32, 2048, 17>>(4, [2048, 2048, 8], [2, 256, 1]);
+        // A chip without the matrix unit holds the codes as their checkpoint stores them,
+        // and the same kernel reads them so.
+        type Stored = Wide<8, 2048, 256, 32, 2048, 16>;
+        const { assert!(<Stored as Kernel>::REQUIRES) }
+        baked::<Stored>();
+        assert_eq!(
+            <Stored as Kernel>::KEY.bools,
+            [("AFFINE_CODES_OFFSET8", false)]
+        );
+        assert_eq!(<Stored as Kernel>::KEY.symbol, wide(4));
         // One row is the one-row kernel's, and the rows from which a matmul's tiles are ahead
         // are not a matvec's: eighteen of a square projection, ten of the MLP's.
         const { assert!(!<Wide<1, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }

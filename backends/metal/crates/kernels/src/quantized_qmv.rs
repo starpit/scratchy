@@ -4,7 +4,7 @@
 //! group of inputs. Each reads the weight as its checkpoint stores it: the codes' words, the
 //! scales and the offsets, a row an output.
 
-use crate::ROW_PROGRAM_ROWS;
+use crate::{ROW_PROGRAM_ROWS, signed};
 
 /// The outputs one threadgroup computes: two simdgroups of two rows.
 const TILE_OUTPUTS: u64 = 4;
@@ -92,6 +92,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(w),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
     },
     bind: {
         w = read w.codes,
@@ -135,6 +136,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(w),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
         QMV_NORM_EPS: float = eps,
         QMV_NORM_W_OFFSET: float = 0.0,
     },
@@ -190,6 +192,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(w),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
         QMV_RESIDUAL: bool = true,
     },
     bind: {
@@ -241,6 +244,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(w),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
         QMV_WIDE_M: int = rows(x),
     },
     bind: {
@@ -290,6 +294,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(w),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
         QMV_WIDE_M: int = rows(x),
         QMV_RESIDUAL: bool = true,
     },
@@ -359,6 +364,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(gate),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(gate.codes))),
         GATED_ACT: int = 0,
     },
     bind: {
@@ -431,6 +437,7 @@ scratchy_inference_macros::kernel! {
     const: {
         IN_VEC_SIZE: int = cols(x),
         OUT_VEC_SIZE: int = cols(gate),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(gate.codes))),
         GATED_ACT: int = 0,
         QMV_NORM_EPS: float = eps,
         QMV_NORM_W_OFFSET: float = 0.0,
