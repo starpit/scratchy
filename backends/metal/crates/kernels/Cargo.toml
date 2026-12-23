@@ -21,7 +21,8 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "std", "block2", "dispatch2",
     "MTLAllocation", "MTLBuffer", "MTLCommandEncoder", "MTLComputePipeline", "MTLDevice",
     "MTLLibrary", "MTLResource", "MTLTypes",
-    "MTL4ArgumentTable", "MTL4CommandEncoder", "MTL4Compiler", "MTL4ComputeCommandEncoder",
+    "MTL4ArgumentTable", "MTL4CommandAllocator", "MTL4CommandBuffer", "MTL4CommandEncoder",
+    "MTL4CommandQueue", "MTL4Compiler", "MTL4ComputeCommandEncoder", "MTLEvent",
     "MTL4ComputePipeline", "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor",
     "MTL4PipelineState",
 ] }

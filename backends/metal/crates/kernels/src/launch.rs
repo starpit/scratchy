@@ -13,10 +13,11 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send, sel};
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandEncoder, MTL4Compiler,
-    MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
-    MTL4FunctionDescriptor, MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSize,
+    MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
+    MTL4CommandEncoder, MTL4CommandQueue, MTL4Compiler, MTL4CompilerDescriptor,
+    MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor,
+    MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSharedEvent, MTLSize,
     MTLStages,
 };
 
@@ -30,6 +31,11 @@ pub enum Failure {
     Compiler,
     Library,
     Pipeline,
+    Queue,
+    Allocator,
+    Event,
+    CommandBuffer,
+    Encoder,
 }
 
 /// A size in bytes.
@@ -155,6 +161,14 @@ pub struct Gpu {
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     residency: Residency,
+    /// What a step is committed to, the memory it is encoded in, the one command buffer every
+    /// step is encoded as, and the event the device signals as it finishes each.
+    queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    commands: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// How many steps have been committed: the value `done` reaches at the last one's end.
+    steps: u64,
 }
 
 impl Gpu {
@@ -170,11 +184,20 @@ impl Gpu {
             .newArgumentTableWithDescriptor_error(&desc)
             .map_err(|_| Failure::ArgumentTable)?;
         let residency = Residency::new(&device)?;
+        let queue = device.newMTL4CommandQueue().ok_or(Failure::Queue)?;
+        let allocator = device.newCommandAllocator().ok_or(Failure::Allocator)?;
+        let commands = device.newCommandBuffer().ok_or(Failure::CommandBuffer)?;
+        let done = device.newSharedEvent().ok_or(Failure::Event)?;
         Ok(Self {
             device,
             compiler,
             arguments,
             residency,
+            queue,
+            allocator,
+            commands,
+            done,
+            steps: 0,
         })
     }
 
@@ -212,15 +235,42 @@ impl Gpu {
             .map_err(|_| Failure::Pipeline)
     }
 
-    /// What launches a step's kernels into `encoder`.
-    pub fn launcher<'s>(
-        &'s self,
-        encoder: &'s ProtocolObject<dyn MTL4ComputeCommandEncoder>,
-    ) -> Launcher<'s> {
-        Launcher {
-            encoder,
-            arguments: &self.arguments,
+    /// Run one step: `launch` encodes its kernels, in order, and the device has finished them
+    /// all when this returns. The buffers they reach are the ones wired ([`Self::wire`]).
+    pub fn step(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {
+        self.allocator.reset();
+        self.commands
+            .beginCommandBufferWithAllocator(&self.allocator);
+        // SAFETY: `useResidencySet:` of `MTL4CommandBuffer`, sent to the command buffer while
+        // it records, with the committed set.
+        unsafe {
+            let _: () =
+                msg_send![object(&self.commands), useResidencySet: self.residency.0.as_ptr()];
         }
+        let Some(encoder) = self.commands.computeCommandEncoder() else {
+            self.commands.endCommandBuffer();
+            return Err(Failure::Encoder);
+        };
+        launch(&mut Launcher {
+            encoder: &encoder,
+            arguments: &self.arguments,
+        });
+        encoder.endEncoding();
+        self.commands.endCommandBuffer();
+        self.steps += 1;
+        let commands: &ProtocolObject<dyn MTL4CommandBuffer> = &self.commands;
+        let mut committed = [NonNull::from(commands)];
+        // SAFETY: `committed` is one command buffer, ended, alive until the device is done.
+        unsafe {
+            self.queue.commit_count(NonNull::from(&mut committed[0]), 1);
+        }
+        self.queue
+            .signalEvent_value(ProtocolObject::from_ref(&*self.done), self.steps);
+        while !self
+            .done
+            .waitUntilSignaledValue_timeoutMS(self.steps, 60_000)
+        {}
+        Ok(())
     }
 }
 
