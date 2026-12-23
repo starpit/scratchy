@@ -28,6 +28,7 @@ scratchy_inference_macros::kernel! {
         (elem(a), elem(w)) = (bf16, bf16) => row_program_bf16_s_bf16,
         (elem(a), elem(w)) = (f16, bf16) => row_program_f16_s_bf16,
     },
+    stored: { w: norm_gain },
     claims: { r = add(a, b); y = rmsnorm(r, w, eps = eps) },
     const: {
         RP_WIDTH = cols(a),

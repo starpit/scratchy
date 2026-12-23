@@ -6,9 +6,14 @@
 //!   const parameter per entry of its `params`: `"mlx-affine"` is
 //!   `storage::MlxAffine<const BITS: u64, const GROUP_SIZE: u64>`, `"dense"` is `storage::Dense`.
 //!   Each stores a weight as tensors, by role (`codes`, `scale`, `offset`, `act`): a role its
-//!   scheme states is a type (`storage::MlxAffineScale<BITS, GROUP_SIZE>`) with one trait per
-//!   key stated, its element (`Tensor`), the word it packs into (`Packed`), the block of the
-//!   weight one element covers (`Blocked`) and its name in the checkpoint (`Named`).
+//!   scheme states is a type (`storage::MlxAffineScale<BITS, GROUP_SIZE>`), and one it does
+//!   not is `storage::Unstated`. A tensor of the weight's own (`codes`, `scale`, `offset`) is a
+//!   `storage::Role`, which answers what a loader and a kernel read it by: its name in the
+//!   checkpoint, the element it is held in (the checkpoint's scale element, the activations',
+//!   or a number of its own), whether a checkpoint's floats are cast to that element, how its
+//!   elements pack into words, and the block of the weight `[N, K]` one element covers, so its
+//!   extents follow from the weight's. `act`, what the activation is quantized to, states its
+//!   element (`Tensor`), its block of the multiply (`Blocked`) and its name (`Named`).
 //! - **Presets.** Every `<dir>/<preset>.json` is a type under `#[cfg(feature = "<preset>")]`
 //!   implementing `Quant`, which states its `scheme` whole:
 //!   - `default` is the storage it names with its parameters applied (`Quant::SchemeDefault`);
@@ -18,10 +23,13 @@
 //!     `MlxAffine<4, 64>` is `MlxAffine<8, 64>`;
 //!   - `Quant` has one associated type per override key and per module key any preset states. A
 //!     preset that does not state a key has `storage::Unstated` there, and
-//!     `storage::Or<Else>` picks the first storage stated;
+//!     `<Key as storage::Or>::Out<Else>` picks the first storage stated;
 //!   - `tables`, `embedding`, `norm_gain` and `kv_cache` have their implicit values where a
 //!     preset omits them: dense tables, no embedding, the gain as its offset, no KV cache
-//!     scheme;
+//!     scheme. `tables`, `embedding` and whether it states a module map are pickers too:
+//!     `<Q::SchemeTables as scheme_tables::Tables>::Of<Stated>` is the storage of a table,
+//!     dense where the scheme keeps its tables dense, and `scheme_embedding::Embedding` and
+//!     `scheme_modules::Map` answer the same way;
 //!   - each `ignore` entry any preset lists, a path suffix or a `re:<pattern>`, is an
 //!     associated type of every preset: `storage::Dense` where it lists the entry, else
 //!     `storage::Unstated`, so `storage::Or` reads an ignore before an override before the
@@ -78,7 +86,7 @@ struct StorageScheme {
 
 /// A role of a storage's tensors.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Codes,
     Scale,
     Offset,
@@ -87,9 +95,11 @@ enum Role {
 
 impl Role {
     const ALL: [Self; 4] = [Self::Codes, Self::Scale, Self::Offset, Self::Act];
+    /// The roles whose tensors are a weight's own, which a kernel reads by them: `w.codes`.
+    pub(crate) const OF_WEIGHT: [Self; 3] = [Self::Codes, Self::Scale, Self::Offset];
 
     /// The key a scheme states its tensor under.
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Codes => "codes",
             Self::Scale => "scale",
@@ -99,18 +109,32 @@ impl Role {
     }
 }
 
-/// One tensor a storage stores, as its scheme states it. Each field is a type, `None` where the
-/// scheme does not state the key.
+/// One tensor a storage stores, as its scheme states it: `None` where the scheme does not state
+/// the key.
 struct Tensor {
-    elem: TokenStream,
-    word: Option<TokenStream>,
-    block: Option<[TokenStream; 2]>,
+    elem: Elem,
+    word: Option<Elem>,
+    block: Option<[Side; 2]>,
     suffix: Option<String>,
+}
+
+/// An element, as a scheme states it.
+struct Elem {
+    /// Its type, of `storage::elem`.
+    ty: TokenStream,
+    /// Its bits, where it is a number format.
+    bits: Option<TokenStream>,
+    /// What holds one: a parameter of `Role::Held` (the checkpoint's element, the
+    /// activation's), Rust's number of the format, or the format's own type where Rust has
+    /// none.
+    held: TokenStream,
+    /// Whether the checkpoint's floats are cast to it: the activation's element is.
+    cast: bool,
 }
 
 /// An element: a number format (`u4`, `i8`, `e4m3`, `ue8m0`), `checkpoint` (the dtype the
 /// checkpoint stores) or `act` (the activation's). `{param}` is the storage's parameter.
-fn elem(text: &str) -> Result<TokenStream> {
+fn elem(text: &str) -> Result<Elem> {
     // A width: digits, or `{param}`.
     fn width(text: &str) -> Option<TokenStream> {
         if let Some(param) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
@@ -124,31 +148,60 @@ fn elem(text: &str) -> Result<TokenStream> {
         let (e, m) = digits.split_once('m')?;
         Some((width(e)?, width(m)?))
     };
+    // An integer of a width Rust has a number of is held as that number.
+    let integer = |digits: &str, sign: char| {
+        let bits = width(digits)?;
+        let ty = match sign {
+            'u' => quote!(elem::U<#bits>),
+            _ => quote!(elem::I<#bits>),
+        };
+        let held = match (sign, digits) {
+            ('u', "8") => quote!(u8),
+            ('u', "32") => quote!(u32),
+            ('i', "8") => quote!(i8),
+            ('i', "32") => quote!(i32),
+            _ => ty.clone(),
+        };
+        Some(Elem {
+            ty,
+            bits: Some(bits),
+            held,
+            cast: false,
+        })
+    };
+    let named = |ty: TokenStream, held: TokenStream, cast: bool| Elem {
+        ty,
+        bits: None,
+        held,
+        cast,
+    };
+    let format = |ty: TokenStream, bits: TokenStream| Elem {
+        held: ty.clone(),
+        ty,
+        bits: Some(bits),
+        cast: false,
+    };
     let found = match text {
-        "act" => Some(quote!(elem::Act)),
-        "checkpoint" => Some(quote!(elem::Checkpoint)),
+        "act" => Some(named(quote!(elem::Act), quote!(Act), true)),
+        "checkpoint" => Some(named(quote!(elem::Checkpoint), quote!(Checkpoint), false)),
         _ => None,
     };
     let found = found
         .or_else(|| {
-            text.strip_prefix("ue")
-                .and_then(float)
-                .map(|(e, m)| quote!(elem::Ue<#e, #m>))
+            let (e, m) = text.strip_prefix("ue").and_then(float)?;
+            Some(format(quote!(elem::Ue<#e, #m>), quote!((#e + #m))))
         })
         .or_else(|| {
-            text.strip_prefix('e')
-                .and_then(float)
-                .map(|(e, m)| quote!(elem::E<#e, #m>))
+            let (e, m) = text.strip_prefix('e').and_then(float)?;
+            Some(format(quote!(elem::E<#e, #m>), quote!((1 + #e + #m))))
         })
         .or_else(|| {
             text.strip_prefix('u')
-                .and_then(width)
-                .map(|n| quote!(elem::U<#n>))
+                .and_then(|digits| integer(digits, 'u'))
         })
         .or_else(|| {
             text.strip_prefix('i')
-                .and_then(width)
-                .map(|n| quote!(elem::I<#n>))
+                .and_then(|digits| integer(digits, 'i'))
         });
     found.ok_or_else(|| {
         crate::said(format!(
@@ -157,24 +210,44 @@ fn elem(text: &str) -> Result<TokenStream> {
     })
 }
 
+/// One side of a block, as a scheme states it.
+struct Side {
+    /// Its type, of `storage::side`.
+    ty: TokenStream,
+    /// The count of elements it is, where it is one.
+    count: Option<TokenStream>,
+    /// The axis of the multiply it is the whole of, where it is one: `M`, `N` or `K`.
+    axis: Option<char>,
+}
+
 /// One side of a block: a count (digits or `{param}`) or an axis of the multiply, `M`, `N`, `K`.
-fn side(v: &Value) -> Result<TokenStream> {
+fn side(v: &Value) -> Result<Side> {
+    let count = |count: TokenStream| Side {
+        ty: quote!(side::Count<#count>),
+        count: Some(count),
+        axis: None,
+    };
+    let axis = |ty: TokenStream, axis: char| Side {
+        ty,
+        count: None,
+        axis: Some(axis),
+    };
     match v {
         Value::Number(n) => {
             let n = Literal::u64_unsuffixed(
                 n.as_u64()
                     .ok_or_else(|| crate::said(format!("`{n}` is no count")))?,
             );
-            Ok(quote!(side::Count<#n>))
+            Ok(count(quote!(#n)))
         }
         Value::String(text) => match text.as_str() {
-            "M" => Ok(quote!(side::M)),
-            "N" => Ok(quote!(side::N)),
-            "K" => Ok(quote!(side::K)),
+            "M" => Ok(axis(quote!(side::M), 'M')),
+            "N" => Ok(axis(quote!(side::N), 'N')),
+            "K" => Ok(axis(quote!(side::K), 'K')),
             _ => match text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
                 Some(param) => {
                     let param = Ident::new(&param.to_uppercase(), Span::call_site());
-                    Ok(quote!(side::Count<#param>))
+                    Ok(count(quote!(#param)))
                 }
                 None => Err(crate::said(format!(
                     "`{text}` is no side: a count, `{{param}}`, `M`, `N` or `K`"
@@ -216,6 +289,51 @@ fn tensor(role: &str, v: &Value) -> Result<Tensor> {
         word: text("word")?.map(elem).transpose()?,
         block,
         suffix: text("suffix")?.map(str::to_string),
+    })
+}
+
+/// What a tensor of a weight's own is stored as, the items of its `Role`: its name in the
+/// checkpoint, what holds its elements, how they pack, and what of the weight `[N, K]` one of
+/// them covers.
+fn held(stated: &Tensor) -> Result<TokenStream> {
+    let suffix = (stated.suffix.as_ref())
+        .ok_or_else(|| crate::said("it states no `suffix`, its name in the checkpoint"))?;
+    let (held, packs) = match &stated.word {
+        Some(word) => {
+            let (Some(code), Some(word_bits)) = (&stated.elem.bits, &word.bits) else {
+                return Err(crate::said(
+                    "what packs into a word is a number format, and so is the word",
+                ));
+            };
+            (&word.held, quote!(Packs::new(#code, #word_bits)))
+        }
+        None => (&stated.elem.held, quote!(Packs::whole())),
+    };
+    // A block's rows are along the weight's outputs, its columns along its inputs.
+    let covers = |side: Option<&Side>, along: char| match side {
+        None => Ok(quote!(Covers::count(1))),
+        Some(Side {
+            count: Some(count), ..
+        }) => Ok(quote!(Covers::count(#count))),
+        Some(Side { axis, .. }) if *axis == Some(along) => Ok(quote!(Covers::whole())),
+        Some(_) => Err(crate::said(format!(
+            "a block of the weight `[N, K]` is a count or `{along}` along `{along}`"
+        ))),
+    };
+    let [rows, cols] = match &stated.block {
+        Some([rows, cols]) => [Some(rows), Some(cols)],
+        None => [None, None],
+    };
+    let (rows, cols) = (covers(rows, 'N')?, covers(cols, 'K')?);
+    let cast = stated.elem.cast;
+    Ok(quote! {
+        const STATED: bool = true;
+        const SUFFIX: &'static str = #suffix;
+        const CAST: bool = #cast;
+        const PACKS: Packs = #packs;
+        const ROWS: Covers = #rows;
+        const COLS: Covers = #cols;
+        type Held<Checkpoint, Act, No> = #held;
     })
 }
 
@@ -558,26 +676,89 @@ struct Preset {
     config: BTreeMap<String, Stated>,
 }
 
-/// The keys any preset states in `block`, each with the associated type it becomes. Two keys
-/// that would be one type fail the build.
-fn keyed(
-    presets: &[Preset],
-    block: &str,
-    prefix: &str,
-    of: impl Fn(&Scheme) -> &BTreeMap<String, Storage>,
-) -> Result<BTreeMap<String, Ident>> {
-    let keys: BTreeSet<&String> = presets.iter().flat_map(|p| of(&p.scheme).keys()).collect();
-    let mut out: BTreeMap<String, Ident> = BTreeMap::new();
-    for key in keys {
-        let ident = format_ident!("{prefix}{}", type_name(key));
-        if let Some((other, _)) = out.iter().find(|(_, seen)| **seen == ident) {
-            return Err(crate::said(format!(
-                "`scheme.{block}`: `{key}` and `{other}` are both `{ident}`"
-            )));
+/// What the presets of a directory state by name, each with the associated type of `Quant` it
+/// becomes: the keys of `scheme.overrides` and of `scheme.modules`, and the entries of
+/// `scheme.ignore`.
+pub(crate) struct Keys {
+    pub(crate) overrides: BTreeMap<String, Ident>,
+    pub(crate) modules: BTreeMap<String, Ident>,
+    pub(crate) ignores: BTreeMap<String, Ident>,
+}
+
+impl Keys {
+    /// The keys the presets state, each preset its `scheme` as its JSON has it. Two that would
+    /// be one type fail the build.
+    fn of<'a>(schemes: impl Iterator<Item = &'a Value> + Clone) -> Result<Self> {
+        let block = |block: &str, prefix: &str| -> Result<BTreeMap<String, Ident>> {
+            let keys: BTreeSet<&String> = (schemes.clone())
+                .filter_map(|scheme| scheme.get(block).and_then(Value::as_object))
+                .flat_map(Map::keys)
+                .collect();
+            let mut out: BTreeMap<String, Ident> = BTreeMap::new();
+            for key in keys {
+                let ident = format_ident!("{prefix}{}", type_name(key));
+                if let Some((other, _)) = out.iter().find(|(_, seen)| **seen == ident) {
+                    return Err(crate::said(format!(
+                        "`scheme.{block}`: `{key}` and `{other}` are both `{ident}`"
+                    )));
+                }
+                out.insert(key.clone(), ident);
+            }
+            Ok(out)
+        };
+        let mut ignores: BTreeMap<String, Ident> = BTreeMap::new();
+        let listed = (schemes.clone())
+            .filter_map(|scheme| scheme.get("ignore").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str);
+        for entry in listed {
+            if words(entry).next().is_none() {
+                return Err(crate::said(format!(
+                    "`scheme.ignore` entry `{entry}` names nothing"
+                )));
+            }
+            let named: Vec<&str> = words(entry).collect();
+            let ident = format_ident!("SchemeIgnore{}", type_name(&named.join("-")));
+            if let Some((other, _)) = ignores
+                .iter()
+                .find(|(e, seen)| *e != entry && **seen == ident)
+            {
+                return Err(crate::said(format!(
+                    "`scheme.ignore`: `{entry}` and `{other}` are both `{ident}`"
+                )));
+            }
+            ignores.insert(entry.to_string(), ident);
         }
-        out.insert(key.clone(), ident);
+        Ok(Self {
+            overrides: block("overrides", "SchemeOverrides")?,
+            modules: block("modules", "SchemeModules")?,
+            ignores,
+        })
     }
-    Ok(out)
+
+    /// The keys the presets of `dir` state, and the files read for them.
+    pub(crate) fn read(dir: &Path) -> Result<(Self, Vec<PathBuf>)> {
+        let paths = preset_paths(dir)?;
+        let mut schemes = Vec::new();
+        for path in &paths {
+            let json = read(path)?;
+            schemes.push(json.get("scheme").cloned().unwrap_or(Value::Null));
+        }
+        let keys =
+            Self::of(schemes.iter()).map_err(|e| crate::said(format!("{}: {e}", dir.display())))?;
+        Ok((keys, paths))
+    }
+}
+
+/// Every preset of a directory, by its file, in the order of their names.
+fn preset_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| crate::said(format!("{}: {e}", dir.display())))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    paths.sort();
+    Ok(paths)
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -594,19 +775,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let schemes = schemes(&read(&schemes_path).map_err(|e| fail(e.to_string()))?)
         .map_err(|e| at(&schemes_path, e.to_string()))?;
 
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| fail(format!("{}: {e}", dir.display())))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    paths.sort();
     let mut presets: Vec<Preset> = Vec::new();
-    for path in paths {
+    let mut stated: Vec<Value> = Vec::new();
+    for path in preset_paths(&dir).map_err(|e| fail(e.to_string()))? {
         let stem = (path.file_stem().and_then(|s| s.to_str()))
             .ok_or_else(|| at(&path, "not a UTF-8 file name".into()))?
             .to_string();
         let json = read(&path).map_err(|e| fail(e.to_string()))?;
         let scheme = scheme(&json, &schemes).map_err(|e| at(&path, e.to_string()))?;
+        stated.push(json.get("scheme").cloned().unwrap_or(Value::Null));
         let mut config = BTreeMap::new();
         if let Some(block) = json.get("quantization_config") {
             leaves(
@@ -627,33 +804,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     }
 
     // What any preset states, which every preset then answers.
-    let overrides = keyed(&presets, "overrides", "SchemeOverrides", |s| &s.overrides)
-        .map_err(|e| at(&dir, e.to_string()))?;
-    let modules = keyed(&presets, "modules", "SchemeModules", |s| &s.modules)
-        .map_err(|e| at(&dir, e.to_string()))?;
-    let mut ignores: BTreeMap<String, Ident> = BTreeMap::new();
-    for entry in presets.iter().flat_map(|p| &p.scheme.ignore) {
-        if words(entry).next().is_none() {
-            return Err(at(
-                &dir,
-                format!("`scheme.ignore` entry `{entry}` names nothing"),
-            ));
-        }
-        let named: Vec<&str> = words(entry).collect();
-        let ident = format_ident!("SchemeIgnore{}", type_name(&named.join("-")));
-        if let Some((other, _)) = ignores
-            .iter()
-            .find(|(e, seen)| *e != entry && **seen == ident)
-        {
-            return Err(at(
-                &dir,
-                format!("`scheme.ignore`: `{entry}` and `{other}` are both `{ident}`"),
-            ));
-        }
-        ignores.insert(entry.clone(), ident);
-    }
+    let Keys {
+        overrides,
+        modules,
+        ignores,
+    } = Keys::of(stated.iter()).map_err(|e| at(&dir, e.to_string()))?;
 
-    let storages = schemes.iter().map(|(name, scheme)| {
+    let mut storages = Vec::new();
+    for (name, scheme) in &schemes {
         let ident = format_ident!("{}", type_name(name));
         let names: Vec<Ident> = (scheme.params.iter())
             .map(|(param, _)| Ident::new(&param.to_uppercase(), Span::call_site()))
@@ -682,45 +840,66 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             };
             let part = format_ident!("{ident}{role_ty}");
             let doc = format!("`\"{name}\"`'s `{role}`.");
-            let elem = &stated.elem;
-            let word = stated.word.as_ref().map(|word| {
-                quote!(impl #generics Packed for #part #args { type Word = #word; })
-            });
-            let block = stated.block.as_ref().map(|[rows, cols]| {
-                quote! {
-                    impl #generics Blocked for #part #args {
-                        type Rows = #rows;
-                        type Cols = #cols;
+            // A tensor of the weight's own is one its kernels read by its role: what it is
+            // stored as, whole. The activation's is its element, its block and its name.
+            let facts = match Role::OF_WEIGHT.contains(&stated_as) {
+                true => {
+                    let facts = held(stated)
+                        .map_err(|e| at(&schemes_path, format!("`{name}.{role}`: {e}")))?;
+                    quote!(impl #generics Role for #part #args { #facts })
+                }
+                false => {
+                    if stated.word.is_some() {
+                        return Err(at(
+                            &schemes_path,
+                            format!("`{name}.{role}`: only a weight's tensors pack into a `word`"),
+                        ));
+                    }
+                    let elem = &stated.elem.ty;
+                    let block = stated.block.as_ref().map(|[rows, cols]| {
+                        let (rows, cols) = (&rows.ty, &cols.ty);
+                        quote! {
+                            impl #generics Blocked for #part #args {
+                                type Rows = #rows;
+                                type Cols = #cols;
+                            }
+                        }
+                    });
+                    let suffix = stated.suffix.as_ref().map(|suffix| {
+                        quote! {
+                            impl #generics Named for #part #args {
+                                const SUFFIX: &'static str = #suffix;
+                            }
+                        }
+                    });
+                    quote! {
+                        impl #generics Tensor for #part #args {
+                            type Elem = #elem;
+                        }
+                        #block
+                        #suffix
                     }
                 }
-            });
-            let suffix = stated.suffix.as_ref().map(|suffix| {
-                quote!(impl #generics Named for #part #args { const SUFFIX: &'static str = #suffix; })
-            });
+            };
             tensors.push(quote! {
                 #[doc = #doc]
                 pub struct #part #generics;
-                impl #generics Tensor for #part #args {
-                    type Elem = #elem;
-                }
-                #word
-                #block
-                #suffix
+                #facts
             });
             roles.push(quote!(type #role_ty = #part #args;));
         }
-        quote! {
+        storages.push(quote! {
             #[doc = #doc]
             pub struct #ident #generics;
-            impl<Else, #(const #names: u64),*> Or<Else> for #ident #args {
-                type Out = Self;
+            impl #generics Or for #ident #args {
+                type Out<Else: Stored> = Self;
             }
             impl #generics Stored for #ident #args {
                 #(#roles)*
             }
             #(#tensors)*
-        }
-    });
+        });
+    }
 
     let keyed_types = |keys: &BTreeMap<String, Ident>, block: &str| -> Vec<TokenStream> {
         (keys.iter())
@@ -729,7 +908,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     "`scheme.{block}.{key}`: the storage it states there, with what the entry \
                      omits taken from the default; `storage::Unstated` where it states none."
                 );
-                quote!(#[doc = #doc] type #ident;)
+                quote!(#[doc = #doc] type #ident: storage::Or;)
             })
             .collect()
     };
@@ -748,7 +927,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                  does not."
             ),
         };
-        quote!(#[doc = #doc] type #ident;)
+        quote!(#[doc = #doc] type #ident: storage::Or;)
     });
 
     let types = presets.iter().map(|preset| {
@@ -865,13 +1044,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         /// A quant preset: its `scheme`, with every implicit value and every override resolved.
         pub trait Quant {
             /// `scheme.default`: the storage of a quantized weight nothing else names.
-            type SchemeDefault;
+            type SchemeDefault: storage::Stored;
             /// `scheme.tables`: how the tables the forward gathers are stored. Dense where the
             /// preset states none.
-            type SchemeTables;
+            type SchemeTables: scheme_tables::Tables;
             /// `scheme.embedding`: whether an untied embedding table is quantized too, under
             /// quantized tables. Dense where the preset states none.
-            type SchemeEmbedding;
+            type SchemeEmbedding: scheme_embedding::Embedding;
             /// `scheme.norm_gain`: how a zero-centered norm's gain is stored. Its offset where
             /// the preset states none.
             type SchemeNormGain;
@@ -881,10 +1060,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type SchemeKvCache;
             /// `scheme.sidecar`: the storage of a multi-token-prediction head's sidecar file;
             /// `storage::Unstated` where the preset states none.
-            type SchemeSidecar;
+            type SchemeSidecar: storage::Or;
             /// Whether it states `scheme.modules`, which is then authoritative: a module the
             /// map does not list is dense.
-            type SchemeModulesMap;
+            type SchemeModulesMap: scheme_modules::Map;
             #(#override_types)*
             #(#module_types)*
             #(#ignore_types)*
@@ -896,45 +1075,134 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pub struct Unstated;
 
             /// `Self`, or `Else` where `Self` is [`Unstated`]: the first storage stated.
-            pub trait Or<Else> {
+            pub trait Or {
                 /// The storage chosen.
-                type Out;
+                type Out<Else: Stored>: Stored;
             }
 
-            impl<Else> Or<Else> for Unstated {
-                type Out = Else;
+            impl Or for Unstated {
+                type Out<Else: Stored> = Else;
             }
 
             /// What a storage stores a weight as: its tensors, by role. `Unstated` where its
             /// scheme states none.
             pub trait Stored {
                 /// The weight's own tensor.
-                type Codes;
+                type Codes: Role;
                 /// One element a block of the weight.
-                type Scale;
+                type Scale: Role;
                 /// One element a block of the weight.
-                type Offset;
+                type Offset: Role;
                 /// The quant of the activation the weight multiplies.
                 type Act;
             }
 
-            /// One tensor a storage stores: its element.
+            /// One tensor a weight `[N, K]` is stored as, whole: every fact of it, for a
+            /// role its storage states and for one it does not ([`Unstated`], which states
+            /// no tensor: nothing reads the rest of what it answers).
+            pub trait Role {
+                /// Whether the storage states it.
+                const STATED: bool;
+                /// Its name in the checkpoint, after the weight's.
+                const SUFFIX: &'static str;
+                /// Whether the checkpoint's floats are cast to its element: a tensor at the
+                /// activation's element is whatever float the checkpoint stores, cast.
+                const CAST: bool;
+                /// How its elements pack into what holds them.
+                const PACKS: Packs;
+                /// What of the weight's outputs one element covers.
+                const ROWS: Covers;
+                /// What of the weight's inputs one element covers.
+                const COLS: Covers;
+                /// What holds its elements: the checkpoint's element or the activation's,
+                /// as its checkpoint has them; the word its elements pack into; Rust's
+                /// number of its format, or the format's own type where Rust has none; and
+                /// `No` where the storage states no such tensor.
+                type Held<Checkpoint, Act, No>;
+            }
+
+            impl Role for Unstated {
+                const STATED: bool = false;
+                const SUFFIX: &'static str = "";
+                const CAST: bool = false;
+                const PACKS: Packs = Packs::whole();
+                const ROWS: Covers = Covers::count(1);
+                const COLS: Covers = Covers::count(1);
+                type Held<Checkpoint, Act, No> = No;
+            }
+
+            /// What of a weight's elements along one axis one element of a tensor covers: a
+            /// count of them, or the axis whole.
+            #[derive(Clone, Copy)]
+            pub struct Covers {
+                count: u64,
+                whole: bool,
+            }
+
+            impl Covers {
+                pub const fn count(count: u64) -> Self {
+                    Self { count, whole: false }
+                }
+
+                pub const fn whole() -> Self {
+                    Self { count: 1, whole: true }
+                }
+
+                /// The tensor's elements along an axis of the weight's that is `len` long:
+                /// one a block.
+                pub const fn along(self, len: u64) -> u64 {
+                    if self.whole {
+                        return 1;
+                    }
+                    assert!(
+                        self.count > 0 && len.is_multiple_of(self.count),
+                        "a tensor's blocks tile the weight"
+                    );
+                    len / self.count
+                }
+            }
+
+            /// How a tensor's elements pack into what holds them: an element's bits and its
+            /// word's.
+            #[derive(Clone, Copy)]
+            pub struct Packs {
+                code: u64,
+                word: u64,
+            }
+
+            impl Packs {
+                pub const fn new(code: u64, word: u64) -> Self {
+                    Self { code, word }
+                }
+
+                /// One element in each of what holds them: not packed.
+                pub const fn whole() -> Self {
+                    Self { code: 1, word: 1 }
+                }
+
+                /// What holds a row of `codes` elements: its words.
+                pub const fn words(self, codes: u64) -> u64 {
+                    assert!(
+                        (codes * self.code).is_multiple_of(self.word),
+                        "a row's codes fill its words"
+                    );
+                    codes * self.code / self.word
+                }
+            }
+
+            /// What a storage quantizes the activation to: its element.
             pub trait Tensor {
                 type Elem;
             }
 
-            /// A tensor whose elements pack into words.
-            pub trait Packed {
-                type Word;
-            }
-
-            /// A tensor of one element a block of the weight `[N, K]`: the block's two sides.
+            /// An activation quantized one scale a block of the multiply `[M, K]`: the block's
+            /// two sides.
             pub trait Blocked {
                 type Rows;
                 type Cols;
             }
 
-            /// A tensor the checkpoint stores: its name there, after the weight's.
+            /// An activation's scale the checkpoint stores: its name there, after the weight's.
             pub trait Named {
                 const SUFFIX: &'static str;
             }
@@ -972,26 +1240,73 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         /// The values of `scheme.tables`.
         pub mod scheme_tables {
+            use super::storage::Stored;
+
             /// Every table the forward gathers is dense.
             pub struct Dense;
             /// The tables are stored at the scheme's storages.
             pub struct Quantized;
+
+            /// What a table is stored as, where the scheme's storages state `Stated` of it.
+            pub trait Tables {
+                type Of<Stated: Stored>: Stored;
+            }
+
+            impl Tables for Dense {
+                type Of<Stated: Stored> = super::storage::Dense;
+            }
+
+            impl Tables for Quantized {
+                type Of<Stated: Stored> = Stated;
+            }
         }
 
         /// The values of `scheme.embedding`.
         pub mod scheme_embedding {
+            use super::storage::Stored;
+
             /// An untied embedding table is dense.
             pub struct Dense;
             /// An untied embedding table is quantized too, at the scheme's storages.
             pub struct Quantized;
+
+            /// What an untied embedding table nothing names is stored as, where the
+            /// scheme's default is `Default`.
+            pub trait Embedding {
+                type Of<Default: Stored>: Stored;
+            }
+
+            impl Embedding for Dense {
+                type Of<Default: Stored> = super::storage::Dense;
+            }
+
+            impl Embedding for Quantized {
+                type Of<Default: Stored> = Default;
+            }
         }
 
         /// Whether a preset states `scheme.modules`.
         pub mod scheme_modules {
+            use super::storage::{Or, Stored};
+
             /// It states no map: a weight is held by its overrides and the default.
             pub struct Absent;
             /// It states one: a module the map does not list is dense.
             pub struct Authoritative;
+
+            /// What a weight is stored as, where the map lists it at `Listed` and its
+            /// overrides and the default state `Else`.
+            pub trait Map {
+                type Of<Listed: Or, Else: Stored>: Stored;
+            }
+
+            impl Map for Absent {
+                type Of<Listed: Or, Else: Stored> = Else;
+            }
+
+            impl Map for Authoritative {
+                type Of<Listed: Or, Else: Stored> = Listed::Out<super::storage::Dense>;
+            }
         }
 
         /// The values of `scheme.norm_gain`.

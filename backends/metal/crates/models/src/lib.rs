@@ -10,7 +10,7 @@ pub mod llama {
     scratchy_inference_macros::forward! {
         llama in "../../../../crates/models/arch",
         checkpoint: scratchy_models::llama::Checkpoint,
-        quant: scratchy_quantizations,
+        quant: scratchy_quantizations in "../../../../crates/models/quantization/presets",
         kernels: scratchy_target_metal_kernels in "../kernels/src",
         objective: FewestKernels,
     }

@@ -3,8 +3,6 @@
 //! order, against the tapes main bakes for the same steps (main at `10100a03ac`, an M5).
 //!
 //! Where a launch differs from main's command, the test says so where it expects it:
-//! - a norm's gain is read as the checkpoint stores it (`_s_bf16`), where main converts each
-//!   gain to `f16` when it loads it (`_s_f16`);
 //! - on a step of up to five rows, layer 0's first add and norm run as a row program like the
 //!   other 59, where main's fold leaves that one pair to the fused kernel; and the last
 //!   program stores its sum, which main's leaves out.
@@ -36,7 +34,7 @@ fn launched<const TOKENS: u64, const GEN: u32>() -> Vec<&'static str> {
 fn expect(all: &[&str], layer: &[&str], head: &str) {
     assert_eq!(all.len(), 2 + 2 * layer.len() + 1, "{all:?}");
     assert_eq!(all[0], "embed_bf16_specialized");
-    assert_eq!(all[1], "rmsnorm_bf16_s_bf16_specialized");
+    assert_eq!(all[1], "rmsnorm_bf16_s_f16_specialized");
     for (at, launches) in all[2..all.len() - 1].chunks(layer.len()).enumerate() {
         assert_eq!(launches, layer, "block {at}");
     }
@@ -56,10 +54,10 @@ fn one_token_launches_mains_decode_tape() {
         "attention_decode_gqa_int8_bf16_specialized",
         "attention_via_cache_v2_combine_bf16_specialized",
         "gemv_bf16_specialized",
-        "row_program_bf16_s_bf16",
+        "row_program_bf16_s_f16",
         "fused_gate_up_silu_mul_decode_bf16_specialized",
         "gemv_bf16_specialized",
-        "row_program_bf16_s_bf16",
+        "row_program_bf16_s_f16",
     ];
     expect(&launched::<1, 17>(), &layer, "gemv_bf16_specialized");
 }
@@ -76,10 +74,10 @@ fn eight_rows_launch_mains_tape() {
         "attention_decode_gqa_int8_bf16_specialized",
         "attention_via_cache_v2_combine_bf16_specialized",
         "gemv_bf16_specialized",
-        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+        "fused_add_rmsnorm_bf16_s_f16_specialized",
         "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
         "gemv_bf16_specialized",
-        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+        "fused_add_rmsnorm_bf16_s_f16_specialized",
     ];
     expect(&launched::<8, 17>(), &layer, "gemv_bf16_specialized");
 }
@@ -99,10 +97,10 @@ fn a_chunk_launches_mains_prefill_tape() {
         "rope_once_nax_bf16",
         "attention_nax_paged_bf16",
         "gemm_nax_bf16_dense",
-        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+        "fused_add_rmsnorm_bf16_s_f16_specialized",
         "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
         "gemm_nax_bf16_dense",
-        "fused_add_rmsnorm_bf16_s_bf16_specialized",
+        "fused_add_rmsnorm_bf16_s_f16_specialized",
     ];
     expect(&launched::<512, 17>(), &layer, "gemm_nax_bf16_dense");
 }
@@ -126,12 +124,12 @@ fn the_rotary_table_is_a_weight_the_loader_fills() {
         <half::bf16 as Elem>::IS
     );
     // It lies in the weights' buffer, a table of 8192 rows of 64 two-byte lanes.
-    let (bytes, layers, after, same) = Held::WEIGHTS[Table::WEIGHT];
+    let (bytes, layers, after, same) = Held::TENSORS[Table::TENSOR];
     assert_eq!((bytes, layers), (8192 * 64 * 2, 1));
-    assert_eq!((after, same), (Table::WEIGHT, Table::WEIGHT));
+    assert_eq!((after, same), (Table::TENSOR, Table::TENSOR));
     let at = <Table as Layered<Held>>::AT;
-    assert_eq!(at, Bytes::new(Held::LAID.0[Table::WEIGHT].0));
-    assert!(Held::LAID.0[Table::WEIGHT].0 + bytes <= Held::LAID.1);
+    assert_eq!(at, Bytes::new(Held::LAID.0[Table::TENSOR].0));
+    assert!(Held::LAID.0[Table::TENSOR].0 + bytes <= Held::LAID.1);
     for tokens in [launched::<1, 17>(), launched::<8, 17>()] {
         assert!(tokens.iter().all(|symbol| !symbol.contains("rope_table")));
     }

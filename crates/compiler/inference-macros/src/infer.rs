@@ -119,7 +119,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         &invocation.output,
         |stated: &crate::output::Invocation| &stated.name,
     )?;
-    let (checkpoint, quant, kernels) = (&forward.checkpoint, &forward.quant, &forward.kernels);
+    let (checkpoint, kernels) = (&forward.checkpoint, &forward.kernels);
     if quote!(#kernels).to_string() != {
         let kernels = &output.kernels;
         quote!(#kernels).to_string()
@@ -226,9 +226,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         crate::output::lower(&name.to_string()),
         span = name.span()
     );
+    let runs_at = crate::forward::runs_at(&forward, &of_forward.tying, &quote!(#forward_mod::));
     let bounds = quote! {
-        C: #checkpoint<Elem: #kernels::Real>,
-        Q: #quant::Quant<SchemeDefault = #quant::storage::Dense>,
+        #runs_at
         W: #kernels::Workload,
         D: #kernels::Device,
     };

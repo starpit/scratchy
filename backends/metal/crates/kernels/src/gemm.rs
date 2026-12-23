@@ -22,9 +22,10 @@ const NAX_WIDE_OUTPUTS: u64 = 256;
 scratchy_inference_macros::kernel! {
     gemv in "gemm",
     symbols: {
-        elem(x) = bf16 => gemv_bf16_specialized,
-        elem(x) = f16 => gemv_f16_specialized,
+        (elem(x), elem(w.codes), elem(w.scale)) = (bf16, bf16, none) => gemv_bf16_specialized,
+        (elem(x), elem(w.codes), elem(w.scale)) = (f16, f16, none) => gemv_f16_specialized,
     },
+    stored: { w: weight },
     claims: { y = gemm(x, w) },
     shape: { y = [rows(x), cols(w)] of elem(x) },
     const: {
@@ -32,7 +33,7 @@ scratchy_inference_macros::kernel! {
         GEMM_N = cols(w),
         GEMM_K = cols(x),
     },
-    bind: { output = write y, input = read x, weight = read w },
+    bind: { output = write y, input = read x, weight = read w.codes },
     requires: rows(x) <= GEMV_MAX_ROWS && cols(w) >= GEMV_OUTPUTS,
     grid: [div_ceil(cols(w), GEMV_OUTPUTS), div_ceil(rows(x), GEMV_CHUNK_ROWS), 1] of [256, 1, 1],
 }
@@ -42,8 +43,9 @@ scratchy_inference_macros::kernel! {
     gemm_nax in "quantized_qmm_nax",
     build: crate::launch::Build::PRIMITIVES,
     symbols: {
-        elem(x) = bf16 => gemm_nax_bf16_dense,
+        (elem(x), elem(w.codes), elem(w.scale)) = (bf16, bf16, none) => gemm_nax_bf16_dense,
     },
+    stored: { w: weight },
     claims: { y = gemm(x, w) },
     shape: { y = [rows(x), cols(w)] of elem(x) },
     const: {
@@ -51,7 +53,7 @@ scratchy_inference_macros::kernel! {
         QMM_N: int = cols(w),
         QMM_M: int = rows(x),
     },
-    bind: { y = write y, x = read x, w = read w },
+    bind: { y = write y, x = read x, w = read w.codes },
     requires: !(rows(x) <= GEMV_MAX_ROWS && cols(w) >= GEMV_OUTPUTS)
         && D::NAX
         && rows(x) >= NAX_ROWS
@@ -64,8 +66,9 @@ scratchy_inference_macros::kernel! {
 scratchy_inference_macros::kernel! {
     gemm_blocked in "gemm",
     symbols: {
-        elem(x) = bf16 => gemm_bf16_blocked,
+        (elem(x), elem(w.codes), elem(w.scale)) = (bf16, bf16, none) => gemm_bf16_blocked,
     },
+    stored: { w: weight },
     claims: { y = gemm(x, w) },
     shape: { y = [rows(x), cols(w)] of elem(x) },
     const: {
@@ -73,7 +76,7 @@ scratchy_inference_macros::kernel! {
         GEMM_N = cols(w),
         GEMM_K = cols(x),
     },
-    bind: { output = write y, input = read x, weight = read w },
+    bind: { output = write y, input = read x, weight = read w.codes },
     requires: rows(x) >= BLOCKED_ROWS
         && !(D::NAX && cols(x) % NAX_ROWS == 0 && cols(w) >= NAX_WIDE_OUTPUTS),
     grid: [div_ceil(cols(w), 32), div_ceil(rows(x), 32), 1] of [128, 1, 1],
@@ -83,8 +86,9 @@ scratchy_inference_macros::kernel! {
 scratchy_inference_macros::kernel! {
     gemm_tile in "gemm",
     symbols: {
-        elem(x) = bf16 => gemm_bf16_specialized,
+        (elem(x), elem(w.codes), elem(w.scale)) = (bf16, bf16, none) => gemm_bf16_specialized,
     },
+    stored: { w: weight },
     claims: { y = gemm(x, w) },
     shape: { y = [rows(x), cols(w)] of elem(x) },
     const: {
@@ -92,7 +96,7 @@ scratchy_inference_macros::kernel! {
         GEMM_N = cols(w),
         GEMM_K = cols(x),
     },
-    bind: { output = write y, input = read x, weight = read w },
+    bind: { output = write y, input = read x, weight = read w.codes },
     requires: !(rows(x) <= GEMV_MAX_ROWS && cols(w) >= GEMV_OUTPUTS)
         && rows(x) < BLOCKED_ROWS
         && !(D::NAX && rows(x) >= NAX_ROWS && cols(x) % NAX_ROWS == 0),
@@ -103,8 +107,9 @@ scratchy_inference_macros::kernel! {
 scratchy_inference_macros::kernel! {
     gemm_tile_f16 in "gemm",
     symbols: {
-        elem(x) = f16 => gemm_f16_specialized,
+        (elem(x), elem(w.codes), elem(w.scale)) = (f16, f16, none) => gemm_f16_specialized,
     },
+    stored: { w: weight },
     claims: { y = gemm(x, w) },
     shape: { y = [rows(x), cols(w)] of elem(x) },
     const: {
@@ -112,7 +117,7 @@ scratchy_inference_macros::kernel! {
         GEMM_N = cols(w),
         GEMM_K = cols(x),
     },
-    bind: { output = write y, input = read x, weight = read w },
+    bind: { output = write y, input = read x, weight = read w.codes },
     requires: !(rows(x) <= GEMV_MAX_ROWS && cols(w) >= GEMV_OUTPUTS),
     grid: [div_ceil(cols(w), 8), div_ceil(rows(x), 8), 1] of [32, 1, 1],
 }

@@ -398,6 +398,22 @@ fn add_rmsnorm_claims_a_subtree_and_writes_in_place() {
     assert_eq!(<AddNorm as Kernel>::GRID.lanes(), [1024, 1, 1]);
 }
 
+/// A dense weight's one tensor, as a checkpoint stores it: an output a row.
+struct Codes<W>(std::marker::PhantomData<W>);
+impl<W: Value> Value for Codes<W> {
+    type Elem = W::Elem;
+    const ROWS: metal::Rows = metal::Rows::new(W::COLS.get());
+    const COLS: metal::Cols = metal::Cols::new(W::ROWS.get());
+}
+
+/// A tensor a weight's storage does not state: a dense weight's scale, and its offset.
+struct Absent;
+impl Value for Absent {
+    type Elem = metal::Unstated;
+    const ROWS: metal::Rows = metal::Rows::new(0);
+    const COLS: metal::Cols = metal::Cols::new(0);
+}
+
 /// `q_proj`, as its arch states it: `[hidden_size, heads * head_dim]`, of the checkpoint's element.
 struct QProj;
 impl Value for QProj {
@@ -418,7 +434,7 @@ impl Value for Prompt {
 /// outputs: one token through `q_proj` is `[1, 576]`.
 #[test]
 fn a_gemm_writes_its_rows_by_the_weights_outputs() {
-    type Y = GemvY<Hidden, QProj>;
+    type Y = GemvY<Hidden, QProj, Codes<QProj>, Absent, Absent>;
     assert_eq!(<Y as Value>::ROWS.get(), 1);
     assert_eq!(<Y as Value>::COLS.get(), 576);
 }
@@ -426,7 +442,15 @@ fn a_gemm_writes_its_rows_by_the_weights_outputs() {
 /// One token: the matrix-vector kernel claims it, 144 threadgroups of four outputs.
 #[test]
 fn one_row_runs_the_gemv() {
-    type Use = Gemv<Hidden, QProj, GemvY<Hidden, QProj>, D>;
+    type Use = Gemv<
+        Hidden,
+        QProj,
+        Codes<QProj>,
+        Absent,
+        Absent,
+        GemvY<Hidden, QProj, Codes<QProj>, Absent, Absent>,
+        D,
+    >;
     baked::<Use>();
     assert_eq!(
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
@@ -456,20 +480,28 @@ impl<const ROWS: u64> Value for F16Rows<ROWS> {
     const COLS: metal::Cols = metal::Cols::new(C::HIDDEN_SIZE);
 }
 
+/// `q_proj` held in f16, the element an f16 step's matmul reads its weight in.
+struct QProjF16;
+impl Value for QProjF16 {
+    type Elem = half::f16;
+    const ROWS: metal::Rows = <QProj as Value>::ROWS;
+    const COLS: metal::Cols = <QProj as Value>::COLS;
+}
+
 /// Exactly one of the matmul's bodies claims a use, by its rows, its widths, its element and
 /// the chip. One token is the matrix-vector kernel's on any chip, in either element. A 512-row
 /// prefill of a 576-wide bf16 matmul is the matrix unit's where the chip has one (576 is nine
 /// tiles of 64), and the blocked body's where it has none; in f16 it is the one f16 body's. A
-/// body with no symbol for a use's element does not claim it.
+/// body with no symbol for a use's elements does not claim it.
 const _: () = {
-    type Out<X> = GemvY<X, QProj>;
-    const fn claims<X: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 5] {
+    type Out<X, W> = GemvY<X, W, Codes<W>, Absent, Absent>;
+    const fn claims<X: Value, W: Value, G: scratchy_target_metal_kernels::Device>() -> [bool; 5] {
         [
-            <Gemv<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
-            <GemmNax<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
-            <GemmBlocked<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
-            <GemmTile<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
-            <GemmTileF16<X, QProj, Out<X>, G> as Kernel>::REQUIRES,
+            <Gemv<X, W, Codes<W>, Absent, Absent, Out<X, W>, G> as Kernel>::REQUIRES,
+            <GemmNax<X, W, Codes<W>, Absent, Absent, Out<X, W>, G> as Kernel>::REQUIRES,
+            <GemmBlocked<X, W, Codes<W>, Absent, Absent, Out<X, W>, G> as Kernel>::REQUIRES,
+            <GemmTile<X, W, Codes<W>, Absent, Absent, Out<X, W>, G> as Kernel>::REQUIRES,
+            <GemmTileF16<X, W, Codes<W>, Absent, Absent, Out<X, W>, G> as Kernel>::REQUIRES,
         ]
     }
     const fn only(claims: [bool; 5], which: usize) -> bool {
@@ -482,22 +514,49 @@ const _: () = {
         }
         true
     }
-    assert!(only(claims::<Hidden, AppleGpu<17, false>>(), 0));
-    assert!(only(claims::<Hidden, AppleGpu<16, false>>(), 0));
-    assert!(only(claims::<Prompt, AppleGpu<17, false>>(), 1));
-    assert!(only(claims::<Prompt, AppleGpu<16, false>>(), 2));
-    assert!(only(claims::<Rows8<576, Act>, AppleGpu<17, false>>(), 0));
-    assert!(only(claims::<F16Rows<1>, AppleGpu<17, false>>(), 0));
-    assert!(only(claims::<F16Rows<512>, AppleGpu<17, false>>(), 4));
-    assert!(only(claims::<F16Rows<512>, AppleGpu<16, false>>(), 4));
-    // A use no body states a symbol for has no symbol and no claim.
-    assert!(!<GemmTileF16<Prompt, QProj, Out<Prompt>, D>>::PICKED.1);
+    const fn none(claims: [bool; 5]) -> bool {
+        only(claims, 5)
+    }
+    assert!(only(claims::<Hidden, QProj, AppleGpu<17, false>>(), 0));
+    assert!(only(claims::<Hidden, QProj, AppleGpu<16, false>>(), 0));
+    assert!(only(claims::<Prompt, QProj, AppleGpu<17, false>>(), 1));
+    assert!(only(claims::<Prompt, QProj, AppleGpu<16, false>>(), 2));
+    assert!(only(
+        claims::<Rows8<576, Act>, QProj, AppleGpu<17, false>>(),
+        0
+    ));
+    assert!(only(
+        claims::<F16Rows<1>, QProjF16, AppleGpu<17, false>>(),
+        0
+    ));
+    assert!(only(
+        claims::<F16Rows<512>, QProjF16, AppleGpu<17, false>>(),
+        4
+    ));
+    assert!(only(
+        claims::<F16Rows<512>, QProjF16, AppleGpu<16, false>>(),
+        4
+    ));
+    // A use no body states a symbol for has no symbol and no claim: a dense matmul reads its
+    // weight in its activations' element.
+    assert!(none(claims::<F16Rows<1>, QProj, AppleGpu<17, false>>()));
+    assert!(none(claims::<Prompt, QProjF16, AppleGpu<17, false>>()));
+    type Stray = GemmTileF16<Prompt, QProj, Codes<QProj>, Absent, Absent, Out<Prompt, QProj>, D>;
+    assert!(!<Stray>::PICKED.1);
 };
 
 /// The matrix unit's body reads its dimensions as signed counts, K then N then M.
 #[test]
 fn the_matrix_units_gemm_states_signed_dimensions() {
-    type Use = GemmNax<Prompt, QProj, GemvY<Prompt, QProj>, D>;
+    type Use = GemmNax<
+        Prompt,
+        QProj,
+        Codes<QProj>,
+        Absent,
+        Absent,
+        GemvY<Prompt, QProj, Codes<QProj>, Absent, Absent>,
+        D,
+    >;
     baked::<Use>();
     assert_eq!(<Use as Kernel>::KEY.build, metal::launch::Build::PRIMITIVES);
     assert_eq!(
@@ -540,14 +599,14 @@ impl Value for Mlp {
 #[test]
 fn embed_gathers_the_tables_rows() {
     type Ids = Weave<Step<1, 1, 128>>;
-    type Y = EmbedY<Ids, Table>;
+    type Y = EmbedY<Ids, Table, Table, Absent, Absent>;
     assert_eq!(
         (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
         (1, 576)
     );
-    type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table>;
+    type Wide = EmbedY<Weave<Step<64, 1, 128>>, Table, Table, Absent, Absent>;
     assert_eq!(<Wide as Value>::ROWS.get(), 64);
-    type Use = Embed<Ids, Table, Y, D>;
+    type Use = Embed<Ids, Table, Table, Absent, Absent, Y, D>;
     baked::<Use>();
     assert_eq!(
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
@@ -601,12 +660,34 @@ impl Value for MlpProj {
 /// of four outputs, reading `gate_proj` and `up_proj` as one buffer.
 #[test]
 fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
-    type Y = GateUpRowY<Hidden, MlpProj, MlpProj>;
+    type Y = GateUpRowY<
+        Hidden,
+        MlpProj,
+        MlpProj,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+    >;
     assert_eq!(
         (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
         (1, 1536)
     );
-    type Use = GateUpRow<Hidden, MlpProj, MlpProj, Y, D>;
+    type Use = GateUpRow<
+        Hidden,
+        MlpProj,
+        MlpProj,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Y,
+        D,
+    >;
     baked::<Use>();
     assert_eq!(
         (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
@@ -642,8 +723,30 @@ fn one_rows_gated_mlp_is_one_kernel_over_both_weights() {
 /// two bodies claims a use.
 #[test]
 fn a_prefills_gated_mlp_runs_the_tiles() {
-    type Y = GateUpRowY<Prompt, MlpProj, MlpProj>;
-    type Use = GateUpTile<Prompt, MlpProj, MlpProj, Y, D>;
+    type Y = GateUpRowY<
+        Prompt,
+        MlpProj,
+        MlpProj,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+    >;
+    type Use = GateUpTile<
+        Prompt,
+        MlpProj,
+        MlpProj,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Codes<MlpProj>,
+        Absent,
+        Absent,
+        Y,
+        D,
+    >;
     baked::<Use>();
     assert_eq!(
         <Use as Kernel>::KEY.symbol,
@@ -658,10 +761,62 @@ fn a_prefills_gated_mlp_runs_the_tiles() {
     );
     const {
         assert!(<Use as Kernel>::REQUIRES);
-        assert!(!<GateUpRow<Prompt, MlpProj, MlpProj, Y, D> as Kernel>::REQUIRES);
-        type One = GateUpRowY<Hidden, MlpProj, MlpProj>;
-        assert!(<GateUpRow<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
-        assert!(!<GateUpTile<Hidden, MlpProj, MlpProj, One, D> as Kernel>::REQUIRES);
+        assert!(
+            !<GateUpRow<
+                Prompt,
+                MlpProj,
+                MlpProj,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                Y,
+                D,
+            > as Kernel>::REQUIRES
+        );
+        type One = GateUpRowY<
+            Hidden,
+            MlpProj,
+            MlpProj,
+            Codes<MlpProj>,
+            Absent,
+            Absent,
+            Codes<MlpProj>,
+            Absent,
+            Absent,
+        >;
+        assert!(
+            <GateUpRow<
+                Hidden,
+                MlpProj,
+                MlpProj,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                One,
+                D,
+            > as Kernel>::REQUIRES
+        );
+        assert!(
+            !<GateUpTile<
+                Hidden,
+                MlpProj,
+                MlpProj,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                Codes<MlpProj>,
+                Absent,
+                Absent,
+                One,
+                D,
+            > as Kernel>::REQUIRES
+        );
     };
 }
 

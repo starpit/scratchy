@@ -34,11 +34,25 @@
 //! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
 //!   whose element it has; `of f32` (or `u32`, `i8`) states the element itself. A value with
 //!   none has the shape and element of its op's first argument.
+//! - **`stored`**, optional: `w: weight` says the operand `w` is a weight a checkpoint stores,
+//!   and how its storage is read, in the words a quant preset's scheme states storage by. A
+//!   `weight` (a matmul's) or a `table` (an embedding's) is stored as its scheme's tensors,
+//!   and the kernel reads it by them: `read w.codes`, `elem(w.scale)`, `rows(w.scale)`,
+//!   `cols(w.codes)`, each tensor (`codes`, `scale`, `offset`) a value the use hands it after
+//!   the claim's own (`WCodes`, `WScale`, `WOffset`). `w` itself stays the weight as its arch
+//!   states it, so `cols(w)` is its outputs however it is stored. A tensor a storage does not
+//!   state has the element `none`, and no buffer may bind it. A `norm_gain` is read whole, as
+//!   `w`, at the element the checkpoint states its gains in. Every kernel that reads a weight
+//!   says the same of it.
 //! - **`symbols`** picks the symbol by the elements of the operands named on the left; the
-//!   elements on the right are `f16`, `bf16` (`half`'s), `f32`, `u32`, `i32`, `i8` or `u8`. A
-//!   source that states a symbol per count picks by it too: `(elem(q), kv.keys[1]) = (bf16, 64)
-//!   => …_bd64` is the symbol at a head of 64. A use no line states has no symbol, and the
-//!   kernel does not claim it.
+//!   elements on the right are `f16`, `bf16` (`half`'s), `f32`, `u32`, `i32`, `i8` or `u8`, or
+//!   `none`, the element of a tensor its weight's storage does not state. A source that states
+//!   a symbol per count picks by it too: `(elem(q), kv.keys[1]) = (bf16, 64) => …_bd64` is the
+//!   symbol at a head of 64. Where the source instantiates its symbols by a pattern, a line
+//!   states the pattern once: `(elem(x), elem(w.scale), GROUP) = (f16 | bf16, f16 | bf16,
+//!   32 | 64 | 128) => "qmv_{}_s_{}_gs_{}"` is every choice of the alternatives, each `{}` the
+//!   choice at its place. A use no line states has no symbol, and the kernel does not claim
+//!   it.
 //! - **`const`** lists the constants of the kernel's source, each under the name the source
 //!   reads it by. A float literal, a scalar operand, `float(n)` or arithmetic on one of them is
 //!   a float constant; `true` or `false` is a boolean; anything else is an unsigned integer.
@@ -176,10 +190,110 @@ fn parse_states(input: ParseStream) -> Result<Vec<StateOf>> {
 }
 
 struct Symbols {
-    /// The operands whose elements pick the symbol.
-    of: Vec<Ident>,
-    /// Each arm: an element's name for each, then the symbol.
-    arms: Vec<(Vec<Ident>, Ident)>,
+    /// What picks the symbol: operands' elements, and counts of the use.
+    of: Vec<Picker>,
+    /// Each arm: an element's name or a count for each, then the symbol.
+    arms: Vec<(Vec<Pick>, String)>,
+}
+
+/// What a symbol is picked by: the element of an operand, or a count of the use.
+enum Picker {
+    Elem(Ident),
+    Count(Expr),
+}
+
+/// What an arm states for one picker: an element's name, or a count.
+#[derive(Clone)]
+enum Pick {
+    Elem(Ident),
+    Count(syn::LitInt),
+}
+
+impl Pick {
+    /// As a symbol's template spells it.
+    fn spelled(&self) -> String {
+        match self {
+            Self::Elem(elem) => elem.to_string(),
+            Self::Count(count) => count.base10_digits().to_string(),
+        }
+    }
+}
+
+/// What `stored` says an operand is, in the words a quant's scheme has for it: a weight its
+/// scheme stores, a table the forward gathers, or a norm's gain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kept {
+    Weight,
+    Table,
+    NormGain,
+}
+
+impl Kept {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Weight => "weight",
+            Self::Table => "table",
+            Self::NormGain => "norm_gain",
+        }
+    }
+
+    /// Whether it is stored as its scheme's tensors, which a kernel reads by their roles.
+    pub(crate) fn by_role(self) -> bool {
+        matches!(self, Self::Weight | Self::Table)
+    }
+}
+
+/// The roles of the tensors a weight is stored as, by which a kernel reads them: `w.codes`.
+pub(crate) fn roles() -> impl Iterator<Item = &'static str> {
+    (crate::quant::Role::OF_WEIGHT.into_iter()).map(crate::quant::Role::key)
+}
+
+/// The operand a tensor of a stored operand is: `w.codes` is `w_codes`.
+fn role_operand(of: &Ident, role: &Ident) -> Ident {
+    format_ident!("{of}_{role}", span = role.span())
+}
+
+/// The operand a value is named by: `x`, or `w.codes`, a tensor of a stored one.
+fn value_ref(e: &Expr) -> Option<Ident> {
+    match e {
+        Expr::Path(p) => p.path.get_ident().cloned(),
+        Expr::Field(read) => match (&*read.base, &read.member) {
+            (Expr::Path(base), syn::Member::Named(role)) => {
+                Some(role_operand(base.path.get_ident()?, role))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_stored(input: ParseStream) -> Result<Vec<(Ident, Kept)>> {
+    let mut stored: Vec<(Ident, Kept)> = Vec::new();
+    while !input.is_empty() {
+        let operand: Ident = input.parse()?;
+        if stored.iter().any(|(seen, _)| *seen == operand) {
+            return Err(Error::new(
+                operand.span(),
+                format!("`{operand}` is stated twice"),
+            ));
+        }
+        input.parse::<Token![:]>()?;
+        let kind: Ident = input.parse()?;
+        let kind = [Kept::Weight, Kept::Table, Kept::NormGain]
+            .into_iter()
+            .find(|kept| kind == kept.name())
+            .ok_or_else(|| {
+                Error::new(
+                    kind.span(),
+                    "an operand is stored as a `weight`, a `table` or a `norm_gain`",
+                )
+            })?;
+        stored.push((operand, kind));
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
+    }
+    Ok(stored)
 }
 
 /// An op of the claimed subtree, over operands and nested ops.
@@ -318,6 +432,11 @@ pub(crate) struct Decl {
     /// The fields it reads of its scalar operands, `scaling.factor`: the operand each is, the
     /// operand it is a field of, and the field.
     fields: Vec<(Ident, Ident, Ident)>,
+    /// What it says each operand it reads as a stored weight is.
+    stored: Vec<(Ident, Kept)>,
+    /// The tensors of its stored operands, `w.codes`: the operand each is, the operand it is a
+    /// tensor of, and its role. Each is a value the use hands it, after the claim's.
+    roles: Vec<(Ident, Ident, Ident)>,
     requires: Option<Expr>,
     /// The shapes it states of the values it writes.
     shapes: Vec<Shape>,
@@ -489,16 +608,16 @@ fn parse_constants(body: ParseStream) -> Result<Vec<Const>> {
     Ok(found)
 }
 
-/// `elem(x)` → `x`.
+/// `elem(x)` → `x`, and `elem(w.scale)` → the operand that tensor of `w` is.
 fn elem_of(e: &Expr) -> Result<Ident> {
     if let Expr::Call(call) = e
         && let Expr::Path(func) = &*call.func
         && func.path.is_ident("elem")
-        && let Some(Expr::Path(arg)) = call.args.first()
+        && let Some(arg) = call.args.first()
         && call.args.len() == 1
-        && let Some(operand) = arg.path.get_ident()
+        && let Some(operand) = value_ref(arg)
     {
-        return Ok(operand.clone());
+        return Ok(operand);
     }
     Err(Error::new_spanned(e, "expected `elem(<operand>)`"))
 }
@@ -511,9 +630,14 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
     let mut stated: Option<String> = None;
     while !input.is_empty() {
         let lhs: Expr = input.parse()?;
-        let of: Vec<Ident> = match &lhs {
-            Expr::Tuple(t) => t.elems.iter().map(elem_of).collect::<Result<_>>()?,
-            other => vec![elem_of(other)?],
+        // `elem(x)` picks by an operand's element; any other expression is a count of the use.
+        let picker = |e: &Expr| match elem_of(e) {
+            Ok(operand) => Picker::Elem(operand),
+            Err(_) => Picker::Count(e.clone()),
+        };
+        let of: Vec<Picker> = match &lhs {
+            Expr::Tuple(t) => t.elems.iter().map(picker).collect(),
+            other => vec![picker(other)],
         };
         let spelled = quote!(#lhs).to_string();
         match &stated {
@@ -524,34 +648,129 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
             Some(first) if *first != spelled => {
                 return Err(Error::new_spanned(
                     &lhs,
-                    "every arm picks by the same elements",
+                    "every arm picks by the same elements and counts",
                 ));
             }
             Some(_) => {}
         }
         input.parse::<Token![=]>()?;
-        let picks: Vec<Ident> = if input.peek(syn::token::Paren) {
+        // What an arm states for each picker: one, or several with `|` between them, which is
+        // an arm for each.
+        let one = |input: ParseStream| -> Result<Vec<Pick>> {
+            let mut any = Vec::new();
+            loop {
+                any.push(match input.peek(syn::LitInt) {
+                    true => Pick::Count(input.parse()?),
+                    false => Pick::Elem(input.parse()?),
+                });
+                if !input.peek(Token![|]) {
+                    return Ok(any);
+                }
+                input.parse::<Token![|]>()?;
+            }
+        };
+        let picks: Vec<Vec<Pick>> = if input.peek(syn::token::Paren) {
             let inner;
             parenthesized!(inner in input);
-            Punctuated::<Ident, Token![,]>::parse_terminated(&inner)?
-                .into_iter()
-                .collect()
+            let mut picks = Vec::new();
+            while !inner.is_empty() {
+                picks.push(one(&inner)?);
+                if !inner.is_empty() {
+                    inner.parse::<Token![,]>()?;
+                }
+            }
+            picks
         } else {
-            vec![input.parse()?]
+            vec![one(input)?]
         };
         if picks.len() != symbols.of.len() {
             return Err(Error::new_spanned(
                 &lhs,
-                "an arm states an element for each `elem(..)`",
+                "an arm states an element for each `elem(..)` and a count for each count",
             ));
         }
+        for (picker, any) in symbols.of.iter().zip(&picks) {
+            let agree = any.iter().all(|pick| {
+                matches!(
+                    (picker, pick),
+                    (Picker::Elem(_), Pick::Elem(_)) | (Picker::Count(_), Pick::Count(_))
+                )
+            });
+            if !agree {
+                return Err(Error::new_spanned(
+                    &lhs,
+                    "an arm states an element for each `elem(..)` and a count for each count",
+                ));
+            }
+        }
         input.parse::<Token![=>]>()?;
-        symbols.arms.push((picks, input.parse()?));
+        // The symbol, or a template of it: each `{}` is what the arm states for the next
+        // picker, as the arm spells it.
+        let named = match input.peek(LitStr) {
+            true => Named::Template(input.parse()?),
+            false => Named::Outright(input.parse()?),
+        };
+        symbols_arm(&mut symbols, &picks, &named)?;
         if !input.is_empty() {
             input.parse::<Token![,]>()?;
         }
     }
     Ok(symbols)
+}
+
+/// What a line of `symbols` names: a symbol, or the pattern of several.
+enum Named {
+    Outright(Ident),
+    Template(LitStr),
+}
+
+/// The arms one line of `symbols` states: one for each choice of what it states for each
+/// picker. A symbol named outright is the symbol of every choice, so it states one choice; a
+/// template spells each choice into its `{}`s, in the pickers' order.
+fn symbols_arm(symbols: &mut Symbols, picks: &[Vec<Pick>], named: &Named) -> Result<()> {
+    let mut choices: Vec<Vec<Pick>> = vec![Vec::new()];
+    for any in picks {
+        choices = (choices.iter())
+            .flat_map(|chosen| {
+                any.iter().map(move |pick| {
+                    let mut chosen = chosen.clone();
+                    chosen.push(pick.clone());
+                    chosen
+                })
+            })
+            .collect();
+    }
+    let template = match named {
+        Named::Outright(symbol) if choices.len() == 1 => {
+            symbols.arms.push((choices.remove(0), symbol.to_string()));
+            return Ok(());
+        }
+        Named::Outright(symbol) => {
+            return Err(Error::new(
+                symbol.span(),
+                "a symbol named outright is one choice's: several choices have a template, \
+                 `\"name_{}_of_{}\"`",
+            ));
+        }
+        Named::Template(template) => template,
+    };
+    let spelling = template.value();
+    let parts: Vec<&str> = spelling.split("{}").collect();
+    if parts.len() != picks.len() + 1 {
+        return Err(Error::new(
+            template.span(),
+            "a template has one `{}` for each picker, in their order",
+        ));
+    }
+    for chosen in choices {
+        let mut spelled = parts[0].to_string();
+        for (pick, part) in chosen.iter().zip(&parts[1..]) {
+            spelled.push_str(&pick.spelled());
+            spelled.push_str(part);
+        }
+        symbols.arms.push((chosen, spelled));
+    }
+    Ok(())
 }
 
 /// An argument: a name, or a nested `op(…)`.
@@ -701,7 +920,7 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
             }
             false => None,
         };
-        if store.is_some() && (input.peek(Token![in]) || input.peek(Token![+])) {
+        if store.is_some() && input.peek(Token![in]) {
             return Err(Error::new(
                 operand.span(),
                 "a state's buffer is bound `read s.part.buffer` or `write s.part.buffer`, or by \
@@ -744,12 +963,21 @@ fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
                 ));
             };
             let role = Role::ReadAfter(before.clone());
+            let operand: Ident = input.parse()?;
+            // `+ w.codes`: a tensor of a stored operand.
+            let store = match input.peek(Token![.]) {
+                true => {
+                    input.parse::<Token![.]>()?;
+                    Some((input.parse()?, None))
+                }
+                false => None,
+            };
             binds.push(Bind {
                 buffer: buffer.clone(),
                 index,
                 role,
-                operand: input.parse()?,
-                store: None,
+                operand,
+                store,
             });
         }
         if !input.is_empty() {
@@ -768,6 +996,7 @@ impl Parse for Decl {
 
         let (mut claim, mut requires, mut shapes, mut scratch) = (None, None, None, None);
         let mut states = None;
+        let mut stored = None;
         let mut fills: Option<Fills> = None;
         let mut first = StageParts::default();
         let mut then: Vec<(Ident, LitStr, StageParts)> = Vec::new();
@@ -797,6 +1026,12 @@ impl Parse for Decl {
                         let body;
                         braced!(body in input);
                         states = Some(parse_states(&body)?);
+                    }
+                    "stored" => {
+                        twice(stored.is_some())?;
+                        let body;
+                        braced!(body in input);
+                        stored = Some(parse_stored(&body)?);
                     }
                     "requires" => {
                         twice(requires.is_some())?;
@@ -871,8 +1106,8 @@ impl Parse for Decl {
                         return Err(Error::new(
                             key.span(),
                             format!(
-                                "`{key}` is not part of a kernel: symbols, claims, state, shape, \
-                                 scratch, const, bind, requires, grid, then, fills"
+                                "`{key}` is not part of a kernel: symbols, claims, state, stored, \
+                                 shape, scratch, const, bind, requires, grid, then, fills"
                             ),
                         ));
                     }
@@ -984,10 +1219,93 @@ impl Parse for Decl {
                 .iter()
                 .map(|(own, _, _)| (own.clone(), Operand::Scalar)),
         );
+        // What is stored is a value of the claim, and one stored as its scheme's tensors is
+        // read by them: each is a value the use hands it too.
+        let stored = stored.unwrap_or_default();
+        let mut roles: Vec<(Ident, Ident, Ident)> = Vec::new();
+        for (operand, kind) in &stored {
+            let value = (operands.iter()).any(|(o, k)| o == operand && *k == Operand::Value);
+            if !value || fills.is_some() {
+                return Err(Error::new(
+                    operand.span(),
+                    format!("`{operand}` is no value the kernel reads"),
+                ));
+            }
+            if kind.by_role() {
+                for role in self::roles() {
+                    let role = Ident::new(role, operand.span());
+                    roles.push((role_operand(operand, &role), operand.clone(), role));
+                }
+            }
+        }
+        operands.extend(
+            roles
+                .iter()
+                .map(|(own, _, _)| (own.clone(), Operand::Value)),
+        );
+        // A buffer that binds `w.codes` binds that tensor of `w`, where `w` is no state.
+        for stage in &mut stages {
+            let mut renamed: Option<Ident> = None;
+            for bind in &mut stage.binds {
+                if let (Role::ReadAfter(before), Some(to)) = (&mut bind.role, renamed.take()) {
+                    *before = to;
+                }
+                let of_state = (states.iter())
+                    .any(|s| s.operand == bind.operand || s.next.as_ref() == Some(&bind.operand));
+                match (&bind.store, of_state) {
+                    (Some((role, None)), false) => {
+                        let own = role_operand(&bind.operand, role);
+                        if !roles.iter().any(|(seen, _, _)| *seen == own) {
+                            return Err(Error::new(
+                                role.span(),
+                                format!(
+                                    "`{}.{role}` is a tensor of a stored operand: `stored` \
+                                     says `{}` is a `weight` or a `table`, and its tensors are \
+                                     its `codes`, its `scale` and its `offset`",
+                                    bind.operand, bind.operand
+                                ),
+                            ));
+                        }
+                        (bind.operand, bind.store) = (own.clone(), None);
+                        renamed = Some(own);
+                    }
+                    (Some(_), false) => {
+                        return Err(Error::new(
+                            bind.operand.span(),
+                            format!("`{}` is no state of the kernel", bind.operand),
+                        ));
+                    }
+                    (Some(_), true) if matches!(bind.role, Role::ReadAfter(_)) => {
+                        return Err(Error::new(
+                            bind.operand.span(),
+                            "only values are read from one buffer, one directly after another",
+                        ));
+                    }
+                    (None, _) => {
+                        // What is stored as its scheme's tensors has no buffer of its own.
+                        let by_role = (stored.iter())
+                            .any(|(operand, kind)| *operand == bind.operand && kind.by_role());
+                        if by_role {
+                            return Err(Error::new(
+                                bind.operand.span(),
+                                format!(
+                                    "`{}` is stored as its scheme's tensors: a buffer binds \
+                                     one, `read {}.codes`",
+                                    bind.operand, bind.operand
+                                ),
+                            ));
+                        }
+                    }
+                    (Some(_), true) => {}
+                }
+            }
+        }
         Ok(Self {
             library,
             operands,
             fields,
+            stored,
+            roles,
             claim,
             requires,
             shapes,
@@ -1075,6 +1393,16 @@ fn param(operand: &Ident) -> Ident {
 /// What a use hands a kernel for an operand it reads.
 pub(crate) enum Reads {
     Value,
+    /// A value `stored` says is a weight of this kind. One stored as its scheme's tensors lies
+    /// nowhere of its own: the kernel reads its tensors.
+    Kept(Kept),
+    /// The tensor of the stored operand `of` in the role `role`, and whether a launch binds it:
+    /// one no launch binds lies nowhere the kernel is told.
+    Role {
+        of: String,
+        role: String,
+        bound: bool,
+    },
     Scalar,
     /// The field `field` of the scalar operand `of`: the fact of that name of what `of` is.
     Field {
@@ -1094,8 +1422,18 @@ impl Decl {
         (self.operands.iter())
             .map(|(name, kind)| {
                 let field = self.fields.iter().find(|(own, _, _)| own == name);
+                let kept = self.stored.iter().find(|(operand, _)| operand == name);
+                let role = self.roles.iter().find(|(own, _, _)| own == name);
                 let reads = match kind {
-                    Operand::Value => Reads::Value,
+                    Operand::Value => match (kept, role) {
+                        (Some((_, kept)), _) => Reads::Kept(*kept),
+                        (None, Some((_, of, role))) => Reads::Role {
+                            of: of.to_string(),
+                            role: role.to_string(),
+                            bound: self.placed(name),
+                        },
+                        (None, None) => Reads::Value,
+                    },
                     Operand::Scalar => match field {
                         Some((_, of, field)) => Reads::Field {
                             of: of.to_string(),
@@ -1190,6 +1528,18 @@ impl Decl {
             .collect()
     }
 
+    /// Whether a value operand lies where the kernel is told: every one but an operand stored
+    /// as its scheme's tensors, which has no buffer of its own, and a tensor of one that no
+    /// launch binds.
+    fn placed(&self, operand: &Ident) -> bool {
+        let by_role = (self.stored.iter()).any(|(o, kind)| o == operand && kind.by_role());
+        let role = self.roles.iter().any(|(own, _, _)| own == operand);
+        let bound = (self.stages.iter())
+            .flat_map(|stage| &stage.binds)
+            .any(|bind| bind.store.is_none() && bind.operand == *operand);
+        !by_role && (!role || bound)
+    }
+
     /// The type of where its operands lie: what its function takes.
     pub(crate) fn lies_ident(&self) -> Ident {
         format_ident!("{}Lies", self.type_ident())
@@ -1202,6 +1552,7 @@ impl Decl {
         let mut fields = Vec::new();
         for (operand, kind) in self.all() {
             match kind {
+                Operand::Value if !self.placed(operand) => {}
                 Operand::Value => fields.push(operand.clone()),
                 Operand::Scalar => {}
                 Operand::State => {
@@ -1457,10 +1808,8 @@ impl Decl {
                 };
                 let args: Vec<&Expr> = call.args.iter().collect();
                 match (func.to_string().as_str(), args.as_slice()) {
-                    (extent @ ("rows" | "cols"), [Expr::Path(v)])
-                        if v.path.get_ident().is_some() =>
-                    {
-                        let ty = self.value(&v.path.segments[0].ident)?;
+                    (extent @ ("rows" | "cols"), [v]) if value_ref(v).is_some() => {
+                        let ty = self.value(&value_ref(v).expect("it names a value"))?;
                         let extent = format_ident!("{}", extent.to_uppercase());
                         Ok(quote!(<#ty as crate::Value>::#extent.get()))
                     }
@@ -1610,9 +1959,11 @@ pub(crate) fn elem_type(elem: &Ident) -> Result<TokenStream> {
         "i32" => Ok(i32),
         "i8" => Ok(i8),
         "u8" => Ok(u8),
+        // What a tensor is of that its weight's storage does not state.
+        "none" => Ok(quote!(crate::Unstated)),
         _ => Err(Error::new(
             elem.span(),
-            "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`",
+            "an element is `f16`, `bf16`, `f32`, `u32`, `i32`, `i8` or `u8`, or `none`",
         )),
     }
 }
@@ -1685,19 +2036,32 @@ fn expand_stage(
     // first arm whose elements are the use's. A use at elements no arm states is one the
     // kernel does not take.
     let picked = (stage.symbols.of.iter())
-        .map(|operand| {
-            let ty = decl.value(operand)?;
-            Ok(quote!(<<#ty as crate::Value>::Elem as crate::Elem>::IS))
+        .map(|picker| match picker {
+            Picker::Elem(operand) => {
+                let ty = decl.value(operand)?;
+                Ok(quote!(<<#ty as crate::Value>::Elem as crate::Elem>::IS))
+            }
+            Picker::Count(count) => {
+                let count = decl.expr(stage, count)?;
+                Ok(quote!((#count)))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let mut arms = Vec::new();
     for (picks, symbol) in &stage.symbols.arms {
-        let elems = picks.iter().map(elem_type).collect::<Result<Vec<_>>>()?;
-        let symbol = symbol.to_string();
-        arms.push(match elems.is_empty() {
+        let stated = (picks.iter())
+            .map(|pick| match pick {
+                Pick::Elem(elem) => {
+                    let elem = elem_type(elem)?;
+                    Ok(quote!(<#elem as crate::Elem>::IS))
+                }
+                Pick::Count(count) => Ok(quote!(#count)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        arms.push(match stated.is_empty() {
             true => quote!({ (#symbol, true) }),
             false => quote! {
-                if #(#picked == <#elems as crate::Elem>::IS)&&* { (#symbol, true) } else
+                if #(#picked == #stated)&&* { (#symbol, true) } else
             },
         });
     }
@@ -2016,7 +2380,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         })
         .collect();
     for (operand, kind) in decl.all() {
-        if kind == Operand::Value && !bound.contains(&operand) {
+        let by_role = (decl.stored.iter()).any(|(o, kind)| o == operand && kind.by_role())
+            || decl.roles.iter().any(|(own, _, _)| own == operand);
+        if kind == Operand::Value && !bound.contains(&operand) && !by_role {
             return Err(Error::new(
                 operand.span(),
                 format!("no buffer binds `{operand}`"),
@@ -2125,6 +2491,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let (mut taken, mut woven) = (Vec::new(), Vec::new());
     for (operand, kind) in decl.all() {
         match kind {
+            Operand::Value if !decl.placed(operand) => {}
             Operand::Value => {
                 let doc = format!("Where `{operand}` lies.");
                 taken.push(quote!(#[doc = #doc] pub #operand: crate::launch::Address));
@@ -2310,8 +2677,8 @@ fn shape_expr(
             };
             let args: Vec<&Expr> = call.args.iter().collect();
             match (func.to_string().as_str(), args.as_slice()) {
-                (extent @ ("rows" | "cols"), [Expr::Path(v)]) if v.path.get_ident().is_some() => {
-                    let of = shaped(&v.path.segments[0].ident)?;
+                (extent @ ("rows" | "cols"), [v]) if value_ref(v).is_some() => {
+                    let of = shaped(&value_ref(v).expect("it names a value"))?;
                     let extent = format_ident!("{}", extent.to_uppercase());
                     Ok(quote!(<#of as crate::Value>::#extent.get()))
                 }
@@ -2400,6 +2767,113 @@ mod tests {
             spell(&found[1].claim[0].writes, &found[1].claim[0].op),
             "y = silu(x)"
         );
+    }
+
+    /// A weight a checkpoint stores is read by its storage's tensors: each is a value the use
+    /// hands the kernel after the claim's own, and a buffer binds one of them, never the weight.
+    #[test]
+    fn a_stored_weight_is_read_by_its_tensors() {
+        let stated = |bind: &str| {
+            let source = format!(
+                r#"kernel! {{
+                    qmv in "lib",
+                    symbols: {{ (elem(x), elem(w.scale)) = (bf16, f16) => qmv_bf16_s_f16 }},
+                    stored: {{ w: weight }},
+                    claims: {{ y = gemm(x, w) }},
+                    shape: {{ y = [rows(x), cols(w)] of elem(x) }},
+                    const: {{ K = cols(x), N = cols(w), WORDS = cols(w.codes) }},
+                    bind: {{ {bind}, x = read x, y = write y }},
+                    grid: [cols(w), 1, 1] of [32, 1, 1],
+                }}"#
+            );
+            declared(&source)
+        };
+        let found = stated("w = read w.codes, scales = read w.scale, biases = read w.offset")
+            .expect("a weight read by its tensors parses");
+        let read: Vec<String> = found[0]
+            .operands
+            .iter()
+            .map(|(o, _)| o.to_string())
+            .collect();
+        assert_eq!(read, ["x", "w", "w_codes", "w_scale", "w_offset"]);
+        let emitted = expand(
+            "qmv in \"lib\",
+            symbols: { (elem(x), elem(w.scale)) = (bf16, f16) => qmv_bf16_s_f16 },
+            stored: { w: weight },
+            claims: { y = gemm(x, w) },
+            shape: { y = [rows(x), cols(w)] of elem(x) },
+            const: { K = cols(x) },
+            bind: { w = read w.codes, scales = read w.scale, x = read x, y = write y },
+            grid: [cols(w), 1, 1] of [32, 1, 1],"
+                .parse()
+                .expect("tokens"),
+        )
+        .expect("it expands")
+        .to_string();
+        assert!(emitted.contains("pub struct Qmv < X , W , WCodes , WScale , WOffset , Y , D >"));
+        // Where a use lies names the tensors a buffer binds, and neither the weight nor a
+        // tensor no buffer binds.
+        assert!(emitted.contains("pub w_codes : crate :: launch :: Address"));
+        assert!(emitted.contains("pub w_scale : crate :: launch :: Address"));
+        assert!(!emitted.contains("pub w_offset : crate :: launch :: Address"));
+        assert!(!emitted.contains("pub w : crate :: launch :: Address"));
+
+        let Err(whole) = stated("w = read w") else {
+            panic!("a weight bound whole parses");
+        };
+        assert!(
+            whole
+                .to_string()
+                .contains("is stored as its scheme's tensors")
+        );
+        let Err(unknown) = stated("w = read w.codes, g = read x.codes") else {
+            panic!("a tensor of an operand that is not stored parses");
+        };
+        assert!(
+            unknown
+                .to_string()
+                .contains("is a tensor of a stored operand")
+        );
+    }
+
+    /// A line of `symbols` that states alternatives states every choice of them, each spelled
+    /// into its template; a symbol named outright is one choice's.
+    #[test]
+    fn a_line_of_symbols_states_every_choice_of_its_pattern() {
+        let parsed = |symbols: &str| {
+            syn::parse::Parser::parse_str(parse_symbols, symbols).map(|symbols| {
+                (symbols.arms.iter())
+                    .map(|(_, symbol)| symbol.clone())
+                    .collect::<Vec<String>>()
+            })
+        };
+        let all = parsed(
+            r#"(elem(x), elem(w.scale), GROUP) = (f16 | bf16, f16, 32 | 64) => "qmv_{}_s_{}_gs_{}",
+               (elem(x), elem(w.scale), GROUP) = (bf16, bf16, 64) => qmv_wide"#,
+        )
+        .expect("a pattern and a symbol parse");
+        assert_eq!(
+            all,
+            [
+                "qmv_f16_s_f16_gs_32",
+                "qmv_f16_s_f16_gs_64",
+                "qmv_bf16_s_f16_gs_32",
+                "qmv_bf16_s_f16_gs_64",
+                "qmv_wide",
+            ]
+        );
+        let Err(several) = parsed("elem(x) = f16 | bf16 => qmv") else {
+            panic!("one symbol for two choices parses");
+        };
+        assert!(
+            several
+                .to_string()
+                .contains("several choices have a template")
+        );
+        let Err(short) = parsed(r#"(elem(x), GROUP) = (f16, 64) => "qmv_{}""#) else {
+            panic!("a template short a place parses");
+        };
+        assert!(short.to_string().contains("one `{}` for each picker"));
     }
 
     /// A declaration that fills what it claims launches nothing, and every operand it reads is a

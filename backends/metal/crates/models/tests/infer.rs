@@ -40,7 +40,7 @@ fn a_step_is_the_forward_then_the_output() {
     assert_eq!(decode.len(), At::<1>::FORWARD + 1);
     assert_eq!(
         decode[..2],
-        ["embed_bf16_specialized", "rmsnorm_bf16_s_bf16_specialized"]
+        ["embed_bf16_specialized", "rmsnorm_bf16_s_f16_specialized"]
     );
     assert_eq!(decode[At::<1>::FORWARD], "argmax_bf16");
 
@@ -118,7 +118,7 @@ fn an_instantiations_kernels_are_its_steps() {
         compiled,
         [
             ("embed", "embed_bf16_specialized"),
-            ("rmsnorm", "rmsnorm_bf16_s_bf16_specialized"),
+            ("rmsnorm", "rmsnorm_bf16_s_f16_specialized"),
             ("gemm", "gemv_bf16_specialized"),
             ("gemm", "gemv_bf16_specialized"),
             ("attention", "attention_decode_gqa_int8_bf16_specialized"),
@@ -126,7 +126,7 @@ fn an_instantiations_kernels_are_its_steps() {
                 "attention",
                 "attention_via_cache_v2_combine_bf16_specialized"
             ),
-            ("row_program", "row_program_bf16_s_bf16"),
+            ("row_program", "row_program_bf16_s_f16"),
             (
                 "fused_gate_up_silu_mul",
                 "fused_gate_up_silu_mul_decode_bf16_specialized"

@@ -9,6 +9,7 @@ scratchy_inference_macros::kernel! {
         (elem(x), elem(w)) = (bf16, bf16) => rmsnorm_bf16_s_bf16_specialized,
         (elem(x), elem(w)) = (f16, bf16) => rmsnorm_f16_s_bf16_specialized,
     },
+    stored: { w: norm_gain },
     claims: { y = rmsnorm(x, w, eps = eps) },
     const: {
         RMSNORM_M = rows(x),

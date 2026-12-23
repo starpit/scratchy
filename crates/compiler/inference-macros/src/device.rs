@@ -79,11 +79,28 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map(|(fact, ty, value)| quote!(const #fact: #ty = #value;));
     let doc = format!("The device `{name}`.");
     // Each element a value may have is told from the others by its place among them.
-    let elems = (crate::kernel::elems().into_iter().enumerate()).map(|(is, ty)| {
-        let is = is as u64;
-        quote!(impl Elem for #ty { const IS: u64 = #is; })
-    });
+    let none = crate::kernel::elems().len() as u64;
     let [f16, bf16, f32, ..] = crate::kernel::elems();
+    let elems = (crate::kernel::elems().into_iter().enumerate()).map(|(is, ty)| {
+        // A real element is one a checkpoint's floats are cast to.
+        let cast = (is < 3).then(|| {
+            quote! {
+                fn cast(from: impl Iterator<Item = f32>, into: &mut [Self]) -> bool {
+                    for (to, from) in into.iter_mut().zip(from) {
+                        *to = <Self as Real>::of(from);
+                    }
+                    true
+                }
+            }
+        });
+        let is = is as u64;
+        quote! {
+            impl Elem for #ty {
+                const IS: u64 = #is;
+                #cast
+            }
+        }
+    });
     Ok(quote! {
         /// The target's device: its hardware facts.
         pub trait Device {
@@ -92,12 +109,26 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         /// An element of a value. A kernel's symbol is picked by the elements of what it
         /// reads and writes.
-        pub trait Elem {
+        pub trait Elem: Sized {
             /// Which of the elements it is.
             const IS: u64;
+
+            /// Cast a tensor's elements, read as the floats its checkpoint stores, each to
+            /// this element: whether this is an element a float is cast to.
+            fn cast(_from: impl Iterator<Item = f32>, _into: &mut [Self]) -> bool {
+                false
+            }
         }
 
         #(#elems)*
+
+        /// No element: what a tensor is of that its weight's storage does not state. A
+        /// kernel's `symbols` name it `none`.
+        pub struct Unstated;
+
+        impl Elem for Unstated {
+            const IS: u64 = #none;
+        }
 
         /// An element a real number has: what a kernel fills at load is cast to it, from
         /// single precision, rounded to the nearest and a tie to the even one.

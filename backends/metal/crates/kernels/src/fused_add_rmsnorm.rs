@@ -14,6 +14,7 @@ scratchy_inference_macros::kernel! {
         (elem(a), elem(w)) = (bf16, bf16) => fused_add_rmsnorm_bf16_s_bf16_specialized,
         (elem(a), elem(w)) = (f16, bf16) => fused_add_rmsnorm_f16_s_bf16_specialized,
     },
+    stored: { w: norm_gain },
     claims: { r = add(a, b); y = rmsnorm(r, w, eps = eps) },
     const: {
         FUSED_ARN_M = rows(a),

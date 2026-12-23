@@ -33,6 +33,7 @@ impl<C> SlotsFacts for At<C> {
     const TOKENS: u64 = 8;
 }
 impl<C> BlocksFacts for At<C> {
+    const TOKENS: u64 = 8;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;

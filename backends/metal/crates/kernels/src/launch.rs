@@ -362,20 +362,24 @@ impl<Of> Buffer<Of> {
         }
     }
 
-    /// Have `fill` write `T`'s entries where they lie: what is computed at load is written
-    /// once, where the kernels read it.
-    pub fn fill<T: crate::Layered<Of> + crate::Value>(&mut self, fill: impl FnOnce(&mut [T::Elem]))
-    where
+    /// Have `fill` write the entries of `layer`'s `T` where they lie: what is computed or
+    /// cast at load is written once, where the kernels read it.
+    pub fn fill<T: crate::Layered<Of> + crate::Value>(
+        &mut self,
+        layer: Layer,
+        fill: impl FnOnce(&mut [T::Elem]),
+    ) where
         T::Elem: Plain,
     {
         const {
             assert!(
-                T::AT.0.is_multiple_of(align_of::<T::Elem>() as u64),
+                T::AT.0.is_multiple_of(align_of::<T::Elem>() as u64)
+                    && T::STRIDE.0.is_multiple_of(align_of::<T::Elem>() as u64),
                 "a value lies where its element is aligned"
             )
         };
         let entries = (T::ROWS.get() * T::COLS.get()) as usize;
-        let at = T::AT.0 as usize;
+        let at = (T::AT.0 + layer.0 * T::STRIDE.0) as usize;
         let held = &mut self.bytes()[at..at + entries * size_of::<T::Elem>()];
         // SAFETY: `held` is `entries` of `T::Elem`, in page-aligned shared memory at a multiple
         // of the element's alignment (asserted above), this buffer's alone while it is
@@ -445,6 +449,8 @@ impl plain::Sealed for i8 {}
 impl plain::Sealed for f32 {}
 impl plain::Sealed for half::f16 {}
 impl plain::Sealed for half::bf16 {}
+// No element has no bit pattern to be wrong.
+impl plain::Sealed for crate::Unstated {}
 impl<E: plain::Sealed> Plain for E {}
 
 /// `Of`'s rows, which a kernel binds as the table of their chunks' addresses, a table a layer.

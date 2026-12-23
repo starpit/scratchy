@@ -12,6 +12,12 @@
 //! the trait with the values its JSON states, so a field with no default that a JSON omits is
 //! rustc's error at that impl.
 //!
+//! Beside the consts, the trait states as types what the forward's types are chosen by:
+//! `Elem`, the element the checkpoint stores its weights in (`torch_dtype`); `Scale`, the one it
+//! states its scales, offsets and norm gains in (`scale_dtype`, the config's, else `arch.json`'s,
+//! else f16); and for each fact `arch.json`'s `tied` ties a weight under,
+//! `Whether<Fact>`, `Yes` or `No` as the config states it.
+//!
 //! A config is the checkpoint's own `config.json`, verbatim, with `<stem>.overrides.json`
 //! deep-merged onto it where the arch has one (the dense base's drift). It states no quant: a
 //! config with a `scheme`, `quantization` or `quantization_config` fails the build. The
@@ -398,6 +404,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
     });
 
+    // The facts the arch ties weights under (`tied`), each a boolean of the checkpoint.
+    let tying: Vec<String> = (arch_json.get("tied").and_then(Value::as_object))
+        .map(|tied| tied.keys().cloned().collect())
+        .unwrap_or_default();
+    let whether_types = tying.iter().map(|fact| {
+        let ident = format_ident!("Whether{}", type_name(fact));
+        let doc = format!(
+            "Whether `{fact}` holds, as a type ([`Yes`] or [`No`]): what a weight the arch \
+             ties under it is stored as follows it."
+        );
+        quote!(#[doc = #doc] type #ident;)
+    });
+
     let (mut types, mut selected) = (Vec::new(), Vec::new());
     for (i, config) in configs.iter().enumerate() {
         let feature = &config.stem;
@@ -431,6 +450,36 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 )));
             }
         };
+        // `scale_dtype`: the config's own, else the arch's, else half precision.
+        let scale = (config.json.get("scale_dtype")).or_else(|| arch_json.get("scale_dtype"));
+        let scale = match scale.map(|stated| (stated, stated.as_str())) {
+            None | Some((_, Some("f16"))) => quote!(::half::f16),
+            Some((_, Some("bf16"))) => quote!(::half::bf16),
+            Some((other, _)) => {
+                return Err(fail(format!(
+                    "{}: `scale_dtype` is {other}, not `\"f16\"` or `\"bf16\"`",
+                    config.path.display()
+                )));
+            }
+        };
+        // Each fact the arch ties weights under, as a type: whether it holds here.
+        let mut whether = Vec::new();
+        for fact in &tying {
+            let holds = match stated.get(fact.as_str()).and_then(|of| of[i]) {
+                Some(Stated::Bool(true)) => quote!(Yes),
+                Some(Stated::Bool(false)) => quote!(No),
+                _ => {
+                    return Err(fail(format!(
+                        "{}: `{fact}`, which `{}` ties weights under, is a boolean every \
+                         config states",
+                        config.path.display(),
+                        arch_path.display()
+                    )));
+                }
+            };
+            let ident = format_ident!("Whether{}", type_name(fact));
+            whether.push(quote!(type #ident = #holds;));
+        }
         let values = fields.iter().filter_map(|(name, kind)| {
             let v = stated.get(name.as_str())?[i]?;
             let (ident, ty, lit) = (const_ident(name), kind.ty(), v.literal(*kind));
@@ -448,6 +497,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             #[cfg(feature = #feature)]
             impl Checkpoint for #ident {
                 #elem
+                type Scale = #scale;
+                #(#whether)*
                 #(#values)*
             }
         });
@@ -478,8 +529,18 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub trait Checkpoint {
             /// The element its weights are stored as (`torch_dtype`).
             type Elem;
+            /// The element its checkpoints state their scales, their offsets and their
+            /// norms' gains in (`scale_dtype`): half precision unless the arch or the config
+            /// states `bf16`.
+            type Scale;
+            #(#whether_types)*
             #(#consts)*
         }
+
+        /// A fact of a checkpoint that holds, as a type.
+        pub struct Yes;
+        /// A fact of a checkpoint that does not hold, as a type.
+        pub struct No;
 
         #(#types)*
 

@@ -52,7 +52,7 @@ fn an_override_takes_what_it_omits_from_the_default() {
 /// The first storage stated: the override where the preset states one, else the default.
 #[test]
 fn an_unstated_override_falls_to_the_default() {
-    type Held<Q, Key> = <Key as Or<<Q as Quant>::SchemeDefault>>::Out;
+    type Held<Q, Key> = <Key as Or>::Out<<Q as Quant>::SchemeDefault>;
     type Mlp8 = MlxAffineB4G64Mlp8Router8;
     same::<Held<Mlp8, <Mlp8 as Quant>::SchemeOverridesMlpGateProj>, MlxAffine<8, 64>>();
     same::<Held<Mlp8, <Mlp8 as Quant>::SchemeOverridesSelfAttnQProj>, MlxAffine<4, 64>>();
@@ -83,7 +83,7 @@ fn fp8_dynamic_per_tensor_has_the_implicit_values() {
     same::<<Q as Quant>::SchemeEmbedding, scheme_embedding::Dense>();
     same::<<Q as Quant>::SchemeIgnoreLmHead, storage::Dense>();
     // An ignore is read before the default: `lm_head` is held dense.
-    type Held = <<Q as Quant>::SchemeIgnoreLmHead as Or<<Q as Quant>::SchemeDefault>>::Out;
+    type Held = <<Q as Quant>::SchemeIgnoreLmHead as Or>::Out<<Q as Quant>::SchemeDefault>;
     same::<Held, storage::Dense>();
 }
 
@@ -100,42 +100,103 @@ fn dense_states_no_scheme() {
     same::<<Dense as Quant>::SchemeIgnoreLmHead, Unstated>();
 }
 
-/// `schemes.json`'s `mlx-affine`: codes of `bits`-bit integers packed into u32 words at
-/// `weight`, and a scale and an offset at the checkpoint's dtype, one a group of `group_size`
-/// inputs, at `scales` and `biases`. It quantizes no activation.
+/// `fp8-per-tensor-static` quantizes the activation to E4M3, one scale a row of the multiply,
+/// with a stored scale. MLX affine and `dense` quantize no activation.
 #[test]
-fn mlx_affine_stores_codes_a_scale_and_an_offset() {
-    use storage::{Blocked, Named, Packed, Stored, Tensor, elem, side};
+fn a_storage_states_what_it_quantizes_the_activation_to() {
+    use storage::{Blocked, Named, Stored, Tensor, elem, side};
+    type Fp8 = storage::Fp8PerTensorStatic;
+    same::<<<Fp8 as Stored>::Act as Tensor>::Elem, elem::E<4, 3>>();
+    same::<<<Fp8 as Stored>::Act as Blocked>::Rows, side::M>();
+    same::<<<Fp8 as Stored>::Act as Blocked>::Cols, side::K>();
+    assert_eq!(<<Fp8 as Stored>::Act as Named>::SUFFIX, "input_scale");
+    same::<<MlxAffine<4, 64> as Stored>::Act, Unstated>();
+    same::<<storage::Dense as Stored>::Act, Unstated>();
+}
+
+/// What a weight's own tensors are stored as, whole. MLX affine at 4 bits in groups of 64, of a
+/// weight of 2048 outputs and 8192 inputs: its codes are eight to a u32 word, cast from nothing;
+/// its scale and its offset are the checkpoint's element, one a row of a group. A dense weight
+/// is the activation's element, which the checkpoint's floats are cast to, and has no scale.
+#[test]
+fn a_weights_tensors_answer_every_fact() {
+    use storage::{Role, Stored};
     type S = MlxAffine<4, 64>;
-    same::<<<S as Stored>::Codes as Tensor>::Elem, elem::U<4>>();
-    same::<<<S as Stored>::Codes as Packed>::Word, elem::U<32>>();
-    same::<<<S as Stored>::Scale as Tensor>::Elem, elem::Checkpoint>();
-    same::<<<S as Stored>::Scale as Blocked>::Rows, side::Count<1>>();
-    same::<<<S as Stored>::Scale as Blocked>::Cols, side::Count<64>>();
-    same::<<S as Stored>::Act, Unstated>();
+    type Codes = <S as Stored>::Codes;
+    type Scale = <S as Stored>::Scale;
+    struct No;
+    same::<<Codes as Role>::Held<half::f16, half::bf16, No>, u32>();
+    same::<<Scale as Role>::Held<half::f16, half::bf16, No>, half::f16>();
+    same::<<<S as Stored>::Offset as Role>::Held<half::f16, half::bf16, No>, half::f16>();
     assert_eq!(
-        [
-            <<S as Stored>::Codes as Named>::SUFFIX,
-            <<S as Stored>::Scale as Named>::SUFFIX,
-            <<S as Stored>::Offset as Named>::SUFFIX,
-        ],
+        [Codes::SUFFIX, Scale::SUFFIX, <S as Stored>::Offset::SUFFIX],
         ["weight", "scales", "biases"]
+    );
+    assert_eq!(
+        (
+            Codes::ROWS.along(2048),
+            Codes::PACKS.words(Codes::COLS.along(8192))
+        ),
+        (2048, 1024)
+    );
+    assert_eq!(
+        (
+            Scale::ROWS.along(2048),
+            Scale::PACKS.words(Scale::COLS.along(8192))
+        ),
+        (2048, 128)
+    );
+    const { assert!(Codes::STATED && Scale::STATED && !Codes::CAST && !Scale::CAST) };
+
+    type Dense = <storage::Dense as Stored>::Codes;
+    same::<<Dense as Role>::Held<half::f16, half::bf16, No>, half::bf16>();
+    assert_eq!(
+        (
+            Dense::ROWS.along(2048),
+            Dense::PACKS.words(Dense::COLS.along(8192))
+        ),
+        (2048, 8192)
+    );
+    const { assert!(Dense::CAST) };
+    type Unscaled = <storage::Dense as Stored>::Scale;
+    same::<<Unscaled as Role>::Held<half::f16, half::bf16, No>, No>();
+    const { assert!(!Unscaled::STATED) };
+
+    // One scale a tensor covers the weight whole; a format Rust has no number of is its own.
+    type Fp8 = storage::Fp8PerTensorDynamic;
+    type Fp8Scale = <Fp8 as Stored>::Scale;
+    assert_eq!(
+        (Fp8Scale::ROWS.along(2048), Fp8Scale::COLS.along(8192)),
+        (1, 1)
+    );
+    same::<<<Fp8 as Stored>::Codes as Role>::Held<half::f16, half::bf16, No>, storage::elem::E<4, 3>>(
     );
 }
 
-/// `fp8-per-tensor-static`: E4M3 codes, one scale a tensor, and the activation quantized to
-/// E4M3 with a stored scale. `dense`: the activation's element, and nothing else.
+/// The pickers a weight's storage is resolved with: tables are the scheme's storages only where
+/// it quantizes them, an untied embedding only where it says so, and a module map, where a
+/// preset states one, holds what it does not list dense.
 #[test]
-fn fp8_and_dense_store_what_their_schemes_state() {
-    use storage::{Blocked, Named, Stored, Tensor, elem, side};
-    type Fp8 = storage::Fp8PerTensorStatic;
-    same::<<<Fp8 as Stored>::Codes as Tensor>::Elem, elem::E<4, 3>>();
-    same::<<<Fp8 as Stored>::Scale as Blocked>::Rows, side::N>();
-    same::<<<Fp8 as Stored>::Scale as Blocked>::Cols, side::K>();
-    same::<<<Fp8 as Stored>::Act as Tensor>::Elem, elem::E<4, 3>>();
-    same::<<<Fp8 as Stored>::Act as Blocked>::Rows, side::M>();
-    assert_eq!(<<Fp8 as Stored>::Act as Named>::SUFFIX, "input_scale");
-
-    same::<<<storage::Dense as Stored>::Codes as Tensor>::Elem, elem::Act>();
-    same::<<storage::Dense as Stored>::Scale, Unstated>();
+fn a_tables_storage_follows_the_scheme() {
+    use scratchy_quantizations::scheme_embedding::Embedding;
+    use scratchy_quantizations::scheme_modules::{self, Map};
+    use scratchy_quantizations::scheme_tables::Tables;
+    type Mlx = MlxAffineB4G64;
+    type Fp8 = Fp8DynamicPerTensor;
+    same::<<<Mlx as Quant>::SchemeTables as Tables>::Of<MlxAffine<4, 64>>, MlxAffine<4, 64>>();
+    same::<<<Fp8 as Quant>::SchemeTables as Tables>::Of<Fp8PerTensorDynamic>, storage::Dense>();
+    same::<<<Mlx as Quant>::SchemeEmbedding as Embedding>::Of<MlxAffine<4, 64>>, storage::Dense>();
+    type Qembed = MlxAffineB2G64Attn4Router8Qembed;
+    same::<<<Qembed as Quant>::SchemeEmbedding as Embedding>::Of<MlxAffine<2, 64>>, MlxAffine<2, 64>>(
+    );
+    same::<
+        <<Mlx as Quant>::SchemeModulesMap as Map>::Of<Unstated, MlxAffine<4, 64>>,
+        MlxAffine<4, 64>,
+    >();
+    same::<<scheme_modules::Authoritative as Map>::Of<Unstated, MlxAffine<4, 64>>, storage::Dense>(
+    );
+    same::<
+        <scheme_modules::Authoritative as Map>::Of<MlxAffine<8, 64>, MlxAffine<4, 64>>,
+        MlxAffine<8, 64>,
+    >();
 }

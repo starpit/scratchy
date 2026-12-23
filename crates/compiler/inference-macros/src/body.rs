@@ -11,7 +11,7 @@ use syn::{Error, Ident, Result};
 
 use crate::checkpoint::type_name;
 use crate::cover::{self, Covered, Name, Pattern, Src, Use};
-use crate::kernel::{Arg, Decl, Op, Reads, Statement};
+use crate::kernel::{Arg, Decl, Kept, Op, Reads, Statement};
 
 /// A weight of the arch: its type, and its extents as `weights.json` states them.
 pub(crate) struct Weight {
@@ -25,6 +25,19 @@ pub(crate) struct Weight {
     pub(crate) layered: bool,
     /// Whether a kernel fills it at load, where the others are the checkpoint's tensors.
     pub(crate) filled: bool,
+    /// What the kernels that read it say it is stored as, and which said so first: a weight
+    /// its scheme stores, a table, a norm's gain. None where they read it as a value like any
+    /// other.
+    pub(crate) kept: Option<Kept>,
+    /// The kernel that first read it, by which the others are held to read it the same way.
+    pub(crate) read_by: Option<String>,
+}
+
+impl Weight {
+    /// The type of one of its tensors, by the tensor's role: `QProjCodes`.
+    pub(crate) fn role_ty(&self, role: &str) -> Ident {
+        format_ident!("{}{}", self.ty, type_name(role))
+    }
 }
 
 /// One kernel that claims a use.
@@ -49,7 +62,7 @@ enum Written {
 /// a field is read of.
 fn claimed<'r>(operand: &'r String, reads: &'r Reads) -> &'r String {
     match reads {
-        Reads::Field { of, .. } => of,
+        Reads::Field { of, .. } | Reads::Role { of, .. } => of,
         _ => operand,
     }
 }
@@ -176,7 +189,7 @@ pub(crate) struct Body<'a> {
     /// Whether the block being emitted names the loop's layer.
     pub(crate) layered: bool,
     /// Each weight a kernel reads directly after another, as one buffer, with that other.
-    pub(crate) after: Vec<(usize, usize)>,
+    pub(crate) after: Vec<((usize, usize), (usize, usize))>,
     /// Each weight a kernel fills at load, a kernel that claims it at a time.
     pub(crate) fills: Vec<Fill>,
     /// Each read of a value the block before the loop named: its name, and the use that reads.
@@ -302,6 +315,8 @@ impl<'a> Body<'a> {
             read: true,
             layered: false,
             filled: true,
+            kept: None,
+            read_by: None,
         });
         Ok(self.weights.len() - 1)
     }
@@ -445,21 +460,59 @@ impl<'a> Body<'a> {
                 let ty = format_ident!("{tag}{op}");
                 Ok(self.value(&ty))
             }
-            (Reads::Value, Src::Name(name)) => {
+            (Reads::Value | Reads::Kept(_) | Reads::Role { .. }, Src::Name(name))
+                if self.weights.iter().any(|w| w.path == name.path.join(".")) =>
+            {
                 let dotted = name.path.join(".");
                 let span = self.span;
-                if let Some(weight) = self.weights.iter_mut().find(|w| w.path == dotted) {
-                    let layered = name.at.is_some();
-                    if weight.read && weight.layered != layered {
-                        return Err(Error::new(
-                            span,
-                            format!("`{dotted}` is read a layer at a time and whole"),
-                        ));
-                    }
-                    (weight.read, weight.layered) = (true, layered);
-                    let ty = &weight.ty;
-                    return Ok(quote!(#ty<C, Q>));
+                let kept = match reads {
+                    Reads::Kept(kept) => Some(*kept),
+                    Reads::Role { .. } => None,
+                    _ => None,
+                };
+                let weight =
+                    (self.weights.iter_mut().find(|w| w.path == dotted)).expect("it is a weight");
+                let layered = name.at.is_some();
+                if weight.read && weight.layered != layered {
+                    return Err(Error::new(
+                        span,
+                        format!("`{dotted}` is read a layer at a time and whole"),
+                    ));
                 }
+                // Every kernel that reads it says the same of how it is stored. A tensor of
+                // it is read beside the operand it is a tensor of, which says.
+                if !matches!(reads, Reads::Role { .. }) {
+                    match &weight.read_by {
+                        Some(first) if weight.kept != kept => {
+                            let said = |kept: Option<Kept>| match kept {
+                                Some(kept) => format!("a `{}`", kept.name()),
+                                None => "a value like any other".to_string(),
+                            };
+                            return Err(Error::new(
+                                span,
+                                format!(
+                                    "`{dotted}` is stored as {} to `{first}` and as {} to `{}`",
+                                    said(weight.kept),
+                                    said(kept),
+                                    kernel.name
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            weight.kept = kept;
+                            weight.read_by = Some(kernel.name.to_string());
+                        }
+                    }
+                }
+                (weight.read, weight.layered) = (true, layered);
+                let ty = match reads {
+                    Reads::Role { role, .. } => weight.role_ty(role),
+                    _ => weight.ty.clone(),
+                };
+                Ok(quote!(#ty<C, Q>))
+            }
+            (Reads::Value, Src::Name(name)) => {
                 if let Some(value) = earlier.get(name) {
                     return Ok(value.clone());
                 }
@@ -529,6 +582,14 @@ impl<'a> Body<'a> {
             (Reads::Value, _) => Err(self.fail(format!(
                 "{at} is a value: a weight, or what an op of the {} writes",
                 self.what
+            ))),
+            (Reads::Kept(kept), _) => Err(self.fail(format!(
+                "{at} is stored as a `{}`: a weight of the checkpoint",
+                kept.name()
+            ))),
+            (Reads::Role { of, role, .. }, _) => Err(self.fail(format!(
+                "`{}` reads `{of}.{role}`, a tensor of a weight of the checkpoint",
+                kernel.name
             ))),
             (Reads::Scalar, _) => Err(self.fail(format!(
                 "{at} is a scalar: a fact of the checkpoint, or a number"
@@ -650,7 +711,7 @@ impl<'a> Body<'a> {
                 // Where each operand's value lies, for those that are the region's; and which
                 // weight each is, for those that are weights.
                 let mut places: HashMap<String, Place> = HashMap::new();
-                let mut weighs: HashMap<String, usize> = HashMap::new();
+                let mut weighs: HashMap<String, (usize, usize)> = HashMap::new();
                 // Where each operand lies, in the shim's order: a value's address, and a kind's
                 // held buffers with the layer read.
                 let mut of = Vec::new();
@@ -674,6 +735,10 @@ impl<'a> Body<'a> {
                     read.push(ty.clone());
                     match (&reads, src) {
                         (Reads::Scalar | Reads::Field { .. }, _) => {}
+                        // What is stored as its scheme's tensors has no buffer of its own,
+                        // and a tensor no launch binds lies nowhere the kernel is told.
+                        (Reads::Kept(kept), _) if kept.by_role() => {}
+                        (Reads::Role { bound: false, .. }, _) => {}
                         (Reads::State { kind, facts }, Src::Name(name)) => {
                             let taken = self.take(&name.path[0], kind, facts)?;
                             let layer = self.layer(name.at.as_ref());
@@ -695,7 +760,7 @@ impl<'a> Body<'a> {
                             of.push(quote!(kinds.#taken));
                             of.push(quote!(#kernels::launch::Layer::new(#layer)));
                         }
-                        (Reads::Value, Src::Name(name))
+                        (Reads::Value | Reads::Kept(_) | Reads::Role { .. }, Src::Name(name))
                             if self.weights.iter().any(|w| w.path == name.path.join(".")) =>
                         {
                             let layer = self.layer(name.at.as_ref());
@@ -715,7 +780,7 @@ impl<'a> Body<'a> {
                     match src {
                         Src::Op(op) => {
                             if let Some(Written::Filled(weight)) = written[*op] {
-                                weighs.insert(operand.clone(), weight);
+                                weighs.insert(operand.clone(), (weight, 0));
                             }
                             if let Some(buffer) = buffer_of[*op] {
                                 self.buffers[buffer].reads.push(now);
@@ -738,7 +803,15 @@ impl<'a> Body<'a> {
                             let dotted = name.path.join(".");
                             if let Some(weight) = self.weights.iter().position(|w| w.path == dotted)
                             {
-                                weighs.insert(operand, weight);
+                                // Which of the weight's tensors it is: its one, or the one
+                                // of the role read.
+                                let tensor = match &reads {
+                                    Reads::Role { role, .. } => (crate::kernel::roles())
+                                        .position(|known| known == role)
+                                        .unwrap_or(0),
+                                    _ => 0,
+                                };
+                                weighs.insert(operand, (weight, tensor));
                             }
                         }
                         _ => {}
