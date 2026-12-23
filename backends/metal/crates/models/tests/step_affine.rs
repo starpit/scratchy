@@ -73,6 +73,30 @@ fn several_rows_a_step_sample_what_a_token_a_step_does() {
     assert_eq!(taken::<10>(&file, &prompt), 889);
 }
 
+/// A passage of 64 tokens taken in one step, as main takes it: whole tiles of 32 rows on a
+/// chip with the matrix unit, so each activation is quantized to int8 once and its
+/// projections, and the head, are the unit's int8 matmul over the signed codes. The step
+/// samples the first token main at `10100a03ac` writes after the passage, greedy, on an M5
+/// (" centuries", the passage handed to it as its whole prompt).
+#[test]
+fn whole_tiles_of_rows_sample_what_main_writes() {
+    const PASSAGE: &str = "The history of France begins with the Gauls, a Celtic people who \
+        settled the land between the Rhine, the Alps and the Pyrenees. Julius Caesar led the \
+        Roman legions against them, and after the siege of Alesia the whole of Gaul became a \
+        province of Rome, which ruled it for the next five";
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
+    let passage = tokenizer
+        .encode(PASSAGE, false)
+        .expect("the passage's tokens");
+    assert_eq!(passage.get_ids().len(), 64);
+    let sampled = taken::<64>(&checkpoint(), passage.get_ids());
+    assert_eq!(
+        tokenizer.decode(&[sampled], false).expect("its text"),
+        " centuries"
+    );
+}
+
 /// A clause as the prompt, a token a step, then each step's own sample, 24 tokens: the text
 /// main at `10100a03ac` writes after it, greedy, on an M5, built with
 /// `quant/mlx-affine-b4-g64` and handed the clause as its whole prompt

@@ -1014,7 +1014,11 @@ impl<'a> Body<'a> {
                 for value in decl.scratch() {
                     let shape = decl.shape_ident(&value);
                     let shape = quote!(#module::#shape<#(#read),*>);
-                    let ty = format_ident!("{tag}{first}{}", decl.shape_ident(&value));
+                    // Two uses of one kernel that start at the same op cover other ops after
+                    // it: a scratch value is named by every op its use covers.
+                    let covered: Vec<String> = used.ops.iter().map(usize::to_string).collect();
+                    let ty =
+                        format_ident!("{tag}{}{}", covered.join("And"), decl.shape_ident(&value));
                     self.buffers.push(Held {
                         ty: self.value(&ty),
                         held: Vec::new(),

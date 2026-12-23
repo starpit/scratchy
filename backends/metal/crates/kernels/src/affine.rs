@@ -111,3 +111,36 @@ pub(crate) const fn small_tile(held: u64, rows: u64, inputs: u64, outputs: u64, 
         && !narrow(rows, inputs, outputs, bits)
         && reads > 1
 }
+
+/// The rows one threadgroup of the int8 matmul multiplies: whole tiles of them are a step's.
+pub(crate) const INT8_TILE_ROWS: u64 = 32;
+/// The inputs it quantizes together, each chunk of a row at its own scale.
+pub(crate) const INT8_CHUNK: u64 = 64;
+
+/// The outputs one threadgroup of the int8 matmul computes: 128 where they divide a weight's
+/// `outputs`, else 64, a simdgroup every 32.
+pub(crate) const fn int8_tile(outputs: u64) -> u64 {
+    if outputs.is_multiple_of(128) { 128 } else { 64 }
+}
+
+/// Whether the matrix unit's int8 matmul takes a projection's `rows`, on a chip with the unit:
+/// whole tiles of rows past the small tile's, of a weight of 4-bit codes the chip holds signed,
+/// whose inputs are whole chunks under a scale every 64 or 128 and whose outputs are whole
+/// tiles. A narrow projection keeps its one-row kernel.
+pub(crate) const fn int8_matmul(
+    held: u64,
+    rows: u64,
+    inputs: u64,
+    outputs: u64,
+    bits: u64,
+    group: u64,
+) -> bool {
+    bits == 4
+        && signed(held, bits)
+        && rows >= INT8_TILE_ROWS
+        && rows.is_multiple_of(INT8_TILE_ROWS)
+        && inputs.is_multiple_of(INT8_CHUNK)
+        && (group == 64 || group == 128)
+        && outputs.is_multiple_of(64)
+        && !narrow(rows, inputs, outputs, bits)
+}

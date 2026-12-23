@@ -481,14 +481,17 @@ impl Match<'_> {
     }
 }
 
-/// Every way `pattern` matches in `block`.
+/// Every way `pattern` matches in `block`. A claim's statements are in the forward's order: each
+/// matches an op after the one the statement before it matched, so a claim of ops that read
+/// the same operand matches a set of them once, not once an order.
 fn matches(block: &Block, live: &[Name], at: usize, pattern: &Pattern) -> Vec<Use> {
     fn rest<'a>(found: Match<'a>, claim: &[Statement], out: &mut Vec<Match<'a>>) {
         let Some((statement, later)) = claim.split_first() else {
             out.push(found);
             return;
         };
-        for root in 0..found.block.ops.len() {
+        let after = found.writes.last().map_or(0, |(_, before)| before + 1);
+        for root in after..found.block.ops.len() {
             let mut next = Match {
                 block: found.block,
                 live: found.live,
@@ -1292,6 +1295,27 @@ mod tests {
         assert_eq!(kernels(iteration, &patterns), each);
         assert_eq!(kernels(last, &patterns), [&each[..], &["normed"]].concat());
         assert_eq!(kernels(&cut.before, &patterns), ["rope_table", "embed"]);
+    }
+
+    /// A claim of three projections of one value takes the three in the forward's order,
+    /// once: one kernel runs them where three would, and no order of them ties with another.
+    #[test]
+    fn a_claims_statements_match_in_the_forwards_order() {
+        let mut patterns = claims();
+        patterns.push(pattern(
+            "three",
+            "a = gemm(x, wa); b = gemm(x, wb); c = gemm(x, wc)",
+        ));
+        let cover = choose(&llama(), &patterns, &FewestKernelsThenValues).expect("its covers");
+        let (cut, tied) = cut_of(&cover, &patterns, |_| true);
+        assert!(!tied);
+        let (iteration, _) = cut.around.as_ref().expect("a loop");
+        let ran = kernels(iteration, &patterns);
+        assert_eq!(ran.iter().filter(|kernel| *kernel == "three").count(), 1);
+        let matched = (iteration.uses.iter())
+            .filter(|used| patterns[used.pattern].kernels == ["three"])
+            .count();
+        assert_eq!(matched, 1);
     }
 
     /// Where the kernels that compute a norm themselves claim nothing, the same forward runs

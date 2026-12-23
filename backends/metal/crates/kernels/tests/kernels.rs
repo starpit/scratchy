@@ -1490,7 +1490,11 @@ mod affine {
     use scratchy_target_metal_kernels::fused_gate_up_silu_mul::GateUpRow;
     use scratchy_target_metal_kernels::gemm::Gemv;
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
-    use scratchy_target_metal_kernels::quantized_qmm_nax::AffineQmmSmallM;
+    use scratchy_target_metal_kernels::quantized_qmm_nax::{
+        AffineQmmSmallM, AffineQmmW4a8, AffineQmmW4a8Then, AffineQmmW4a8Three,
+        AffineQmmW4a8ThreeThen, AffineQmmW4a8ThreeThen3, AffineQmmW4a8ThreeThen4,
+        AffineQmmW4a8ThreeXq, AffineQmmW4a8Xq,
+    };
     use scratchy_target_metal_kernels::quantized_qmv::{
         AffineQmvFast, AffineQmvFastAdded, AffineQmvFastNormed, AffineQmvFastY, AffineQmvGatedFast,
         AffineQmvGatedFastNormed, AffineQmvGatedFastY, AffineQmvWide, AffineQmvWideAdded,
@@ -1955,6 +1959,163 @@ mod affine {
         const { assert!(!<Small<8, 2048, 256, 32, 2048, 16> as Kernel>::REQUIRES) }
         const { assert!(!<Small<8, 2048, 256, 32, 2040, 17> as Kernel>::REQUIRES) }
         const { assert!(<Wide<8, 2048, 256, 32, 2040, 17> as Kernel>::REQUIRES) }
+    }
+
+    /// A projection of whole tiles of 32 rows on a chip with the matrix unit is two launches,
+    /// as main's 64-row tape has them: the activation quantized to int8, a chunk of 64 inputs
+    /// of a row at its own scale, into a value of the kernel's own, the rows' int8 inputs and
+    /// then a scale and a scaled sum a chunk; and the unit's int8 matmul of it by the weight's
+    /// signed codes, a tile of rows by 128 outputs a threadgroup.
+    #[test]
+    fn whole_tiles_of_rows_are_quantized_then_multiplied_on_the_int8_lane() {
+        type X = Rows<64, 2048>;
+        type W = Weight<2048, 2048>;
+        type Xq = AffineQmmW4a8Xq<X, W, Codes<256, 2048>, Groups<32, 2048>, Groups<32, 2048>>;
+        assert_eq!(
+            (<Xq as Value>::ROWS.get(), <Xq as Value>::COLS.get()),
+            (64, 2048 + 32 * 8)
+        );
+        type Quant = AffineQmmW4a8<
+            X,
+            W,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Rows<64, 2048>,
+            Xq,
+            D,
+        >;
+        const { assert!(<Quant as Kernel>::REQUIRES) }
+        baked::<Quant>();
+        let key = <Quant as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.ints),
+            (
+                "quantized_qmm_nax",
+                "affine_w4a8_quant_bf16",
+                &[("QMM_K", 2048), ("QMM_M", 64)][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Quant as Kernel>::GRID.instances(),
+                <Quant as Kernel>::GRID.lanes()
+            ),
+            ([2, 64, 1], [128, 1, 1])
+        );
+        type Matmul = AffineQmmW4a8Then<
+            X,
+            W,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Rows<64, 2048>,
+            Xq,
+            D,
+        >;
+        baked::<Matmul>();
+        let key = <Matmul as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.ints),
+            (
+                "quantized_qmm_nax",
+                "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4",
+                &[("QMM_K", 2048), ("QMM_N", 2048), ("QMM_M", 64)][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Matmul as Kernel>::GRID.instances(),
+                <Matmul as Kernel>::GRID.lanes()
+            ),
+            ([16, 2, 1], [128, 1, 1])
+        );
+        // Rows that are not whole tiles, a chip without the unit, and a narrow projection
+        // are not its.
+        type At<const ROWS: u64, const OUTPUTS: u64, const GEN: u32> = AffineQmmW4a8<
+            Rows<ROWS, 2048>,
+            Weight<2048, OUTPUTS>,
+            Codes<256, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Rows<ROWS, OUTPUTS>,
+            Of<ROWS, 2304, i8>,
+            metal::AppleGpu<GEN, false>,
+        >;
+        const { assert!(<At<32, 512, 17> as Kernel>::REQUIRES) }
+        const { assert!(<At<512, 128_256, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<40, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<16, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<64, 2048, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<At<64, 64, 17> as Kernel>::REQUIRES) }
+    }
+
+    /// Three projections of one activation quantize it once: `q_proj`, `k_proj` and `v_proj`
+    /// of main's tape after the one pre-pass, each a matmul of its own weight's outputs.
+    #[test]
+    fn projections_of_one_activation_share_its_int8_rows() {
+        type X = Rows<64, 2048>;
+        type Q = Weight<2048, 2048>;
+        type K = Weight<2048, 512>;
+        type Xq = AffineQmmW4a8ThreeXq<
+            X,
+            Q,
+            K,
+            K,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Codes<256, 512>,
+            Groups<32, 512>,
+            Groups<32, 512>,
+            Codes<256, 512>,
+            Groups<32, 512>,
+            Groups<32, 512>,
+        >;
+        macro_rules! launch {
+            ($stage:ident) => {
+                $stage<
+                    X,
+                    Q,
+                    K,
+                    K,
+                    Codes<256, 2048>,
+                    Groups<32, 2048>,
+                    Groups<32, 2048>,
+                    Codes<256, 512>,
+                    Groups<32, 512>,
+                    Groups<32, 512>,
+                    Codes<256, 512>,
+                    Groups<32, 512>,
+                    Groups<32, 512>,
+                    Rows<64, 2048>,
+                    Rows<64, 512>,
+                    Rows<64, 512>,
+                    Xq,
+                    D,
+                >
+            };
+        }
+        type Quant = launch!(AffineQmmW4a8Three);
+        const { assert!(<Quant as Kernel>::REQUIRES) }
+        assert_eq!(<Quant as Kernel>::KEY.symbol, "affine_w4a8_quant_bf16");
+        fn matmul<K: Kernel>() -> (&'static str, i64, [u64; 3]) {
+            baked::<K>();
+            (K::KEY.symbol, K::KEY.ints[1].1, K::GRID.instances())
+        }
+        const MATMUL: &str = "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4";
+        assert_eq!(
+            [
+                matmul::<launch!(AffineQmmW4a8ThreeThen)>(),
+                matmul::<launch!(AffineQmmW4a8ThreeThen3)>(),
+                matmul::<launch!(AffineQmmW4a8ThreeThen4)>()
+            ],
+            [
+                (MATMUL, 2048, [16, 2, 1]),
+                (MATMUL, 512, [4, 2, 1]),
+                (MATMUL, 512, [4, 2, 1])
+            ]
+        );
     }
 
     /// A narrow projection's few outputs give a kernel of row tiles a handful of threadgroups,

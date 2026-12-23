@@ -485,6 +485,62 @@ mod affine {
         );
     }
 
+    /// A step of 64 rows on a chip with the matrix unit: main's commands for its 64-row
+    /// bucket, less the ones it runs only at a step of fewer. An activation is quantized to
+    /// int8 once, a chunk of 64 inputs at its own scale, and each projection of it is the
+    /// unit's int8 matmul over the weight's signed codes: three after the first norm, one
+    /// after the attention, two after the add and its norm, one after the MLP's product, and
+    /// the head.
+    #[test]
+    fn whole_tiles_of_rows_launch_the_matrix_units_int8_matmul() {
+        const QUANT: &str = "affine_w4a8_quant_bf16";
+        const MATMUL: &str = "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4";
+        const PREFILL: [&str; 5] = [
+            "rope_append_bf16_specialized",
+            "kv_stage_bf16",
+            "kv_stage_bf16",
+            "rope_once_nax_bf16",
+            "attention_nax_paged_bf16",
+        ];
+        let all = rows::<64, 17>();
+        let symbols: Vec<&str> = all.iter().map(|key| key.symbol).collect();
+        let layer = [
+            &[QUANT, MATMUL, MATMUL, MATMUL][..],
+            &PREFILL,
+            &[QUANT, MATMUL, ADD_NORM],
+            &[QUANT, MATMUL, MATMUL, "silu_mul_bf16"],
+            &[QUANT, MATMUL, ADD_NORM],
+        ]
+        .concat();
+        let step = [
+            &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
+            &layer,
+            &layer,
+            &[QUANT, MATMUL],
+        ]
+        .concat();
+        assert_eq!(symbols, step);
+        // The pre-pass is built for the activation's width and the step's rows; a matmul for
+        // its weight's too.
+        let ints = |key: &Key| key.ints.to_vec();
+        assert_eq!(ints(&all[2]), [("QMM_K", 2048), ("QMM_M", 64)]);
+        assert_eq!(
+            [3, 4, 5].map(|at| ints(&all[at])),
+            [2048, 512, 512].map(|n| vec![("QMM_K", 2048), ("QMM_N", n), ("QMM_M", 64)])
+        );
+        let down = &all[2 + layer.len() - 3..][..2];
+        assert_eq!(ints(&down[0]), [("QMM_K", 8192), ("QMM_M", 64)]);
+        assert_eq!(
+            ints(&down[1]),
+            [("QMM_K", 8192), ("QMM_N", 2048), ("QMM_M", 64)]
+        );
+        assert_eq!(
+            ints(&all[all.len() - 1]),
+            [("QMM_K", 2048), ("QMM_N", 128_256), ("QMM_M", 64)]
+        );
+        assert_eq!(Rows::<64, 17>::CUT, 1);
+    }
+
     /// The same forward at the same checkpoint stored dense runs the kernels that read a norm
     /// a kernel wrote: which claims cover it is the instantiation's.
     #[test]
