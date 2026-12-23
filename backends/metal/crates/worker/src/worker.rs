@@ -100,6 +100,18 @@ fn land_finished<Ru: Chained, M: Widest>(
     }
 }
 
+/// Wait for the device to finish the oldest step of `ahead`, no longer than the shortest
+/// wait it has. Whether there was a step to wait for.
+fn await_oldest<Ru: Chained, M: Widest>(
+    on: &Shared<Ru::Weights, Ru::Kept, M>,
+    ahead: &VecDeque<Ahead<Ru::Flight>>,
+) -> bool {
+    ahead.front().is_some_and(|oldest| {
+        Ru::awaited(on, &oldest.flight);
+        true
+    })
+}
+
 /// Leave of `ahead` only the newest step, and only where it is `request`'s: the one a step
 /// of `request` handed to the device now comes after.
 fn keep_newest<Ru: Chained, M: Widest>(
@@ -508,10 +520,18 @@ where
         self.door = Some(door);
     }
 
-    /// Read the token of each step the device has finished, waiting for none, and say
-    /// whether `cell`'s step is answered. With no step ahead it never will be: it fails.
+    /// Read the token of each step the device has finished, and say whether `cell`'s step
+    /// is answered. With no step ahead it never will be: it fails.
+    ///
+    /// The engine asks again after a sleep it wakes from blind, so a step's token would be
+    /// read up to that sleep after the device finished it. Where the step is still running,
+    /// this waits on the device for it first, a millisecond at most: the token is read as
+    /// the device finishes the step, and the engine is back to hand it more within one.
     fn drain_ready(&mut self, cell: &Arc<dyn KnockCell>) -> bool {
         let (on, batch) = (&self.on, &mut self.batch);
+        if !cell.is_filled() && !await_oldest::<R, _>(on, &self.largest_ahead) {
+            await_oldest::<Drawn, _>(on, &self.drawn_ahead);
+        }
         land_finished(&mut self.rungs, on, batch, &mut self.largest_ahead);
         land_finished(&mut self.drawn, on, batch, &mut self.drawn_ahead);
         if !cell.is_filled() && self.largest_ahead.is_empty() && self.drawn_ahead.is_empty() {

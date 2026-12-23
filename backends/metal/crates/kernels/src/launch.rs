@@ -562,6 +562,13 @@ impl Gpu {
         self.done.signaledValue() >= step.0
     }
 
+    /// Whether the device has finished `step`, waiting for it no longer than the shortest
+    /// wait its event has, a millisecond: what reads a step's answer as the device finishes
+    /// it waits on the device's own word, and still looks up to hand it more.
+    pub fn awaited(&self, step: Committed) -> bool {
+        self.finished(step) || self.done.waitUntilSignaledValue_timeoutMS(step.0, 1)
+    }
+
     /// Run one step: `launch` encodes its kernels, in order, and the device has finished them
     /// all when this returns.
     pub fn step(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {

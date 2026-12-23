@@ -647,6 +647,11 @@ pub trait Chained: Rungs {
     /// Whether the device has finished the step, without waiting for it.
     fn landed<M: Widest>(on: &Shared<Self::Weights, Self::Kept, M>, flight: &Self::Flight) -> bool;
 
+    /// Whether the device has finished the step, waiting for it no longer than the shortest
+    /// wait the device has.
+    fn awaited<M: Widest>(on: &Shared<Self::Weights, Self::Kept, M>, flight: &Self::Flight)
+    -> bool;
+
     /// The token the step sampled, once the device has finished it.
     fn land<M: Widest>(
         &mut self,
@@ -689,6 +694,10 @@ impl<I: Fed> Chained for Chain<I> {
 
     fn landed<M: Widest>(on: &Shared<I::Weights, I::Kept, M>, flight: &Flight<I>) -> bool {
         on.gpu.finished(flight.step)
+    }
+
+    fn awaited<M: Widest>(on: &Shared<I::Weights, I::Kept, M>, flight: &Flight<I>) -> bool {
+        on.gpu.awaited(flight.step)
     }
 
     fn land<M: Widest>(
@@ -1007,6 +1016,13 @@ where
 
     fn landed<M: Widest>(on: &Shared<Self::Weights, Self::Kept, M>, flight: &Self::Flight) -> bool {
         Below::landed(on, flight)
+    }
+
+    fn awaited<M: Widest>(
+        on: &Shared<Self::Weights, Self::Kept, M>,
+        flight: &Self::Flight,
+    ) -> bool {
+        Below::awaited(on, flight)
     }
 
     fn land<M: Widest>(
