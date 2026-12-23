@@ -151,3 +151,41 @@ scratchy_inference_macros::state! {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Step, Workload};
+
+    /// The blocks of a step at a point of the workload.
+    struct At<W>(core::marker::PhantomData<W>);
+    impl<W: Workload> BlocksFacts for At<W> {
+        const TOKENS: u64 = W::TOKENS;
+        const SEQUENCES: u64 = W::SEQUENCES;
+        const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
+        const PAGE_ROWS: u64 = W::PAGE_ROWS;
+    }
+
+    /// What `held` holds of its bounds, as the kernels read them.
+    fn bounds<W: Workload>(held: &mut BlocksHeld<At<W>>) -> Vec<u32> {
+        let entries = <BlocksBoundsRows<At<W>>>::BYTES as usize / size_of::<u32>();
+        let (placed, _) = held.bounds_rows.bytes().as_chunks::<{ size_of::<u32>() }>();
+        (placed.iter().take(entries))
+            .map(|entry| u32::from_ne_bytes(*entry))
+            .collect()
+    }
+
+    /// Held, a step's bounds are already its point's: each sequence's equal share of the
+    /// step's rows, ending at the step's last. Needs a Metal 4 GPU, for the buffers; nothing is
+    /// launched.
+    #[test]
+    fn a_steps_bounds_are_placed_when_its_blocks_are_held() {
+        let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
+        let mut one = BlocksHeld::<At<Step<8, 1, 128>>>::hold(&gpu).expect("the blocks");
+        assert_eq!(bounds(&mut one), [0, 8]);
+        let mut each = BlocksHeld::<At<Step<8, 8, 128>>>::hold(&gpu).expect("the blocks");
+        assert_eq!(bounds(&mut each), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut lanes = BlocksHeld::<At<Step<8, 2, 128>>>::hold(&gpu).expect("the blocks");
+        assert_eq!(bounds(&mut lanes), [0, 4, 8]);
+    }
+}
