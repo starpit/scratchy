@@ -353,6 +353,7 @@ fn a_sequence_decodes_a_step_a_token_over_its_coded_rows() {
     let mut math = Math::new(&tensors);
     // `<|im_start|>`, then each step's own sample: eighteen rows, two past the first page.
     let (mut token, mut decided) = (1, 0);
+    let mut sampled = Vec::new();
     for position in 0..18 {
         let exact = math.step(token);
         let stands = device.step(&[token], position, &exact);
@@ -375,7 +376,18 @@ fn a_sequence_decodes_a_step_a_token_over_its_coded_rows() {
             decided += 1;
         }
         token = stands.sampled as u32;
+        sampled.push(token);
     }
+    // The tokens of ", a local artist who has been working with the same medium for years.
+    // She's been": what main at `10100a03ac` writes, greedy, for the prompt `<|im_start|>`
+    // alone (`--chat-template "{{ messages[0]['content'] }}"`), on an M5.
+    assert_eq!(
+        sampled,
+        [
+            28, 253, 1679, 6949, 617, 553, 719, 1891, 351, 260, 1142, 5641, 327, 929, 30, 2306,
+            506, 719
+        ]
+    );
     assert!(
         decided > 0,
         "no step's largest logit leads by more than the device is off"
@@ -413,7 +425,7 @@ fn a_step_of_several_rows_samples_its_last() {
     let exact: Vec<Vec<f64>> = tokens.iter().map(|token| math.step(*token)).collect();
 
     let mut decided = 0;
-    let mut check = |what: &str, stands: Stands| {
+    let mut check = |what: &str, stands: Stands| -> usize {
         println!(
             "{what}: sampled {}, the math's {} (lead {:.3}); off by {:.3} at most, {:.2}% in all",
             stands.sampled,
@@ -427,13 +439,23 @@ fn a_step_of_several_rows_samples_its_last() {
             assert_eq!(stands.sampled, stands.largest, "{what}");
             decided += 1;
         }
+        stands.sampled
     };
+    // Main at `10100a03ac`, greedy, on an M5, handed the passage's first eight tokens as its
+    // whole prompt writes "s", token 99, and handed all sixty-four a line break, token 198:
+    // each one step of exactly those rows there too.
     let mut eight = Device::<8>::new(&file);
-    check("rows 0 to 7", eight.step(&tokens[..8], 0, &exact[7]));
+    assert_eq!(
+        check("rows 0 to 7", eight.step(&tokens[..8], 0, &exact[7])),
+        99
+    );
     check("rows 8 to 15", eight.step(&tokens[8..16], 8, &exact[15]));
     drop(eight);
     let mut prefill = Device::<64>::new(&file);
-    check("rows 0 to 63", prefill.step(&tokens, 0, &exact[63]));
+    assert_eq!(
+        check("rows 0 to 63", prefill.step(&tokens, 0, &exact[63])),
+        198
+    );
     assert!(
         decided > 0,
         "no step's largest logit leads by more than the device is off"
