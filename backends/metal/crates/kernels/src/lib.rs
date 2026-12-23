@@ -36,6 +36,12 @@ scratchy_inference_macros::device! {
         WIDE_MATVEC: bool = GEN >= 14,
         SIGNED_CODES: u64 = ((GEN >= 17) as u64) << 4,
         ALIGN: u64 = 16,
+        // The bytes of the weights' buffer one read of a checkpoint brings, and the threads
+        // that read at once. Both are main's, measured there on one chip (an M5 Max, a file
+        // of 5 GiB in the page cache: 11.75 GB/s at one thread, 19 GB/s at four) and set by
+        // hand: neither is derived from the chip.
+        FETCHED: u64 = 16 << 20,
+        FETCHERS: u64 = 4,
     }
 }
 

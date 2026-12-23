@@ -36,7 +36,7 @@ use scratchy_target_metal_kernels::state::{
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{
-    Device, Holds, Inference, Key, Placed, TOKENS_COVER, Value, Workload,
+    Device, Holds, Inference, Key, Placed, Stored, TOKENS_COVER, Value, Workload,
 };
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
@@ -711,7 +711,7 @@ pub trait Rungs: Sized {
     fn is(config: &serde_json::Value) -> bool;
 
     /// Hold the weights on `gpu` and load the checkpoint's files into them.
-    fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>>;
+    fn load<Files: Stored>(gpu: &Gpu, files: &[Files]) -> anyhow::Result<Buffer<Self::Weights>>;
 
     /// Hold what is kept from step to step on `gpu`, the rows held before any step placed.
     fn keep(gpu: &mut Gpu) -> Result<Self::Kept, Failure>;
@@ -767,7 +767,7 @@ impl<I: Paged> Rungs for Rung<I> {
         I::is(config)
     }
 
-    fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>> {
+    fn load<Files: Stored>(gpu: &Gpu, files: &[Files]) -> anyhow::Result<Buffer<Self::Weights>> {
         let mut weights = Buffer::<I::Weights>::hold::<I>(gpu).context("holding the weights")?;
         I::load(files, &mut weights).context("the checkpoint is not the model's")?;
         Ok(weights)
@@ -851,7 +851,7 @@ impl<I: Fed> Rungs for Chain<I> {
         I::is(config)
     }
 
-    fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>> {
+    fn load<Files: Stored>(gpu: &Gpu, files: &[Files]) -> anyhow::Result<Buffer<Self::Weights>> {
         <Rung<I> as Rungs>::load(gpu, files)
     }
 
@@ -904,7 +904,7 @@ where
         Below::is(config)
     }
 
-    fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>> {
+    fn load<Files: Stored>(gpu: &Gpu, files: &[Files]) -> anyhow::Result<Buffer<Self::Weights>> {
         Below::load(gpu, files)
     }
 
@@ -1039,7 +1039,7 @@ mod tests {
         sampled
     }
 
-    fn a_chain_samples_what_waited_steps_do<I: Fed>(mut gpu: Gpu, files: &[&[u8]]) {
+    fn a_chain_samples_what_waited_steps_do<I: Fed>(mut gpu: Gpu, files: &[crate::factory::Shard]) {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
         let kept = I::keep(&mut gpu).expect("the pool");
         let mut chain = Chain::<I>::hold(&gpu, &mut Vec::new()).expect("the chain");
@@ -1089,7 +1089,7 @@ mod tests {
     /// A row is drawn as its request asks, by the record the worker writes of it: among its
     /// one largest it is its largest, wherever its uniform falls, and among all of its
     /// distribution where its uniform falls is which it is.
-    fn a_row_is_drawn_as_its_request_asks<I, Drawn>(mut gpu: Gpu, files: &[&[u8]])
+    fn a_row_is_drawn_as_its_request_asks<I, Drawn>(mut gpu: Gpu, files: &[crate::factory::Shard])
     where
         I: Fed,
         Drawn: Fed<Weights = I::Weights, Kept = I::Kept>,
@@ -1138,7 +1138,6 @@ mod tests {
                 type I = Chat<$c, $q, $narrowest, $d>;
                 if gpu.is::<$d>() && <I as Inference>::is(&config) {
                     let files = crate::factory::files(&dir).expect("the checkpoint's files");
-                    let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
                     return a_chain_samples_what_waited_steps_do::<I>(gpu, &files);
                 }
             }};
@@ -1159,7 +1158,6 @@ mod tests {
                 type Drawn = Chat<$c, $q, $drawn, $d>;
                 if gpu.is::<$d>() && <I as Inference>::is(&config) {
                     let files = crate::factory::files(&dir).expect("the checkpoint's files");
-                    let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
                     return a_row_is_drawn_as_its_request_asks::<I, Drawn>(gpu, &files);
                 }
             }};

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The load: a checkpoint and the chip, matched once against the build's instantiations.
 
-use std::path::Path;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use scratchy_core_common::KvBlockTokens;
@@ -10,8 +13,8 @@ use scratchy_serving_worker::error::ExecutorError;
 use scratchy_serving_worker::worker_factory::{
     Served, WorkerCreateConfig, WorkerCreationResult, WorkerFactory, resolve_model_path,
 };
-use scratchy_target_metal_kernels::launch::{Gpu, Regions};
-use scratchy_target_metal_kernels::{Step, Workload};
+use scratchy_target_metal_kernels::launch::{Bytes, Gpu, Regions};
+use scratchy_target_metal_kernels::{Step, Stored, Workload};
 use scratchy_target_metal_models::chat::Chat;
 use scratchy_target_metal_models::chat_scored::ChatScored;
 
@@ -34,8 +37,26 @@ macro_rules! rungs {
     };
 }
 
+/// A file of a checkpoint, mapped: its header is read through the mapping, and its tensors
+/// through readers of the file, so none of them is resident beside the weights' buffer.
+pub(crate) struct Shard {
+    path: PathBuf,
+    mapped: memmap2::Mmap,
+}
+
+impl Stored for Shard {
+    fn file(&self) -> &[u8] {
+        &self.mapped
+    }
+
+    fn reader(&self) -> io::Result<impl FnMut(Bytes, &mut [u8]) -> io::Result<()> + '_> {
+        let file = File::open(&self.path)?;
+        Ok(move |from: Bytes, into: &mut [u8]| file.read_exact_at(into, from.get()))
+    }
+}
+
 /// The checkpoint's files, each mapped: its shards as its index lists them, or its one file.
-pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
+pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<Shard>> {
     let index = dir.join("model.safetensors.index.json");
     let names = match index.is_file() {
         true => SafeTensorsIndex::from_file(&index)?.shard_files(),
@@ -44,12 +65,12 @@ pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
     (names.iter())
         .map(|name| {
             let path = dir.join(name);
-            let file = std::fs::File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             // SAFETY: the mapping is read while the model loads and dropped before `create`
             // returns; a checkpoint's file in the Hub cache is not written while it is served.
-            unsafe { memmap2::Mmap::map(&file) }
-                .with_context(|| format!("mapping {}", path.display()))
+            let mapped = unsafe { memmap2::Mmap::map(&file) }
+                .with_context(|| format!("mapping {}", path.display()))?;
+            Ok(Shard { path, mapped })
         })
         .collect()
 }
@@ -60,7 +81,7 @@ pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
 /// buffer of weights and step the one pool.
 fn serve<R, Drawn, Penalized, Largest, Draws, Penalizes>(
     mut gpu: Gpu,
-    files: &[&[u8]],
+    files: &[Shard],
     block: KvBlockTokens,
 ) -> anyhow::Result<GpuWorker<R, Drawn, Penalized, Largest, Draws, Penalizes>>
 where
@@ -122,7 +143,6 @@ impl WorkerFactory for MetalWorkerFactory {
                 type Penalizes = Rung<ChatScored<$c, $q, $penalized, $d>>;
                 if gpu.is::<$d>() && <Model as Rungs>::is(&written) {
                     let files = files(&dir)?;
-                    let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
                     let worker = serve::<Model, Drawn, Penalized, Largest, Draws, Penalizes>(
                         gpu,
                         &files,

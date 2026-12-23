@@ -496,8 +496,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 Held::hold(gpu)
             }
 
-            fn load(
-                files: &[&[u8]],
+            fn load<Files: #kernels::Stored>(
+                files: &[Files],
                 into: &mut #kernels::launch::Buffer<Self::Weights>,
             ) -> ::core::result::Result<(), Self::Refused> {
                 #forward_weights::load(files, into)

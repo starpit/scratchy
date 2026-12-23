@@ -20,7 +20,8 @@
 //! reads; `Kernel`, one launch of a kernel at one use; `Key`, what the device's compiler builds
 //! a launch from; and `Built`, what it built for one build, with `built`, which finds an
 //! instantiation's launches there in a const; and `Inference`, one inference at one
-//! instantiation, which `infer!` implements and a worker is generic over. `kernel!` implements `Kernel`, a forward's values
+//! instantiation, which `infer!` implements and a worker is generic over; and `Stored`, a
+//! checkpoint's file as a forward's loader reads it. `kernel!` implements `Kernel`, a forward's values
 //! implement `Value`, and a build's script writes the type that implements `Built`.
 
 use proc_macro2::TokenStream;
@@ -263,6 +264,70 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const FLIP: Flip;
         }
 
+        /// A checkpoint's file, as a loader reads it: its header where the file's bytes
+        /// are, and its tensors through a reader.
+        pub trait Stored: Sync {
+            /// The file. A loader reads its header here and none of its tensors, so the
+            /// tensors of a mapped file are never resident.
+            fn file(&self) -> &[u8];
+
+            /// A reader of the file that is one thread's own: it fills what it is given
+            /// from the file's bytes at an offset.
+            fn reader(
+                &self,
+            ) -> ::std::io::Result<
+                impl FnMut(crate::launch::Bytes, &mut [u8]) -> ::std::io::Result<()> + '_,
+            >;
+        }
+
+        impl Stored for [u8] {
+            fn file(&self) -> &[u8] {
+                self
+            }
+
+            fn reader(
+                &self,
+            ) -> ::std::io::Result<
+                impl FnMut(crate::launch::Bytes, &mut [u8]) -> ::std::io::Result<()> + '_,
+            > {
+                Ok(move |from: crate::launch::Bytes, into: &mut [u8]| {
+                    let stored = (usize::try_from(from.get()).ok())
+                        .and_then(|from| self.get(from..)?.get(..into.len()))
+                        .ok_or(::std::io::ErrorKind::UnexpectedEof)?;
+                    into.copy_from_slice(stored);
+                    Ok(())
+                })
+            }
+        }
+
+        impl Stored for ::std::vec::Vec<u8> {
+            fn file(&self) -> &[u8] {
+                self
+            }
+
+            fn reader(
+                &self,
+            ) -> ::std::io::Result<
+                impl FnMut(crate::launch::Bytes, &mut [u8]) -> ::std::io::Result<()> + '_,
+            > {
+                self[..].reader()
+            }
+        }
+
+        impl<S: Stored + ?Sized> Stored for &S {
+            fn file(&self) -> &[u8] {
+                (**self).file()
+            }
+
+            fn reader(
+                &self,
+            ) -> ::std::io::Result<
+                impl FnMut(crate::launch::Bytes, &mut [u8]) -> ::std::io::Result<()> + '_,
+            > {
+                (**self).reader()
+            }
+        }
+
         /// What holds the buffer of `Of`, and at what size.
         pub trait Holds<Of> {
             const BYTES: crate::launch::Bytes;
@@ -429,10 +494,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// Hold the buffers of a step's values on a device.
             fn hold(gpu: &crate::launch::Gpu) -> Result<Self::Held, crate::launch::Failure>;
 
-            /// Load a checkpoint from its files, each a safetensors file in memory, into the
-            /// weights' buffer: the one door its tensors come through.
-            fn load(
-                files: &[&[u8]],
+            /// Load a checkpoint from its files, each a safetensors file, into the weights'
+            /// buffer: the one door its tensors come through.
+            fn load<Files: Stored>(
+                files: &[Files],
                 into: &mut crate::launch::Buffer<Self::Weights>,
             ) -> Result<(), Self::Refused>;
 

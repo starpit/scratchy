@@ -164,7 +164,7 @@ fn the_forward_and_its_loader_are_functions_of_the_instantiation() {
     type D = AppleGpu<17, false>;
     let forward =
         llama::<C, Dense, Weave<Step<1, 1, 128, 0, 0>>, D, Buffer<_>> as fn(_, _, _, _, _);
-    let load = Weights::<C, Dense, D>::load as fn(_, _) -> _;
+    let load = Weights::<C, Dense, D>::load::<&[u8]> as fn(_, _) -> _;
     std::hint::black_box((forward, load));
 }
 
@@ -186,7 +186,7 @@ fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_i
     );
     let forward = llama::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128, 0, 0>>, D, Buffer<_>>
         as fn(_, _, _, _, _);
-    let load = Weights::<Llama3_2_1b, Dense, D>::load as fn(_, _) -> _;
+    let load = Weights::<Llama3_2_1b, Dense, D>::load::<&[u8]> as fn(_, _) -> _;
     std::hint::black_box((forward, load));
     let launches =
         Region::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128, 0, 0>>, D>::LAUNCHES;

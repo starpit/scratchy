@@ -67,7 +67,9 @@
 //!   another (`read gate.codes + up.codes`) lies there in every layer; a tied weight's tensors
 //!   are the other's bytes; and a tensor a storage does not state has none. `Weights::load` is
 //!   the one door: it reads each file's header once, checks each tensor that is a layer of a
-//!   weight against its type, and copies it once, to its place in the target's buffer.
+//!   weight against its type, and fetches a file's tensors together, each copied once, to
+//!   its place in the target's buffer, by as many threads and as many bytes a read as the
+//!   device states (`FETCHERS`, `FETCHED`).
 //!   `arch.json` says how the arch's checkpoints name a weight's tensors
 //!   (`decoder_safetensors_root`, `top_level_weights`), and the storage gives the tensor's
 //!   suffix. A tensor is taken as the checkpoint stores it; where its storage says a
@@ -475,10 +477,11 @@ fn layout(
             {
                 Self::take::<#ty<C, Q>>(
                     #named,
-                    &tensor,
+                    tensor,
                     (layer, Self::TENSORS[#index].1),
                     #cast,
-                    into,
+                    (from, &mut read),
+                    (&mut *into, &mut fetches),
                 )?;
                 found[#index] += 1;
                 continue;
@@ -521,6 +524,8 @@ fn layout(
             Layer { weight: &'static str },
             /// The checkpoint does not hold each layer of a weight once.
             Missing { weight: &'static str },
+            /// A file's bytes were not read.
+            Read { kind: ::std::io::ErrorKind },
         }
 
         impl ::core::fmt::Display for Refused {
@@ -537,11 +542,22 @@ fn layout(
                     Self::Missing { weight } => {
                         write!(f, "`{weight}` is not held once a layer")
                     }
+                    Self::Read { kind } => write!(f, "a file's bytes were not read: {kind}"),
                 }
             }
         }
 
         impl ::core::error::Error for Refused {}
+
+        /// A layer of a tensor to bring from a checkpoint's file to where it lies in the
+        /// weights' buffer: where its bytes start in the file, where they lie and how many
+        /// they are, and the flip the buffer holds them under.
+        struct Fetch {
+            from: u64,
+            at: usize,
+            bytes: usize,
+            flip: u32,
+        }
 
         #[doc = #doc]
         pub struct Weights<C, Q, D>(::core::marker::PhantomData<(C, Q, D)>);
@@ -560,23 +576,37 @@ fn layout(
             pub const LAID: ([(u64, u64); #count], u64) =
                 Self::lay(&Self::TENSORS, <D as #kernels::Device>::ALIGN);
 
-            /// Load a checkpoint from its files, each a safetensors file in memory: each
-            /// tensor that is a layer of one of the weights' is checked against that
-            /// tensor's type and placed once, where the kernels read it. A checkpoint that
-            /// lacks one, or holds one of another element or shape, is refused here and
-            /// nowhere after. A weight a kernel fills from the checkpoint's facts is filled
-            /// once, there too.
-            pub fn load(
-                files: &[&[u8]],
+            /// Load a checkpoint from its files, each a safetensors file: each tensor that
+            /// is a layer of one of the weights' is checked against that tensor's type, by
+            /// what the file's header says of it, and placed once, where the kernels read
+            /// it. A checkpoint that lacks one, or holds one of another element or shape, is
+            /// refused here and nowhere after. A weight a kernel fills from the checkpoint's
+            /// facts is filled once, there too.
+            ///
+            /// A file's tensors are fetched together ([`Self::fetch`]), once its header has
+            /// been checked.
+            pub fn load<S: #kernels::Stored>(
+                files: &[S],
                 into: &mut #kernels::launch::Buffer<Self>,
             ) -> ::core::result::Result<(), Refused> {
                 let mut found = [0u64; #count];
                 for file in files {
-                    let tensors = ::safetensors::SafeTensors::deserialize(file)
-                        .map_err(|_| Refused::File)?;
-                    for (name, tensor) in tensors.iter() {
+                    let (header, tensors) =
+                        ::safetensors::SafeTensors::read_metadata(file.file())
+                            .map_err(|_| Refused::File)?;
+                    // A file's tensors start after its header and the eight bytes that
+                    // state the header's length.
+                    let starts = (header + 8) as u64;
+                    let mut read = file.reader().map_err(Self::unread)?;
+                    let mut fetches = ::std::vec::Vec::new();
+                    for (name, tensor) in tensors.tensors() {
+                        let name = name.as_str();
+                        let from = #kernels::launch::Bytes::new(
+                            starts + tensor.data_offsets.0 as u64,
+                        );
                         #(#arms)*
                     }
+                    Self::fetch(file, &fetches, into.bytes()).map_err(Self::unread)?;
                 }
                 #(#complete)*
                 #(#fills_at)*
@@ -609,18 +639,108 @@ fn layout(
                 }
             }
 
-            /// Take a tensor as a layer of `V`, one of the weights' tensors, and place it
+            /// Bring each of `fetches` from `file` to where it lies in `held`, the weights'
+            /// buffer, as the buffer holds it: as it is stored, or each word of four XOR its
+            /// flip. The one copy that places a weight where the kernels read it, and as they
+            /// read it.
+            ///
+            /// Each of the device's `FETCHERS` threads reads through a reader of its own into
+            /// memory of its own, the device's `FETCHED` bytes of the buffer at a time, and
+            /// copies from there. Nothing is read through a mapping of the file, so a mapped
+            /// checkpoint is never resident beside the buffer it is loaded into; and nothing
+            /// is read straight into the buffer, which is not memory every system reads a
+            /// file into.
+            fn fetch<S: #kernels::Stored + ?Sized>(
+                file: &S,
+                fetches: &[Fetch],
+                held: &mut [u8],
+            ) -> ::std::io::Result<()> {
+                const {
+                    assert!(
+                        <D as #kernels::Device>::FETCHED > 0,
+                        "a read brings some of the buffer"
+                    )
+                };
+                let fetched = <D as #kernels::Device>::FETCHED as usize;
+                let parts = ::std::sync::Mutex::new(held.chunks_mut(fetched).enumerate());
+                ::std::thread::scope(|scope| {
+                    let fetchers: ::std::vec::Vec<_> = (0..<D as #kernels::Device>::FETCHERS)
+                        .map(|_| {
+                            scope.spawn(|| -> ::std::io::Result<()> {
+                                let mut read = file.reader()?;
+                                let mut staged = ::std::vec![0u8; fetched];
+                                loop {
+                                    let part = (parts.lock())
+                                        .unwrap_or_else(::std::sync::PoisonError::into_inner)
+                                        .next();
+                                    let Some((nth, held)) = part else {
+                                        return Ok(());
+                                    };
+                                    // What of each fetch lies in this part of the buffer.
+                                    let lies = nth * fetched..nth * fetched + held.len();
+                                    for fetch in fetches {
+                                        let (start, end) = (
+                                            fetch.at.max(lies.start),
+                                            (fetch.at + fetch.bytes).min(lies.end),
+                                        );
+                                        if start >= end {
+                                            continue;
+                                        }
+                                        let staged = &mut staged[..end - start];
+                                        let from = fetch.from + (start - fetch.at) as u64;
+                                        read(#kernels::launch::Bytes::new(from), staged)?;
+                                        let held =
+                                            &mut held[start - lies.start..end - lies.start];
+                                        if fetch.flip == 0 {
+                                            held.copy_from_slice(staged);
+                                            continue;
+                                        }
+                                        let (held, stored) = (
+                                            held.as_chunks_mut::<4>().0,
+                                            staged.as_chunks::<4>().0,
+                                        );
+                                        for (held, stored) in held.iter_mut().zip(stored) {
+                                            *held = (u32::from_le_bytes(*stored) ^ fetch.flip)
+                                                .to_le_bytes();
+                                        }
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    (fetchers.into_iter()).try_for_each(|fetcher| {
+                        (fetcher.join())
+                            .unwrap_or_else(|panic| ::std::panic::resume_unwind(panic))
+                    })
+                })
+            }
+
+            /// Why a file's bytes were not read.
+            fn unread(error: ::std::io::Error) -> Refused {
+                Refused::Read { kind: error.kind() }
+            }
+
+            /// Take a tensor as a layer of `V`, one of the weights' tensors, to be placed
             /// where the kernels read it: the forward has the layer, the tensor's extents
             /// are `V`'s rows and columns (its columns alone where it is one row), and its
-            /// element is `V`'s, whose bytes are copied as the device holds them (as stored,
-            /// or each word XOR `V`'s flip), or, where the checkpoint's floats are cast to
-            /// `V`'s, a float, each element cast as it is placed.
+            /// element is `V`'s, whose bytes are fetched with its file's as the device holds
+            /// them (as stored, or each word XOR `V`'s flip), or, where the checkpoint's
+            /// floats are cast to `V`'s, a float, read here and each element cast as it is
+            /// placed. `from` is where the tensor's bytes start in its file, and `read` a
+            /// reader of that file.
             fn take<V>(
                 weight: &'static str,
-                tensor: &::safetensors::tensor::TensorView<'_>,
+                tensor: &::safetensors::tensor::TensorInfo,
                 (layer, layers): (u64, u64),
                 cast: bool,
-                into: &mut #kernels::launch::Buffer<Self>,
+                (from, read): (
+                    #kernels::launch::Bytes,
+                    &mut impl FnMut(#kernels::launch::Bytes, &mut [u8]) -> ::std::io::Result<()>,
+                ),
+                (into, fetches): (
+                    &mut #kernels::launch::Buffer<Self>,
+                    &mut ::std::vec::Vec<Fetch>,
+                ),
             ) -> ::core::result::Result<(), Refused>
             where
                 V: #kernels::Value<Elem: #kernels::launch::Plain>
@@ -630,9 +750,13 @@ fn layout(
                 if layer >= layers {
                     return Err(Refused::Layer { weight });
                 }
+                // Where the layer lies in the weights' buffer.
+                let at = (<V as #kernels::Layered<Self>>::AT.get()
+                    + layer * <V as #kernels::Layered<Self>>::STRIDE.get())
+                    as usize;
                 let layer = #kernels::launch::Layer::new(layer);
                 let (rows, cols) = (V::ROWS.get() as usize, V::COLS.get() as usize);
-                let shaped = match tensor.shape() {
+                let shaped = match tensor.shape.as_slice() {
                     [only] => rows == 1 && *only == cols,
                     [first, second] => (*first, *second) == (rows, cols),
                     _ => false,
@@ -640,15 +764,36 @@ fn layout(
                 if !shaped {
                     return Err(Refused::Shape { weight });
                 }
-                if Self::stored_as::<V::Elem>(tensor.dtype()) {
-                    into.place::<V>(layer, tensor.data());
+                if Self::stored_as::<V::Elem>(tensor.dtype) {
+                    const {
+                        assert!(
+                            <V as #kernels::Held<Self>>::FLIP.get() == 0
+                                || (<V as #kernels::Layered<Self>>::AT.get().is_multiple_of(4)
+                                    && <V as #kernels::Layered<Self>>::STRIDE
+                                        .get()
+                                        .is_multiple_of(4)
+                                    && (V::ROWS.get()
+                                        * V::COLS.get()
+                                        * ::core::mem::size_of::<V::Elem>() as u64)
+                                        .is_multiple_of(4)),
+                            "a flipped tensor is whole words, and lies at one"
+                        )
+                    };
+                    fetches.push(Fetch {
+                        from: from.get(),
+                        at,
+                        bytes: rows * cols * ::core::mem::size_of::<V::Elem>(),
+                        flip: <V as #kernels::Held<Self>>::FLIP.get(),
+                    });
                     return Ok(());
                 }
-                let stored = tensor.data();
                 let mut placed = false;
                 if cast {
+                    let mut stored =
+                        ::std::vec![0u8; tensor.data_offsets.1 - tensor.data_offsets.0];
+                    read(from, &mut stored).map_err(Self::unread)?;
                     into.fill::<V>(layer, |entries| {
-                        placed = match tensor.dtype() {
+                        placed = match tensor.dtype {
                             ::safetensors::Dtype::F16 => <V::Elem as #kernels::Elem>::cast(
                                 stored.chunks_exact(2).map(|bytes| {
                                     ::half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
