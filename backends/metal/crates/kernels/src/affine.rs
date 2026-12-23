@@ -123,10 +123,16 @@ pub(crate) const fn int8_tile(outputs: u64) -> u64 {
     if outputs.is_multiple_of(128) { 128 } else { 64 }
 }
 
+/// Whether the matrix unit multiplies a projection's `rows`, on a chip with the unit: a tile of
+/// rows or more, of a weight whose inputs are whole chunks under a scale every 64 or 128. Fewer
+/// rows pad its tile past what the unit saves.
+pub(crate) const fn unit_matmul(rows: u64, inputs: u64, group: u64) -> bool {
+    rows >= INT8_TILE_ROWS && inputs.is_multiple_of(INT8_CHUNK) && (group == 64 || group == 128)
+}
+
 /// Whether the matrix unit's int8 matmul takes a projection's `rows`, on a chip with the unit:
-/// whole tiles of rows past the small tile's, of a weight of 4-bit codes the chip holds signed,
-/// whose inputs are whole chunks under a scale every 64 or 128 and whose outputs are whole
-/// tiles. A narrow projection keeps its one-row kernel.
+/// whole tiles of the rows the unit multiplies, of a weight of 4-bit codes the chip holds
+/// signed, whose outputs are whole tiles. A narrow projection keeps its one-row kernel.
 pub(crate) const fn int8_matmul(
     held: u64,
     rows: u64,
@@ -137,12 +143,45 @@ pub(crate) const fn int8_matmul(
 ) -> bool {
     bits == 4
         && signed(held, bits)
-        && rows >= INT8_TILE_ROWS
+        && unit_matmul(rows, inputs, group)
         && rows.is_multiple_of(INT8_TILE_ROWS)
-        && inputs.is_multiple_of(INT8_CHUNK)
-        && (group == 64 || group == 128)
         && outputs.is_multiple_of(64)
         && !narrow(rows, inputs, outputs, bits)
+}
+
+/// The rows and the outputs one threadgroup of the simdgroup matmul computes.
+pub(crate) const MATMUL_TILE: u64 = 32;
+/// The threadgroups a matmul of few tiles is split along its inputs to fill.
+const SPLIT_THREADGROUPS: u64 = 512;
+
+/// The tiles of outputs a matmul's last threadgroups leave short: one, or none.
+pub(crate) const fn short_tiles(outputs: u64) -> u64 {
+    match outputs.is_multiple_of(MATMUL_TILE) {
+        true => 0,
+        false => 1,
+    }
+}
+
+/// The stretches of its inputs a matmul of `rows` by `outputs` is computed in, each by its own
+/// threadgroups and summed after (MLX's `qmm_splitk`): as many as bring its tiles to
+/// [`SPLIT_THREADGROUPS`], each whole groups of the weight's scales. Codes of 4 bits alone are
+/// split.
+pub(crate) const fn split(rows: u64, inputs: u64, outputs: u64, group: u64, bits: u64) -> u64 {
+    let tiles = outputs.div_ceil(MATMUL_TILE) * rows.div_ceil(MATMUL_TILE);
+    if bits != 4 || tiles == 0 || group == 0 || inputs < group {
+        return 1;
+    }
+    let mut split = SPLIT_THREADGROUPS / tiles;
+    if split > inputs / group {
+        split = inputs / group;
+    }
+    while split > 1 && !inputs.is_multiple_of(split * group) {
+        split -= 1;
+    }
+    match split {
+        0 => 1,
+        split => split,
+    }
 }
 
 /// The threadgroup memory a quantizing norm's row may take.

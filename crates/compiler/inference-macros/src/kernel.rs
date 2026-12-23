@@ -33,7 +33,9 @@
 //!   (the target's `Value`, as `device!` emits it), a keyword one a scalar (its `Scalar`).
 //! - **`shape`**, optional: `y = [rows, cols] of elem(x)` states a written value's extents and
 //!   whose element it has; `of f32` (or `u32`, `i8`) states the element itself. A value with
-//!   none has the shape and element of its op's first argument.
+//!   none has the shape and element of its op's first argument. An extent is an expression of
+//!   the claimed values' extents: arithmetic, a const of the declaration's file, or a
+//!   `const fn` of it.
 //! - **`stored`**, optional: `w: weight` says the operand `w` is a weight a checkpoint stores,
 //!   and how its storage is read, in the words a quant preset's scheme states storage by. A
 //!   `weight` (a matmul's) or a `table` (an embedding's) is stored as its scheme's tensors,
@@ -62,8 +64,8 @@
 //! - **`bind`** lists the buffers the kernel binds, each with its role: `read x`, `write y`, or
 //!   `write y in x` for a value written in place, in `x`'s buffer. `read a + b` is one buffer the
 //!   kernel reads two operands from, `b` directly after `a`. A buffer's name is its parameter's
-//!   in the kernel's signature, and its place there is one past the buffer before it, from 0;
-//!   `name @ 16 = …` states the place where the signature skips.
+//!   in the kernel's signature (`in` too), and its place there is one past the buffer before
+//!   it, from 0; `name @ 16 = …` states the place where the signature skips.
 //! - **`grid`** is the launch: `[x, y, z]`, the instances of the kernel it runs along each axis,
 //!   and after `of` the lanes each instance runs (`[rows(x), 1, 1] of [THREADS, 1, 1]`: one
 //!   group of `THREADS` threads a row). An axis left out is 1, and a kernel whose instance is
@@ -911,7 +913,8 @@ fn exprs(input: ParseStream) -> Result<Vec<Expr>> {
 fn parse_binds(input: ParseStream) -> Result<Vec<Bind>> {
     let mut binds: Vec<Bind> = Vec::new();
     while !input.is_empty() {
-        let buffer: Ident = input.parse()?;
+        // A buffer has its parameter's name, which may be a word Rust keeps (`in`).
+        let buffer = input.call(<Ident as syn::ext::IdentExt>::parse_any)?;
         let index = match input.peek(Token![@]) {
             true => {
                 input.parse::<Token![@]>()?;
@@ -2655,7 +2658,8 @@ fn spell(writes: &Ident, op: &Op) -> String {
 
 /// A shape's extent: integers, `+ - * /`, parentheses, `rows(v)` and `cols(v)` of a value the
 /// kernel reads or writes, an extent of a state (`s.page`, `s.part[n]`), a const of the
-/// declaration's file, and `min`, `max`, `round_up`, `div_ceil`, `clamp`.
+/// declaration's file, `min`, `max`, `round_up`, `div_ceil`, `clamp`, and a `const fn` of the
+/// declaration's file.
 fn shape_expr(
     decl: &Decl,
     e: &Expr,
@@ -2711,11 +2715,21 @@ fn shape_expr(
                         .collect::<Result<Vec<_>>>()?;
                     math(func, &args)
                 }
-                _ => Err(Error::new_spanned(
-                    call,
-                    "expected `rows(v)`, `cols(v)`, `min`, `max`, `round_up`, `div_ceil` or \
-                     `clamp`",
-                )),
+                ("rows" | "cols" | "min" | "max" | "round_up" | "div_ceil" | "clamp", _) => {
+                    Err(Error::new_spanned(
+                        call,
+                        "expected `rows(v)`, `cols(v)`, `min(a, b)`, `max(a, b)`, \
+                         `round_up(n, to)`, `div_ceil(n, by)` or `clamp(n, low, high)`",
+                    ))
+                }
+                // Any other function is a `const fn` of the declaration's own file, as in a
+                // launch's expressions: an extent a law of the target's fixes.
+                _ => {
+                    let args = (args.iter())
+                        .map(|a| shape_expr(decl, a, shaped))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(quote!(#func(#(#args),*)))
+                }
             }
         }
         other => Err(Error::new_spanned(
@@ -2857,6 +2871,38 @@ mod tests {
                 .to_string()
                 .contains("is a tensor of a stored operand")
         );
+    }
+
+    /// A value of the kernel's own may have an extent a law of the target's fixes, a `const fn`
+    /// of the declaration's file as a launch's expressions call one; and a buffer has its
+    /// parameter's name, even one Rust keeps.
+    #[test]
+    fn a_shape_calls_a_files_function_and_a_buffer_has_its_parameters_name() {
+        let emitted = expand(
+            "split in \"lib\",
+            symbols: { elem(x) = bf16 => split_bf16 },
+            claims: { y = gemm(x, w) },
+            shape: { y = [rows(x), cols(w)] of elem(x) },
+            scratch: { parts = [stretches(rows(x), cols(w)) * rows(x), cols(w)] of elem(x) },
+            const: { M = rows(x) },
+            bind: { w = read w, x = read x, y = write parts },
+            grid: [cols(w), 1, stretches(rows(x), cols(w))] of [32, 1, 1],
+            then: {
+                symbols: { elem(x) = bf16 => sum_bf16 },
+                const: { M = rows(x) },
+                bind: { out = write y, in = read parts },
+                grid: [rows(x), 1, 1] of [32, 1, 1],
+            },"
+            .parse()
+            .expect("tokens"),
+        )
+        .expect("it expands")
+        .to_string();
+        assert!(emitted.contains("pub struct SplitParts < X , W >"));
+        assert!(emitted.contains(
+            "stretches (< X as crate :: Value > :: ROWS . get () , < W as crate :: Value > :: \
+             COLS . get ()) * < X as crate :: Value > :: ROWS . get ()"
+        ));
     }
 
     /// A line of `symbols` that states alternatives states every choice of them, each spelled

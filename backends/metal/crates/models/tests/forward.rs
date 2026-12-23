@@ -485,6 +485,89 @@ mod affine {
         );
     }
 
+    /// A step of 24 rows, past the rows a matvec takes and short of the matrix unit's: main's
+    /// simdgroup matmul, a tile of 32 rows by 32 outputs a threadgroup. A projection of few
+    /// tiles is split along its inputs to fill the chip and its stretches summed after, the
+    /// MLP's two wide projections in two; the head has tiles enough for one launch.
+    #[test]
+    fn rows_past_a_matvecs_launch_the_simdgroup_matmul() {
+        const MATMUL: &str = "affine_qmm_t_bf16_s_f16_gs_64_b_4_alN_true_batch_0";
+        const SPLIT: &str = "affine_qmm_t_splitk_bf16_s_f16_gs_64_b_4_alN_true";
+        const SUM: &str = "splitk_reduce_sum_bf16";
+        let all = rows::<24, 16>();
+        let symbols: Vec<&str> = all.iter().map(|key| key.symbol).collect();
+        let layer = [
+            &[SPLIT, SUM, SPLIT, SUM, SPLIT, SUM][..],
+            &ROWS_ATTENTION,
+            &[SPLIT, SUM, ADD_NORM],
+            &[SPLIT, SUM, SPLIT, SUM, "silu_mul_bf16"],
+            &[SPLIT, SUM, ADD_NORM],
+        ]
+        .concat();
+        let step = [
+            &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
+            &layer,
+            &layer,
+            &[MATMUL],
+        ]
+        .concat();
+        assert_eq!(symbols, step);
+        // A split matmul is built for the stretch of inputs a threadgroup sums, and its sum
+        // for the stretches: 512 threadgroups over the projection's tiles.
+        let ints = |key: &Key| key.ints.to_vec();
+        let split = |inputs, outputs, stretch| {
+            vec![
+                ("QMM_K", inputs),
+                ("QMM_N", outputs),
+                ("QMM_M", 24),
+                ("QMM_K_PARTITION_SIZE", stretch),
+            ]
+        };
+        assert_eq!(
+            [2, 4, 6].map(|at| ints(&all[at])),
+            [
+                split(2048, 2048, 256),
+                split(2048, 512, 64),
+                split(2048, 512, 64)
+            ]
+        );
+        assert_eq!(
+            [3, 5, 7].map(|at| all[at].uints.to_vec()),
+            [(2048, 8), (512, 32), (512, 32)].map(|(outputs, stretches)| vec![
+                ("REDUCE_M", 24),
+                ("REDUCE_N", outputs),
+                ("REDUCE_SPLIT_K", stretches)
+            ])
+        );
+        let mlp = &all[2 + layer.len() - 8..][..7];
+        assert_eq!(
+            [0, 2, 5].map(|at| ints(&mlp[at])),
+            [
+                split(2048, 8192, 1024),
+                split(2048, 8192, 1024),
+                split(8192, 2048, 1024)
+            ]
+        );
+        assert_eq!(
+            [1, 3, 6].map(|at| mlp[at].uints[2]),
+            [2, 2, 8].map(|stretches| ("REDUCE_SPLIT_K", stretches))
+        );
+        assert_eq!(
+            ints(&all[all.len() - 1]),
+            [("QMM_K", 2048), ("QMM_N", 128_256), ("QMM_M", 24)]
+        );
+        assert!(!signed(&all));
+        assert_eq!(Rows::<24, 16>::CUT, 1);
+        // A chip with the matrix unit runs the same kernels at these rows, reading the codes
+        // it holds signed.
+        let unit = rows::<24, 17>();
+        assert_eq!(
+            unit.iter().map(|key| key.symbol).collect::<Vec<_>>(),
+            symbols
+        );
+        assert!(signed(&unit));
+    }
+
     /// A step of 64 rows on a chip with the matrix unit: main's commands for a step of whole
     /// tiles. An activation is quantized to int8 once, a chunk of 64 inputs at its own scale,
     /// and each projection of it is the unit's int8 matmul over the weight's signed codes. A

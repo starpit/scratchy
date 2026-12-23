@@ -1494,6 +1494,9 @@ mod affine {
     use scratchy_target_metal_kernels::fused_gate_up_silu_mul::GateUpRow;
     use scratchy_target_metal_kernels::gemm::Gemv;
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
+    use scratchy_target_metal_kernels::quantized_qmm::{
+        AffineQmmT, AffineQmmTSplitk, AffineQmmTSplitkParts, AffineQmmTSplitkThen,
+    };
     use scratchy_target_metal_kernels::quantized_qmm_nax::{
         AffineQmmSmallM, AffineQmmW4a8, AffineQmmW4a8Then, AffineQmmW4a8Three,
         AffineQmmW4a8ThreeThen, AffineQmmW4a8ThreeThen3, AffineQmmW4a8ThreeThen4,
@@ -2312,6 +2315,133 @@ mod affine {
                 matmul::<launch!(AddRmsnormW4a8qPairThen3)>()
             ],
             [(MATMUL, 8192, [64, 2, 1]); 2]
+        );
+    }
+
+    /// Rows past a matvec's and short of the matrix unit's are the simdgroup matmul, a tile of
+    /// 32 rows by 32 outputs a threadgroup, as main's tape for a chip without the unit has it.
+    /// A projection with 512 tiles or more is one launch.
+    #[test]
+    fn rows_past_a_matvecs_are_the_simdgroup_matmul() {
+        type At<const ROWS: u64, const OUTPUTS: u64, const GEN: u32> = AffineQmmT<
+            Rows<ROWS, 2048>,
+            Weight<2048, OUTPUTS>,
+            Codes<256, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Rows<ROWS, OUTPUTS>,
+            metal::AppleGpu<GEN, false>,
+        >;
+        type Up = At<64, 8192, 16>;
+        const { assert!(<Up as Kernel>::REQUIRES) }
+        baked::<Up>();
+        let key = <Up as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.ints, key.bools),
+            (
+                "quantized_qmm",
+                "affine_qmm_t_bf16_s_f16_gs_64_b_4_alN_true_batch_0",
+                &[("QMM_K", 2048), ("QMM_N", 8192), ("QMM_M", 64)][..],
+                &[("AFFINE_CODES_OFFSET8", false)][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Up as Kernel>::GRID.instances(),
+                <Up as Kernel>::GRID.lanes()
+            ),
+            ([256, 2, 1], [32, 2, 2])
+        );
+        // Outputs that are not whole tiles are the kernel that guards its last tile.
+        type Ragged = At<64, 16_400, 16>;
+        const { assert!(<Ragged as Kernel>::REQUIRES) }
+        baked::<Ragged>();
+        assert_eq!(
+            (
+                <Ragged as Kernel>::KEY.symbol,
+                <Ragged as Kernel>::GRID.instances()
+            ),
+            (
+                "affine_qmm_t_bf16_s_f16_gs_64_b_4_alN_false_batch_0",
+                [513, 2, 1]
+            )
+        );
+        // Fewer rows are a matvec's, fewer tiles are split, and the matrix unit takes a tile
+        // of rows or more; under one it leaves them here, where the codes are read signed.
+        const { assert!(!<At<8, 8192, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<At<64, 2048, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<At<64, 8192, 17> as Kernel>::REQUIRES) }
+        const { assert!(<At<24, 128_256, 17> as Kernel>::REQUIRES) }
+        assert_eq!(<At<24, 128_256, 17> as Kernel>::KEY.bools, [SIGNED]);
+    }
+
+    /// A projection of few tiles is split along its inputs into stretches of whole groups, as
+    /// many as bring its threadgroups to 512: each stretch's threadgroups write a matrix of
+    /// the kernel's own value, and the second launch sums the stretches into the output.
+    #[test]
+    fn a_matmul_of_few_tiles_is_split_along_its_inputs_and_summed() {
+        type X = Rows<64, 2048>;
+        type W = Weight<2048, 512>;
+        type Parts = AffineQmmTSplitkParts<X, W, Codes<256, 512>, Groups<32, 512>, Groups<32, 512>>;
+        assert_eq!(
+            (<Parts as Value>::ROWS.get(), <Parts as Value>::COLS.get()),
+            (16 * 64, 512)
+        );
+        macro_rules! launch {
+            ($stage:ident) => {
+                $stage<
+                    X,
+                    W,
+                    Codes<256, 512>,
+                    Groups<32, 512>,
+                    Groups<32, 512>,
+                    Rows<64, 512>,
+                    Parts,
+                    metal::AppleGpu<16, false>,
+                >
+            };
+        }
+        type Split = launch!(AffineQmmTSplitk);
+        const { assert!(<Split as Kernel>::REQUIRES) }
+        baked::<Split>();
+        let key = <Split as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.ints),
+            (
+                "quantized_qmm",
+                "affine_qmm_t_splitk_bf16_s_f16_gs_64_b_4_alN_true",
+                &[
+                    ("QMM_K", 2048),
+                    ("QMM_N", 512),
+                    ("QMM_M", 64),
+                    ("QMM_K_PARTITION_SIZE", 128)
+                ][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Split as Kernel>::GRID.instances(),
+                <Split as Kernel>::GRID.lanes()
+            ),
+            ([16, 2, 16], [32, 2, 2])
+        );
+        type Sum = launch!(AffineQmmTSplitkThen);
+        baked::<Sum>();
+        let key = <Sum as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.uints),
+            (
+                "quantized_splitk_reduce",
+                "splitk_reduce_sum_bf16",
+                &[("REDUCE_M", 64), ("REDUCE_N", 512), ("REDUCE_SPLIT_K", 16)][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Sum as Kernel>::GRID.instances(),
+                <Sum as Kernel>::GRID.lanes()
+            ),
+            ([128, 1, 1], [256, 1, 1])
         );
     }
 

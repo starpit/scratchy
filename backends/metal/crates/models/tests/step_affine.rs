@@ -73,6 +73,35 @@ fn several_rows_a_step_sample_what_a_token_a_step_does() {
     assert_eq!(taken::<10>(&file, &prompt), 889);
 }
 
+const PASSAGE: &str = "The history of France begins with the Gauls, a Celtic people who \
+    settled the land between the Rhine, the Alps and the Pyrenees. Julius Caesar led the Roman \
+    legions against them, and after the siege of Alesia the whole of Gaul became a province of \
+    Rome, which ruled it for the next five";
+
+/// The passage's 64 tokens, as the checkpoint's own tokenizer reads it.
+fn passage(tokenizer: &tokenizers::Tokenizer) -> Vec<u32> {
+    let passage = tokenizer
+        .encode(PASSAGE, false)
+        .expect("the passage's tokens");
+    assert_eq!(passage.get_ids().len(), 64);
+    passage.get_ids().to_vec()
+}
+
+/// The passage's first 24 tokens in one step: past the rows a matvec takes and short of a tile
+/// of the matrix unit's, so each projection is the simdgroup matmul, most of them split along
+/// their inputs and summed. The step samples what the tokens do taken a token a step, by the
+/// one-row kernels.
+#[test]
+fn rows_past_a_matvecs_sample_what_a_token_a_step_does() {
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
+    let (file, passage) = (checkpoint(), passage(&tokenizer));
+    assert_eq!(
+        taken::<24>(&file, &passage[..24]),
+        taken::<1>(&file, &passage[..24])
+    );
+}
+
 /// A passage of 64 tokens taken in one step, as main takes it: whole tiles of 32 rows on a
 /// chip with the matrix unit, so each activation is quantized to int8 once and its
 /// projections, and the head, are the unit's int8 matmul over the signed codes. The step
@@ -80,17 +109,9 @@ fn several_rows_a_step_sample_what_a_token_a_step_does() {
 /// (" centuries", the passage handed to it as its whole prompt).
 #[test]
 fn whole_tiles_of_rows_sample_what_main_writes() {
-    const PASSAGE: &str = "The history of France begins with the Gauls, a Celtic people who \
-        settled the land between the Rhine, the Alps and the Pyrenees. Julius Caesar led the \
-        Roman legions against them, and after the siege of Alesia the whole of Gaul became a \
-        province of Rome, which ruled it for the next five";
     let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
         .expect("the checkpoint's tokenizer");
-    let passage = tokenizer
-        .encode(PASSAGE, false)
-        .expect("the passage's tokens");
-    assert_eq!(passage.get_ids().len(), 64);
-    let sampled = taken::<64>(&checkpoint(), passage.get_ids());
+    let sampled = taken::<64>(&checkpoint(), &passage(&tokenizer));
     assert_eq!(
         tokenizer.decode(&[sampled], false).expect("its text"),
         " centuries"
