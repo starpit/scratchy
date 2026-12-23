@@ -10,7 +10,9 @@ description = "The inference macros: each turns one axis's declaration into Rust
 proc-macro = true
 
 [dependencies]
-syn = "3"
+# `full`, named: the declarations are parsed as Rust expressions, and an expression parses the
+# same whatever else in a build turns the feature on.
+syn = { version = "3", features = ["full"] }
 proc-macro2 = "1"
 quote = "1"
 serde_json = { workspace = true }

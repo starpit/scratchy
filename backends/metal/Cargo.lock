@@ -2559,7 +2559,6 @@ dependencies = [
  "scratchy-core-config",
  "scratchy-core-hub",
  "scratchy-core-model",
- "scratchy-models",
  "scratchy-serving-api",
  "scratchy-tls",
  "serde_json",
@@ -2739,7 +2738,6 @@ dependencies = [
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-core-model",
- "scratchy-quantizations",
  "scratchy-serving-engine",
  "scratchy-serving-scheduler",
  "scratchy-serving-worker",
@@ -2835,6 +2833,7 @@ dependencies = [
  "scratchy-models",
  "scratchy-quantizations",
  "scratchy-spec",
+ "scratchy-target-metal-worker",
  "tempfile",
  "tokio",
 ]
@@ -2880,6 +2879,25 @@ dependencies = [
  "scratchy-quantizations",
  "scratchy-target-metal-inferences",
  "scratchy-target-metal-kernels",
+]
+
+[[package]]
+name = "scratchy-target-metal-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "inventory",
+ "memmap2",
+ "scratchy-core-common",
+ "scratchy-core-model",
+ "scratchy-hf-hub-downloader",
+ "scratchy-serving-engine",
+ "scratchy-serving-scheduler",
+ "scratchy-serving-worker",
+ "scratchy-target-metal-kernels",
+ "scratchy-target-metal-models",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

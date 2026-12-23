@@ -16,7 +16,6 @@ pub mod convert;
 #[cfg(feature = "claude")]
 pub mod launch;
 pub mod model;
-pub mod model_info;
 #[cfg(feature = "fetch")]
 pub mod pull;
 #[cfg(feature = "fetch")]

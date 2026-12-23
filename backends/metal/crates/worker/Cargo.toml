@@ -1,0 +1,31 @@
+[package]
+name = "scratchy-target-metal-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The metal worker: the serving `Worker` over the build's instantiations, registered as a `WorkerFactory`"
+
+[dependencies]
+# The build's instantiations of the inferences and the kernels baked for them, and the device
+# they are held and stepped on.
+scratchy-target-metal-models = { path = "../models" }
+scratchy-target-metal-kernels = { path = "../kernels" }
+# The engine's half: the `Worker` it steps, the batch a step is built from, and the registry the
+# binary's one factory is found in.
+scratchy-serving-worker = { workspace = true }
+scratchy-serving-engine = { workspace = true }
+scratchy-serving-scheduler = { workspace = true }
+scratchy-core-common = { workspace = true }
+scratchy-core-model = { workspace = true }
+anyhow = { workspace = true }
+inventory = { workspace = true }
+# A checkpoint's files are mapped, and its `config.json` is read as it is written.
+memmap2 = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# tests/load.rs: the checkpoint's directory in the local Hub cache, and a directory for a config
+# the build does not name.
+hf-hub-downloader = { workspace = true }
+tempfile = { workspace = true }

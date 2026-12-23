@@ -372,7 +372,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// What it returns, which lies in its region: the one value, or each of several.
             type Returns;
             /// Why a checkpoint is not its weights.
-            type Refused: ::core::fmt::Debug;
+            type Refused: ::core::error::Error + Send + Sync + 'static;
 
             /// How many launches its forward runs: the first of a step's pipelines.
             const FORWARD: usize;

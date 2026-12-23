@@ -8,6 +8,12 @@ use std::path::PathBuf;
 use scratchy_target_metal_inferences::chat::Chat;
 use scratchy_target_metal_kernels::{Key, bake};
 
+// `instances!` names the build's scope and Metal's points through its crate's root: here, as
+// the library does.
+extern crate scratchy_models;
+extern crate scratchy_quantizations;
+extern crate scratchy_target_metal_kernels;
+
 #[path = "src/instances.rs"]
 mod instances;
 

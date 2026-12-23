@@ -221,18 +221,9 @@ pub enum ModelSubcommand {
     Convert(ConvertArgs),
     /// Inspect and clean on-disk caches (HuggingFace Hub).
     Cache(CacheCommand),
-    /// Print the per-bucket backbone instruction list for compiled
-    /// scratchy variants. Optional positional filters AND-substring
-    /// match against `<arch>/<variant_stem>` — e.g.
-    /// `scr model info llama 3.2 mlx`.
-    Info(ModelInfoArgs),
-    /// Print compiled-in HuggingFace model ids for shell tab completion
-    /// (one per line), optionally filtered by prefix. Sourced from
-    /// `model::compiled_hf_registry()` — resolved against huggingface.co
-    /// at BUILD time (see `crates/models/arch/hf_registry_build.rs`), not
-    /// a runtime network call or the local hf-hub cache. Hidden — invoked
-    /// by the completion scripts from `scr completions`, not meant to be
-    /// typed directly.
+    /// Print model ids for shell tab completion (one per line), optionally
+    /// filtered by prefix. Hidden — invoked by the completion scripts from
+    /// `scr completions`, not meant to be typed directly.
     #[cfg(feature = "model")]
     #[command(hide = true)]
     Names(NamesArgs),
@@ -248,8 +239,7 @@ pub struct NamesArgs {
 
     /// Which candidate set to draw from. Different arguments want different
     /// sources: a model argument wants what this build can actually run,
-    /// `scr model rm` wants only what is actually cached, `scr model info`
-    /// wants config stems.
+    /// `scr model rm` wants only what is actually cached.
     #[arg(long, value_enum, default_value_t = NamesSource::Compiled)]
     pub source: NamesSource,
 }
@@ -258,11 +248,11 @@ pub struct NamesArgs {
 #[cfg(feature = "model")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum NamesSource {
-    /// The build-time HF registry: repo ids whose arch, shape and quantization
-    /// all match something this binary compiled. The default, and the only
-    /// source valid for a model argument.
+    /// Repo ids whose arch, shape and quantization all match something this
+    /// binary compiled. The default, and the only source valid for a model
+    /// argument.
     ///
-    /// Empty when the build resolved no registry — see the note on
+    /// Empty: no build resolves such a registry — see the note on
     /// [`Cached`](Self::Cached) for why an empty list beats a plausible-looking
     /// wrong one.
     Compiled,
@@ -279,30 +269,6 @@ pub enum NamesSource {
     /// `scr model rm`, whose argument "must match the model ID shown by
     /// `scr model ls`".
     Cached,
-    /// Compiled config stems (`llama-3.2-1b`) — for `scr model info` filters.
-    /// Never valid as a model argument.
-    Stems,
-}
-
-#[derive(Parser, Debug)]
-pub struct ModelInfoArgs {
-    /// Color/style output. `auto` uses ANSI when stdout is a tty
-    /// and `NO_COLOR` is unset; `always` forces it on (useful when
-    /// piping into `less -R`); `never` disables.
-    #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
-    pub color: ColorWhen,
-    /// Substring filters. A variant is shown when its
-    /// `<arch>/<variant_stem>` contains every filter (case-
-    /// insensitive). Empty = show every compiled variant.
-    pub filters: Vec<String>,
-}
-
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default)]
-pub enum ColorWhen {
-    #[default]
-    Auto,
-    Always,
-    Never,
 }
 
 /// Arguments for the `serve` subcommand.

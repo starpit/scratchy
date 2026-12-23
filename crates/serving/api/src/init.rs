@@ -19,7 +19,7 @@ use scratchy_serving_engine::core_client::InprocClient;
 use scratchy_serving_engine::engine_core::{EngineCoreConfig, HybridKvConfig};
 use scratchy_serving_engine::gpu_budget::{MaxNumSeqsFacts, resolve_default_max_num_seqs};
 use scratchy_serving_engine::spec_decode::{
-    DraftBudget, DraftModelProposerConfig, MtpProposerConfig, NgramProposerConfig, ProposerConfig,
+    DraftModelProposerConfig, NgramProposerConfig, ProposerConfig,
 };
 use scratchy_serving_worker::uniproc::UniProcExecutor;
 use scratchy_serving_worker::worker::{SequenceState, Worker};
@@ -581,12 +581,6 @@ enum Speculation {
     Ngram,
     /// A standalone draft model (a local path or Hub repo), validated against the target.
     DraftModel(String),
-    /// A multi-token-prediction head: the target's compiled one ([`Draft::TargetHead`]), or the
-    /// one `--speculative-model` names ([`Draft::Checkpoint`]).
-    Head {
-        head: scratchy_forward_compiler::HeadRegistration,
-        draft: Draft,
-    },
 }
 
 impl Speculation {
@@ -594,20 +588,12 @@ impl Speculation {
         !matches!(self, Self::Off)
     }
 
-    /// The tokens a step drafts a sequence at most — the scheduler's lookahead. A head drafts what
-    /// it was compiled to (`HeadRegistration::drafts`, fewer in a step of more sequences:
-    /// [`Self::verify_seqs`]'s budget): its target's verify steps carry at most those rows, which
-    /// both models' kernels bake, so `--num-speculative-tokens` counts only an n-gram or draft
-    /// model's.
-    ///
-    /// `--num-speculative-tokens 0` serves without the head ([`resolve_speculative_decoding`]).
-    /// TODO: any other count given with a head is ignored, and the flag's default (2) cannot be
-    /// told from a given value: make it optional, and refuse one that is not the head's.
+    /// The tokens a step drafts a sequence at most — the scheduler's lookahead:
+    /// `--num-speculative-tokens`.
     fn drafts(&self, config: &VllmConfig) -> usize {
         match self {
             Self::Off => 0,
             Self::Ngram | Self::DraftModel(_) => config.num_speculative_tokens,
-            Self::Head { head, .. } => usize::from(head.drafts),
         }
     }
 
@@ -616,37 +602,24 @@ impl Speculation {
         match self {
             Self::Off | Self::Ngram => None,
             Self::DraftModel(model) => Some(Draft::Checkpoint(model.clone())),
-            Self::Head { draft, .. } => Some(draft.clone()),
         }
     }
 
-    /// The sequences a step may verify drafts for: a head drafts for as many as its budget does,
-    /// an n-gram or draft model for every sequence the engine schedules, its `drafts` each.
+    /// The sequences a step may verify drafts for: an n-gram or draft model drafts for every
+    /// sequence the engine schedules, its `drafts` each.
     fn verify_seqs(&self, config: &VllmConfig) -> VerifySeqs {
         match self {
             Self::Off => VerifySeqs::Off,
-            Self::Head { head, .. } => VerifySeqs::Head(Self::budget(head)),
             Self::Ngram | Self::DraftModel(_) => VerifySeqs::Every {
                 drafts: self.drafts(config),
             },
         }
     }
 
-    /// The drafts `head` makes a step's sequences: its compiled counts.
-    fn budget(head: &scratchy_forward_compiler::HeadRegistration) -> DraftBudget {
-        DraftBudget {
-            drafts: usize::from(head.drafts),
-            verify_rows: usize::from(head.verify_rows),
-            block: head.drafting == scratchy_forward_compiler::HeadDrafting::Block,
-        }
-    }
-
     /// Mirror Python vLLM (vllm/config/vllm.py:709-721): force-disable async scheduling for
     /// non-EAGLE spec-decode methods. Both ngram and draft-model paths seed K-step drafts from
     /// step N's output for step N+1's verify; async's 1-step lookahead skews that to N+2 and
-    /// acceptance collapses to ~0. A multi-token-prediction head drafts in the worker, at the end
-    /// of the step it drafts from, and the async loop waits only on a step that drafts or
-    /// verifies, so it is compatible with async.
+    /// acceptance collapses to ~0.
     fn requires_sync(&self) -> bool {
         matches!(self, Self::Ngram | Self::DraftModel(_))
     }
@@ -668,173 +641,31 @@ impl Speculation {
                 dtype: config.draft_model_dtype.clone(),
                 max_model_len,
             })),
-            Self::Head { head, .. } => Some(ProposerConfig::Mtp(MtpProposerConfig {
-                num_speculative_tokens,
-                max_seqs: Self::budget(head).max_seqs(),
-                max_model_len,
-            })),
         }
     }
-}
-
-/// The registration of the `--speculative-model` checkpoint's multi-token-prediction head, when
-/// its arch, as compiled into this build, is one (it reads the target's hidden states).
-fn draft_head(
-    config: &VllmConfig,
-    spec: &str,
-) -> Result<Option<scratchy_forward_compiler::HeadRegistration>> {
-    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(spec, &config.hub)
-        .with_context(|| format!("resolving draft model path {spec:?}"))?;
-    let draft_cfg = HfModelConfig::from_dir(&draft_dir)
-        .with_context(|| format!("reading draft config.json at {draft_dir:?}"))?;
-    Ok(draft_cfg
-        .arch_hint()
-        .and_then(scratchy_forward_compiler::draft_head))
 }
 
 /// The speculative decoding a run does ([`Speculation`]), validated before any model load. Called
 /// once at the top of each `initialize_stack*` entry.
 ///
 /// - `--speculative-model ngram`: the n-gram proposer.
-/// - `--speculative-model <checkpoint>`: a multi-token-prediction head when its config names a
-///   head arch this build compiled — it embeds and decodes through the target's own embedding
-///   and lm_head (the worker lends them), so its token IDs are the target's by construction —
-///   else a standalone draft model, checked against the target (`validate_target_draft_pair`:
-///   vocab/tokenizer alignment, and, where the backend reports a working set, a rough memory budget).
-/// - none: the target's compiled multi-token-prediction head, when this build compiled
-///   one for the target and its tensors are found ([`target_head`]); the head is a fact of the
-///   compiled model. `--num-speculative-tokens 0` turns it off.
+/// - `--speculative-model <checkpoint>`: a standalone draft model, checked against the target
+///   (`validate_target_draft_pair`: vocab/tokenizer alignment, and, where the backend reports a
+///   working set, a rough memory budget).
+/// - none: no drafting.
 fn resolve_speculative_decoding(config: &VllmConfig) -> Result<Speculation> {
-    let speculation = match config.speculative_model.as_deref() {
-        None if !scratchy_forward_compiler::compiles_any_head()
-            || config.num_speculative_tokens == 0 =>
-        {
-            Speculation::Off
-        }
-        None => match target_head(config)? {
-            Some((head, draft)) => Speculation::Head { head, draft },
-            None => Speculation::Off,
-        },
+    Ok(match config.speculative_model.as_deref() {
+        None => Speculation::Off,
         Some("ngram") => Speculation::Ngram,
-        Some(spec) => match draft_head(config, spec)? {
-            Some(head) => Speculation::Head {
-                head,
-                draft: Draft::Checkpoint(spec.to_string()),
-            },
-            None => {
-                validate_target_draft_pair(config, spec)?;
-                info!(
-                    "spec-decode: draft model {spec:?} accepted; worker-side proposer runs a \
-                     K-step decode chain per step."
-                );
-                Speculation::DraftModel(spec.to_string())
-            }
-        },
-    };
-    if let Speculation::Head { head, draft } = &speculation {
-        let source = match draft {
-            Draft::TargetHead => "the multi-token-prediction head in its checkpoint".to_string(),
-            Draft::Checkpoint(head) => format!("the multi-token-prediction head {head}"),
-        };
-        info!(
-            "spec-decode: {} drafts {} tokens a step with {source}.",
-            config.model, head.drafts,
-        );
-    }
-    Ok(speculation)
-}
-
-/// The target's multi-token-prediction head and where its tensors are, when this build compiled
-/// one for the target's checkpoint architecture. The drafter a target drafts with by default when
-/// no checkpoint of the target carries it (Gemma 4's assistant, which Google ships only as a repo
-/// of its own) loads from the repo it is published as for the target's shape
-/// (`HeadRegistration::published_for`). A head the target's config declares MTP layers for loads
-/// from the target's own checkpoint when that holds tensors under the head's `checkpoint_prefix`
-/// ([`Draft::TargetHead`]) or names the sidecar file an MLX conversion stripped the head into
-/// (`mtp_file`), else from the repo it is published under, named from the target's
-/// (`HeadRegistration::repo_of`). A published head drafts when its repo resolves
-/// ([`Draft::Checkpoint`]). With none the target serves without drafting, and says why — a build
-/// that compiles the head serves every checkpoint a build without it does.
-fn target_head(
-    config: &VllmConfig,
-) -> Result<Option<(scratchy_forward_compiler::HeadRegistration, Draft)>> {
-    let target_dir =
-        scratchy_serving_worker::worker_factory::resolve_model_path(&config.model, &config.hub)
-            .with_context(|| format!("resolving model path {:?}", config.model))?;
-    let target = HfModelConfig::from_dir(&target_dir)
-        .with_context(|| format!("reading config.json at {target_dir:?}"))?;
-    let arch = target.arch_hint().unwrap_or_default();
-    let shape = (target.hidden_size().zip(target.num_hidden_layers())).map(
-        |(hidden_size, num_hidden_layers)| scratchy_forward_compiler::TargetShape {
-            hidden_size,
-            num_hidden_layers,
-        },
-    );
-    if let Some(head) = scratchy_forward_compiler::head_of(arch, shape)
-        && let Some(repo) = shape.and_then(|shape| head.published_for(shape))
-    {
-        return Ok(published_head(config, head, repo.to_string()));
-    }
-    // A head that ships with its target: in its checkpoint, beside it, or under a name made from
-    // its repo's.
-    let Some(head) =
-        scratchy_forward_compiler::heads_of(arch).find(|head| head.published.is_empty())
-    else {
-        return Ok(None);
-    };
-    // The head's layers, where its arch declares the target's config states them (a multimodal
-    // checkpoint nests its language model's fields under `text_config`).
-    let text = target.extra.get("text_config");
-    let layers = (head.layers_path)
-        .and_then(|key| target.extra.get(key).or_else(|| text?.get(key)))
-        .and_then(|v| v.as_u64());
-    if !layers.is_some_and(|n| n > 0) {
-        return Ok(None);
-    }
-    let in_checkpoint = (head.checkpoint_prefix)
-        .map(|prefix| scratchy_core_model::weight::checkpoint_holds(&target_dir, prefix))
-        .transpose()
-        .with_context(|| format!("reading {target_dir:?}'s tensor names"))?;
-    // An MLX conversion that strips the head out of the main shards can still publish it as a
-    // sidecar file the checkpoint's config names (`mtp_file`, e.g. Nemotron-3 Super OptiQ's
-    // `optiq/mtp.safetensors`): the shard index does not list its tensors, but the worker loads
-    // the head from that file under the same `checkpoint_prefix`.
-    let sidecar = (target.sidecar_file()).is_some_and(|file| target_dir.join(file).is_file());
-    if in_checkpoint == Some(true) || sidecar {
-        return Ok(Some((head, Draft::TargetHead)));
-    }
-    let Some(repo) = head.repo_of(&config.model) else {
-        info!(
-            "spec-decode: {}'s checkpoint carries no multi-token-prediction head and names no \
-             repo one is published under; serving without drafting (`--speculative-model <head>` \
-             names one).",
-            config.model
-        );
-        return Ok(None);
-    };
-    Ok(published_head(config, head, repo))
-}
-
-/// `head` drafting from `repo`, the checkpoint it is published as apart from its target's, when
-/// that resolves; else none, and why.
-fn published_head(
-    config: &VllmConfig,
-    head: scratchy_forward_compiler::HeadRegistration,
-    repo: String,
-) -> Option<(scratchy_forward_compiler::HeadRegistration, Draft)> {
-    let published = scratchy_serving_worker::worker_factory::resolve_model_path(&repo, &config.hub);
-    match published {
-        Ok(_) => Some((head, Draft::Checkpoint(repo))),
-        Err(e) => {
+        Some(spec) => {
+            validate_target_draft_pair(config, spec)?;
             info!(
-                "spec-decode: {}'s checkpoint carries no multi-token-prediction head, and {repo} \
-                 does not resolve ({e:#}); serving without drafting (`--speculative-model <head>` \
-                 names one).",
-                config.model
+                "spec-decode: draft model {spec:?} accepted; worker-side proposer runs a \
+                 K-step decode chain per step."
             );
-            None
+            Speculation::DraftModel(spec.to_string())
         }
-    }
+    })
 }
 
 /// Phase-2 guards: vocab/tokenizer match + memory budget for the

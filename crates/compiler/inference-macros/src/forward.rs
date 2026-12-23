@@ -513,6 +513,26 @@ fn layout(
             Missing { weight: &'static str },
         }
 
+        impl ::core::fmt::Display for Refused {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                match self {
+                    Self::File => f.write_str("a file is no safetensors file"),
+                    Self::Elem { weight } => {
+                        write!(f, "`{weight}` is stored at another element")
+                    }
+                    Self::Shape { weight } => write!(f, "`{weight}` has other extents"),
+                    Self::Layer { weight } => {
+                        write!(f, "`{weight}` is of a layer the forward does not have")
+                    }
+                    Self::Missing { weight } => {
+                        write!(f, "`{weight}` is not held once a layer")
+                    }
+                }
+            }
+        }
+
+        impl ::core::error::Error for Refused {}
+
         #[doc = #doc]
         pub struct Weights<C, Q, D>(::core::marker::PhantomData<(C, Q, D)>);
 

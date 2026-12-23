@@ -7,7 +7,7 @@
 //! ([`Cli::command`](crate::args::Cli)) at the moment you run
 //! `scr completions`. Nothing about the CLI surface is written out by hand here,
 //! which matters because that surface is feature-dependent: `serve`, `launch`,
-//! `bench`, `batch`, `run-batch` and `model info` are all `#[cfg]`-gated, so a
+//! `bench`, `batch` and `run-batch` are all `#[cfg]`-gated, so a
 //! hand-maintained list would advertise commands a given binary doesn't have.
 //! The binary that generates the script is the binary being completed, so the
 //! subcommands, flags and enum values it emits are exactly right by
@@ -55,10 +55,7 @@ const DEFAULT_SOURCE: &str = "compiled";
 /// `model rm` is the one that matters. Its argument "must match the model ID
 /// shown by `scr model ls`", so completing it from the compiled-in registry
 /// would offer ids that are not cached and cannot be removed.
-const SOURCE_OVERRIDES: &[(&str, &str, &str)] = &[
-    ("model rm", "model", "cached"),
-    ("model info", "filters", "stems"),
-];
+const SOURCE_OVERRIDES: &[(&str, &str, &str)] = &[("model rm", "model", "cached")];
 
 pub fn run_completions(
     mut cmd: Command,
@@ -810,9 +807,8 @@ mod tests {
                 .chain(node.positional.as_deref())
                 .collect::<Vec<_>>();
             for source in model_sources {
-                let is_rm_or_info = node.path == "model rm" || node.path == "model info";
                 assert!(
-                    source == DEFAULT_SOURCE || is_rm_or_info,
+                    source == DEFAULT_SOURCE || node.path == "model rm",
                     "`{}` completes a model from `{source}`, which is not build-scoped",
                     node.path
                 );

@@ -39,6 +39,9 @@ fetch = [
   "scratchy-serving-api?/fetch",
 ]
 
+# `model names`, the helper the completion scripts call back for a model argument's candidates.
+# A target's binary turns it on (`features = ["model"]`).
+model = []
 otel = ["scratchy-serving-api?/otel"]
 bench = ["scratchy-bench"]
 # The bench dataset loaders that read parquet (2WikiMQA, HotpotQA, MS MARCO), for `bench
@@ -72,9 +75,6 @@ scratchy-serving-api = { workspace = true, optional = true }
 scratchy-core-model = { workspace = true }
 # Model downloads (`scr model pull`), so `fetch` only.
 scratchy-core-hub = { workspace = true, optional = true }
-# The model scope's compiled HF registry (`compiled_hf_registry()`), which `model names`
-# completes from. A target's binary turns it on (`features = ["model"]`).
-model = { package = "scratchy-models", path = "../../models/arch", optional = true, default-features = false }
 scratchy-bench = { workspace = true, optional = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

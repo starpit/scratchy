@@ -38,6 +38,28 @@ pub enum Failure {
     Encoder,
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let made = match self {
+            Self::Device => "no device",
+            Self::ArgumentTable => "no argument table",
+            Self::ResidencySet => "no residency set",
+            Self::Buffer => "no buffer",
+            Self::Compiler => "no compiler",
+            Self::Library => "no library",
+            Self::Pipeline => "no pipeline",
+            Self::Queue => "no command queue",
+            Self::Allocator => "no command allocator",
+            Self::Event => "no shared event",
+            Self::CommandBuffer => "no command buffer",
+            Self::Encoder => "no compute encoder",
+        };
+        write!(f, "Metal made {made}")
+    }
+}
+
+impl std::error::Error for Failure {}
+
 /// A size in bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bytes(u64);
@@ -170,6 +192,12 @@ pub struct Gpu {
     /// How many steps have been committed: the value `done` reaches at the last one's end.
     steps: u64,
 }
+
+// SAFETY: every object here is one Metal lets any thread use, one thread at a time. The ones
+// that are not for several threads at once (the argument table, the allocator, the command
+// buffer, the residency set) are reached only through the `Gpu`, which is not `Sync`: moving
+// it moves their one user.
+unsafe impl Send for Gpu {}
 
 impl Gpu {
     /// The system's device.
@@ -348,6 +376,11 @@ pub struct Buffer<Of> {
     address: u64,
     of: PhantomData<fn() -> Of>,
 }
+
+// SAFETY: a Metal buffer is one any thread may use, and its contents are shared memory read and
+// written only through a borrow of the `Buffer`, which is not `Sync`: moving it moves the one
+// place they are reached from.
+unsafe impl<Of> Send for Buffer<Of> {}
 
 impl<Of> Buffer<Of> {
     /// `Of`'s buffer on `gpu`, at the size `By` holds it at.

@@ -631,7 +631,13 @@ fn parse_symbols(input: ParseStream) -> Result<Symbols> {
     };
     let mut stated: Option<String> = None;
     while !input.is_empty() {
-        let lhs: Expr = input.parse()?;
+        // What an arm picks by is every token before its `=`: parsed whole, an expression
+        // would take the `=` and the picks after it as an assignment.
+        let mut picked_by = TokenStream::new();
+        while !input.is_empty() && !input.peek(Token![=]) {
+            picked_by.extend([input.parse::<proc_macro2::TokenTree>()?]);
+        }
+        let lhs: Expr = syn::parse2(picked_by)?;
         // `elem(x)` picks by an operand's element; any other expression is a count of the use.
         let picker = |e: &Expr| match elem_of(e) {
             Ok(operand) => Picker::Elem(operand),

@@ -55,6 +55,9 @@ path = "src/main.rs"
 [dependencies]
 # The common CLI core (`scratchy_cli::run`), with model-name completion.
 scratchy-cli = { workspace = true, features = ["model"] }
+# The metal worker, whose factory the engine serves through: it holds the build's
+# instantiations (`scratchy-target-metal-models`).
+scratchy-target-metal-worker = { path = "../worker" }
 # THE MODEL SCOPE, for CLI feature reachability: `--features model/<stem>` selects through
 # scratchy-models' own features (`model/granite-3.1-2b-instruct`, `model/granite` for every granite
 # config, `model/all`). Quant presets live on a separate crate, scratchy-quantizations, aliased
@@ -68,6 +71,13 @@ clap = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 anyhow = { workspace = true }
 dotenvy = { workspace = true }
+
+[build-dependencies]
+# The same scope, for the models crate's build script, which lists the kernels of the build's
+# instantiations from the host's build of them: Cargo carries `--features model/<stem>` to a
+# build dependency only from a package that names it as one.
+model = { package = "scratchy-models", path = "../../../../crates/models/arch", default-features = false }
+quant = { package = "scratchy-quantizations", path = "../../../../crates/models/quantization", default-features = false }
 
 [dev-dependencies]
 # `tests/tab_completion.rs`'s fake HF cache lives in a tempdir.

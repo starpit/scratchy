@@ -162,21 +162,12 @@ pub async fn run_model_names(args: crate::args::NamesArgs) -> anyhow::Result<()>
     use std::collections::BTreeSet;
 
     let names: Vec<String> = match args.source {
-        // Baked in at BUILD time by `crates/models/arch/hf_registry_build.rs`,
-        // scoped to exactly what `-Fmodel/<stem>` / `-Fquant/<preset>` compiled.
-        // Empty when this build resolved no registry. No runtime network. Kept
-        // in the registry's order, the Hub's most downloaded first, so the
-        // canonical checkpoint leads the list.
-        NamesSource::Compiled => (model::compiled_hf_registry().iter())
-            .map(|s| s.to_string())
-            .collect(),
+        // No build resolves a registry of the Hub's repos for what it compiled, so a model
+        // argument completes to nothing: the list is empty, never a plausible-looking wrong one.
+        NamesSource::Compiled => Vec::new(),
         // Sorted and deduped.
         NamesSource::Cached => (cached_models(&hf_cache_dir()).into_iter())
             .map(|(id, _)| id)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect(),
-        NamesSource::Stems => (compiled_variant_stems().into_iter())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
@@ -186,24 +177,6 @@ pub async fn run_model_names(args: crate::args::NamesArgs) -> anyhow::Result<()>
         println!("{name}");
     }
     Ok(())
-}
-
-/// Compiled config stems (`llama-3.2-1b`, `smollm2-135m`) — what `scr model
-/// info` filters on, from the same `BackboneDumpRegistration` inventory that
-/// command walks.
-///
-/// NOT offered for `-m`: a stem is a config file name, not a model argument, and
-/// suggesting one there would send the user down a path that cannot resolve. A
-/// target that registers no dumps reports none.
-#[cfg(feature = "model")]
-fn compiled_variant_stems() -> Vec<String> {
-    scratchy_forward_compiler::inventory::iter::<
-        scratchy_forward_compiler::BackboneDumpRegistration,
-    >
-    .into_iter()
-    .flat_map(|reg| (reg.dump_all)())
-    .map(|variant| variant.variant_stem.to_string())
-    .collect()
 }
 
 pub(crate) fn hf_cache_dir() -> PathBuf {

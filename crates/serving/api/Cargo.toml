@@ -58,7 +58,6 @@ scratchy-serving-scheduler = { workspace = true }
 scratchy-serving-engine = { workspace = true }
 scratchy-serving-worker = { workspace = true }
 scratchy-core-model = { workspace = true }
-scratchy-quantizations = { workspace = true }
 scratchy-vision = { workspace = true, optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 anyhow = { workspace = true }
