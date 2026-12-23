@@ -2,6 +2,7 @@
 //! Metal's kernels: the device they run on, and each kernel of `shaders/` as a `kernel!`
 //! declaration, one module per shader.
 
+mod affine;
 pub mod argmax;
 pub mod attention;
 pub mod bake;
@@ -12,6 +13,7 @@ pub mod fused_gate_up_silu_mul;
 pub mod gemm;
 pub mod launch;
 pub mod quantized_dequantize;
+pub mod quantized_qmm_nax;
 pub mod quantized_qmv;
 pub mod rmsnorm;
 pub mod rope;
@@ -39,14 +41,6 @@ scratchy_inference_macros::workload! {
         SEQUENCE_PAGES,
         PAGE_ROWS = 16,
     }
-}
-
-/// Whether a chip holds a weight's codes of `bits` signed, each less half its range: its
-/// `SIGNED_CODES` has a bit a width. A chip with the matrix unit holds 4-bit codes so, as the
-/// unit's int8 by int4 product reads them, and every kernel that reads them from a register
-/// flips them back.
-pub(crate) const fn signed(held: u64, bits: u64) -> bool {
-    held >> bits & 1 == 1
 }
 
 /// The head dims a coded KV row has: the codec of `shaders/kv_int8.h` covers a head of this

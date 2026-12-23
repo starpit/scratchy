@@ -43,18 +43,34 @@ fn taken<const ROWS: u64>(file: &[u8], tokens: &[u32]) -> u32 {
 /// The clause taken a few rows a step: each step's projections are the wide kernel, which
 /// decodes the weight once for the step's rows. Two rows a step and five add into the
 /// residual stream where they write it, and after the clause's ten tokens each samples the
-/// first token main writes, " who". Its first eight tokens taken four rows a step, and eight
-/// (two threadgroups of rows, each add run with the norm after it), sample what they do taken
-/// a token a step, by the one-row kernels.
+/// first token main writes, " who". Its first eight tokens taken four rows a step sample what
+/// they do taken a token a step, by the one-row kernels.
 #[test]
 fn a_few_rows_a_step_sample_what_a_token_a_step_does() {
     let file = checkpoint();
     let prompt = prompt();
     assert_eq!(taken::<2>(&file, &prompt), 889);
     assert_eq!(taken::<5>(&file, &prompt), 889);
-    let one = taken::<1>(&file, &prompt[..8]);
-    assert_eq!(taken::<4>(&file, &prompt[..8]), one);
-    assert_eq!(taken::<8>(&file, &prompt[..8]), one);
+    assert_eq!(
+        taken::<4>(&file, &prompt[..8]),
+        taken::<1>(&file, &prompt[..8])
+    );
+}
+
+/// Steps of six to sixteen rows on a chip with the matrix unit: each projection is the unit's
+/// small tile, which reads the signed codes from device memory, and each add runs with the
+/// norm after it. The clause's first eight tokens in one step, a whole tile of eight, sample
+/// what they do taken a token a step; and the clause in one step of its ten rows, as main
+/// takes it, part of a tile of sixteen, samples the first token main writes.
+#[test]
+fn several_rows_a_step_sample_what_a_token_a_step_does() {
+    let file = checkpoint();
+    let prompt = prompt();
+    assert_eq!(
+        taken::<8>(&file, &prompt[..8]),
+        taken::<1>(&file, &prompt[..8])
+    );
+    assert_eq!(taken::<10>(&file, &prompt), 889);
 }
 
 /// A clause as the prompt, a token a step, then each step's own sample, 24 tokens: the text

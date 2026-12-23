@@ -4,68 +4,23 @@
 //! group of inputs. Each reads the weight as its checkpoint stores it: the codes' words, the
 //! scales and the offsets, a row an output.
 
-use crate::{ROW_PROGRAM_ROWS, signed};
+use crate::ROW_PROGRAM_ROWS;
+use crate::affine::{
+    LANE_INPUTS, bits, fast, group, matmul_rows, narrow, quad, signed, small_tile, vectors,
+};
 
 /// The outputs one threadgroup computes: two simdgroups of two rows.
 const TILE_OUTPUTS: u64 = 4;
-/// The inputs a lane loads a block, at its widest over the code widths.
-const LANE_INPUTS: u64 = 16;
 /// The outputs the block of the gated kernel's shader asserts whole.
 const GATED_BLOCK_OUTPUTS: u64 = 8;
-
-/// The inputs one scale covers: none where the weight states no scale.
-const fn group(inputs: u64, scales: u64) -> u64 {
-    match scales {
-        0 => 0,
-        scales => inputs / scales,
-    }
-}
-
-/// The bits of one code, from the words a row of `inputs` codes packs into.
-const fn bits(inputs: u64, words: u64) -> u64 {
-    match inputs {
-        0 => 0,
-        inputs => words * 32 / inputs,
-    }
-}
-
-/// Whether the quad kernel's inputs are these: a row of 64 or 128 codes of a power-of-two
-/// width.
-const fn quad(inputs: u64, bits: u64) -> bool {
-    (inputs == 64 || inputs == 128) && bits.is_power_of_two()
-}
-
-/// The most rows one threadgroup of the wide kernel dots a decoded group with.
-const WIDE_VECTORS: u64 = 5;
-/// The outputs one of its threadgroups computes: two simdgroups of four rows of eight lanes.
+/// The outputs one threadgroup of the wide kernel computes: two simdgroups of four rows of
+/// eight lanes.
 const WIDE_OUTPUTS: u64 = 8;
 /// The inputs it decodes at a time, whole bytes of codes at every width.
 const WIDE_INPUTS: u64 = 8;
 
-/// The rows a threadgroup of the wide kernel takes of a step's `rows`: the step's rows spread
-/// evenly over the fewest threadgroups of at most [`WIDE_VECTORS`].
-const fn vectors(rows: u64) -> u64 {
-    match rows {
-        0 => 0,
-        rows => rows.div_ceil(rows.div_ceil(WIDE_VECTORS)),
-    }
-}
-
-/// The rows from which a matmul of `inputs` by `outputs` runs as tiles of rows, on a chip the
-/// wide kernel runs on: under them each row tile re-reads less of the weight than a matmul's
-/// tile pads (MLX's `get_qmv_batch_limit`, generation 15 and later).
-const fn matmul_rows(inputs: u64, outputs: u64) -> u64 {
-    if inputs <= 2048 && outputs <= 2048 {
-        18
-    } else if inputs <= 4096 && outputs <= 4096 {
-        12
-    } else {
-        10
-    }
-}
-
-// One row: each threadgroup computes four outputs, a lane dotting its sixteen inputs of every
-// block of the row.
+// One row, or each of a narrow projection's few: each threadgroup computes four outputs of a
+// row, a lane dotting its sixteen inputs of every block of the row.
 scratchy_inference_macros::kernel! {
     affine_qmv_fast in "quantized_qmv",
     symbols: {
@@ -101,11 +56,9 @@ scratchy_inference_macros::kernel! {
         x = read x,
         y = write y,
     },
-    requires: rows(x) == 1
-        && cols(w) % (2 * TILE_OUTPUTS) == 0
-        && cols(x) % LANE_INPUTS == 0
-        && !quad(cols(x), bits(cols(x), cols(w.codes))),
-    grid: [1, div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
+    requires: (rows(x) == 1 || D::NAX && narrow(rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))))
+        && fast(cols(x), cols(w), bits(cols(x), cols(w.codes))),
+    grid: [rows(x), div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
 }
 
 // The same row over the norm of what it reads: each lane dots the inputs times the norm's gain,
@@ -150,9 +103,7 @@ scratchy_inference_macros::kernel! {
     },
     requires: rows(x) == 1
         && cols(g) == cols(x)
-        && cols(w) % (2 * TILE_OUTPUTS) == 0
-        && cols(x) % LANE_INPUTS == 0
-        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+        && fast(cols(x), cols(w), bits(cols(x), cols(w.codes))),
     grid: [1, div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
 }
 
@@ -205,9 +156,7 @@ scratchy_inference_macros::kernel! {
     requires: rows(x) == 1
         && rows(r) == 1
         && cols(r) == cols(w)
-        && cols(w) % (2 * TILE_OUTPUTS) == 0
-        && cols(x) % LANE_INPUTS == 0
-        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+        && fast(cols(x), cols(w), bits(cols(x), cols(w.codes))),
     grid: [1, div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
 }
 
@@ -258,7 +207,9 @@ scratchy_inference_macros::kernel! {
         && rows(x) < matmul_rows(cols(x), cols(w))
         && D::WIDE_MATVEC
         && group(cols(x), cols(w.scale)) % WIDE_INPUTS == 0
-        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+        && !quad(cols(x), bits(cols(x), cols(w.codes)))
+        && !(D::NAX && narrow(rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))))
+        && !(D::NAX && small_tile(D::SIGNED_CODES, rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes)))),
     grid: [div_ceil(rows(x), vectors(rows(x))), div_ceil(cols(w), WIDE_OUTPUTS), 1] of [32, 2, 1],
 }
 
@@ -312,7 +263,9 @@ scratchy_inference_macros::kernel! {
         && cols(r) == cols(w)
         && D::WIDE_MATVEC
         && group(cols(x), cols(w.scale)) % WIDE_INPUTS == 0
-        && !quad(cols(x), bits(cols(x), cols(w.codes))),
+        && !quad(cols(x), bits(cols(x), cols(w.codes)))
+        && !(D::NAX && narrow(rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))))
+        && !(D::NAX && small_tile(D::SIGNED_CODES, rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes)))),
     grid: [div_ceil(rows(x), vectors(rows(x))), div_ceil(cols(w), WIDE_OUTPUTS), 1] of [32, 2, 1],
 }
 

@@ -1490,6 +1490,7 @@ mod affine {
     use scratchy_target_metal_kernels::fused_gate_up_silu_mul::GateUpRow;
     use scratchy_target_metal_kernels::gemm::Gemv;
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
+    use scratchy_target_metal_kernels::quantized_qmm_nax::AffineQmmSmallM;
     use scratchy_target_metal_kernels::quantized_qmv::{
         AffineQmvFast, AffineQmvFastAdded, AffineQmvFastNormed, AffineQmvFastY, AffineQmvGatedFast,
         AffineQmvGatedFastNormed, AffineQmvGatedFastY, AffineQmvWide, AffineQmvWideAdded,
@@ -1834,12 +1835,11 @@ mod affine {
         check::<Wide<2, 2048, 256, 32, 512, 17>>(2, [2048, 512, 2], [1, 64, 1]);
         check::<Wide<2, 2048, 256, 32, 8192, 17>>(2, [2048, 8192, 2], [1, 1024, 1]);
         check::<Wide<2, 2048, 256, 32, 128_256, 17>>(2, [2048, 128_256, 2], [1, 16_032, 1]);
-        // Four rows and five are one threadgroup of rows; eight are two of four.
+        // Four rows and five are one threadgroup of rows.
         check::<Wide<4, 2048, 256, 32, 2048, 17>>(4, [2048, 2048, 4], [1, 256, 1]);
         check::<Wide<5, 8192, 1024, 128, 2048, 17>>(5, [8192, 2048, 5], [1, 256, 1]);
-        check::<Wide<8, 2048, 256, 32, 2048, 17>>(4, [2048, 2048, 8], [2, 256, 1]);
-        // A chip without the matrix unit holds the codes as their checkpoint stores them,
-        // and the same kernel reads them so.
+        // Eight are two of four, on a chip without the matrix unit: it holds the codes as
+        // their checkpoint stores them, and the same kernel reads them so.
         type Stored = Wide<8, 2048, 256, 32, 2048, 16>;
         const { assert!(<Stored as Kernel>::REQUIRES) }
         baked::<Stored>();
@@ -1848,13 +1848,18 @@ mod affine {
             [("AFFINE_CODES_OFFSET8", false)]
         );
         assert_eq!(<Stored as Kernel>::KEY.symbol, wide(4));
+        assert_eq!(<Stored as Kernel>::GRID.instances(), [2, 256, 1]);
         // One row is the one-row kernel's, and the rows from which a matmul's tiles are ahead
         // are not a matvec's: eighteen of a square projection, ten of the MLP's.
         const { assert!(!<Wide<1, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
         const { assert!(<Wide<17, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
         const { assert!(!<Wide<18, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
-        const { assert!(<Wide<9, 2048, 256, 32, 8192, 17> as Kernel>::REQUIRES) }
-        const { assert!(!<Wide<10, 2048, 256, 32, 8192, 17> as Kernel>::REQUIRES) }
+        const { assert!(<Wide<9, 2048, 256, 32, 8192, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<10, 2048, 256, 32, 8192, 16> as Kernel>::REQUIRES) }
+        // On a chip with the matrix unit the rows it would read the weight twice for, up to
+        // sixteen, are the unit's small tile's.
+        const { assert!(!<Wide<6, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<16, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
         // A chip older than the wide kernel is ahead on has none.
         const { assert!(!<Wide<2, 2048, 256, 32, 2048, 14> as Kernel>::REQUIRES) }
     }
@@ -1884,6 +1889,106 @@ mod affine {
         check::<WideAdded<4, 8192, 1024, 128>>(4, [8192, 2048, 4]);
         const { assert!(<WideAdded<5, 2048, 256, 32> as Kernel>::REQUIRES) }
         const { assert!(!<WideAdded<8, 2048, 256, 32> as Kernel>::REQUIRES) }
+    }
+
+    /// A projection of `ROWS` rows by the matrix unit's small tile on a chip of `GEN`.
+    type Small<
+        const ROWS: u64,
+        const INPUTS: u64,
+        const WORDS: u64,
+        const GROUPS: u64,
+        const OUTPUTS: u64,
+        const GEN: u32,
+    > = AffineQmmSmallM<
+        Rows<ROWS, INPUTS>,
+        Weight<INPUTS, OUTPUTS>,
+        Codes<WORDS, OUTPUTS>,
+        Groups<GROUPS, OUTPUTS>,
+        Groups<GROUPS, OUTPUTS>,
+        Rows<ROWS, OUTPUTS>,
+        metal::AppleGpu<GEN, false>,
+    >;
+
+    /// A projection of six to sixteen rows on a chip with the matrix unit is the unit's small
+    /// tile, as main's eight-row tape for an M5 launches it: a threadgroup multiplies a tile
+    /// of the step's rows by sixteen outputs, reading the signed codes from device memory, so
+    /// the weight is read once where the wide kernel would read it twice or more.
+    #[test]
+    fn several_rows_are_the_matrix_units_small_tile() {
+        fn check<K: Kernel>(tile: u32, ints: [i64; 3], grid: [u64; 3]) {
+            const { assert!(K::REQUIRES) }
+            baked::<K>();
+            assert_eq!(
+                (K::KEY.library, K::KEY.symbol),
+                (
+                    "quantized_qmm_nax",
+                    format!("affine_qmm_small_m_bf16_s_f16_gs_64_b_4_tm_{tile}_tn_16_nsg_4")
+                        .as_str()
+                )
+            );
+            assert_eq!(
+                K::KEY.ints,
+                [("QMM_K", ints[0]), ("QMM_N", ints[1]), ("QMM_M", ints[2])]
+            );
+            assert_eq!(
+                K::KEY.uints.len() + K::KEY.floats.len() + K::KEY.bools.len(),
+                0
+            );
+            assert_eq!((K::GRID.instances(), K::GRID.lanes()), (grid, [128, 1, 1]));
+        }
+        // Eight rows, one tile of them: `q_proj`, `k_proj`, the MLP's gate and down, the head.
+        check::<Small<8, 2048, 256, 32, 2048, 17>>(8, [2048, 2048, 8], [128, 1, 1]);
+        check::<Small<8, 2048, 256, 32, 512, 17>>(8, [2048, 512, 8], [32, 1, 1]);
+        check::<Small<8, 2048, 256, 32, 8192, 17>>(8, [2048, 8192, 8], [512, 1, 1]);
+        check::<Small<8, 8192, 1024, 128, 2048, 17>>(8, [8192, 2048, 8], [128, 1, 1]);
+        check::<Small<8, 2048, 256, 32, 128_256, 17>>(8, [2048, 128_256, 8], [8016, 1, 1]);
+        // Six rows are a tile of eight; nine and sixteen one of sixteen.
+        check::<Small<6, 2048, 256, 32, 2048, 17>>(8, [2048, 2048, 6], [128, 1, 1]);
+        check::<Small<9, 2048, 256, 32, 8192, 17>>(16, [2048, 8192, 9], [512, 1, 1]);
+        check::<Small<16, 2048, 256, 32, 2048, 17>>(16, [2048, 2048, 16], [128, 1, 1]);
+        // Five rows are one threadgroup of the wide kernel, which reads the weight once, and
+        // past sixteen a second tile of rows would read it again.
+        const { assert!(!<Small<5, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Small<17, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
+        // A chip without the unit has no such kernel, and outputs short of a tile of sixteen
+        // are not its.
+        const { assert!(!<Small<8, 2048, 256, 32, 2048, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<Small<8, 2048, 256, 32, 2040, 17> as Kernel>::REQUIRES) }
+        const { assert!(<Wide<8, 2048, 256, 32, 2040, 17> as Kernel>::REQUIRES) }
+    }
+
+    /// A narrow projection's few outputs give a kernel of row tiles a handful of threadgroups,
+    /// so on a chip with the matrix unit its rows, up to 64, are the one-row kernel's, a
+    /// threadgroup row a row; on a chip without it they are the wide kernel's.
+    #[test]
+    fn a_narrow_projections_rows_are_the_one_row_kernels() {
+        type Narrow<const ROWS: u64, const OUTPUTS: u64, const GEN: u32> = AffineQmvFast<
+            Rows<ROWS, 2048>,
+            Weight<2048, OUTPUTS>,
+            Codes<256, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Rows<ROWS, OUTPUTS>,
+            metal::AppleGpu<GEN, false>,
+        >;
+        type At = Narrow<8, 64, 17>;
+        assert_eq!(
+            stated::<At>(),
+            (
+                "quantized_qmv",
+                MATVEC,
+                vec![("IN_VEC_SIZE", 2048), ("OUT_VEC_SIZE", 64)],
+                [8, 16, 1]
+            )
+        );
+        const { assert!(<Narrow<64, 48, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Small<8, 2048, 256, 32, 64, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<4, 2048, 256, 32, 64, 17> as Kernel>::REQUIRES) }
+        // A wider projection, more rows, or a chip without the unit: not the one-row kernel's.
+        const { assert!(!<Narrow<8, 128, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Narrow<65, 64, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<Narrow<8, 64, 16> as Kernel>::REQUIRES) }
+        const { assert!(<Wide<8, 2048, 256, 32, 64, 16> as Kernel>::REQUIRES) }
     }
 
     /// A weight is read by the kernels of its storage alone: the dense matrix-vector kernel

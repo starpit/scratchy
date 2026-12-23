@@ -258,18 +258,19 @@ mod affine {
         (key.ints, key.floats, &key.bools[1..])
     }
 
-    /// Whether every kernel of a step that reads codes reads them signed, as a chip with the
-    /// matrix unit holds 4-bit codes and main's tape for it sets: a step's kernels agree.
+    /// Whether every kernel of a step that decodes codes in registers reads them signed, as a
+    /// chip with the matrix unit holds 4-bit codes and main's tape for it sets: a step's
+    /// kernels agree.
     fn signed(all: &[Key]) -> bool {
         let reads: Vec<bool> = (all.iter())
-            .filter(|key| key.library.starts_with("quantized_"))
+            .filter(|key| key.library == "quantized_qmv" || key.library == "quantized_dequantize")
             .map(|key| key.bools[0])
             .map(|(name, signed)| {
                 assert_eq!(name, "AFFINE_CODES_OFFSET8");
                 signed
             })
             .collect();
-        assert!(reads.len() > 9 && reads.iter().all(|signed| *signed == reads[0]));
+        assert!(reads.iter().all(|signed| *signed == reads[0]));
         reads[0]
     }
 
@@ -385,9 +386,7 @@ mod affine {
     /// Eight rows on a chip without the matrix unit: main's commands for it. The wide kernel
     /// takes the rows four a threadgroup, and past the rows a step's row-wise ops run in
     /// registers no projection adds: each add runs with the norm after it, as one kernel, and
-    /// the loop is cut after its first norm. On an M5 main runs a step of five to eight rows
-    /// by the matrix unit's small tile, which nothing here declares yet: the same launches
-    /// run there.
+    /// the loop is cut after its first norm.
     #[test]
     fn eight_rows_launch_mains_kernels_for_a_chip_without_the_matrix_unit() {
         let all = rows::<8, 16>();
@@ -418,8 +417,72 @@ mod affine {
         // It holds the codes as their checkpoint stores them, and its kernels read them so.
         assert!(!signed(&all));
         assert_eq!(Rows::<8, 16>::CUT, 1);
+    }
+
+    /// A projection of several rows, as the matrix unit's small tile is built for it: its
+    /// tile's rows, then its inputs, outputs and rows. It reads the codes from device memory,
+    /// signed, so it is built with nothing that says how they are held.
+    fn small(key: &Key, tile: u32) -> (i64, i64, i64) {
+        assert_eq!(
+            (key.library, key.symbol),
+            (
+                "quantized_qmm_nax",
+                format!("affine_qmm_small_m_bf16_s_f16_gs_64_b_4_tm_{tile}_tn_16_nsg_4").as_str()
+            )
+        );
+        assert_eq!(
+            [key.ints[0].0, key.ints[1].0, key.ints[2].0],
+            ["QMM_K", "QMM_N", "QMM_M"]
+        );
+        assert_eq!(key.ints.len() + key.bools.len() + key.floats.len(), 3);
+        (key.ints[0].1, key.ints[1].1, key.ints[2].1)
+    }
+
+    /// Eight rows on a chip with the matrix unit: main's commands for a step of them. Every
+    /// projection is the unit's small tile, where the wide kernel would read the weight twice;
+    /// the head too. The rest of the step is the chip without the unit's.
+    #[test]
+    fn eight_rows_launch_the_matrix_units_small_tile() {
+        let all = rows::<8, 17>();
+        assert_eq!(all.len(), 2 + 2 * 13 + 1);
+        assert_eq!(all[0].symbol, "affine_embed_bf16_s_f16_gs_64_b_4");
+        assert!(signed(&all));
+        assert_eq!(all[1].symbol, NORM);
+        for layer in [&all[2..15], &all[15..28]] {
+            assert_eq!(
+                [0, 1, 2].map(|at| small(&layer[at], 8)),
+                [(2048, 2048, 8), (2048, 512, 8), (2048, 512, 8)]
+            );
+            assert_eq!([3, 4, 5].map(|at| layer[at].symbol), ROWS_ATTENTION);
+            assert_eq!(small(&layer[6], 8), (2048, 2048, 8));
+            assert_eq!(layer[7].symbol, ADD_NORM);
+            assert_eq!([8, 9].map(|at| small(&layer[at], 8)), [(2048, 8192, 8); 2]);
+            assert_eq!(layer[10].symbol, "silu_mul_bf16");
+            assert_eq!(small(&layer[11], 8), (8192, 2048, 8));
+            assert_eq!(layer[12].symbol, ADD_NORM);
+        }
+        assert_eq!(small(&all[28], 8), (2048, 128_256, 8));
+        assert_eq!(Rows::<8, 17>::CUT, 1);
+        // Ten rows and sixteen are a tile of sixteen, the rest of the step the same; five are
+        // one threadgroup of the wide kernel, which reads the weight once for them.
         let symbols = |all: Vec<Key>| all.iter().map(|key| key.symbol).collect::<Vec<_>>();
-        assert_eq!(symbols(rows::<8, 17>()), symbols(all));
+        let ten = rows::<10, 17>();
+        assert_eq!(small(&ten[2], 16), (2048, 2048, 10));
+        assert_eq!(
+            symbols(ten)
+                .iter()
+                .map(|symbol| symbol.replace("tm_16", "tm_8"))
+                .collect::<Vec<_>>(),
+            symbols(all)
+        );
+        assert_eq!(
+            symbols(rows::<16, 17>())[2],
+            "affine_qmm_small_m_bf16_s_f16_gs_64_b_4_tm_16_tn_16_nsg_4"
+        );
+        assert_eq!(
+            symbols(rows::<5, 17>())[2],
+            "affine_qmv_wide_bf16_s_f16_gs_64_b_4_nv_5_kl_8_batch_0"
+        );
     }
 
     /// The same forward at the same checkpoint stored dense runs the kernels that read a norm

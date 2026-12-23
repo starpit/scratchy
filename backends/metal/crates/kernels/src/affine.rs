@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What the kernels that read a weight stored as MLX-affine codes share: a code's width and a
+//! scale's group from the weight's extents, how a chip holds the codes, and which of them a
+//! projection's rows take.
+
+/// The inputs one scale covers: none where the weight states no scale.
+pub(crate) const fn group(inputs: u64, scales: u64) -> u64 {
+    match scales {
+        0 => 0,
+        scales => inputs / scales,
+    }
+}
+
+/// The bits of one code, from the words a row of `inputs` codes packs into.
+pub(crate) const fn bits(inputs: u64, words: u64) -> u64 {
+    match inputs {
+        0 => 0,
+        inputs => words * 32 / inputs,
+    }
+}
+
+/// Whether a chip holds a weight's codes of `bits` signed, each less half its range: its
+/// `SIGNED_CODES` has a bit a width. A chip with the matrix unit holds 4-bit codes so, as the
+/// unit's int8 by int4 product reads them, and every kernel that reads them from a register
+/// flips them back.
+pub(crate) const fn signed(held: u64, bits: u64) -> bool {
+    held >> bits & 1 == 1
+}
+
+/// Whether the quad kernel's inputs are these: a row of 64 or 128 codes of a power-of-two
+/// width.
+pub(crate) const fn quad(inputs: u64, bits: u64) -> bool {
+    (inputs == 64 || inputs == 128) && bits.is_power_of_two()
+}
+
+/// The outputs the one-row kernel computes whole: two of its threadgroups' four.
+pub(crate) const FAST_OUTPUTS: u64 = 8;
+/// The inputs a lane of it loads a block, at its widest over the code widths.
+pub(crate) const LANE_INPUTS: u64 = 16;
+
+/// Whether the one-row kernel computes a row of `inputs` codes of `bits` by `outputs`.
+pub(crate) const fn fast(inputs: u64, outputs: u64, bits: u64) -> bool {
+    outputs.is_multiple_of(FAST_OUTPUTS)
+        && inputs.is_multiple_of(LANE_INPUTS)
+        && !quad(inputs, bits)
+}
+
+/// The most outputs of a narrow projection, and the most rows it is one at.
+const NARROW_OUTPUTS: u64 = 64;
+const NARROW_ROWS: u64 = 64;
+
+/// Whether a projection of 4-bit codes is narrow at `rows` rows, on a chip with the matrix
+/// unit: its few outputs give a kernel of row tiles a handful of threadgroups, so the one-row
+/// kernel runs a threadgroup row a row, re-reading weights that stay in cache.
+pub(crate) const fn narrow(rows: u64, inputs: u64, outputs: u64, bits: u64) -> bool {
+    rows >= 2
+        && rows <= NARROW_ROWS
+        && outputs <= NARROW_OUTPUTS
+        && bits == 4
+        && fast(inputs, outputs, bits)
+}
+
+/// The most rows one threadgroup of the wide kernel dots a decoded group with.
+pub(crate) const WIDE_VECTORS: u64 = 5;
+
+/// The rows a threadgroup of the wide kernel takes of a step's `rows`: the step's rows spread
+/// evenly over the fewest threadgroups of at most [`WIDE_VECTORS`].
+pub(crate) const fn vectors(rows: u64) -> u64 {
+    match rows {
+        0 => 0,
+        rows => rows.div_ceil(rows.div_ceil(WIDE_VECTORS)),
+    }
+}
+
+/// The rows from which a matmul of `inputs` by `outputs` runs as tiles of rows, on a chip the
+/// wide kernel runs on: under them each row tile re-reads less of the weight than a matmul's
+/// tile pads (MLX's `get_qmv_batch_limit`, generation 15 and later).
+pub(crate) const fn matmul_rows(inputs: u64, outputs: u64) -> u64 {
+    if inputs <= 2048 && outputs <= 2048 {
+        18
+    } else if inputs <= 4096 && outputs <= 4096 {
+        12
+    } else {
+        10
+    }
+}
+
+/// The rows the matrix unit's small tile takes, and the outputs one of its threadgroups
+/// computes.
+const SMALL_TILE_ROWS_MIN: u64 = 4;
+pub(crate) const SMALL_TILE_ROWS_MAX: u64 = 16;
+pub(crate) const SMALL_TILE_OUTPUTS: u64 = 16;
+
+/// Whether the matrix unit's small tile takes a projection's `rows`, on a chip with the unit:
+/// one that holds the 4-bit codes signed, as the unit reads them, at a step of 4 to 16 rows
+/// whose own matvec would read the weight more than once. The wide kernel reads it once a threadgroup of
+/// rows, every other once a row; under 4 rows the unit's padded tile costs what the re-reads
+/// do, and past 16 a second tile of rows re-reads the weight. A narrow projection keeps its
+/// one-row kernel.
+pub(crate) const fn small_tile(held: u64, rows: u64, inputs: u64, outputs: u64, bits: u64) -> bool {
+    let reads = if quad(inputs, bits) || rows >= matmul_rows(inputs, outputs) {
+        rows
+    } else {
+        rows.div_ceil(vectors(rows))
+    };
+    bits == 4
+        && signed(held, bits)
+        && rows >= SMALL_TILE_ROWS_MIN
+        && rows <= SMALL_TILE_ROWS_MAX
+        && outputs.is_multiple_of(SMALL_TILE_OUTPUTS)
+        && !narrow(rows, inputs, outputs, bits)
+        && reads > 1
+}

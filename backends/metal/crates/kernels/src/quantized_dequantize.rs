@@ -2,23 +2,7 @@
 //! The kernels of `shaders/quantized_dequantize.metal`: a gather from a table stored as
 //! MLX-affine codes, each row dequantized as it is gathered.
 
-use crate::signed;
-
-/// The inputs one scale covers: none where the table states no scale.
-const fn group(inputs: u64, scales: u64) -> u64 {
-    match scales {
-        0 => 0,
-        scales => inputs / scales,
-    }
-}
-
-/// The bits of one code, from the words a row of `inputs` codes packs into.
-const fn bits(inputs: u64, words: u64) -> u64 {
-    match inputs {
-        0 => 0,
-        inputs => words * 32 / inputs,
-    }
-}
+use crate::affine::{bits, group, signed};
 
 // Each token's row of the table: a thread reads one byte of codes and writes the entries it
 // holds.
