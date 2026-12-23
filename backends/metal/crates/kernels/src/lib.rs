@@ -44,12 +44,19 @@ scratchy_inference_macros::device! {
 // distributions, where the rest take their largest logit, and how many of those are drawn
 // under penalties, which read the tokens of their sequence: as many as its pages hold.
 //
+// A step runs exactly its rung's rows, so the rungs double: whatever the count of rows, one
+// step of fewer than twice as many runs them. Between rungs further apart a count ran as
+// several steps or as many times its rows: at llama-3.2-1b on an M5, 12 rows after 5,968
+// held ran as two steps, 59 ms to the first token where main's one step took 43 ms; as one
+// step of 16 they take 39 ms.
+//
 // A count of rows is run as the steps that run the fewest rows, a step counted as 32 rows
 // more. The 32 is set by hand, from one model on one chip (smollm2-135m on an M5: a step
 // costs 2.5 ms whatever its rows and 0.05 to 0.24 ms a row), and is no chip's or model's fact.
 scratchy_inference_macros::workload! {
     Step {
-        TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096] cover FewestRowsAStepAs(32),
+        TOKENS: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+            cover FewestRowsAStepAs(32),
         SEQUENCES,
         SEQUENCE_PAGES,
         DRAWN: [0, 1],

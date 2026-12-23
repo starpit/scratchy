@@ -1191,9 +1191,11 @@ mod tests {
         // A rung's own count is that rung.
         assert_eq!(first(8, 0), 8);
         assert_eq!(first(64, 0), 64);
-        // Sixty-three rows: the rung of 64, at a sequence's start too. Nine: 8, then 1.
+        // Sixty-three rows: the rung of 64, at a sequence's start too. Nine: the rung of 16
+        // once, cheaper than 8 then 1. Sixty-five: 64 then 1, cheaper than the rung of 128.
         assert_eq!(first(63, 0), 64);
-        assert_eq!(first(9, 0), 8);
+        assert_eq!(first(9, 0), 16);
+        assert_eq!(first(65, 0), 64);
         // More rows than the widest rung's run on it first.
         let widest = *TOKENS_RUNGS.last().expect("a rung");
         assert_eq!(first(widest as usize + 5, 0), widest as usize);
