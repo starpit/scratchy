@@ -1874,8 +1874,10 @@ mod affine {
         // sixteen, are the unit's small tile's.
         const { assert!(!<Wide<6, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
         const { assert!(!<Wide<16, 2048, 256, 32, 2048, 17> as Kernel>::REQUIRES) }
-        // A chip older than the wide kernel is ahead on has none.
-        const { assert!(!<Wide<2, 2048, 256, 32, 2048, 14> as Kernel>::REQUIRES) }
+        // Generation 14 runs it, as main's one tape for generations 14 to 16 does; generation
+        // 13, which main bakes its own tape for, has none.
+        const { assert!(<Wide<2, 2048, 256, 32, 2048, 14> as Kernel>::REQUIRES) }
+        const { assert!(!<Wide<2, 2048, 256, 32, 2048, 13> as Kernel>::REQUIRES) }
     }
 
     /// The wide kernel adds into the residual stream it writes while the rows are few enough

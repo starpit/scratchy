@@ -19,6 +19,14 @@ const _: () = {
     assert!(!<AppleGpu<16, true> as Device>::NAX);
 };
 
+/// The wide matvec is a chip's from generation 14, as main's one tape for generations 14 to 16
+/// has it; generation 13 has its own tape, without it.
+const _: () = {
+    assert!(<AppleGpu<14, false> as Device>::WIDE_MATVEC);
+    assert!(<AppleGpu<17, false> as Device>::WIDE_MATVEC);
+    assert!(!<AppleGpu<13, false> as Device>::WIDE_MATVEC);
+};
+
 /// A point is a type at one value of each axis; its pages are 16 rows at every point. The rows
 /// a step runs at are the rungs of main's default ladder.
 const _: () = {

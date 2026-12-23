@@ -417,6 +417,8 @@ mod affine {
         // It holds the codes as their checkpoint stores them, and its kernels read them so.
         assert!(!signed(&all));
         assert_eq!(Rows::<8, 16>::CUT, 1);
+        // Generation 14 runs the same step: main bakes one tape for generations 14 to 16.
+        assert_eq!(rows::<8, 14>(), all);
     }
 
     /// A projection of several rows, as the matrix unit's small tile is built for it: its

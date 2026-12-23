@@ -23,12 +23,15 @@ pub mod sample_rows;
 pub mod silu_mul;
 pub mod state;
 
+// The wide matvec, and the rows a matvec stops at beside it, are a chip's from generation 14:
+// main bakes one tape for generations 14 to 16, on the M4's facts, so an M2 runs the wide
+// kernel where MLX (from generation 15) would not.
 scratchy_inference_macros::device! {
     AppleGpu<const GEN: u32, const ULTRA: bool> {
         SIMD: u64 = 32,
         MAX_THREADS: u64 = 1024,
         NAX: bool = GEN >= 17,
-        WIDE_MATVEC: bool = GEN >= 15,
+        WIDE_MATVEC: bool = GEN >= 14,
         SIGNED_CODES: u64 = ((GEN >= 17) as u64) << 4,
         ALIGN: u64 = 16,
     }

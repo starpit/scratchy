@@ -74,7 +74,8 @@ pub(crate) const fn vectors(rows: u64) -> u64 {
 
 /// The rows from which a matmul of `inputs` by `outputs` runs as tiles of rows, on a chip the
 /// wide kernel runs on: under them each row tile re-reads less of the weight than a matmul's
-/// tile pads (MLX's `get_qmv_batch_limit`, generation 15 and later).
+/// tile pads (MLX's `get_qmv_batch_limit` at generation 15 and later, which main bakes for
+/// every chip the wide kernel runs on).
 pub(crate) const fn matmul_rows(inputs: u64, outputs: u64) -> u64 {
     if inputs <= 2048 && outputs <= 2048 {
         18
