@@ -160,15 +160,29 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         }
         Ok(name)
     };
-    let mut kinds_of = |takes: &[(Ident, TokenStream)]| -> Result<Vec<TokenStream>> {
+    let mut kinds_of = |takes: &[(Ident, TokenStream)]| -> Result<Vec<(Ident, Ident)>> {
         (takes.iter())
-            .map(|(name, path)| field(path).map(|held| quote!(#name: &held.#held)))
+            .map(|(name, path)| field(path).map(|held| (name.clone(), held)))
             .collect()
     };
-    let (forward_kinds, output_kinds) = (kinds_of(&of_forward.takes)?, kinds_of(&of_output.takes)?);
+    let (forward_takes, output_takes) = (kinds_of(&of_forward.takes)?, kinds_of(&of_output.takes)?);
     let models = manifest.join(forward.dir.value()).join("src");
     let kernels_dir = manifest.join(forward.kernels_dir.value());
     let kinds = crate::state::kinds(&models)?;
+    // A kind kept from step to step is held once, at the point every rung of a step shares
+    // (`Workload::Kept`), and is each point's own there; a step's value is held at its point.
+    let is_kept = |held: &Ident| {
+        (kinds.iter()).any(|kind| kind.kept && *held == crate::output::lower(&kind.kind))
+    };
+    let passed = |takes: &[(Ident, Ident)]| -> Vec<TokenStream> {
+        (takes.iter())
+            .map(|(name, held)| match is_kept(held) {
+                true => quote!(#name: kept.#held.woven::<Woven<C, W>>()),
+                false => quote!(#name: &held.#held),
+            })
+            .collect()
+    };
+    let (forward_kinds, output_kinds) = (passed(&forward_takes), passed(&output_takes));
     let of_point = crate::workload::facts(&kernels_dir)?;
     let mut weaves = Vec::new();
     // The checkpoint's fields its kinds are woven with.
@@ -258,8 +272,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
          fact a kind reads is the point's where the workload states it, else the checkpoint's."
     );
     let held_doc = format!(
-        "The buffers this target holds the kinds of `{name}` in, each kind's under its name: \
-         the host writes a step's values through them."
+        "The buffers this target holds a step's values of `{name}` in, each kind's under its \
+         name: the host writes a step's through them."
     );
     let function_doc = format!(
         "The inference `{name}`: the forward `{}`, then the output `{}` on the values it \
@@ -268,8 +282,28 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         forward.name, output.name
     );
     let type_doc = format!("`{name}` at one checkpoint, quant, point of the workload and device.");
-    let (held_names, held_paths): (Vec<&Ident>, Vec<&TokenStream>) =
-        held.iter().map(|(name, path)| (name, path)).unzip();
+    let (kept_names, kept_paths): (Vec<&Ident>, Vec<&TokenStream>) = (held.iter())
+        .filter(|(name, _)| is_kept(name))
+        .map(|(name, path)| (name, path))
+        .unzip();
+    let (held_names, held_paths): (Vec<&Ident>, Vec<&TokenStream>) = (held.iter())
+        .filter(|(name, _)| !is_kept(name))
+        .map(|(name, path)| (name, path))
+        .unzip();
+    // What is kept of each kept kind, every layer's: the pool's size.
+    let kept_sizes = kept_paths.iter().map(|path| -> Result<TokenStream> {
+        let mut stores: syn::Path = syn::parse2((*path).clone())?;
+        let last = stores.segments.last_mut().expect("a path has a segment");
+        let kind = last.ident.to_string();
+        let kind = kind.strip_suffix("Held").unwrap_or(&kind);
+        last.ident = format_ident!("{kind}Stores");
+        Ok(quote!(<#stores<Woven<C, W>>>::KEPT))
+    });
+    let kept_sizes = kept_sizes.collect::<Result<Vec<_>>>()?;
+    let kept_doc = format!(
+        "The buffers this target keeps the states of `{name}` in from step to step, each \
+         kind's under its name: held once, and every rung of a step steps them."
+    );
     // A body that reads no kind takes none.
     let kinds = |module: &TokenStream, fields: &[TokenStream]| match fields.is_empty() {
         true => quote!(),
@@ -301,6 +335,26 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub struct Woven<C, W>(::core::marker::PhantomData<(C, W)>);
 
         #(#weaves)*
+
+        #[doc = #kept_doc]
+        pub struct Kept<C: #checkpoint, W: #kernels::Workload> {
+            #(pub #kept_names: #kept_paths<Woven<C, W>>,)*
+        }
+
+        impl<C: #checkpoint, W: #kernels::Workload> Kept<C, W> {
+            /// The size of what is kept, every kind's: what the pool holds.
+            pub const BYTES: #kernels::launch::Bytes =
+                #kernels::launch::Bytes::new(0 #(+ #kept_sizes)*);
+
+            /// Hold every kept kind's buffers on a device.
+            pub fn hold(
+                gpu: &#kernels::launch::Gpu,
+            ) -> ::core::result::Result<Self, #kernels::launch::Failure> {
+                Ok(Self {
+                    #(#kept_names: <#kept_paths<Woven<C, W>>>::hold(gpu)?,)*
+                })
+            }
+        }
 
         #[doc = #held_doc]
         pub struct Held<C: #checkpoint, W: #kernels::Workload> {
@@ -342,6 +396,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pipelines: &[#kernels::launch::Pipeline],
             region: &mut #kernels::launch::Buffer<#forward_region>,
             weights: &#kernels::launch::Buffer<#forward_weights>,
+            kept: &Kept<C, W::Kept>,
             held: &Held<C, W>,
         )
         where
@@ -401,6 +456,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Region = #forward_region;
             type Weights = #forward_weights;
             type Woven = Woven<C, W>;
+            type Kept = Kept<C, W::Kept>;
             type Held = Held<C, W>;
             type Returns = #returns;
             type Refused = #forward_mod::Refused;
@@ -416,6 +472,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
             fn built<B: #kernels::Built>() -> [&'static [#kernels::launch::Library]; 2] {
                 Self::built::<B>()
+            }
+
+            const KEPT: #kernels::launch::Bytes = Kept::<C, W::Kept>::BYTES;
+
+            fn keep(
+                gpu: &#kernels::launch::Gpu,
+            ) -> ::core::result::Result<Self::Kept, #kernels::launch::Failure> {
+                Kept::hold(gpu)
             }
 
             fn hold(
@@ -436,9 +500,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 pipelines: &[#kernels::launch::Pipeline],
                 region: &mut #kernels::launch::Buffer<Self::Region>,
                 weights: &#kernels::launch::Buffer<Self::Weights>,
+                kept: &Self::Kept,
                 held: &Self::Held,
             ) {
-                #function::<C, Q, W, D>(on, pipelines, region, weights, held)
+                #function::<C, Q, W, D>(on, pipelines, region, weights, kept, held)
             }
         }
 

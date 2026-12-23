@@ -682,6 +682,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     };
     let reads = Reads {
         kind: name.to_string(),
+        kept: decl.state.is_some(),
         facts: reads,
         elems,
     };
@@ -691,6 +692,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
 /// What a kind reads of whatever it is woven with: each fact by name, and each element.
 pub(crate) struct Reads {
     pub(crate) kind: String,
+    /// Whether it is kept from step to step: a state, where a step's value is written each.
+    pub(crate) kept: bool,
     pub(crate) facts: Vec<Ident>,
     pub(crate) elems: Vec<Ident>,
 }
@@ -738,6 +741,13 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     // The buffers themselves: a field each, how each is made, and where a kernel binds it.
     let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
+    let unlike = format!(
+        "`{name}` is held alike at each point that steps it: a buffer of it differs between \
+         the two weaves"
+    );
+    // What makes each buffer the same buffer under another weave, and the elements of the
+    // weave's own the buffers are of.
+    let (mut alike, mut own_elems): (Vec<TokenStream>, Vec<Ident>) = (Vec::new(), Vec::new());
     // The parts whose buffer is stated `fixed`: those the kind's point fixes, or the build fails.
     let mut fixed: Vec<&Ident> = Vec::new();
     // The parts whose buffer is stated `host`: those a step writes, or the build fails.
@@ -802,9 +812,28 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 }
                 own => {
                     let own = Ident::new(&type_name(own), store.elem.span());
+                    if !own_elems.contains(&own) {
+                        own_elems.push(own.clone());
+                    }
                     quote!(#woven::#own)
                 }
             };
+            let chunked = store
+                .chunks
+                .is_some()
+                .then(|| quote!(assert!(<#ty<F>>::CHUNK == <#ty<G>>::CHUNK, #unlike);));
+            alike.push(quote! {
+                assert!(
+                    <#ty<F>>::ROWS == <#ty<G>>::ROWS && <#ty<F>>::LAYERS == <#ty<G>>::LAYERS,
+                    #unlike
+                );
+                let mut axis = 0;
+                while axis < #rank {
+                    assert!(<#ty<F>>::SHAPE[axis] == <#ty<G>>::SHAPE[axis], #unlike);
+                    axis += 1;
+                }
+                #chunked
+            });
             let (life_doc, layers) = match store.scratch {
                 true => ("held within one layer of one step", quote!(1)),
                 false => ("kept from one step to the next", quote!(<#name<F>>::LAYERS)),
@@ -966,6 +995,10 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
         }
     }
 
+    let same_elems = match own_elems.is_empty() {
+        true => quote!(),
+        false => quote!(<#(#own_elems = F::#own_elems),*>),
+    };
     let count = held.len();
     let holds = format_ident!("{name}Stores");
     let held_ty = format_ident!("{name}Held");
@@ -1008,6 +1041,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
         }
 
         #[doc = #held_doc]
+        #[repr(C)]
         pub struct #held_ty<F> {
             #(#fields,)*
             woven: ::core::marker::PhantomData<F>,
@@ -1020,6 +1054,22 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     #(#made,)*
                     woven: ::core::marker::PhantomData,
                 })
+            }
+
+            /// These buffers as the kind woven with `G` holds them: the same buffers, where
+            /// each is the same under `G`: its element, its shape, its rows, and how many of
+            /// it are held. Where one is not, this does not build: what is kept from step to
+            /// step is one state at every point that steps it.
+            pub fn woven<G: #facts #same_elems>(&self) -> &#held_ty<G> {
+                const {
+                    #(#alike)*
+                }
+                // SAFETY: the two types are `repr(C)` structs of the same fields in the same
+                // order, each a `repr(C)` buffer whose type differs only in a marker of no
+                // size, so they are laid out alike; and every const a kernel reads a buffer
+                // by is the same under `G` (asserted above), so it holds under `G` what it
+                // holds here.
+                unsafe { &*::core::ptr::from_ref(self).cast::<#held_ty<G>>() }
             }
 
             #(#bound)*

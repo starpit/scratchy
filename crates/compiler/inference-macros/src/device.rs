@@ -362,8 +362,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// What its kinds are woven with: each kind's facts, from its checkpoint and its
             /// point.
             type Woven;
-            /// The kinds it takes, held: each kind's buffers are its `AsRef` and `AsMut`, so
-            /// what writes a step's values names the kinds it writes and no field.
+            /// The states it keeps from step to step, held: the same type at every rung of
+            /// a step, so the rungs of one build step one pool.
+            type Kept;
+            /// The kinds of a step's values it takes, held: each kind's buffers are its
+            /// `AsRef` and `AsMut`, so what writes a step's values names the kinds it writes
+            /// and no field.
             type Held;
             /// What it returns, which lies in its region: the one value, or each of several.
             type Returns;
@@ -386,7 +390,13 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// inference the build does not name does not build.
             fn built<B: Built>() -> [&'static [crate::launch::Library]; 2];
 
-            /// Hold each kind's buffers on a device.
+            /// The size of what it keeps from step to step: what the pool holds.
+            const KEPT: crate::launch::Bytes;
+
+            /// Hold what it keeps from step to step on a device.
+            fn keep(gpu: &crate::launch::Gpu) -> Result<Self::Kept, crate::launch::Failure>;
+
+            /// Hold the buffers of a step's values on a device.
             fn hold(gpu: &crate::launch::Gpu) -> Result<Self::Held, crate::launch::Failure>;
 
             /// Load a checkpoint from its files, each a safetensors file in memory, into the
@@ -403,6 +413,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 pipelines: &[crate::launch::Pipeline],
                 region: &mut crate::launch::Buffer<Self::Region>,
                 weights: &crate::launch::Buffer<Self::Weights>,
+                kept: &Self::Kept,
                 held: &Self::Held,
             );
         }

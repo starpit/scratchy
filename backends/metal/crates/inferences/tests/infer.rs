@@ -9,7 +9,7 @@ use scratchy_quantizations::Dense;
 use scratchy_target_metal_inferences::chat::{Chat, Woven, chat};
 use scratchy_target_metal_inferences::{generate, llama};
 use scratchy_target_metal_kernels::state::{BlocksFacts, KvFacts, SamplingFacts, TokensFacts};
-use scratchy_target_metal_kernels::{AppleGpu, Holds, Key, Step};
+use scratchy_target_metal_kernels::{AppleGpu, Holds, Inference, Key, Step};
 
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
@@ -51,8 +51,22 @@ fn a_step_is_the_forward_then_the_output() {
     );
 
     // The function the step is, at the instantiation.
-    let step = chat::<C, Dense, Point<8>, D> as fn(_, _, _, _, _);
+    let step = chat::<C, Dense, Point<8>, D> as fn(_, _, _, _, _, _);
     std::hint::black_box(step);
+}
+
+/// What an inference keeps from step to step is one type at every rung of a step's tokens,
+/// so the rungs of a build step one pool; a step's values are its point's own.
+#[test]
+fn every_rung_keeps_the_same_state() {
+    fn one_pool<A: Inference, B: Inference<Kept = A::Kept, Weights = A::Weights>>() {}
+    one_pool::<At<1>, At<8>>();
+    one_pool::<At<1>, At<64>>();
+    one_pool::<At<1>, At<4096>>();
+    const {
+        assert!(<At<1> as Inference>::KEPT.get() == <At<64> as Inference>::KEPT.get());
+        assert!(<At<1> as Inference>::KEPT.get() > 0);
+    }
 }
 
 /// Each fact a kind reads is the point's where the workload states it, else the checkpoint's.

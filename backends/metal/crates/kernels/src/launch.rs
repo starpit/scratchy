@@ -340,7 +340,9 @@ impl Library {
 pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 
 /// A buffer the host and the kernels share, wired, held for `Of`: what lies in it, and
-/// where, are consts of the types that say they lie in `Of`'s buffer.
+/// where, are consts of the types that say they lie in `Of`'s buffer. It is laid out as its
+/// fields are written, whatever `Of` is: a held kind is the same buffers under another weave.
+#[repr(C)]
 pub struct Buffer<Of> {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     address: u64,
@@ -510,6 +512,8 @@ impl plain::Sealed for crate::Unstated {}
 impl<E: plain::Sealed> Plain for E {}
 
 /// `Of`'s rows, which a kernel binds as the table of their chunks' addresses, a table a layer.
+/// It is laid out as its fields are written, whatever `Of` is, as a [`Buffer`] is.
+#[repr(C)]
 pub struct Chunked<Of> {
     /// Held for the addresses its table names.
     _rows: Buffer<Of>,

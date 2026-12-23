@@ -130,11 +130,23 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             }
         })
     });
+    // The point what is kept from step to step is held at: an axis with rungs is a step's,
+    // and is at its first there; the others are the point's own.
+    let kept = facts.iter().filter_map(|(axis, stated)| match stated {
+        Fact::Axis(Some(rungs)) => rungs.first().map(|first| quote!(#first)),
+        Fact::Axis(None) => Some(quote!(#axis)),
+        Fact::Fixed(_) => None,
+    });
     let doc = format!("A point of the target's workload: `{name}` at one value of each axis.");
     Ok(quote! {
         /// The target's workload: the facts of a point an inference runs at.
         pub trait Workload {
             #(#declared)*
+
+            /// The point what is kept from step to step is held at: this one with each axis
+            /// that has rungs at its first, so every rung of a step shares what is kept. A
+            /// kind kept across steps is the same there as here, or it does not build.
+            type Kept: Workload;
         }
 
         #[doc = #doc]
@@ -142,6 +154,8 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         impl<#(const #axes: u64),*> Workload for #name<#(#axes),*> {
             #(#stated)*
+
+            type Kept = #name<#(#kept),*>;
         }
 
         #(#rungs)*

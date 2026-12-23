@@ -35,6 +35,49 @@
 //!     blocks.write_bounds_rows()[1] = 1;
 //! }
 //! ```
+//!
+//! What is kept from step to step is one state at every point that steps it: a held kind is
+//! the same buffers under another weave that holds each of them alike.
+//!
+//! ```no_run
+//! use scratchy_models::llama::{Checkpoint, Smollm2_135m as C};
+//! use scratchy_target_metal_kernels::state::{KvFacts, KvHeld};
+//! struct At<const TOKENS: u64, const SEQUENCE_PAGES: u64>;
+//! impl<const TOKENS: u64, const SEQUENCE_PAGES: u64> KvFacts for At<TOKENS, SEQUENCE_PAGES> {
+//!     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+//!     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+//!     const HEAD_DIM: u64 = C::HEAD_DIM;
+//!     type Act = <C as Checkpoint>::Elem;
+//!     const PAGE_ROWS: u64 = 16;
+//!     const SEQUENCE_PAGES: u64 = SEQUENCE_PAGES;
+//!     const SEQUENCES: u64 = 1;
+//! }
+//! fn step(kv: &KvHeld<At<1, 128>>) -> &KvHeld<At<64, 128>> {
+//!     kv.woven()
+//! }
+//! let _ = step as fn(_) -> _;
+//! ```
+//!
+//! Under a weave that holds one otherwise, here a sequence of fewer pages, it does not build:
+//!
+//! ```compile_fail,E0080
+//! use scratchy_models::llama::{Checkpoint, Smollm2_135m as C};
+//! use scratchy_target_metal_kernels::state::{KvFacts, KvHeld};
+//! struct At<const TOKENS: u64, const SEQUENCE_PAGES: u64>;
+//! impl<const TOKENS: u64, const SEQUENCE_PAGES: u64> KvFacts for At<TOKENS, SEQUENCE_PAGES> {
+//!     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+//!     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+//!     const HEAD_DIM: u64 = C::HEAD_DIM;
+//!     type Act = <C as Checkpoint>::Elem;
+//!     const PAGE_ROWS: u64 = 16;
+//!     const SEQUENCE_PAGES: u64 = SEQUENCE_PAGES;
+//!     const SEQUENCES: u64 = 1;
+//! }
+//! fn step(kv: &KvHeld<At<1, 128>>) -> &KvHeld<At<64, 64>> {
+//!     kv.woven()
+//! }
+//! let _ = step as fn(_) -> _;
+//! ```
 
 /// The int8 KV codec's numbers (`scratchy_layers::kv_int8`, every target's), as the kernels of
 /// `shaders/kv_int8.h` read them: the sign hash's seed, its two rounds' shift and multiplier and

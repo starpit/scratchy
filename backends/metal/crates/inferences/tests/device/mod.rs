@@ -12,12 +12,13 @@ use scratchy_target_metal_kernels::state::{
 };
 use scratchy_target_metal_kernels::{Inference, Key, Placed, Workload, bake};
 
-/// The device, holding one sequence of the inference `I`: its weights, its region, its kinds
-/// and the pipelines of a step.
+/// The device, holding one sequence of the inference `I`: its weights, its region, what it
+/// keeps from step to step, the buffers of a step's values and the pipelines of a step.
 pub struct Device<I: Inference> {
     gpu: Gpu,
     weights: Buffer<I::Weights>,
     pub region: Buffer<I::Region>,
+    kept: I::Kept,
     held: I::Held,
     pipelines: Vec<Pipeline>,
 }
@@ -51,13 +52,15 @@ impl<I: Inference> Device<I> {
         let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
         I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
         let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
-        let held = I::hold(&gpu).expect("the kinds' buffers");
+        let kept = I::keep(&gpu).expect("the kept states' buffers");
+        let held = I::hold(&gpu).expect("the buffers of a step's values");
         let pipelines = pipelines::<I>(&gpu);
         gpu.wire(&region);
         Self {
             gpu,
             weights,
             region,
+            kept,
             held,
             pipelines,
         }
@@ -97,10 +100,10 @@ where
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
         sampling.write_rows_indices()[0] = rows - 1;
         sampling.write_count_rows()[0] = 1;
-        let (pipelines, region, weights, held) =
-            (&self.pipelines, &mut self.region, &self.weights, &self.held);
+        let (pipelines, region, weights) = (&self.pipelines, &mut self.region, &self.weights);
+        let (kept, held) = (&self.kept, &self.held);
         (self.gpu)
-            .step(|on| I::step(on, pipelines, region, weights, held))
+            .step(|on| I::step(on, pipelines, region, weights, kept, held))
             .expect("a step");
         self.region.read::<I::Returns>()[0]
     }
