@@ -6,11 +6,12 @@
 //! It needs a Metal 4 GPU and the checkpoint in the local Hub cache (`scr model pull`).
 
 use scratchy_models::llama::Llama3_2_1b;
+use scratchy_quantizations::Dense;
 
 #[macro_use]
 mod device;
 
-device!(Llama3_2_1b, "meta-llama/Llama-3.2-1B-Instruct");
+device!(Llama3_2_1b, Dense, "meta-llama/Llama-3.2-1B-Instruct");
 
 /// A clause as the prompt, a token a step, then each step's own sample: the 24 tokens main
 /// at `10100a03ac` writes after it, greedy, on an M5, handed the clause as its whole prompt

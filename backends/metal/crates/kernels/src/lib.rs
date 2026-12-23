@@ -11,6 +11,8 @@ pub mod fused_add_rmsnorm;
 pub mod fused_gate_up_silu_mul;
 pub mod gemm;
 pub mod launch;
+pub mod quantized_dequantize;
+pub mod quantized_qmv;
 pub mod rmsnorm;
 pub mod rope;
 pub mod row_program;

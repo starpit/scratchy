@@ -1272,7 +1272,8 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         let storage = quote!(<Q as Stores<C>>::#ty);
         let doc = format!(
             "The weight `{}`: `[{}]` as {states}, stored as its quant's scheme stores a `{}`: \
-             its tensors are [`{ty}Codes`], [`{ty}Scale`] and [`{ty}Offset`].",
+             its tensors are [`{ty}Codes`], [`{ty}Scale`] and [`{ty}Offset`]. As a value it \
+             has the checkpoint's element, whatever its codes are held in.",
             weight.path,
             weight.stated,
             kept.name()
@@ -1285,7 +1286,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             where
                 #of_weights
             {
-                type Elem = <#storage as Elems<C>>::Codes;
+                type Elem = <C as #checkpoint>::Elem;
                 const ROWS: #kernels::Rows = #kernels::Rows::new(#rows);
                 const COLS: #kernels::Cols = #kernels::Cols::new(#cols);
             }

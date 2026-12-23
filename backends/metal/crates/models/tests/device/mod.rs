@@ -1,36 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The device at one checkpoint, for the tests that run steps of `Chat = llama o Generate` on
-//! it: `device!` states the checkpoint and the Hub repository its file is cached from, and
-//! gives the test the point of the workload, the checkpoint's file, the pipelines of a step,
-//! and `Device`, which holds one sequence and launches a step of it.
+//! it: `device!` states the checkpoint, how its weights are stored and the Hub repository its
+//! file is cached from, and gives the test the point of the workload, the checkpoint's file,
+//! the pipelines of a step, and `Device`, which holds one sequence and launches a step of it.
 
 macro_rules! device {
-    ($checkpoint:ty, $repo:literal) => {
+    ($checkpoint:ty, $quant:ty, $repo:literal) => {
         type C = $checkpoint;
+        type Q = $quant;
         type D = ::scratchy_target_metal_kernels::AppleGpu<17, false>;
         /// A step of `ROWS` rows of one sequence of 128 pages.
         type W<const ROWS: u64> = ::scratchy_target_metal_kernels::Step<ROWS, 1, 128>;
-        type At<const ROWS: u64> = ::scratchy_target_metal_models::chat::Chat<
-            C,
-            ::scratchy_quantizations::Dense,
-            W<ROWS>,
-            D,
-        >;
+        type At<const ROWS: u64> = ::scratchy_target_metal_models::chat::Chat<C, Q, W<ROWS>, D>;
         type Weave<const ROWS: u64> = ::scratchy_target_metal_models::chat::Woven<C, W<ROWS>>;
-        type Region<const ROWS: u64> = ::scratchy_target_metal_models::llama::Region<
-            C,
-            ::scratchy_quantizations::Dense,
-            Weave<ROWS>,
-            D,
-        >;
-        type Weights =
-            ::scratchy_target_metal_models::llama::Weights<C, ::scratchy_quantizations::Dense, D>;
-        type Logits<const ROWS: u64> = ::scratchy_target_metal_models::llama::Logits<
-            C,
-            ::scratchy_quantizations::Dense,
-            Weave<ROWS>,
-            D,
-        >;
+        type Region<const ROWS: u64> =
+            ::scratchy_target_metal_models::llama::Region<C, Q, Weave<ROWS>, D>;
+        type Weights = ::scratchy_target_metal_models::llama::Weights<C, Q, D>;
+        type Logits<const ROWS: u64> =
+            ::scratchy_target_metal_models::llama::Logits<C, Q, Weave<ROWS>, D>;
         type Tokens<const ROWS: u64> =
             ::scratchy_target_metal_models::generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
 
@@ -133,12 +120,9 @@ macro_rules! device {
                     (&self.pipelines, &mut self.region, &self.weights, &self.held);
                 (self.gpu)
                     .step(|on| {
-                        ::scratchy_target_metal_models::chat::chat::<
-                            C,
-                            ::scratchy_quantizations::Dense,
-                            W<ROWS>,
-                            D,
-                        >(on, pipelines, region, weights, held)
+                        ::scratchy_target_metal_models::chat::chat::<C, Q, W<ROWS>, D>(
+                            on, pipelines, region, weights, held,
+                        )
                     })
                     .expect("a step");
                 self.region.read::<Tokens<ROWS>>()[0]

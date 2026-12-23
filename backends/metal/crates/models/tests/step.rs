@@ -13,7 +13,11 @@ use scratchy_models::llama::{Checkpoint, Smollm2_135m};
 #[macro_use]
 mod device;
 
-device!(Smollm2_135m, "HuggingFaceTB/SmolLM2-135M-Instruct");
+device!(
+    Smollm2_135m,
+    scratchy_quantizations::Dense,
+    "HuggingFaceTB/SmolLM2-135M-Instruct"
+);
 
 /// A tensor of the checkpoint, widened.
 fn tensor(tensors: &SafeTensors, name: &str) -> Vec<f64> {

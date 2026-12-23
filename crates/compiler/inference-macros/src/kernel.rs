@@ -51,8 +51,8 @@
 //!   symbol at a head of 64. Where the source instantiates its symbols by a pattern, a line
 //!   states the pattern once: `(elem(x), elem(w.scale), GROUP) = (f16 | bf16, f16 | bf16,
 //!   32 | 64 | 128) => "qmv_{}_s_{}_gs_{}"` is every choice of the alternatives, each `{}` the
-//!   choice at its place. A use no line states has no symbol, and the kernel does not claim
-//!   it.
+//!   next picker's choice and `{n}` picker `n`'s, so a picker the name does not spell picks
+//!   without a place. A use no line states has no symbol, and the kernel does not claim it.
 //! - **`const`** lists the constants of the kernel's source, each under the name the source
 //!   reads it by. A float literal, a scalar operand, `float(n)` or arithmetic on one of them is
 //!   a float constant; `true` or `false` is a boolean; anything else is an unsigned integer.
@@ -754,20 +754,43 @@ fn symbols_arm(symbols: &mut Symbols, picks: &[Vec<Pick>], named: &Named) -> Res
         }
         Named::Template(template) => template,
     };
+    // Each `{}` is the next picker's choice and `{n}` picker `n`'s, as the arm spells it.
     let spelling = template.value();
-    let parts: Vec<&str> = spelling.split("{}").collect();
-    if parts.len() != picks.len() + 1 {
-        return Err(Error::new(
-            template.span(),
-            "a template has one `{}` for each picker, in their order",
-        ));
-    }
-    for chosen in choices {
-        let mut spelled = parts[0].to_string();
-        for (pick, part) in chosen.iter().zip(&parts[1..]) {
-            spelled.push_str(&pick.spelled());
-            spelled.push_str(part);
+    let mut parts: Vec<(&str, Option<usize>)> = Vec::new();
+    let (mut rest, mut next) = (spelling.as_str(), 0);
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((place, after)) = after.split_once('}') else {
+            return Err(Error::new(template.span(), "a `{` of a template closes"));
+        };
+        let at = match place.is_empty() {
+            true => next,
+            false => place.parse().map_err(|_| {
+                Error::new(
+                    template.span(),
+                    format!("`{{{place}}}` names no picker: a place is `{{}}` or `{{n}}`"),
+                )
+            })?,
+        };
+        if at >= picks.len() {
+            return Err(Error::new(
+                template.span(),
+                format!(
+                    "a template's place {at} is past the {} the arm picks by",
+                    picks.len()
+                ),
+            ));
         }
+        parts.push((before, Some(at)));
+        (rest, next) = (after, at + 1);
+    }
+    parts.push((rest, None));
+    for chosen in choices {
+        let spelled: String = (parts.iter())
+            .map(|(text, at)| match at {
+                Some(at) => format!("{text}{}", chosen[*at].spelled()),
+                None => text.to_string(),
+            })
+            .collect();
         symbols.arms.push((chosen, spelled));
     }
     Ok(())
@@ -2870,10 +2893,14 @@ mod tests {
                 .to_string()
                 .contains("several choices have a template")
         );
-        let Err(short) = parsed(r#"(elem(x), GROUP) = (f16, 64) => "qmv_{}""#) else {
-            panic!("a template short a place parses");
+        // A picker the name does not spell picks without a place.
+        let placed = parsed(r#"(elem(x), elem(w), GROUP) = (f16, u32, 32 | 64) => "qmv_{2}_{0}""#)
+            .expect("places by number parse");
+        assert_eq!(placed, ["qmv_32_f16", "qmv_64_f16"]);
+        let Err(past) = parsed(r#"(elem(x), GROUP) = (f16, 64) => "qmv_{}_{}_{}""#) else {
+            panic!("a template of more places than pickers parses");
         };
-        assert!(short.to_string().contains("one `{}` for each picker"));
+        assert!(past.to_string().contains("is past the 2 the arm picks by"));
     }
 
     /// A declaration that fills what it claims launches nothing, and every operand it reads is a

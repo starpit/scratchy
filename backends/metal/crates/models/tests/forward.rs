@@ -172,3 +172,90 @@ fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_i
             .all(|(_, key)| !key.symbol.contains("rope_table"))
     );
 }
+
+/// llama-3.2-1b under MLX affine at 4 bits in groups of 64, the storage of
+/// `mlx-community/Llama-3.2-1B-Instruct-4bit`, at one token.
+///
+/// The kernels are the ones main's tape launches for that checkpoint (main at `10100a03ac`, an
+/// M5), with the constants main sets, less the ends main folds into them: main's matvecs
+/// compute the norm of what they read (`QMV_NORM_EPS`) and add into the residual stream
+/// (`QMV_RESIDUAL`), where each norm and add here is still a launch of its own, as in the
+/// dense forward. Main also sets `AFFINE_CODES_OFFSET8`, for codes it rewrites when it loads
+/// them; the codes here lie as the checkpoint stores them.
+mod affine {
+    use scratchy_models::llama::Llama3_2_1b;
+    use scratchy_quantizations::MlxAffineB4G64;
+    use scratchy_target_metal_kernels::{AppleGpu, Key, Step};
+    use scratchy_target_metal_models::llama::Region;
+
+    type C = Llama3_2_1b;
+    type Weave = scratchy_target_metal_models::chat::Woven<C, Step<1, 1, 128>>;
+    type At = Region<C, MlxAffineB4G64, Weave, AppleGpu<17, false>>;
+
+    fn launched() -> Vec<Key> {
+        (At::LAUNCHES.iter())
+            .filter(|(runs, _)| *runs)
+            .map(|(_, key)| *key)
+            .collect()
+    }
+
+    const MATVEC: &str = "affine_qmv_fast_bf16_s_f16_gs_64_b_4_batch_0";
+
+    #[test]
+    fn one_token_launches_the_affine_kernels() {
+        let layer = [
+            MATVEC,
+            MATVEC,
+            MATVEC,
+            "attention_decode_gqa_int8_bf16_specialized",
+            "attention_via_cache_v2_combine_bf16_specialized",
+            MATVEC,
+            "row_program_bf16_s_f16",
+            "affine_qmv_gated_fast_bf16_s_f16_gs_64_b_4",
+            MATVEC,
+            "row_program_bf16_s_f16",
+        ];
+        let all: Vec<&str> = launched().iter().map(|key| key.symbol).collect();
+        assert_eq!(all.len(), 2 + 2 * layer.len() + 1, "{all:?}");
+        assert_eq!(all[0], "affine_embed_bf16_s_f16_gs_64_b_4");
+        assert_eq!(all[1], "rmsnorm_bf16_s_f16_specialized");
+        for (at, launches) in all[2..all.len() - 1].chunks(layer.len()).enumerate() {
+            assert_eq!(launches, layer, "block {at}");
+        }
+        assert_eq!(all[all.len() - 1], MATVEC);
+    }
+
+    /// Each kernel's dimensions are main's for the same weight: the table's width, a
+    /// projection's inputs and outputs, and the head's vocabulary.
+    #[test]
+    fn the_affine_kernels_take_mains_dimensions() {
+        let all = launched();
+        assert_eq!(all[0].library, "quantized_dequantize");
+        assert_eq!(all[0].uints, [("AFFINE_EMBED_HIDDEN_SIZE", 2048)]);
+        let dimensions = |key: &Key| {
+            assert_eq!(key.library, "quantized_qmv");
+            (
+                key.ints.to_vec(),
+                key.uints.len() + key.floats.len() + key.bools.len(),
+            )
+        };
+        let matvec = |inputs: i64, outputs: i64| {
+            (vec![("IN_VEC_SIZE", inputs), ("OUT_VEC_SIZE", outputs)], 0)
+        };
+        // q, k, v, then o past the attention's two launches.
+        assert_eq!(dimensions(&all[2]), matvec(2048, 2048));
+        assert_eq!(dimensions(&all[3]), matvec(2048, 512));
+        assert_eq!(dimensions(&all[4]), matvec(2048, 512));
+        assert_eq!(dimensions(&all[7]), matvec(2048, 2048));
+        assert_eq!(
+            dimensions(&all[9]).0,
+            [
+                ("IN_VEC_SIZE", 2048),
+                ("OUT_VEC_SIZE", 8192),
+                ("GATED_ACT", 0)
+            ]
+        );
+        assert_eq!(dimensions(&all[10]), matvec(8192, 2048));
+        assert_eq!(dimensions(&all[all.len() - 1]), matvec(2048, 128_256));
+    }
+}

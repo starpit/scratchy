@@ -1479,3 +1479,233 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
     );
     const { assert!(<Use as Kernel>::REQUIRES) };
 }
+
+/// The kernels that read a weight stored as MLX-affine codes, at llama-3.2-1b as
+/// `mlx-community/Llama-3.2-1B-Instruct-4bit` stores it: 4-bit codes packed eight a `u32`, and an
+/// f16 scale and offset for every 64 inputs. Each symbol, dimension and grid is the one main's
+/// tape states for the same weight (main at `10100a03ac`, an M5).
+mod affine {
+    use super::{Absent, D, Weave, baked, metal};
+    use scratchy_models::llama::{Checkpoint, Llama3_2_1b};
+    use scratchy_target_metal_kernels::fused_gate_up_silu_mul::GateUpRow;
+    use scratchy_target_metal_kernels::gemm::Gemv;
+    use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
+    use scratchy_target_metal_kernels::quantized_qmv::{
+        AffineQmvFast, AffineQmvFastY, AffineQmvGatedFast, AffineQmvGatedFastY,
+    };
+    use scratchy_target_metal_kernels::{Elem, Kernel, Step, Value};
+    use std::marker::PhantomData;
+
+    type C = Llama3_2_1b;
+    type Act = <C as Checkpoint>::Elem;
+
+    /// A value of `ROWS` by `COLS` of `E`.
+    struct Of<const ROWS: u64, const COLS: u64, E>(PhantomData<E>);
+    impl<const ROWS: u64, const COLS: u64, E: Elem> Value for Of<ROWS, COLS, E> {
+        type Elem = E;
+        const ROWS: metal::Rows = metal::Rows::new(ROWS);
+        const COLS: metal::Cols = metal::Cols::new(COLS);
+    }
+
+    /// One token's residual stream, and the gated MLP's output at one token.
+    type Hidden = Of<1, { C::HIDDEN_SIZE }, Act>;
+    type Mlp = Of<1, { C::INTERMEDIATE_SIZE }, Act>;
+
+    /// A weight of `INPUTS` by `OUTPUTS`, with its three tensors: a row an output, of a word
+    /// every eight inputs and a scale and an offset every 64.
+    type Weight<const INPUTS: u64, const OUTPUTS: u64> = Of<INPUTS, OUTPUTS, Act>;
+    type Codes<const WORDS: u64, const OUTPUTS: u64> = Of<OUTPUTS, WORDS, u32>;
+    type Groups<const GROUPS: u64, const OUTPUTS: u64> = Of<OUTPUTS, GROUPS, half::f16>;
+
+    type Matvec<X, const INPUTS: u64, const WORDS: u64, const GROUPS: u64, const OUTPUTS: u64> =
+        AffineQmvFast<
+            X,
+            Weight<INPUTS, OUTPUTS>,
+            Codes<WORDS, OUTPUTS>,
+            Groups<GROUPS, OUTPUTS>,
+            Groups<GROUPS, OUTPUTS>,
+            AffineQmvFastY<
+                X,
+                Weight<INPUTS, OUTPUTS>,
+                Codes<WORDS, OUTPUTS>,
+                Groups<GROUPS, OUTPUTS>,
+                Groups<GROUPS, OUTPUTS>,
+            >,
+            D,
+        >;
+
+    fn stated<K: Kernel>() -> (
+        &'static str,
+        &'static str,
+        Vec<(&'static str, i64)>,
+        [u64; 3],
+    ) {
+        const { assert!(K::REQUIRES) }
+        baked::<K>();
+        assert_eq!(
+            K::KEY.uints.len() + K::KEY.floats.len() + K::KEY.bools.len(),
+            0
+        );
+        (
+            K::KEY.library,
+            K::KEY.symbol,
+            K::KEY.ints.to_vec(),
+            K::GRID.instances(),
+        )
+    }
+
+    const MATVEC: &str = "affine_qmv_fast_bf16_s_f16_gs_64_b_4_batch_0";
+
+    /// A projection at one token is one matrix-vector kernel, a threadgroup every four outputs:
+    /// `q_proj`, `k_proj`, `down_proj` and the head over the vocabulary.
+    #[test]
+    fn one_rows_projection_is_the_matvec_over_codes() {
+        type Q = Matvec<Hidden, 2048, 256, 32, 2048>;
+        assert_eq!(
+            stated::<Q>(),
+            (
+                "quantized_qmv",
+                MATVEC,
+                vec![("IN_VEC_SIZE", 2048), ("OUT_VEC_SIZE", 2048)],
+                [1, 512, 1]
+            )
+        );
+        assert_eq!(<Q as Kernel>::GRID.lanes(), [32, 2, 1]);
+        type K = Matvec<Hidden, 2048, 256, 32, 512>;
+        assert_eq!(stated::<K>().3, [1, 128, 1]);
+        type Down = Matvec<Mlp, 8192, 1024, 128, 2048>;
+        assert_eq!(
+            stated::<Down>().2,
+            [("IN_VEC_SIZE", 8192), ("OUT_VEC_SIZE", 2048)]
+        );
+        type Head = Matvec<Hidden, 2048, 256, 32, 128_256>;
+        assert_eq!(stated::<Head>().3, [1, 32_064, 1]);
+    }
+
+    /// One token's gated MLP is one kernel over both weights' codes: a threadgroup every four
+    /// outputs, of four rows of 32 threads.
+    #[test]
+    fn one_rows_gated_mlp_is_one_kernel_over_both_weights_codes() {
+        type W = Weight<2048, 8192>;
+        type Use = AffineQmvGatedFast<
+            Hidden,
+            W,
+            W,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            AffineQmvGatedFastY<
+                Hidden,
+                W,
+                W,
+                Codes<256, 8192>,
+                Groups<32, 8192>,
+                Groups<32, 8192>,
+                Codes<256, 8192>,
+                Groups<32, 8192>,
+                Groups<32, 8192>,
+            >,
+            D,
+        >;
+        assert_eq!(
+            stated::<Use>(),
+            (
+                "quantized_qmv",
+                "affine_qmv_gated_fast_bf16_s_f16_gs_64_b_4",
+                vec![
+                    ("IN_VEC_SIZE", 2048),
+                    ("OUT_VEC_SIZE", 8192),
+                    ("GATED_ACT", 0)
+                ],
+                [1, 2048, 1]
+            )
+        );
+        assert_eq!(<Use as Kernel>::GRID.lanes(), [32, 4, 1]);
+    }
+
+    /// The table's rows are gathered from its codes: a thread a byte of a row's codes, 1024
+    /// bytes a row of 2048 entries.
+    #[test]
+    fn the_embedding_gathers_rows_of_codes() {
+        type Ids = Weave<Step<1, 1, 128>>;
+        type Table = Of<{ C::VOCAB_SIZE }, { C::HIDDEN_SIZE }, Act>;
+        type TableCodes = Codes<256, { C::VOCAB_SIZE }>;
+        type TableGroups = Groups<32, { C::VOCAB_SIZE }>;
+        type Y = AffineEmbedY<Ids, Table, TableCodes, TableGroups, TableGroups>;
+        assert_eq!(
+            (<Y as Value>::ROWS.get(), <Y as Value>::COLS.get()),
+            (1, 2048)
+        );
+        type Use = AffineEmbed<Ids, Table, TableCodes, TableGroups, TableGroups, Y, D>;
+        const { assert!(<Use as Kernel>::REQUIRES) }
+        baked::<Use>();
+        assert_eq!(
+            (<Use as Kernel>::KEY.library, <Use as Kernel>::KEY.symbol),
+            ("quantized_dequantize", "affine_embed_bf16_s_f16_gs_64_b_4")
+        );
+        assert_eq!(
+            <Use as Kernel>::KEY.uints,
+            [("AFFINE_EMBED_HIDDEN_SIZE", 2048)]
+        );
+        assert_eq!(
+            (
+                <Use as Kernel>::GRID.instances(),
+                <Use as Kernel>::GRID.lanes()
+            ),
+            ([4, 1, 1], [256, 1, 1])
+        );
+    }
+
+    /// A weight is read by the kernels of its storage alone: the dense matrix-vector kernel
+    /// claims no weight stored as codes with a scale, and the kernel over codes claims no weight
+    /// stored as the checkpoint's element.
+    #[test]
+    fn a_kernel_claims_only_the_storage_it_reads() {
+        type W = Weight<2048, 2048>;
+        type DenseOverCodes = Gemv<
+            Hidden,
+            W,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+            Of<1, 2048, Act>,
+            D,
+        >;
+        const { assert!(!<DenseOverCodes as Kernel>::REQUIRES) }
+        type CodesOverDense =
+            AffineQmvFast<Hidden, W, Of<2048, 2048, Act>, Absent, Absent, Of<1, 2048, Act>, D>;
+        const { assert!(!<CodesOverDense as Kernel>::REQUIRES) }
+        type DenseGate = Of<8192, 2048, Act>;
+        type GatedOverCodes = GateUpRow<
+            Hidden,
+            Weight<2048, 8192>,
+            Weight<2048, 8192>,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            Codes<256, 8192>,
+            Groups<32, 8192>,
+            Groups<32, 8192>,
+            Mlp,
+            D,
+        >;
+        const { assert!(!<GatedOverCodes as Kernel>::REQUIRES) }
+        type GatedOverDense = AffineQmvGatedFast<
+            Hidden,
+            Weight<2048, 8192>,
+            Weight<2048, 8192>,
+            DenseGate,
+            Absent,
+            Absent,
+            DenseGate,
+            Absent,
+            Absent,
+            Mlp,
+            D,
+        >;
+        const { assert!(!<GatedOverDense as Kernel>::REQUIRES) }
+    }
+}

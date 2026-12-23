@@ -1838,7 +1838,7 @@ INST_QMV_WIDE_ALL_B2(f16, half, f16, half, 64)
 //                                    the weighted combine of those rows
 // ─────────────────────────────────────────────────────────────────
 
-#ifdef SCRATCHY_CONSTANT_3
+#ifdef SCRATCHY_CONSTANT_GATED_ACT
 // The gated activation (slot 3): 0 SiLU, 1 GELU (tanh), 2 SwiGLU-OAI (gpt-oss's clamped form);
 // 3, the gathered kernel only: an UNGATED expert's relu² of its one projection (Nemotron-H's
 // `fc1`), bound as the gate — no up projection is bound or run.

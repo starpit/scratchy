@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Steps of `Chat = llama o Generate` on the device at llama-3.2-1b stored as MLX-affine
+//! codes, 4 bits in groups of 64: every weight is read from the checkpoint's own codes, scales
+//! and offsets, which the generated loader places as the file holds them.
+//!
+//! It needs a Metal 4 GPU and the checkpoint in the local Hub cache (`scr model pull`).
+
+use scratchy_models::llama::Llama3_2_1b;
+use scratchy_quantizations::MlxAffineB4G64;
+
+#[macro_use]
+mod device;
+
+device!(
+    Llama3_2_1b,
+    MlxAffineB4G64,
+    "mlx-community/Llama-3.2-1B-Instruct-4bit"
+);
+
+/// A clause as the prompt, a token a step, then each step's own sample, 24 tokens: the text
+/// main at `10100a03ac` writes after it, greedy, on an M5, built with
+/// `quant/mlx-affine-b4-g64` and handed the clause as its whole prompt
+/// (`--chat-template "{{ messages[0]['content'] }}"`, which states no start token). Main
+/// reaches that text by other launches: it takes the clause in one step, and each of its
+/// matvecs computes the norm of what it reads and adds into the residual stream, where a
+/// norm and an add here are launches of their own.
+#[test]
+fn a_sequence_decodes_what_main_writes() {
+    const PROMPT: &str = "The history of France begins with the Gauls,";
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
+    let prompt = tokenizer
+        .encode(PROMPT, false)
+        .expect("the prompt's tokens");
+    let prompt = prompt.get_ids();
+    assert_eq!(prompt.len(), 10);
+
+    let mut device = Device::<1>::new(&checkpoint());
+    let (mut token, mut position) = (0, 0);
+    for id in prompt {
+        token = device.launch(&[*id], position);
+        position += 1;
+    }
+    let mut sampled = vec![token];
+    while sampled.len() < 24 {
+        token = device.launch(&[token], position);
+        position += 1;
+        sampled.push(token);
+    }
+    assert_eq!(
+        sampled,
+        [
+            889, 12439, 304, 1148, 374, 1457, 9822, 505, 220, 4728, 18531, 311, 220, 1135, 18531,
+            13, 578, 95626, 82, 1051, 264, 1912, 315, 1274
+        ]
+    );
+    assert_eq!(
+        tokenizer.decode(&sampled, false).expect("its text"),
+        " who lived in what is now France from 800 BC to 50 BC. The Gauls were a group of people"
+    );
+}
