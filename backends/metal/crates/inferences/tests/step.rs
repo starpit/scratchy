@@ -174,6 +174,14 @@ struct Stands {
     relative: f64,
 }
 
+/// The forward's logits at the point of `ROWS` rows a step, which lie in the step's region.
+type Logits<const ROWS: u64> = scratchy_target_metal_inferences::llama::Logits<
+    C,
+    Q,
+    scratchy_target_metal_inferences::chat::Woven<C, W<ROWS>>,
+    D,
+>;
+
 impl<const ROWS: u64> Device<ROWS> {
     /// One step of `tokens` from `position` of the sequence ([`Device::launch`]), and how the
     /// sampled row's logits stand to `exact`, the math's at that row.

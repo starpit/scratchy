@@ -19,7 +19,8 @@
 //! a value's element and shape; `Placed`, where one lies in a region; `Scalar`, a number a claim
 //! reads; `Kernel`, one launch of a kernel at one use; `Key`, what the device's compiler builds
 //! a launch from; and `Built`, what it built for one build, with `built`, which finds an
-//! instantiation's launches there in a const. `kernel!` implements `Kernel`, a forward's values
+//! instantiation's launches there in a const; and `Inference`, one inference at one
+//! instantiation, which `infer!` implements and a worker is generic over. `kernel!` implements `Kernel`, a forward's values
 //! implement `Value`, and a build's script writes the type that implements `Built`.
 
 use proc_macro2::TokenStream;
@@ -334,6 +335,58 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 launch += 1;
             }
             built
+        }
+
+        /// One inference at one checkpoint, quant, point of the workload and device: what a
+        /// worker holds for it, and the one call that runs a step of it. `infer!` implements
+        /// it, so a worker is generic over it and names no arch.
+        pub trait Inference: Holds<Self::Region> + Holds<Self::Weights> {
+            /// The point of the workload it runs a step at.
+            type Point: crate::Workload;
+            /// Its one region: where its forward's and its output's values lie.
+            type Region;
+            /// Its weights' one buffer.
+            type Weights;
+            /// What its kinds are woven with: each kind's facts, from its checkpoint and its
+            /// point.
+            type Woven;
+            /// The kinds it takes, held: each kind's buffers are its `AsRef` and `AsMut`, so
+            /// what writes a step's values names the kinds it writes and no field.
+            type Held;
+            /// What it returns, which lies in its region: the one value, or each of several.
+            type Returns;
+            /// Why a checkpoint is not its weights.
+            type Refused: ::core::fmt::Debug;
+
+            /// How many launches its forward runs: the first of a step's pipelines.
+            const FORWARD: usize;
+            /// Every launch of its forward, then of its output, in order: whether it runs,
+            /// and what the device's compiler builds it from.
+            const LAUNCHES: [&'static [(bool, Key)]; 2];
+
+            /// What the build `B` holds for each launch of `LAUNCHES`, read in a const: an
+            /// inference the build does not name does not build.
+            fn built<B: Built>() -> [&'static [crate::launch::Library]; 2];
+
+            /// Hold each kind's buffers on a device.
+            fn hold(gpu: &crate::launch::Gpu) -> Result<Self::Held, crate::launch::Failure>;
+
+            /// Load a checkpoint from its files, each a safetensors file in memory, into the
+            /// weights' buffer: the one door its tensors come through.
+            fn load(
+                files: &[&[u8]],
+                into: &mut crate::launch::Buffer<Self::Weights>,
+            ) -> Result<(), Self::Refused>;
+
+            /// One step: the forward's launches, then the output's, over the pipelines of
+            /// the launches that run.
+            fn step(
+                on: &mut crate::launch::Launcher<'_>,
+                pipelines: &[crate::launch::Pipeline],
+                region: &mut crate::launch::Buffer<Self::Region>,
+                weights: &crate::launch::Buffer<Self::Weights>,
+                held: &Self::Held,
+            );
         }
 
         /// One launch of a kernel at one use: what the device's compiler builds it from,

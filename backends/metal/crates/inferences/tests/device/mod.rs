@@ -1,8 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The device at one checkpoint, for the tests that run steps of `Chat = llama o Generate` on
-//! it: `device!` states the checkpoint, how its weights are stored and the Hub repository its
-//! file is cached from, and gives the test the point of the workload, the checkpoint's file,
-//! the pipelines of a step, and `Device`, which holds one sequence and launches a step of it.
+//! The device at one text inference, for the tests that run steps on it. [`Device`] is generic
+//! over the target's `Inference`, as a worker is: it names no arch, holds what the inference
+//! says it holds, and writes a step's values through the kinds the inference takes. `device!`
+//! states a test's checkpoint, how its weights are stored and the Hub repository its file is
+//! cached from, and gives the test the point of the workload and the checkpoint's file.
+
+use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline};
+use scratchy_target_metal_kernels::state::{
+    BlocksFacts, BlocksHeld, PositionsFacts, PositionsHeld, SamplingFacts, SamplingHeld,
+    SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
+};
+use scratchy_target_metal_kernels::{Inference, Key, Placed, Workload, bake};
+
+/// The device, holding one sequence of the inference `I`: its weights, its region, its kinds
+/// and the pipelines of a step.
+pub struct Device<I: Inference> {
+    gpu: Gpu,
+    weights: Buffer<I::Weights>,
+    pub region: Buffer<I::Region>,
+    held: I::Held,
+    pipelines: Vec<Pipeline>,
+}
+
+/// The pipeline of each launch of a step of `I` that runs, in order: each distinct kernel is
+/// baked and built once, and its launches share it.
+fn pipelines<I: Inference>(gpu: &Gpu) -> Vec<Pipeline> {
+    let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut built: Vec<(Key, Pipeline)> = Vec::new();
+    let running = (I::LAUNCHES.iter())
+        .flat_map(|body| body.iter())
+        .filter(|(runs, _)| *runs);
+    running
+        .map(
+            |(_, key)| match built.iter().find(|(seen, _)| seen == key) {
+                Some((_, pipeline)) => pipeline.clone(),
+                None => {
+                    let metallib = bake::bake(key, scratch).expect("the kernel's metallib");
+                    let pipeline = gpu.pipeline(&metallib, key).expect("its pipeline");
+                    built.push((*key, pipeline.clone()));
+                    pipeline
+                }
+            },
+        )
+        .collect()
+}
+
+impl<I: Inference> Device<I> {
+    pub fn new(file: &[u8]) -> Self {
+        let gpu = Gpu::system().expect("a Metal 4 GPU");
+        let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
+        I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
+        let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
+        let held = I::hold(&gpu).expect("the kinds' buffers");
+        let pipelines = pipelines::<I>(&gpu);
+        gpu.wire(&region);
+        Self {
+            gpu,
+            weights,
+            region,
+            held,
+            pipelines,
+        }
+    }
+}
+
+/// A text inference over one paged state: the kinds the host writes a step of it through, and
+/// the tokens it returns.
+impl<I> Device<I>
+where
+    I: Inference,
+    I::Woven: TokensFacts + PositionsFacts + SlotsFacts + BlocksFacts + SamplingFacts,
+    I::Held: AsMut<TokensHeld<I::Woven>>
+        + AsMut<PositionsHeld<I::Woven>>
+        + AsMut<SlotsHeld<I::Woven>>
+        + AsMut<BlocksHeld<I::Woven>>
+        + AsMut<SamplingHeld<I::Woven>>,
+    I::Returns: Placed<In = I::Region, Elem = u32>,
+{
+    /// One step, exactly its point: `tokens`, a row each, from `position` of the sequence,
+    /// which holds the rows before them and keeps row `r` at its place of page
+    /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled, and its
+    /// token is what is returned.
+    pub fn launch(&mut self, tokens: &[u32], position: u32) -> u32 {
+        let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
+        let rows = <I::Point as Workload>::TOKENS as u32;
+        let held = &mut self.held;
+        (AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()).copy_from_slice(tokens);
+        for row in 0..rows {
+            let at = position + row;
+            AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows()[row as usize] = at;
+            AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping()[row as usize] = at;
+            AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_pages_table()
+                [(at / page_rows) as usize] = at / page_rows;
+        }
+        AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_used_rows()[0] = position + rows;
+        let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
+        sampling.write_rows_indices()[0] = rows - 1;
+        sampling.write_count_rows()[0] = 1;
+        let (pipelines, region, weights, held) =
+            (&self.pipelines, &mut self.region, &self.weights, &self.held);
+        (self.gpu)
+            .step(|on| I::step(on, pipelines, region, weights, held))
+            .expect("a step");
+        self.region.read::<I::Returns>()[0]
+    }
+}
 
 macro_rules! device {
     ($checkpoint:ty, $quant:ty, $repo:literal) => {
@@ -12,14 +114,6 @@ macro_rules! device {
         /// A step of `ROWS` rows of one sequence of 128 pages.
         type W<const ROWS: u64> = ::scratchy_target_metal_kernels::Step<ROWS, 1, 128>;
         type At<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Chat<C, Q, W<ROWS>, D>;
-        type Weave<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Woven<C, W<ROWS>>;
-        type Region<const ROWS: u64> =
-            ::scratchy_target_metal_inferences::llama::Region<C, Q, Weave<ROWS>, D>;
-        type Weights = ::scratchy_target_metal_inferences::llama::Weights<C, Q, D>;
-        type Logits<const ROWS: u64> =
-            ::scratchy_target_metal_inferences::llama::Logits<C, Q, Weave<ROWS>, D>;
-        type Tokens<const ROWS: u64> =
-            ::scratchy_target_metal_inferences::generate::Tokens<Logits<ROWS>, Weave<ROWS>, D>;
 
         const REPO: &str = $repo;
 
@@ -37,96 +131,7 @@ macro_rules! device {
             ::std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         }
 
-        /// The pipeline of each launch of the step that runs, in order: each distinct kernel
-        /// is baked and built once, and its launches share it.
-        fn pipelines<const ROWS: u64>(
-            gpu: &::scratchy_target_metal_kernels::launch::Gpu,
-        ) -> Vec<::scratchy_target_metal_kernels::launch::Pipeline> {
-            use ::scratchy_target_metal_kernels::Key;
-            use ::scratchy_target_metal_kernels::launch::Pipeline;
-            let scratch = ::std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
-            let mut built: Vec<(Key, Pipeline)> = Vec::new();
-            let running = (At::<ROWS>::LAUNCHES.iter())
-                .flat_map(|body| body.iter())
-                .filter(|(runs, _)| *runs);
-            running
-                .map(
-                    |(_, key)| match built.iter().find(|(seen, _)| seen == key) {
-                        Some((_, pipeline)) => pipeline.clone(),
-                        None => {
-                            let metallib =
-                                ::scratchy_target_metal_kernels::bake::bake(key, scratch)
-                                    .expect("the kernel's metallib");
-                            let pipeline = gpu.pipeline(&metallib, key).expect("its pipeline");
-                            built.push((*key, pipeline.clone()));
-                            pipeline
-                        }
-                    },
-                )
-                .collect()
-        }
-
-        /// The device, holding one sequence at the point of `ROWS` rows a step: its weights,
-        /// its region, its kinds and the pipelines of a step.
-        struct Device<const ROWS: u64> {
-            gpu: ::scratchy_target_metal_kernels::launch::Gpu,
-            weights: ::scratchy_target_metal_kernels::launch::Buffer<Weights>,
-            region: ::scratchy_target_metal_kernels::launch::Buffer<Region<ROWS>>,
-            held: ::scratchy_target_metal_inferences::chat::Held<C, W<ROWS>>,
-            pipelines: Vec<::scratchy_target_metal_kernels::launch::Pipeline>,
-        }
-
-        impl<const ROWS: u64> Device<ROWS> {
-            fn new(file: &[u8]) -> Self {
-                use ::scratchy_target_metal_kernels::launch::{Buffer, Gpu};
-                let gpu = Gpu::system().expect("a Metal 4 GPU");
-                let mut weights =
-                    Buffer::<Weights>::hold::<At<ROWS>>(&gpu).expect("the weights' buffer");
-                assert_eq!(Weights::load(&[file], &mut weights), Ok(()));
-                let region = Buffer::<Region<ROWS>>::hold::<At<ROWS>>(&gpu).expect("the region");
-                let held = ::scratchy_target_metal_inferences::chat::Held::<C, W<ROWS>>::hold(&gpu)
-                    .expect("the kinds' buffers");
-                let pipelines = pipelines::<ROWS>(&gpu);
-                gpu.wire(&region);
-                Self {
-                    gpu,
-                    weights,
-                    region,
-                    held,
-                    pipelines,
-                }
-            }
-
-            /// One step, exactly its point: `tokens`, a row each, from `position` of the
-            /// sequence, which holds the rows before them and keeps row `r` at its place of
-            /// page `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled,
-            /// and its token is what is returned.
-            fn launch(&mut self, tokens: &[u32], position: u32) -> u32 {
-                let page_rows =
-                    <W<ROWS> as ::scratchy_target_metal_kernels::Workload>::PAGE_ROWS as u32;
-                let rows = ROWS as u32;
-                let held = &mut self.held;
-                held.tokens.write_ids_ids().copy_from_slice(tokens);
-                for row in 0..rows {
-                    let at = position + row;
-                    held.positions.write_at_rows()[row as usize] = at;
-                    held.slots.write_rows_mapping()[row as usize] = at;
-                    held.blocks.write_pages_table()[(at / page_rows) as usize] = at / page_rows;
-                }
-                held.blocks.write_used_rows()[0] = position + rows;
-                held.sampling.write_rows_indices()[0] = rows - 1;
-                held.sampling.write_count_rows()[0] = 1;
-                let (pipelines, region, weights, held) =
-                    (&self.pipelines, &mut self.region, &self.weights, &self.held);
-                (self.gpu)
-                    .step(|on| {
-                        ::scratchy_target_metal_inferences::chat::chat::<C, Q, W<ROWS>, D>(
-                            on, pipelines, region, weights, held,
-                        )
-                    })
-                    .expect("a step");
-                self.region.read::<Tokens<ROWS>>()[0]
-            }
-        }
+        /// The device at the point of `ROWS` rows a step.
+        type Device<const ROWS: u64> = device::Device<At<ROWS>>;
     };
 }

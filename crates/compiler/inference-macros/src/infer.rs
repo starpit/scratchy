@@ -17,7 +17,7 @@
 //!   fact of that name, else the checkpoint's; a kind's `act` element is the checkpoint's. A
 //!   fact neither states is a build error from rustc, at the checkpoint's type;
 //! - **the buffers `Held<C, W>`** the target holds those kinds in, each kind's once, and
-//!   `Held::hold`, which holds them;
+//!   `Held::hold`, which holds them. Each kind's buffers are its `AsRef` and `AsMut`;
 //! - **the function `chat`**, which calls the forward and then the output on the values the
 //!   forward returns under the names the output takes. An output that takes a value its
 //!   forward does not return does not compile. The output's first use waits for the forward's
@@ -27,7 +27,8 @@
 //!   the target's `Holds` of each, so a buffer of either is held at that size and no other.
 //!   Its consts are how many launches the forward runs, and `LAUNCHES`, every launch of the
 //!   two as the device's compiler builds it: the build's instance list. `built` reads, in a
-//!   const, what a build's table holds for each of them.
+//!   const, what a build's table holds for each of them. It implements the target's
+//!   `Inference`, which a worker is generic over.
 
 use std::path::PathBuf;
 
@@ -274,6 +275,14 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
     let forward_weights = quote!(#forward_mod::Weights::<C, Q, D>);
     let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
+    // What it returns: the output's one value, or each of several.
+    let returned: Vec<TokenStream> = (output.returns.iter())
+        .map(|returned| quote!(#output_mod::#returned<#(#taken,)* Woven<C, W>, D>))
+        .collect();
+    let returns = match &returned[..] {
+        [only] => quote!(#only),
+        several => quote!((#(#several,)*)),
+    };
     Ok(quote! {
         #(const _: &[u8] = include_bytes!(#tracked);)*
 
@@ -297,6 +306,24 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 })
             }
         }
+
+        #(
+            impl<C: #checkpoint, W: #kernels::Workload> ::core::convert::AsRef<#held_paths<Woven<C, W>>>
+                for Held<C, W>
+            {
+                fn as_ref(&self) -> &#held_paths<Woven<C, W>> {
+                    &self.#held_names
+                }
+            }
+
+            impl<C: #checkpoint, W: #kernels::Workload> ::core::convert::AsMut<#held_paths<Woven<C, W>>>
+                for Held<C, W>
+            {
+                fn as_mut(&mut self) -> &mut #held_paths<Woven<C, W>> {
+                    &mut self.#held_names
+                }
+            }
+        )*
 
         #[doc = #function_doc]
         pub fn #function<C, Q, W, D>(
@@ -351,6 +378,50 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     const { &#kernels::built::<B, _>(&#forward_region::LAUNCHES) },
                     const { &#kernels::built::<B, _>(&#output_region::LAUNCHES) },
                 ]
+            }
+        }
+
+        /// What a worker holds for it and runs a step of it by, naming no arch.
+        impl<C, Q, W, D> #kernels::Inference for #name<C, Q, W, D>
+        where
+            #bounds
+        {
+            type Point = W;
+            type Region = #forward_region;
+            type Weights = #forward_weights;
+            type Woven = Woven<C, W>;
+            type Held = Held<C, W>;
+            type Returns = #returns;
+            type Refused = #forward_mod::Refused;
+
+            const FORWARD: usize = Self::FORWARD;
+            const LAUNCHES: [&'static [(bool, #kernels::Key)]; 2] = Self::LAUNCHES;
+
+            fn built<B: #kernels::Built>() -> [&'static [#kernels::launch::Library]; 2] {
+                Self::built::<B>()
+            }
+
+            fn hold(
+                gpu: &#kernels::launch::Gpu,
+            ) -> ::core::result::Result<Self::Held, #kernels::launch::Failure> {
+                Held::hold(gpu)
+            }
+
+            fn load(
+                files: &[&[u8]],
+                into: &mut #kernels::launch::Buffer<Self::Weights>,
+            ) -> ::core::result::Result<(), Self::Refused> {
+                #forward_weights::load(files, into)
+            }
+
+            fn step(
+                on: &mut #kernels::launch::Launcher<'_>,
+                pipelines: &[#kernels::launch::Pipeline],
+                region: &mut #kernels::launch::Buffer<Self::Region>,
+                weights: &#kernels::launch::Buffer<Self::Weights>,
+                held: &Self::Held,
+            ) {
+                #function::<C, Q, W, D>(on, pipelines, region, weights, held)
             }
         }
 
