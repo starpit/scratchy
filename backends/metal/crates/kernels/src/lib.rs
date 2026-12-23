@@ -43,9 +43,13 @@ scratchy_inference_macros::device! {
 // Then what a request asks of the rows a step samples: how many of them are drawn from their
 // distributions, where the rest take their largest logit, and how many of those are drawn
 // under penalties, which read the tokens of their sequence: as many as its pages hold.
+//
+// A count of rows is run as the steps that run the fewest rows, a step counted as 32 rows
+// more. The 32 is set by hand, from one model on one chip (smollm2-135m on an M5: a step
+// costs 2.5 ms whatever its rows and 0.05 to 0.24 ms a row), and is no chip's or model's fact.
 scratchy_inference_macros::workload! {
     Step {
-        TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096],
+        TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096] cover FewestRowsAStepAs(32),
         SEQUENCES,
         SEQUENCE_PAGES,
         DRAWN: [0, 1],

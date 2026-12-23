@@ -5,8 +5,10 @@
 //! they read one buffer of weights, and what they keep from step to step is one type
 //! (`Workload::Kept`), so they step one pool. [`Rungs`] is the list of them, widest first:
 //! [`Over`] is a rung over the narrower ones, and the narrowest, a step of one row, is a
-//! [`Rung`] alone. A sequence's rows run as steps of exactly a rung's rows, the widest that
-//! fits first: no step runs a row that is not the sequence's.
+//! [`Rung`] alone. A sequence's rows run as steps of exactly a rung's rows, the steps Metal's
+//! workload covers their count with: the ones that cost the least by the objective it states.
+//! A step wider than the rows left runs over the rows before them too, which the sequence
+//! holds: no step runs a row that is not the sequence's.
 //!
 //! What a request asks of the row a step samples selects the rungs its rows run on: those
 //! whose sampled row takes its largest logit, or those that draw it ([`Draw`]). A rung's point
@@ -29,7 +31,9 @@ use scratchy_target_metal_kernels::state::{
     BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, Sampling, SamplingFacts,
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
-use scratchy_target_metal_kernels::{Device, Inference, Key, Placed, Value, Workload};
+use scratchy_target_metal_kernels::{
+    Device, Inference, Key, Placed, TOKENS_COVER_AMONG, TOKENS_COVER_WITHIN, Value, Workload,
+};
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
 /// What every rung of a model steps on: the device, the weights and what is kept from step to
@@ -94,6 +98,14 @@ impl Draw {
     }
 }
 
+/// A rung, as the rows of its step: the one a count of rows is first run on.
+#[derive(Clone, Copy)]
+pub struct Width(usize);
+
+/// The slot of a row a step runs and writes nowhere: the kernels' write-skip, a row whose key
+/// is the one the sequence holds (`shaders/rope.metal`, `shaders/attention.metal`).
+const WRITE_SKIP: u32 = u32::MAX;
+
 /// Rows of one sequence, for a step or several to run: their tokens, the first one's position
 /// in the sequence, and the pool's pages the sequence holds, in its order. Beside them, what
 /// a step that draws its sampled row reads of the request: what it asks, and the tokens its
@@ -112,6 +124,27 @@ impl<'s> Rows<'s> {
     /// All of them but the last, and the last.
     pub(crate) fn last(self) -> (Self, Self) {
         self.split_at(self.tokens.len().saturating_sub(1))
+    }
+
+    /// The rung of the first step that runs them, as Metal's workload covers their count
+    /// (`TOKENS_COVER_AMONG`). A rung wider than them runs over the rows before them too,
+    /// where the sequence holds that many; where it does not, they are run by rungs no
+    /// wider than they are (`TOKENS_COVER_WITHIN`).
+    fn first(&self) -> Width {
+        let count = self.tokens.len().min(TOKENS_COVER_AMONG.len() - 1);
+        let among = TOKENS_COVER_AMONG[count] as usize;
+        match among <= count || among - count <= self.position as usize {
+            true => Width(among),
+            false => Width(TOKENS_COVER_WITHIN[count] as usize),
+        }
+    }
+
+    /// The tokens of the `rows` rows of the sequence before these, which it holds: the
+    /// request's own, its prompt's and then those it generated.
+    fn before(&self, rows: usize) -> impl Iterator<Item = u32> + '_ {
+        let from = self.position as usize - rows;
+        let all = self.prompt.iter().chain(self.generated);
+        all.skip(from).take(rows).copied()
     }
 
     /// The first `rows` of them, and the rest.
@@ -152,11 +185,15 @@ pub trait Paged: Inference {
     /// The size of an element of its activations.
     const ELEM: usize;
 
-    /// Write a step's tokens where its kernels read them: `rows`' own, exactly a step's.
+    /// Write a step's tokens where its kernels read them: `rows`' own, the last of a step's.
+    /// A step is exactly its point: where `rows` are fewer, it runs over the rows of the
+    /// sequence before them too, whose tokens are the request's own.
     fn tokens(held: &mut Self::Held, rows: Rows<'_>);
 
     /// Write what the host states of a step beside its tokens where its kernels read it:
-    /// `rows`, exactly a step's.
+    /// `rows`, the last of a step's. The rows before them that the step runs over are held
+    /// already: each is run again and written nowhere, its slot the kernels' write-skip
+    /// (`shaders/rope.metal`, `shaders/attention.metal`: the row's key is the stored one).
     fn write(held: &mut Self::Held, rows: Rows<'_>);
 
     /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
@@ -185,7 +222,13 @@ where
     /// A step's tokens reach the device from the host copied, 4 bytes a row: but for a step
     /// of a chain after its first, whose token is the device's already.
     fn tokens(held: &mut Self::Held, rows: Rows<'_>) {
-        (AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()).copy_from_slice(rows.tokens);
+        let ids = AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids();
+        let already = Self::ROWS - rows.tokens.len();
+        let (before, own) = ids.split_at_mut(already);
+        for (id, token) in before.iter_mut().zip(rows.before(already)) {
+            *id = token;
+        }
+        own.copy_from_slice(rows.tokens);
     }
 
     /// What else reaches the device from the host each step, copied: a position and a slot
@@ -207,20 +250,24 @@ where
         };
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let step = Self::ROWS as u32;
-        let at = (rows.position..).take(Self::ROWS);
+        let already = Self::ROWS - rows.tokens.len();
+        let first = rows.position - already as u32;
+        let at = (first..).take(Self::ROWS);
         let positions = AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows();
         for (row, at) in positions.iter_mut().zip(at.clone()) {
             *row = at;
         }
         let slots = AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping();
-        for (slot, at) in slots.iter_mut().zip(at) {
+        let (held_rows, written) = slots.split_at_mut(already);
+        held_rows.fill(WRITE_SKIP);
+        for (slot, at) in written.iter_mut().zip(at.skip(already)) {
             *slot = rows.pages[(at / page_rows) as usize] as u32 * page_rows + at % page_rows;
         }
         let blocks = AsMut::<BlocksHeld<I::Woven>>::as_mut(held);
         for (entry, page) in blocks.write_pages_table().iter_mut().zip(rows.pages) {
             *entry = *page as u32;
         }
-        blocks.write_used_rows()[0] = rows.position + step;
+        blocks.write_used_rows()[0] = first + step;
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
         sampling.write_rows_indices()[0] = step - 1;
         sampling.write_count_rows()[0] = 1;
@@ -383,7 +430,8 @@ impl<I: Paged> Rung<I> {
         })
     }
 
-    /// One step of exactly the rung's rows, and the token it sampled at the last of them.
+    /// One step of exactly the rung's rows, the last of which are `rows`, and the token it
+    /// sampled at the last of them.
     fn step(
         &mut self,
         on: &mut Shared<I::Weights, I::Kept>,
@@ -577,16 +625,35 @@ pub trait Rungs: Sized {
     /// Hold every rung on `gpu`.
     fn hold(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure>;
 
-    /// Run `rows` as steps of exactly a rung's rows, the widest that fits first. The token
-    /// the last step sampled, at the last of `rows`: none where `rows` is none.
+    /// One step of the rung of `width` rows, whose last rows are `rows`, and the token it
+    /// sampled at the last of them.
+    fn step_of(
+        &mut self,
+        width: Width,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        rows: Rows<'_>,
+    ) -> Result<Sampled, Failure>;
+
+    /// Run `rows` as steps, each exactly a rung's rows, as Metal's workload covers their
+    /// count: the steps that cost the least, by its stated objective. The token the last
+    /// step sampled, at the last of `rows`: none where `rows` is none.
     fn run(
         &mut self,
         on: &mut Shared<Self::Weights, Self::Kept>,
-        rows: Rows<'_>,
-    ) -> Result<Option<Sampled>, Failure>;
+        mut rows: Rows<'_>,
+    ) -> Result<Option<Sampled>, Failure> {
+        let mut sampled = None;
+        while !rows.tokens.is_empty() {
+            let width = rows.first();
+            let (step, rest) = rows.split_at(width.0.min(rows.tokens.len()));
+            sampled = Some(self.step_of(width, on, step)?);
+            rows = rest;
+        }
+        Ok(sampled)
+    }
 }
 
-/// The narrowest rung: a step of one row, so any count of rows is run exactly.
+/// The narrowest rung: a step of one row.
 impl<I: Paged> Rungs for Rung<I> {
     type Weights = I::Weights;
     type Kept = I::Kept;
@@ -619,19 +686,14 @@ impl<I: Paged> Rungs for Rung<I> {
         Self::hold_on(gpu, built)
     }
 
-    fn run(
+    fn step_of(
         &mut self,
+        _: Width,
         on: &mut Shared<Self::Weights, Self::Kept>,
-        mut rows: Rows<'_>,
-    ) -> Result<Option<Sampled>, Failure> {
+        rows: Rows<'_>,
+    ) -> Result<Sampled, Failure> {
         const { assert!(I::ROWS == 1, "the narrowest rung is a step of one row") };
-        let mut sampled = None;
-        while !rows.tokens.is_empty() {
-            let (step, rest) = rows.split_at(I::ROWS);
-            sampled = Some(self.step(on, step)?);
-            rows = rest;
-        }
-        Ok(sampled)
+        self.step(on, rows)
     }
 }
 
@@ -676,7 +738,7 @@ where
     }
 }
 
-/// A chain is the narrowest rung: a step of one row, so any count of rows is run exactly.
+/// A chain is the narrowest rung: a step of one row.
 impl<I: Fed> Rungs for Chain<I> {
     type Weights = I::Weights;
     type Kept = I::Kept;
@@ -705,26 +767,21 @@ impl<I: Fed> Rungs for Chain<I> {
         Self::hold_on(gpu, built)
     }
 
-    /// Each row is a step the device is handed and waited for.
-    fn run(
+    /// The step is handed to the device and waited for.
+    fn step_of(
         &mut self,
+        _: Width,
         on: &mut Shared<Self::Weights, Self::Kept>,
-        mut rows: Rows<'_>,
-    ) -> Result<Option<Sampled>, Failure> {
+        rows: Rows<'_>,
+    ) -> Result<Sampled, Failure> {
         const { assert!(I::ROWS == 1, "the narrowest rung is a step of one row") };
-        let mut sampled = None;
-        while !rows.tokens.is_empty() {
-            let (step, rest) = rows.split_at(I::ROWS);
-            let flight = self.start(on, step)?;
-            sampled = Some(self.land(on, flight)?);
-            rows = rest;
-        }
-        Ok(sampled)
+        let flight = self.start(on, rows)?;
+        self.land(on, flight)
     }
 }
 
-/// A rung over the narrower ones of the same model: it runs the rows it takes whole steps of,
-/// and they run the rest.
+/// A rung over the narrower ones of the same model: it runs the steps of its own rows, and
+/// they run the others.
 pub struct Over<I: Inference, Below> {
     rung: Rung<I>,
     below: Below,
@@ -764,25 +821,22 @@ where
         Ok(Self { rung, below })
     }
 
-    fn run(
+    fn step_of(
         &mut self,
+        width: Width,
         on: &mut Shared<Self::Weights, Self::Kept>,
         rows: Rows<'_>,
-    ) -> Result<Option<Sampled>, Failure> {
+    ) -> Result<Sampled, Failure> {
         const {
             assert!(
                 I::ROWS > Below::WIDEST,
                 "a rung is wider than those below it"
             )
         };
-        let (mut wide, rest) = rows.split_at(rows.tokens.len() / I::ROWS * I::ROWS);
-        let mut sampled = None;
-        while !wide.tokens.is_empty() {
-            let (step, later) = wide.split_at(I::ROWS);
-            sampled = Some(self.rung.step(on, step)?);
-            wide = later;
+        match width.0 == I::ROWS {
+            true => self.rung.step(on, rows),
+            false => self.below.step_of(width, on, rows),
         }
-        Ok(self.below.run(on, rest)?.or(sampled))
     }
 }
 
@@ -831,6 +885,8 @@ mod tests {
     //! in the local Hub cache (`scr model pull`).
 
     use scratchy_target_metal_models::chat::Chat;
+
+    use scratchy_target_metal_kernels::TOKENS_RUNGS;
 
     use super::*;
     use crate::counted::allocations;
@@ -1000,5 +1056,39 @@ mod tests {
         }
         scratchy_target_metal_models::instances!(ladders at);
         panic!("the build names no instantiation of {REPO} on this chip");
+    }
+    /// The rung `count` rows at `position` of a sequence are first run on.
+    fn first(count: usize, position: u32) -> usize {
+        let tokens = vec![OTHER; count];
+        let rows = Rows {
+            tokens: &tokens,
+            position,
+            pages: &[],
+            draw: Draw::of(&SamplingParams::default()),
+            prompt: &[],
+            generated: &[],
+        };
+        rows.first().0
+    }
+
+    /// Rows that are no rung's count run on the rung Metal's workload covers them with: the
+    /// next wider one, over the rows before them, where the sequence holds those, and the
+    /// widest within them where it does not.
+    #[test]
+    fn rows_run_first_on_the_rung_the_workload_covers_them_with() {
+        // Five rows after thirty-two: one step of the rung of 8, over three rows held.
+        assert_eq!(first(5, 32), 8);
+        // Five rows of a sequence that holds two: no rung of 8 fits behind them.
+        assert_eq!(first(5, 2), 4);
+        assert_eq!(first(5, 3), 8);
+        // A rung's own count is that rung, wherever the rows are.
+        assert_eq!(first(8, 0), 8);
+        assert_eq!(first(64, 0), 64);
+        // Sixty-three rows after one: the rung of 64. At the sequence's start, rungs of 8.
+        assert_eq!(first(63, 1), 64);
+        assert_eq!(first(63, 0), 8);
+        // More rows than the widest rung's run on it first.
+        let widest = *TOKENS_RUNGS.last().expect("a rung");
+        assert_eq!(first(widest as usize + 5, 0), widest as usize);
     }
 }

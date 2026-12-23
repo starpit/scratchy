@@ -17,6 +17,6 @@ mod worker;
 pub use factory::MetalWorkerFactory;
 pub use rungs::{
     Answered, Chain, Chained, Fed, Flight, Over, Paged, Rows, Rung, Rungs, Sampled, Scores,
-    Scoring, Shared, Top,
+    Scoring, Shared, Top, Width,
 };
 pub use worker::GpuWorker;

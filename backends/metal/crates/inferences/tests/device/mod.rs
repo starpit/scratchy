@@ -86,6 +86,14 @@ where
     /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled. What the
     /// step returns lies in the region.
     pub fn run(&mut self, tokens: &[u32], position: u32) {
+        let rows = <I::Point as Workload>::TOKENS as u32;
+        self.run_over(tokens, position, 0, rows - 1);
+    }
+
+    /// One step, exactly its point, as `run`, over rows of which the sequence already holds
+    /// the first `already`: those are run again and written nowhere (their slot is the kernels'
+    /// write-skip), and row `sampled` is the one sampled.
+    pub fn run_over(&mut self, tokens: &[u32], position: u32, already: u32, sampled: u32) {
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let rows = <I::Point as Workload>::TOKENS as u32;
         let held = &mut self.held;
@@ -93,13 +101,14 @@ where
         for row in 0..rows {
             let at = position + row;
             AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows()[row as usize] = at;
-            AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping()[row as usize] = at;
+            AsMut::<SlotsHeld<I::Woven>>::as_mut(held).write_rows_mapping()[row as usize] =
+                if row < already { u32::MAX } else { at };
             AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_pages_table()
                 [(at / page_rows) as usize] = at / page_rows;
         }
         AsMut::<BlocksHeld<I::Woven>>::as_mut(held).write_used_rows()[0] = position + rows;
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
-        sampling.write_rows_indices()[0] = rows - 1;
+        sampling.write_rows_indices()[0] = sampled;
         sampling.write_count_rows()[0] = 1;
         let (pipelines, region, weights) = (&self.pipelines, &mut self.region, &self.weights);
         let (kept, held) = (&self.kept, &self.held);
