@@ -287,7 +287,8 @@ impl Build {
     pub const PRIMITIVES: Self = Self { primitives: true };
 }
 
-/// A kernel compiled for one use.
+/// A kernel compiled for one use. A step's launches of the same kernel share it.
+#[derive(Clone)]
 pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 
 /// A buffer the host and the kernels share, wired, held for `Of`: what lies in it, and
@@ -386,6 +387,34 @@ impl<Of> Buffer<Of> {
                 held.len() / size_of::<E>(),
             )
         }
+    }
+
+    /// What the kernels left of the value `T`, read where it lies: nothing is copied.
+    pub fn read<T: crate::Placed<In = Of>>(&self) -> &[T::Elem]
+    where
+        T::Elem: Plain,
+    {
+        const {
+            assert!(
+                T::AT.0.is_multiple_of(align_of::<T::Elem>() as u64),
+                "a value lies where its element is aligned"
+            )
+        };
+        let entries = (T::ROWS.get() * T::COLS.get()) as usize;
+        let at = T::AT.0 as usize;
+        // SAFETY: the buffer's contents are `length` bytes of shared memory, live while this
+        // buffer is. The device writes a value only in a step, and a step borrows the buffer
+        // its values lie in mutably: none runs while this borrow lives.
+        let held = unsafe {
+            std::slice::from_raw_parts(
+                self.buffer.contents().as_ptr().cast::<u8>(),
+                self.buffer.length(),
+            )
+        };
+        let held = &held[at..at + entries * size_of::<T::Elem>()];
+        // SAFETY: `held` is `entries` of `T::Elem`, in page-aligned memory at a multiple of the
+        // element's alignment (asserted above), and every bit pattern is a `T::Elem` (`Plain`).
+        unsafe { std::slice::from_raw_parts(held.as_ptr().cast(), entries) }
     }
 
     /// The buffer itself, for the host to write and read.

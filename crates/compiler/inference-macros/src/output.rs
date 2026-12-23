@@ -357,7 +357,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         pub fn #function<#generics>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer<#within>,
+            region: &mut #kernels::launch::Buffer<#within>,
             #takes_kinds
         )
         where

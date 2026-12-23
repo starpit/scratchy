@@ -1003,7 +1003,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         pub fn #name<C, Q, S, D>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer<Region<C, Q, S, D>>,
+            region: &mut #kernels::launch::Buffer<Region<C, Q, S, D>>,
             weights: &#kernels::launch::Buffer<Weights<C, Q, D>>,
             #takes_kinds
         )

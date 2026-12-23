@@ -248,7 +248,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         "What `{name}` weaves its kinds with: a checkpoint and a point of the workload. Each \
          fact a kind reads is the point's where the workload states it, else the checkpoint's."
     );
-    let held_doc = format!("The buffers this target holds the kinds of `{name}` in.");
+    let held_doc = format!(
+        "The buffers this target holds the kinds of `{name}` in, each kind's under its name: \
+         the host writes a step's values through them."
+    );
     let function_doc = format!(
         "The inference `{name}`: the forward `{}`, then the output `{}` on the values it \
          returns. It takes the target's launcher, the pipelines of the launches that run (the \
@@ -280,7 +283,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
 
         #[doc = #held_doc]
         pub struct Held<C: #checkpoint, W: #kernels::Workload> {
-            #(#held_names: #held_paths<Woven<C, W>>,)*
+            #(pub #held_names: #held_paths<Woven<C, W>>,)*
         }
 
         impl<C: #checkpoint, W: #kernels::Workload> Held<C, W> {
@@ -298,7 +301,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub fn #function<C, Q, W, D>(
             on: &mut #kernels::launch::Launcher<'_>,
             pipelines: &[#kernels::launch::Pipeline],
-            region: &#kernels::launch::Buffer<#forward_region>,
+            region: &mut #kernels::launch::Buffer<#forward_region>,
             weights: &#kernels::launch::Buffer<#forward_weights>,
             held: &Held<C, W>,
         )
