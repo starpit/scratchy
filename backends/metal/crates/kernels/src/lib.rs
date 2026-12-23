@@ -16,6 +16,24 @@
 //! use scratchy_target_metal_kernels::{Step, Workload};
 //! const _: u64 = <Step<64, 64, 1, 128, 32, 0, 0> as Workload>::REACHED;
 //! ```
+//!
+//! Nor does one that reaches more rows than its sequence may hold: 1,024 of the 64 that 4
+//! pages hold.
+//!
+//! ```compile_fail,E0080
+//! use scratchy_target_metal_kernels::{Step, Workload};
+//! const _: u64 = <Step<64, 64, 1, 4, 1024, 0, 0> as Workload>::REACHED;
+//! ```
+//!
+//! A point's `Whole` runs every row of its step and reaches every row of its sequence: what a
+//! step's kernels are is worked out there.
+//!
+//! ```
+//! use scratchy_target_metal_kernels::{Step, StepWhole, Workload};
+//! type Whole = <Step<64, 16, 1, 128, 1024, 0, 0> as Workload>::Whole;
+//! const _: StepWhole<64, 1, 128, 0, 0> = Whole {};
+//! const _: () = assert!(<Whole as Workload>::LIVE == 64 && <Whole as Workload>::REACHED == 2048);
+//! ```
 
 mod affine;
 pub mod argmax;
@@ -87,7 +105,8 @@ scratchy_inference_macros::workload! {
             of TOKENS cover FewestRows,
         SEQUENCES,
         SEQUENCE_PAGES,
-        REACHED: [64, 1024, 16384] over LIVE from 16 cover FewestRows,
+        REACHED: [64, 1024, 16384] over LIVE from 16 within SEQUENCE_PAGES * PAGE_ROWS
+            cover FewestRows,
         DRAWN: [0, 1],
         PENALIZED: [0, 1],
         PAGE_ROWS = 16,

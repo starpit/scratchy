@@ -157,3 +157,33 @@ fn an_instantiations_kernels_are_its_steps() {
         ]
     );
 }
+
+/// What a step's kernels are and where its values lie is worked out at its point's `Whole`,
+/// which runs every row of the step and reaches every row of its sequence. A point that runs
+/// fewer rows and reaches fewer works out the same from its own weave: the cut of the loop,
+/// every launch, the pipelines' places and the region. Nothing a kernel is picked or built
+/// by reads either count.
+#[test]
+fn a_points_tables_are_those_of_its_whole() {
+    use scratchy_target_metal_kernels::Workload;
+    type Narrow = Step<64, 16, 1, 128, 64, 0, 0>;
+    type Whole = <Narrow as Workload>::Whole;
+    type Own = llama::Region<C, Dense, Woven<C, Narrow>, D>;
+    type Shared = llama::Region<C, Dense, Woven<C, Whole>, D>;
+    assert_eq!(
+        (<Whole as Workload>::LIVE, <Whole as Workload>::REACHED),
+        (64, 128 * 16)
+    );
+    assert_eq!(Own::CUT, Shared::CUT);
+    assert_eq!(Own::LAUNCHES, Shared::LAUNCHES);
+    assert_eq!(Own::PLACES, Shared::PLACES);
+    assert_eq!(Own::PLACED, Shared::PLACED);
+    // The inference at the narrow point reads them there.
+    type Step16 = Chat<C, Dense, Narrow, D>;
+    assert_eq!(Step16::LAUNCHES[0], &Shared::LAUNCHES[..]);
+    assert_eq!(Step16::FORWARD, Shared::PLACES[0]);
+    assert_eq!(
+        <Step16 as Holds<llama::Region<C, Dense, Woven<C, Narrow>, D>>>::BYTES,
+        <Chat<C, Dense, Whole, D> as Holds<llama::Region<C, Dense, Woven<C, Whole>, D>>>::BYTES
+    );
+}

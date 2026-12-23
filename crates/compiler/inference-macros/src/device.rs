@@ -443,6 +443,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             built
         }
 
+        /// What an inference's kinds are woven with at one point: each kind's facts.
+        /// `Whole` is it at the point's `Whole`, all there is of each axis that counts part
+        /// of another. No kernel is picked or built by such an axis, so the kernels of a
+        /// step and where its values lie are those of `Whole`, worked out once for every
+        /// point that has it.
+        pub trait Weave {
+            type Whole: Weave<Whole = Self::Whole>;
+        }
+
         /// One inference at one checkpoint, quant, point of the workload and device: what a
         /// worker holds for it, and the one call that runs a step of it. `infer!` implements
         /// it, so a worker is generic over it and names no arch.

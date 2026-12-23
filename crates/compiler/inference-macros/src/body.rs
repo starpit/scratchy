@@ -148,6 +148,27 @@ fn uses_of(uses: impl IntoIterator<Item = u32>, words: usize) -> TokenStream {
 }
 
 /// Whether the set of uses `of` has the use `at`.
+/// What is stated of the weave `S`, stated of its `Whole`: the same of the point at all there
+/// is of each axis that counts part of another. A step's tables are read there, where every
+/// point that has the same `Whole` reads the same ones.
+pub(crate) fn whole(kernels: &syn::Path, stated: TokenStream) -> TokenStream {
+    stated
+        .into_iter()
+        .map(|token| match token {
+            proc_macro2::TokenTree::Ident(name) if name == "S" => {
+                quote!(<S as #kernels::Weave>::Whole)
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                let inner = whole(kernels, group.stream());
+                let mut inner = proc_macro2::Group::new(group.delimiter(), inner);
+                inner.set_span(group.span());
+                quote!(#inner)
+            }
+            other => quote!(#other),
+        })
+        .collect()
+}
+
 fn has_use(of: &TokenStream, at: u32) -> TokenStream {
     let (word, bit) = (at as usize / 64, at % 64);
     quote!((#of[#word] >> #bit & 1 == 1))
@@ -342,6 +363,15 @@ impl<'a> Body<'a> {
             return None;
         };
         (self.inputs.iter()).find(|(input, _, _)| name.at.is_none() && input == only)
+    }
+
+    /// What is stated of the body's weave, stated of its `Whole`, where the body is a
+    /// forward's: an output's tables are of the values it takes, which are a point's own.
+    fn whole(&self, stated: TokenStream) -> TokenStream {
+        match self.inputs.is_empty() {
+            true => whole(self.kernels, stated),
+            false => stated,
+        }
     }
 
     /// The type of a value of the body's own.
@@ -1127,7 +1157,8 @@ impl<'a> Body<'a> {
                 // Where they are is a const of the instantiation, read where it is compiled:
                 // a step reads no table.
                 let pipelines = (0..stages.len()).map(|stage| {
-                    quote!(&pipelines[const { #tables::<#generics>::PLACES[#place] + #stage }])
+                    let places = self.whole(quote!(#tables::<#generics>::PLACES));
+                    quote!(&pipelines[const { #places[#place] + #stage }])
                 });
                 let (lies, fields) = (decl.lies_ident(), decl.lies());
                 if fields.len() != of.len() {
@@ -1155,11 +1186,16 @@ impl<'a> Body<'a> {
                 several => format!("at most one of {} claims {what}", several.join(", ")),
             };
             self.claims.push(quote!((false #(|| #held)*)));
+            // What runs, and what waits, is read at the weave's `Whole`: the launches
+            // themselves are the step's own, whose grids its point cuts.
             let waits = has_use(&quote!(#tables::<#generics>::BARRIERS), now);
+            let (selected, waits) = (self.whole(selected), self.whole(waits));
+            let held: Vec<TokenStream> = held.into_iter().map(|held| self.whole(held)).collect();
+            let agree = self.whole(quote!(#(#agree)*));
             body.push(quote! {
                 const {
                     assert!(!#selected || 0 #(+ #held as u32)* == 1, #message);
-                    #(#agree)*
+                    #agree
                 }
                 if const { #selected } {
                     if const { #waits } {
@@ -1214,7 +1250,7 @@ impl Body<'_> {
                 ),
                 None => (
                     quote!(#within),
-                    quote!(#tables::<#generics>::PLACED.0[#buffer]),
+                    self.whole(quote!(#tables::<#generics>::PLACED.0[#buffer])),
                 ),
             };
             quote! {

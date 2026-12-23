@@ -332,6 +332,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         .map(|read| crate::checkpoint::is_ident(read));
     let quant = &forward.quant;
     let forward_region = quote!(#forward_mod::Region::<C, Q, Woven<C, W>, D>);
+    // The forward's region at the point's `Whole`: where its launches are worked out.
+    let whole = quote!(<W as #kernels::Workload>::Whole);
+    let forward_whole = quote!(#forward_mod::Region::<C, Q, Woven<C, #whole>, D>);
     let forward_weights = quote!(#forward_mod::Weights::<C, Q, D>);
     let output_region = quote!(#output_mod::Region::<#(#taken,)* Woven<C, W>, D>);
     let output_answer = quote!(#output_mod::Answer::<#(#taken,)* Woven<C, W>, D>);
@@ -350,6 +353,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub struct Woven<C, W>(::core::marker::PhantomData<(C, W)>);
 
         #(#weaves)*
+
+        /// The weave at the point's `Whole`: the forward's kernels and its values' places are
+        /// worked out there, once for every point that has it.
+        impl<C, W: #kernels::Workload> #kernels::Weave for Woven<C, W> {
+            type Whole = Woven<C, #whole>;
+        }
 
         #[doc = #held_doc]
         pub struct Held<C: #checkpoint, W: #kernels::Workload> {
@@ -425,23 +434,30 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         {
             /// How many launches the forward runs: its pipelines are the first of the step's.
             pub const FORWARD: usize = {
-                let places = #forward_region::PLACES;
+                let places = #forward_whole::PLACES;
                 places[places.len() - 1]
             };
             /// Every launch of the forward, then of the output, in order: whether this
             /// instantiation runs it, and what the device's compiler builds it from. The
             /// build compiles the ones that run, and a step's pipelines are those.
             pub const LAUNCHES: [&'static [(bool, #kernels::Key)]; 2] =
-                [&#forward_region::LAUNCHES, &#output_region::LAUNCHES];
+                [&#forward_whole::LAUNCHES, &#output_region::LAUNCHES];
 
             /// What the build `B` holds for each launch of `LAUNCHES`, and nothing for one
             /// that does not run: each is read from the build's table in a const, so an
-            /// instantiation the build does not name does not build.
+            /// instantiation the build does not name does not build. The forward's are read
+            /// once, by the instantiation at the point's `Whole`.
             pub const fn built<B: #kernels::Built>() -> [&'static [#kernels::launch::Library]; 2] {
                 [
-                    const { &#kernels::built::<B, _>(&#forward_region::LAUNCHES) },
+                    #name::<C, Q, #whole, D>::forward_built::<B>(),
                     const { &#kernels::built::<B, _>(&#output_region::LAUNCHES) },
                 ]
+            }
+
+            /// What the build `B` holds for each launch of the forward.
+            pub const fn forward_built<B: #kernels::Built>() -> &'static [#kernels::launch::Library]
+            {
+                const { &#kernels::built::<B, _>(&#forward_region::LAUNCHES) }
             }
         }
 
@@ -539,7 +555,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             #bounds
         {
             const BYTES: #kernels::launch::Bytes = {
-                let (forward, output) = (#forward_region::PLACED.1, #output_region::PLACED.1);
+                let (forward, output) = (#forward_whole::PLACED.1, #output_region::PLACED.1);
                 #kernels::launch::Bytes::new(if forward > output { forward } else { output })
             };
         }

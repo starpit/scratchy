@@ -1656,9 +1656,15 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             }
         }
     });
+    // What the forward's items are bound by: its weave, and its weave's `Whole`, where the
+    // tables a step reads are worked out.
+    let whole = |stated: TokenStream| crate::body::whole(kernels, stated);
+    let woven_whole = whole(quote!(#woven));
     let bounds = quote! {
         #of_weights
         #woven
+        S: #kernels::Weave,
+        #woven_whole
         D: #kernels::Device,
     };
     // Each cut's values and its tables; and of several, the region the instantiation's runs
@@ -1681,14 +1687,23 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         returns.push(cut.returns);
         launched.push(cut.launched);
     }
-    // The value of the cut the instantiation runs: `stated` is it of each cut.
-    let of_cut = |stated: &dyn Fn(usize) -> TokenStream| {
+    // The value of the cut the instantiation runs: `stated` is it of each cut. `runs` is
+    // the cut it runs.
+    let of_the_cut = |runs: &TokenStream, stated: &dyn Fn(usize) -> TokenStream| {
         let last = stated(tables.len() - 1);
         (0..tables.len() - 1).rev().fold(last, |otherwise, cut| {
             let of = stated(cut);
-            quote!(if Region::<C, Q, S, D>::CUT == #cut { #of } else { #otherwise })
+            quote!(if #runs == #cut { #of } else { #otherwise })
         })
     };
+    // Inside the region, which is worked out at the weave's `Whole`, the cut is its own;
+    // what a step reads of it reads it there.
+    let (own_cut, whole_cut) = (
+        quote!(Region::<C, Q, S, D>::CUT),
+        whole(quote!(Region::<C, Q, S, D>::CUT)),
+    );
+    let of_cut = |stated: &dyn Fn(usize) -> TokenStream| of_the_cut(&own_cut, stated);
+    let of_whole_cut = |stated: &dyn Fn(usize) -> TokenStream| of_the_cut(&whole_cut, stated);
     // What it returns: each value under its name. Of several cuts, the one of the cut the
     // instantiation runs: one shape in each, lying where that cut places it.
     let mut returned = Vec::new();
@@ -1706,23 +1721,23 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             continue;
         }
         let of = |cut: usize| returns[cut][at].clone().unwrap_or_default();
-        let rows = of_cut(&|cut| {
+        let rows = of_whole_cut(&|cut| {
             let of = of(cut);
             quote!(<#of as #kernels::Value>::ROWS)
         });
-        let cols = of_cut(&|cut| {
+        let cols = of_whole_cut(&|cut| {
             let of = of(cut);
             quote!(<#of as #kernels::Value>::COLS)
         });
-        let live = of_cut(&|cut| {
+        let live = of_whole_cut(&|cut| {
             let of = of(cut);
             quote!(<#of as #kernels::Value>::LIVE)
         });
-        let lies = of_cut(&|cut| {
+        let lies = of_whole_cut(&|cut| {
             let of = of(cut);
             quote!(<#of as #kernels::Placed>::AT)
         });
-        let same = of_cut(&|cut| {
+        let same = of_whole_cut(&|cut| {
             let of = of(cut);
             quote! {
                 <<#of as #kernels::Value>::Elem as #kernels::Elem>::IS
@@ -1845,7 +1860,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             let cuts = bodies
                 .iter()
                 .enumerate()
-                .map(|(cut, body)| quote!(if Region::<C, Q, S, D>::CUT == #cut { #(#body)* }));
+                .map(|(cut, body)| quote!(if #whole_cut == #cut { #(#body)* }));
             quote!(#(#cuts)*)
         }
     };
@@ -1902,9 +1917,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             #takes_kinds
         )
         where
-            #of_weights
-            #woven
-            D: #kernels::Device,
+            #bounds
             RegionHeld: #kernels::launch::Holding<Region<C, Q, S, D>>,
         {
             #body
