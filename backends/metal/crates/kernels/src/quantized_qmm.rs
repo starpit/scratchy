@@ -16,36 +16,36 @@ scratchy_inference_macros::kernel! {
     affine_qmm_t in "quantized_qmm",
     symbols: {
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, f16, f16, u32, 32 | 64 | 128, 4, 0)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, bf16, bf16, u32, 32 | 64 | 128, 4, 0)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, f16, f16, u32, 32 | 64 | 128, 4, 1)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, bf16, bf16, u32, 32 | 64 | 128, 4, 1)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
         // Codes of 2, 3 and 8 bits, under a scale every 64 inputs of the activation's element.
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16, f16, f16, u32, 64, 2 | 3 | 8, 0)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (bf16, bf16, bf16, u32, 64, 2 | 3 | 8, 0)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16, f16, f16, u32, 64, 2 | 3 | 8, 1)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (bf16, bf16, bf16, u32, 64, 2 | 3 | 8, 1)
             => "affine_qmm_t_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
     },
@@ -87,19 +87,19 @@ scratchy_inference_macros::kernel! {
     affine_qmm_t_splitk in "quantized_qmm",
     symbols: {
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, f16, f16, u32, 32 | 64 | 128, 4, 0)
             => "affine_qmm_t_splitk_{0}_s_{1}_gs_{4}_b_{5}_alN_true",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, bf16, bf16, u32, 32 | 64 | 128, 4, 0)
             => "affine_qmm_t_splitk_{0}_s_{1}_gs_{4}_b_{5}_alN_true",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, f16, f16, u32, 32 | 64 | 128, 4, 1)
             => "affine_qmm_t_splitk_{0}_s_{1}_gs_{4}_b_{5}_alN_false",
         (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
-            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w)))
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)), short_tiles(cols(w), MATMUL_TILE))
             = (f16 | bf16, bf16, bf16, u32, 32 | 64 | 128, 4, 1)
             => "affine_qmm_t_splitk_{0}_s_{1}_gs_{4}_b_{5}_alN_false",
     },

@@ -102,6 +102,24 @@ fn rows_past_a_matvecs_sample_what_a_token_a_step_does() {
     );
 }
 
+/// Steps of a tile of the matrix unit's rows and more that are not whole tiles of the int8
+/// matmul's: each projection is the unit's matmul over the signed codes, the activations as
+/// they are. The passage's first 40 tokens in one step, and 136 tokens in one (the passage
+/// twice and its first eight tokens again), where a fifth simdgroup decodes ahead, each
+/// sample what the tokens do taken a token a step.
+#[test]
+fn rows_short_of_whole_int8_tiles_sample_what_a_token_a_step_does() {
+    let tokenizer = tokenizers::Tokenizer::from_file(cached("tokenizer.json"))
+        .expect("the checkpoint's tokenizer");
+    let (file, passage) = (checkpoint(), passage(&tokenizer));
+    assert_eq!(
+        taken::<40>(&file, &passage[..40]),
+        taken::<1>(&file, &passage[..40])
+    );
+    let long = [&passage[..], &passage[..], &passage[..8]].concat();
+    assert_eq!(taken::<136>(&file, &long), taken::<1>(&file, &long));
+}
+
 /// A passage of 64 tokens taken in one step, as main takes it: whole tiles of 32 rows on a
 /// chip with the matrix unit, so each activation is quantized to int8 once and its
 /// projections, and the head, are the unit's int8 matmul over the signed codes. The step

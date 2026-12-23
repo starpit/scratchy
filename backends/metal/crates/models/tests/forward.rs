@@ -568,6 +568,59 @@ mod affine {
         assert!(signed(&unit));
     }
 
+    /// A step of 40 rows on a chip with the matrix unit: a tile of the unit's and more, short of
+    /// whole tiles of the int8 matmul's 32, so each projection is the unit's matmul over the
+    /// codes, the activations as they are, and each norm the plain one. Past two tiles of rows
+    /// a fifth simdgroup decodes ahead.
+    #[test]
+    fn rows_short_of_whole_int8_tiles_launch_the_matrix_units_matmul_over_codes() {
+        const MATMUL: &str = "affine_qmm_t_nax_bf16_s_f16_gs_64_b_4_alN_true_batch_0";
+        const AHEAD: &str = "affine_qmm_t_nax_producer_bf16_s_f16_gs_64_b_4_alN_true_batch_0";
+        const PREFILL: [&str; 5] = [
+            "rope_append_bf16_specialized",
+            "kv_stage_bf16",
+            "kv_stage_bf16",
+            "rope_once_nax_bf16",
+            "attention_nax_paged_bf16",
+        ];
+        let step = |matmul: &'static str| {
+            let layer = [
+                &[matmul, matmul, matmul][..],
+                &PREFILL,
+                &[matmul, ADD_NORM],
+                &[matmul, matmul, "silu_mul_bf16"],
+                &[matmul, ADD_NORM],
+            ]
+            .concat();
+            [
+                &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
+                &layer,
+                &layer,
+                &[matmul],
+            ]
+            .concat()
+        };
+        let all = rows::<40, 17>();
+        assert_eq!(
+            all.iter().map(|key| key.symbol).collect::<Vec<_>>(),
+            step(MATMUL)
+        );
+        assert_eq!(
+            (all[2].library, all[2].ints, all[2].bools),
+            (
+                "quantized_qmm_nax",
+                &[("QMM_K", 2048), ("QMM_N", 2048), ("QMM_M", 40)][..],
+                &[("AFFINE_CODES_OFFSET8", true)][..]
+            )
+        );
+        assert_eq!(Rows::<40, 17>::CUT, 1);
+        let ahead = rows::<136, 17>();
+        assert_eq!(
+            ahead.iter().map(|key| key.symbol).collect::<Vec<_>>(),
+            step(AHEAD)
+        );
+    }
+
     /// A step of 64 rows on a chip with the matrix unit: main's commands for a step of whole
     /// tiles. An activation is quantized to int8 once, a chunk of 64 inputs at its own scale,
     /// and each projection of it is the unit's int8 matmul over the weight's signed codes. A

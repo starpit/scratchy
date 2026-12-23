@@ -1498,7 +1498,7 @@ mod affine {
         AffineQmmT, AffineQmmTSplitk, AffineQmmTSplitkParts, AffineQmmTSplitkThen,
     };
     use scratchy_target_metal_kernels::quantized_qmm_nax::{
-        AffineQmmSmallM, AffineQmmW4a8, AffineQmmW4a8Then, AffineQmmW4a8Three,
+        AffineQmmSmallM, AffineQmmTNax, AffineQmmW4a8, AffineQmmW4a8Then, AffineQmmW4a8Three,
         AffineQmmW4a8ThreeThen, AffineQmmW4a8ThreeThen3, AffineQmmW4a8ThreeThen4,
         AffineQmmW4a8ThreeXq, AffineQmmW4a8Xq,
     };
@@ -2443,6 +2443,75 @@ mod affine {
             ),
             ([128, 1, 1], [256, 1, 1])
         );
+    }
+
+    /// Rows of a tile of the matrix unit's or more that are not whole tiles of the int8
+    /// matmul's are the unit's matmul over the codes: a threadgroup a tile of 64 rows by 64
+    /// outputs, four simdgroups two by two. Past two tiles of rows, with six tiles of outputs
+    /// and sixteen steps of inputs, a fifth decodes the next tile while the four multiply.
+    #[test]
+    fn rows_short_of_whole_int8_tiles_are_the_matrix_units_matmul_over_codes() {
+        type At<const ROWS: u64, const OUTPUTS: u64, const GEN: u32> = AffineQmmTNax<
+            Rows<ROWS, 2048>,
+            Weight<2048, OUTPUTS>,
+            Codes<256, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Groups<32, OUTPUTS>,
+            Rows<ROWS, OUTPUTS>,
+            metal::AppleGpu<GEN, false>,
+        >;
+        fn stated<K: Kernel>() -> (&'static str, [u64; 3], [u64; 3]) {
+            const { assert!(K::REQUIRES) }
+            baked::<K>();
+            assert_eq!(K::KEY.library, "quantized_qmm_nax");
+            assert_eq!(K::KEY.bools, [SIGNED]);
+            (K::KEY.symbol, K::GRID.instances(), K::GRID.lanes())
+        }
+        assert_eq!(
+            stated::<At<40, 2048, 17>>(),
+            (
+                "affine_qmm_t_nax_bf16_s_f16_gs_64_b_4_alN_true_batch_0",
+                [32, 1, 1],
+                [32, 2, 2]
+            )
+        );
+        assert_eq!(
+            <At<40, 2048, 17> as Kernel>::KEY.ints,
+            [("QMM_K", 2048), ("QMM_N", 2048), ("QMM_M", 40)]
+        );
+        assert_eq!(
+            stated::<At<136, 512, 17>>(),
+            (
+                "affine_qmm_t_nax_producer_bf16_s_f16_gs_64_b_4_alN_true_batch_0",
+                [8, 3, 1],
+                [32, 5, 1]
+            )
+        );
+        // Five tiles of outputs keep the four simdgroups, and outputs that are not whole
+        // tiles are the kernel that guards its last.
+        assert_eq!(
+            stated::<At<136, 320, 17>>(),
+            (
+                "affine_qmm_t_nax_bf16_s_f16_gs_64_b_4_alN_true_batch_0",
+                [5, 3, 1],
+                [32, 2, 2]
+            )
+        );
+        assert_eq!(
+            stated::<At<136, 2000, 17>>(),
+            (
+                "affine_qmm_t_nax_producer_bf16_s_f16_gs_64_b_4_alN_false_batch_0",
+                [32, 3, 1],
+                [32, 5, 1]
+            )
+        );
+        // Whole tiles of the int8 matmul's are its own, fewer rows than a tile are the
+        // simdgroup matmul's, a narrow projection keeps its one-row kernel, and a chip
+        // without the unit has none of it.
+        const { assert!(!<At<64, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<24, 2048, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<40, 64, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<40, 2048, 16> as Kernel>::REQUIRES) }
     }
 
     /// A narrow projection's few outputs give a kernel of row tiles a handful of threadgroups,

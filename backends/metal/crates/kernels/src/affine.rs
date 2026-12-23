@@ -154,11 +154,39 @@ pub(crate) const MATMUL_TILE: u64 = 32;
 /// The threadgroups a matmul of few tiles is split along its inputs to fill.
 const SPLIT_THREADGROUPS: u64 = 512;
 
-/// The tiles of outputs a matmul's last threadgroups leave short: one, or none.
-pub(crate) const fn short_tiles(outputs: u64) -> u64 {
-    match outputs.is_multiple_of(MATMUL_TILE) {
+/// The tiles of `tile` outputs a matmul's last threadgroups leave short: one, or none.
+pub(crate) const fn short_tiles(outputs: u64, tile: u64) -> u64 {
+    match outputs.is_multiple_of(tile) {
         true => 0,
         false => 1,
+    }
+}
+
+/// The rows and the outputs one threadgroup of the matrix unit's matmul over codes computes,
+/// and the inputs it decodes a step.
+pub(crate) const UNIT_TILE: u64 = 64;
+/// The simdgroups of one of its threadgroups that multiply.
+const UNIT_SIMDGROUPS: u64 = 4;
+/// From where a fifth simdgroup that decodes the next step's weight tile while the four
+/// multiply is measured faster (main's `NaxDequant`, on a base M5): more rows than two tiles,
+/// six tiles of outputs and sixteen steps of inputs. Under them the threadgroups it crowds
+/// off a core cost more than the overlap saves.
+const PRODUCER_ROWS: u64 = 2 * UNIT_TILE + 1;
+const PRODUCER_OUTPUT_TILES: u64 = 6;
+const PRODUCER_INPUT_STEPS: u64 = 16;
+
+/// The simdgroups of a threadgroup with one that decodes ahead.
+pub(crate) const UNIT_AHEAD: u64 = UNIT_SIMDGROUPS + 1;
+
+/// The simdgroups of a threadgroup of the matrix unit's matmul over codes: the four that
+/// multiply, and a fifth that decodes ahead where it is the faster.
+pub(crate) const fn unit_simdgroups(rows: u64, inputs: u64, outputs: u64) -> u64 {
+    let ahead = rows >= PRODUCER_ROWS
+        && outputs.div_ceil(UNIT_TILE) >= PRODUCER_OUTPUT_TILES
+        && inputs / UNIT_TILE >= PRODUCER_INPUT_STEPS;
+    match ahead {
+        true => UNIT_AHEAD,
+        false => UNIT_SIMDGROUPS,
     }
 }
 

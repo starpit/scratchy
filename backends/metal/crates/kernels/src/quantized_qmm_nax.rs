@@ -5,8 +5,9 @@
 //! each into the offset's term.
 
 use crate::affine::{
-    INT8_CHUNK, INT8_TILE_ROWS, SMALL_TILE_OUTPUTS, SMALL_TILE_ROWS_MAX, bits, group, int8_matmul,
-    int8_tile, small_tile,
+    INT8_CHUNK, INT8_TILE_ROWS, SMALL_TILE_OUTPUTS, SMALL_TILE_ROWS_MAX, UNIT_AHEAD, UNIT_TILE,
+    bits, group, int8_matmul, int8_tile, narrow, short_tiles, signed, small_tile, unit_matmul,
+    unit_simdgroups,
 };
 
 /// The rows one threadgroup of the small tile takes of a step's `rows`: the whole step while
@@ -54,6 +55,91 @@ scratchy_inference_macros::kernel! {
         && small_tile(D::SIGNED_CODES, rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))),
     grid: [cols(w) / SMALL_TILE_OUTPUTS, div_ceil(rows(x), tile_rows(rows(x))), 1]
         of [128, 1, 1],
+}
+
+// Rows of a tile of the unit's or more that are not whole tiles of the int8 matmul's, or whose
+// codes it does not take: the unit multiplies the activations as they are by the weight
+// decoded a tile of 64 outputs by 64 inputs at a time. Four simdgroups of a threadgroup decode
+// the tile and multiply; where it is the faster a fifth decodes the next tile while they do.
+scratchy_inference_macros::kernel! {
+    affine_qmm_t_nax in "quantized_qmm_nax",
+    build: crate::launch::Build::PRIMITIVES,
+    symbols: {
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, f16, f16, u32, 64 | 128, 2 | 3 | 4 | 8, 4, 0)
+            => "affine_qmm_t_nax_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, bf16, bf16, u32, 64 | 128, 2 | 3 | 4 | 8, 4, 0)
+            => "affine_qmm_t_nax_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, f16, f16, u32, 64 | 128, 2 | 3 | 4 | 8, 4, 1)
+            => "affine_qmm_t_nax_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, bf16, bf16, u32, 64 | 128, 2 | 3 | 4 | 8, 4, 1)
+            => "affine_qmm_t_nax_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, f16, f16, u32, 64 | 128, 2 | 3 | 4 | 8, 5, 0)
+            => "affine_qmm_t_nax_producer_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, bf16, bf16, u32, 64 | 128, 2 | 3 | 4 | 8, 5, 0)
+            => "affine_qmm_t_nax_producer_{0}_s_{1}_gs_{4}_b_{5}_alN_true_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, f16, f16, u32, 64 | 128, 2 | 3 | 4 | 8, 5, 1)
+            => "affine_qmm_t_nax_producer_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
+        (elem(x), elem(w.scale), elem(w.offset), elem(w.codes),
+            group(cols(x), cols(w.scale)), bits(cols(x), cols(w.codes)),
+            unit_simdgroups(rows(x), cols(x), cols(w)), short_tiles(cols(w), UNIT_TILE))
+            = (f16 | bf16, bf16, bf16, u32, 64 | 128, 2 | 3 | 4 | 8, 5, 1)
+            => "affine_qmm_t_nax_producer_{0}_s_{1}_gs_{4}_b_{5}_alN_false_batch_0",
+    },
+    stored: { w: weight },
+    claims: { y = gemm(x, w) },
+    shape: { y = [rows(x), cols(w)] of elem(x) },
+    const: {
+        QMM_K: int = cols(x),
+        QMM_N: int = cols(w),
+        QMM_M: int = rows(x),
+        AFFINE_CODES_OFFSET8: bool = signed(D::SIGNED_CODES, bits(cols(x), cols(w.codes))),
+    },
+    bind: {
+        w = read w.codes,
+        scales = read w.scale,
+        biases = read w.offset,
+        x = read x,
+        y = write y,
+    },
+    requires: D::NAX
+        && unit_matmul(rows(x), cols(x), group(cols(x), cols(w.scale)))
+        && !narrow(rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes)))
+        && !int8_matmul(
+            D::SIGNED_CODES,
+            rows(x),
+            cols(x),
+            cols(w),
+            bits(cols(x), cols(w.codes)),
+            group(cols(x), cols(w.scale))
+        ),
+    // The four that multiply are two by two; five are a row.
+    grid: [div_ceil(cols(w), UNIT_TILE), div_ceil(rows(x), UNIT_TILE), 1]
+        of [
+            32,
+            select(unit_simdgroups(rows(x), cols(x), cols(w)) == UNIT_AHEAD, UNIT_AHEAD, 2),
+            select(unit_simdgroups(rows(x), cols(x), cols(w)) == UNIT_AHEAD, 1, 2)
+        ],
 }
 
 // Whole tiles of 32 rows: the first launch quantizes each chunk of 64 inputs of a row to int8
