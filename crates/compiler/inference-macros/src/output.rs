@@ -25,6 +25,8 @@
 //!   under its `REQUIRES`, as a forward's are. It takes the target's launcher, the pipelines of
 //!   the launches that run, the region, and its `Kinds`: the held buffers of each kind it
 //!   reads (`params: &SamplingHeld<S>`);
+//! - **the struct `Returned`** and the function `returned`: each value it returns, read from
+//!   the region under its name (`tokens`), at its own element;
 //! - **a type per value** a kernel writes (`Generate0<Logits, S, D>`) and per value of a
 //!   kernel's own, and an alias per value it returns (`Tokens`);
 //! - **the region `Region<Logits, S, D>`**: where each of its values lies in the region of the
@@ -297,6 +299,10 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             pub type #ty<#generics> = #value;
         });
     }
+    // What the host reads of a step: each value it returns, under its name.
+    let read: Vec<(Ident, &Ident)> = (returned.iter())
+        .map(|(ty, local)| (format_ident!("{local}", span = ty.span()), *ty))
+        .collect();
 
     let kernels = &invocation.kernels;
     let facts = &body.facts;
@@ -347,6 +353,18 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         });
 
     let function = format_ident!("{}", lower(&name), span = invocation.name.span());
+    let returned_doc = format!(
+        "What a step of `{name}` returned: each value it returns, read where its kernels wrote \
+         it."
+    );
+    let fields = read.iter().map(|(field, ty)| {
+        let doc = format!("`{field}`, one entry after another.");
+        quote! {
+            #[doc = #doc]
+            pub #field: &'r [<#ty<#generics> as #kernels::Value>::Elem],
+        }
+    });
+    let reads = (read.iter()).map(|(field, ty)| quote!(#field: region.read::<#ty<#generics>>(),));
     let launches = &emitted.body;
     let (kinds, takes_kinds) = body.kinds();
     let doc = format!(
@@ -365,6 +383,24 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         #region
 
         #kinds
+
+        #[doc = #returned_doc]
+        pub struct Returned<'r, #generics>
+        where
+            #bounds
+        {
+            #(#fields)*
+        }
+
+        /// What the step last launched in `region` returned.
+        pub fn returned<#generics>(
+            region: &#kernels::launch::Buffer<#within>,
+        ) -> Returned<'_, #generics>
+        where
+            #bounds
+        {
+            Returned { #(#reads)* }
+        }
 
         #[doc = #doc]
         pub fn #function<#generics>(

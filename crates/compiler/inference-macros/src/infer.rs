@@ -16,8 +16,10 @@
 //!   fact from the axis that states it: the point's where the target's `workload!` states a
 //!   fact of that name, else the checkpoint's; a kind's `act` element is the checkpoint's. A
 //!   fact neither states is a build error from rustc, at the checkpoint's type;
-//! - **the buffers `Held<C, W>`** the target holds those kinds in, each kind's once, and
-//!   `Held::hold`, which holds them. Each kind's buffers are its `AsRef` and `AsMut`;
+//! - **the buffers `Held<C, W>`** the target holds a step's kinds in, each kind's once, and
+//!   `Held::hold`, which holds them. Each kind's buffers are its `AsRef` and `AsMut`. What
+//!   is kept from step to step is the forward's own `Kept`, at the point every rung of a
+//!   step shares: a step reads each kept kind there, under its own weave;
 //! - **the function `chat`**, which calls the forward and then the output on the values the
 //!   forward returns under the names the output takes. An output that takes a value its
 //!   forward does not return does not compile. The output's first use waits for the forward's
@@ -28,7 +30,8 @@
 //!   Its consts are how many launches the forward runs, and `LAUNCHES`, every launch of the
 //!   two as the device's compiler builds it: the build's instance list. `built` reads, in a
 //!   const, what a build's table holds for each of them. It implements the target's
-//!   `Inference`, which a worker is generic over.
+//!   `Inference`, which a worker is generic over: what a step returned is the output's own
+//!   `Returned`, each value it returns read under its name.
 
 use std::path::PathBuf;
 
@@ -99,6 +102,67 @@ fn declared<T: Parse>(
             format!("several `{name}!`s of this crate declare `{named}`"),
         )),
     }
+}
+
+/// The facts of each kind of `woven` (`KvFacts`, as `state!` emits them), implemented for the
+/// weave `weave<C, W>`: each fact the point's where the target's `workload!` states a fact of
+/// that name (`of_point`), else the checkpoint's, and a kind's `act` element the checkpoint's.
+/// Beside them, the checkpoint's fields the weave reads.
+pub(crate) fn weave(
+    weave: &Ident,
+    woven: &[TokenStream],
+    kinds: &[crate::state::Reads],
+    of_point: &[Ident],
+    (checkpoint, kernels): (&syn::Path, &syn::Path),
+    models: &std::path::Path,
+    span: proc_macro2::Span,
+) -> Result<(Vec<TokenStream>, std::collections::BTreeSet<String>)> {
+    let fail = |message: String| Error::new(span, message);
+    let mut weaves = Vec::new();
+    // The checkpoint's fields its kinds are woven with.
+    let mut woven_of_checkpoint = std::collections::BTreeSet::new();
+    for facts in woven {
+        let path: syn::Path = syn::parse2(facts.clone())?;
+        let last = path.segments.last().map(|last| last.ident.to_string());
+        let kind = last.as_deref().and_then(|last| last.strip_suffix("Facts"));
+        let reads = kind.and_then(|kind| kinds.iter().find(|reads| reads.kind == kind));
+        let Some(reads) = reads else {
+            return Err(fail(format!(
+                "`{}` is no kind `state!` declares under {}",
+                facts.to_string().replace(' ', ""),
+                models.display()
+            )));
+        };
+        woven_of_checkpoint.extend(
+            (reads.facts.iter())
+                .filter(|fact| !of_point.contains(fact))
+                .map(|fact| fact.to_string()),
+        );
+        let consts = reads
+            .facts
+            .iter()
+            .map(|fact| match of_point.contains(fact) {
+                true => quote!(const #fact: u64 = <W as #kernels::Workload>::#fact;),
+                false => quote!(const #fact: u64 = <C as #checkpoint>::#fact;),
+            });
+        let mut elems = Vec::new();
+        for elem in &reads.elems {
+            if elem != "Act" {
+                return Err(fail(format!(
+                    "`{}` reads the element `{elem}`, which no axis of an inference states",
+                    reads.kind
+                )));
+            }
+            elems.push(quote!(type #elem = <C as #checkpoint>::Elem;));
+        }
+        weaves.push(quote! {
+            impl<C: #checkpoint, W: #kernels::Workload> #facts for #weave<C, W> {
+                #(#consts)*
+                #(#elems)*
+            }
+        });
+    }
+    Ok((weaves, woven_of_checkpoint))
 }
 
 pub fn expand(input: TokenStream) -> Result<TokenStream> {
@@ -184,50 +248,15 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     };
     let (forward_kinds, output_kinds) = (passed(&forward_takes), passed(&output_takes));
     let of_point = crate::workload::facts(&kernels_dir)?;
-    let mut weaves = Vec::new();
-    // The checkpoint's fields its kinds are woven with.
-    let mut woven_of_checkpoint = std::collections::BTreeSet::new();
-    for facts in &woven {
-        let path: syn::Path = syn::parse2(facts.clone())?;
-        let last = path.segments.last().map(|last| last.ident.to_string());
-        let kind = last.as_deref().and_then(|last| last.strip_suffix("Facts"));
-        let reads = kind.and_then(|kind| kinds.iter().find(|reads| reads.kind == kind));
-        let Some(reads) = reads else {
-            return Err(fail(format!(
-                "`{}` is no kind `state!` declares under {}",
-                facts.to_string().replace(' ', ""),
-                models.display()
-            )));
-        };
-        woven_of_checkpoint.extend(
-            (reads.facts.iter())
-                .filter(|fact| !of_point.contains(fact))
-                .map(|fact| fact.to_string()),
-        );
-        let consts = reads
-            .facts
-            .iter()
-            .map(|fact| match of_point.contains(fact) {
-                true => quote!(const #fact: u64 = <W as #kernels::Workload>::#fact;),
-                false => quote!(const #fact: u64 = <C as #checkpoint>::#fact;),
-            });
-        let mut elems = Vec::new();
-        for elem in &reads.elems {
-            if elem != "Act" {
-                return Err(fail(format!(
-                    "`{}` reads the element `{elem}`, which no axis of an inference states",
-                    reads.kind
-                )));
-            }
-            elems.push(quote!(type #elem = <C as #checkpoint>::Elem;));
-        }
-        weaves.push(quote! {
-            impl<C: #checkpoint, W: #kernels::Workload> #facts for Woven<C, W> {
-                #(#consts)*
-                #(#elems)*
-            }
-        });
-    }
+    let (weaves, woven_of_checkpoint) = weave(
+        &format_ident!("Woven"),
+        &woven,
+        &kinds,
+        &of_point,
+        (checkpoint, kernels),
+        &models,
+        invocation.name.span(),
+    )?;
 
     let module = |within: &[String]| {
         let within = within.iter().map(|name| format_ident!("{name}"));
@@ -282,28 +311,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         forward.name, output.name
     );
     let type_doc = format!("`{name}` at one checkpoint, quant, point of the workload and device.");
-    let (kept_names, kept_paths): (Vec<&Ident>, Vec<&TokenStream>) = (held.iter())
-        .filter(|(name, _)| is_kept(name))
-        .map(|(name, path)| (name, path))
-        .unzip();
     let (held_names, held_paths): (Vec<&Ident>, Vec<&TokenStream>) = (held.iter())
         .filter(|(name, _)| !is_kept(name))
         .map(|(name, path)| (name, path))
         .unzip();
-    // What is kept of each kept kind, every layer's: the pool's size.
-    let kept_sizes = kept_paths.iter().map(|path| -> Result<TokenStream> {
-        let mut stores: syn::Path = syn::parse2((*path).clone())?;
-        let last = stores.segments.last_mut().expect("a path has a segment");
-        let kind = last.ident.to_string();
-        let kind = kind.strip_suffix("Held").unwrap_or(&kind);
-        last.ident = format_ident!("{kind}Stores");
-        Ok(quote!(<#stores<Woven<C, W>>>::KEPT))
-    });
-    let kept_sizes = kept_sizes.collect::<Result<Vec<_>>>()?;
-    let kept_doc = format!(
-        "The buffers this target keeps the states of `{name}` in from step to step, each \
-         kind's under its name: held once, and every rung of a step steps them."
-    );
     // A body that reads no kind takes none.
     let kinds = |module: &TokenStream, fields: &[TokenStream]| match fields.is_empty() {
         true => quote!(),
@@ -335,26 +346,6 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
         pub struct Woven<C, W>(::core::marker::PhantomData<(C, W)>);
 
         #(#weaves)*
-
-        #[doc = #kept_doc]
-        pub struct Kept<C: #checkpoint, W: #kernels::Workload> {
-            #(pub #kept_names: #kept_paths<Woven<C, W>>,)*
-        }
-
-        impl<C: #checkpoint, W: #kernels::Workload> Kept<C, W> {
-            /// The size of what is kept, every kind's: what the pool holds.
-            pub const BYTES: #kernels::launch::Bytes =
-                #kernels::launch::Bytes::new(0 #(+ #kept_sizes)*);
-
-            /// Hold every kept kind's buffers on a device.
-            pub fn hold(
-                gpu: &#kernels::launch::Gpu,
-            ) -> ::core::result::Result<Self, #kernels::launch::Failure> {
-                Ok(Self {
-                    #(#kept_names: <#kept_paths<Woven<C, W>>>::hold(gpu)?,)*
-                })
-            }
-        }
 
         #[doc = #held_doc]
         pub struct Held<C: #checkpoint, W: #kernels::Workload> {
@@ -396,7 +387,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             pipelines: &[#kernels::launch::Pipeline],
             region: &mut #kernels::launch::Buffer<#forward_region>,
             weights: &#kernels::launch::Buffer<#forward_weights>,
-            kept: &Kept<C, W::Kept>,
+            kept: &#forward_mod::Kept<C, W::Kept>,
             held: &Held<C, W>,
         )
         where
@@ -456,9 +447,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Region = #forward_region;
             type Weights = #forward_weights;
             type Woven = Woven<C, W>;
-            type Kept = Kept<C, W::Kept>;
+            type Kept = #forward_mod::Kept<C, W::Kept>;
             type Held = Held<C, W>;
             type Returns = #returns;
+            type Returned<'r> = #output_mod::Returned<'r, #(#taken,)* Woven<C, W>, D>;
             type Refused = #forward_mod::Refused;
 
             const FORWARD: usize = Self::FORWARD;
@@ -474,12 +466,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 Self::built::<B>()
             }
 
-            const KEPT: #kernels::launch::Bytes = Kept::<C, W::Kept>::BYTES;
+            const KEPT: #kernels::launch::Bytes = #forward_mod::Kept::<C, W::Kept>::BYTES;
 
             fn keep(
                 gpu: &#kernels::launch::Gpu,
             ) -> ::core::result::Result<Self::Kept, #kernels::launch::Failure> {
-                Kept::hold(gpu)
+                #forward_mod::Kept::hold(gpu)
             }
 
             fn hold(
@@ -493,6 +485,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 into: &mut #kernels::launch::Buffer<Self::Weights>,
             ) -> ::core::result::Result<(), Self::Refused> {
                 #forward_weights::load(files, into)
+            }
+
+            fn returned(
+                region: &#kernels::launch::Buffer<Self::Region>,
+            ) -> Self::Returned<'_> {
+                #output_mod::returned::<#(#taken,)* Woven<C, W>, D>(region)
             }
 
             fn step(

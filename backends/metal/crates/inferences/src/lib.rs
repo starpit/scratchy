@@ -27,6 +27,22 @@ pub mod generate {
     }
 }
 
+/// What a text inference returns to a request that asks for logprobs: the token sampled at
+/// each sampled row of the step and, of that row's slots (the sampled token, then its
+/// `logprobs::TOP` most likely), the log-probability, the token and its rank.
+pub mod scored {
+    scratchy_inference_macros::output! {
+        Scored(logits) -> (Tokens, TopLogprobs, TopTokens, TopRanks) {
+            tokens = sample(logits, params);
+            top_logprobs = top_logprobs(logits, tokens, params);
+            top_tokens = top_tokens(logits, tokens, params);
+            top_ranks = top_ranks(logits, tokens, params)
+        },
+        kernels: scratchy_target_metal_kernels in "../kernels/src",
+        objective: FewestKernelsThenValues,
+    }
+}
+
 /// A text inference: `llama`, then the tokens sampled from its logits.
 ///
 /// `infer!` hands the output each value it takes at the type the forward returns under that
@@ -60,4 +76,10 @@ pub mod generate {
 /// ```
 pub mod chat {
     scratchy_inference_macros::infer! { Chat = llama o Generate }
+}
+
+/// A text inference that scores what it samples: `llama`, then the tokens sampled from its
+/// logits and their scores.
+pub mod chat_scored {
+    scratchy_inference_macros::infer! { ChatScored = llama o Scored }
 }

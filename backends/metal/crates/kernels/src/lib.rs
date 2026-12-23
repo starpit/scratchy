@@ -12,6 +12,7 @@ pub mod fused_add_rmsnorm;
 pub mod fused_gate_up_silu_mul;
 pub mod gemm;
 pub mod launch;
+pub mod logprobs;
 pub mod quantized_dequantize;
 pub mod quantized_qmm;
 pub mod quantized_qmm_nax;

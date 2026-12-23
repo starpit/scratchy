@@ -9,6 +9,7 @@ use scratchy_target_metal_kernels::Key;
 use scratchy_target_metal_kernels::launch::{Gpu, Library};
 use scratchy_target_metal_models::Kernels;
 use scratchy_target_metal_models::chat::Chat;
+use scratchy_target_metal_models::chat_scored::ChatScored;
 
 /// Every launch that runs of every instantiation has what the Metal compiler built for its
 /// key, and each distinct kernel's pipeline builds from it.
@@ -18,8 +19,8 @@ fn every_instantiation_builds_its_pipelines_from_the_builds_table() {
     let (mut instantiations, mut launches) = (0, 0);
     let mut built: Vec<(Key, Library)> = Vec::new();
     macro_rules! pipelines {
-        ($checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {{
-            type At = Chat<$checkpoint, $quant, $point, $chip>;
+        ($inference:ident, $checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {{
+            type At = $inference<$checkpoint, $quant, $point, $chip>;
             let held = At::built::<Kernels>();
             for (body, held) in At::LAUNCHES.iter().zip(held) {
                 assert_eq!(body.len(), held.len());

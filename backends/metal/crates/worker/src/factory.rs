@@ -13,8 +13,9 @@ use scratchy_serving_worker::worker_factory::{
 use scratchy_target_metal_kernels::launch::Gpu;
 use scratchy_target_metal_kernels::{Step, Workload};
 use scratchy_target_metal_models::chat::Chat;
+use scratchy_target_metal_models::chat_scored::ChatScored;
 
-use crate::rungs::{Chain, Chained, Over, Rung, Rungs, Shared};
+use crate::rungs::{Chain, Chained, Over, Rung, Rungs, Scoring, Shared};
 use crate::worker::GpuWorker;
 
 /// The Metal backend's factory: the one this binary serves through.
@@ -57,15 +58,18 @@ pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
 /// request emits, with and without penalties: the weights loaded from `files`, the pool and
 /// every rung held, and every buffer wired. The rungs are one model's: they read the one
 /// buffer of weights and step the one pool.
-fn serve<R, Drawn, Penalized>(
+fn serve<R, Drawn, Penalized, Largest, Draws, Penalizes>(
     mut gpu: Gpu,
     files: &[&[u8]],
     block: KvBlockTokens,
-) -> anyhow::Result<GpuWorker<R, Drawn, Penalized>>
+) -> anyhow::Result<GpuWorker<R, Drawn, Penalized, Largest, Draws, Penalizes>>
 where
     R: Chained,
     Drawn: Chained<Weights = R::Weights, Kept = R::Kept>,
     Penalized: Rungs<Weights = R::Weights, Kept = R::Kept>,
+    Largest: Scoring<Weights = R::Weights, Kept = R::Kept>,
+    Draws: Scoring<Weights = R::Weights, Kept = R::Kept>,
+    Penalizes: Scoring<Weights = R::Weights, Kept = R::Kept>,
 {
     let weights = R::load(&gpu, files)?;
     let kept = R::keep(&gpu).context("holding the pool")?;
@@ -74,9 +78,15 @@ where
     let drawn = Drawn::hold(&gpu, &mut built).context("holding the rungs that draw")?;
     let penalized = (Penalized::hold(&gpu, &mut built))
         .context("holding the rungs that draw under penalties")?;
+    let scored = (
+        Largest::hold(&gpu, &mut built).context("holding the rung that scores")?,
+        Draws::hold(&gpu, &mut built).context("holding the rung that draws and scores")?,
+        (Penalizes::hold(&gpu, &mut built))
+            .context("holding the rung that draws under penalties and scores")?,
+    );
     gpu.wire(&weights);
     let on = Shared { gpu, weights, kept };
-    Ok(GpuWorker::new(on, (rungs, drawn, penalized), block))
+    Ok(GpuWorker::new(on, (rungs, drawn, penalized), scored, block))
 }
 
 impl WorkerFactory for MetalWorkerFactory {
@@ -96,15 +106,22 @@ impl WorkerFactory for MetalWorkerFactory {
         .with_context(|| format!("parsing {}", path.display()))?;
         let gpu = Gpu::system().context("no Metal 4")?;
         macro_rules! serve {
-            ($c:ty, $q:ty, $d:ty; $($point:ty),*; $drawn:ty; $penalized:ty) => {{
-                type Model = rungs!(Chain, $c, $q, $d; $($point),*);
+            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
+                type Model = rungs!(Chain, $c, $q, $d; $narrowest $(, $wider)*);
                 type Drawn = rungs!(Chain, $c, $q, $d; $drawn);
                 type Penalized = rungs!(Rung, $c, $q, $d; $penalized);
+                // The rungs that score the row they sample: one row, sampled each way.
+                type Largest = Rung<ChatScored<$c, $q, $narrowest, $d>>;
+                type Draws = Rung<ChatScored<$c, $q, $drawn, $d>>;
+                type Penalizes = Rung<ChatScored<$c, $q, $penalized, $d>>;
                 if gpu.is::<$d>() && <Model as Rungs>::is(&written) {
                     let files = files(&dir)?;
                     let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
-                    let worker =
-                        serve::<Model, Drawn, Penalized>(gpu, &files, config.block_size)?;
+                    let worker = serve::<Model, Drawn, Penalized, Largest, Draws, Penalizes>(
+                        gpu,
+                        &files,
+                        config.block_size,
+                    )?;
                     return Ok((Box::new(worker), stated, Some(dir), <Model as Rungs>::ELEM));
                 }
             }};
@@ -121,13 +138,13 @@ impl WorkerFactory for MetalWorkerFactory {
 
     /// A step's output ends in the sample of its sampled row: its largest logit, or a draw
     /// from its distribution, cut and penalized as the request asks, of as many completions
-    /// as it asks for.
+    /// as it asks for, and scored where it asks for logprobs.
     fn served(&self) -> Served {
         Served {
             sampling: true,
             penalties: true,
             completions: true,
-            logprobs: false,
+            logprobs: true,
             logit_transforms: false,
         }
     }

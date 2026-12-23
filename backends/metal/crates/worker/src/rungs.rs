@@ -18,8 +18,9 @@
 //! handed to the device while that one still runs ([`Chained`]).
 
 use anyhow::Context as _;
-use scratchy_core_common::SamplingParams;
+use scratchy_core_common::{LogprobsOutput, SamplingParams, TokenLogprob};
 use scratchy_target_metal_kernels::launch::{Buffer, Bytes, Committed, Failure, Gpu, Pipeline};
+use scratchy_target_metal_kernels::logprobs::TOP;
 use scratchy_target_metal_kernels::sampling::{
     CANDIDATES, RECORD, RECORD_KEPT, RECORD_MIN_P, RECORD_TEMPERATURE, RECORD_TOP_K, RECORD_TOP_P,
     RECORD_UNIFORM,
@@ -28,8 +29,8 @@ use scratchy_target_metal_kernels::state::{
     BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, Sampling, SamplingFacts,
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
-use scratchy_target_metal_kernels::{Inference, Key, Placed, Workload};
-use scratchy_target_metal_models::Kernels;
+use scratchy_target_metal_kernels::{Device, Inference, Key, Placed, Value, Workload};
+use scratchy_target_metal_models::{Kernels, generate, scored};
 
 /// What every rung of a model steps on: the device, the weights and what is kept from step to
 /// step.
@@ -145,7 +146,7 @@ impl Sampled {
 /// A text inference over one paged sequence a step, which samples its last row: what a worker
 /// steps. It is every `Inference` that takes a step's tokens, positions, slots, pages and
 /// sampled rows as those kinds, keeps a paged KV, and returns tokens.
-pub trait Paged: Inference<Returns: Placed<In = <Self as Inference>::Region, Elem = u32>> {
+pub trait Paged: Inference {
     /// The rows of a step.
     const ROWS: usize;
     /// The size of an element of its activations.
@@ -161,9 +162,9 @@ pub trait Paged: Inference<Returns: Placed<In = <Self as Inference>::Region, Ele
     /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
     /// what a step of `From` samples, the next step of this reads where it was written. It
     /// builds only where what `From` returns is a step's tokens of this: a row each.
-    fn feed<From: Paged>(held: &mut Self::Held, from: &Buffer<From::Region>);
+    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Region>);
 
-    /// The token the step sampled, read where the kernels left it.
+    /// The token the step sampled, as the inference returns it.
     fn sampled(region: &Buffer<Self::Region>) -> Sampled;
 }
 
@@ -176,7 +177,7 @@ where
         + AsMut<SlotsHeld<I::Woven>>
         + AsMut<BlocksHeld<I::Woven>>
         + AsMut<SamplingHeld<I::Woven>>,
-    I::Returns: Placed<In = I::Region, Elem = u32>,
+    for<'r> I::Returned<'r>: Answered,
 {
     const ROWS: usize = <I::Point as Workload>::TOKENS as usize;
     const ELEM: usize = size_of::<<I::Woven as KvFacts>::Act>();
@@ -246,12 +247,94 @@ where
         }
     }
 
-    fn feed<From: Paged>(held: &mut Self::Held, from: &Buffer<From::Region>) {
+    fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Region>) {
         *AsMut::<TokensHeld<I::Woven>>::as_mut(held) = TokensHeld::fed::<From::Returns>(from);
     }
 
     fn sampled(region: &Buffer<Self::Region>) -> Sampled {
-        Sampled(region.read::<I::Returns>()[0])
+        I::returned(region).sampled()
+    }
+}
+
+/// A text inference whose step returns its tokens alone, a value in its region: what the next
+/// step's tokens are held at, so that one reads them where this one's kernels wrote them.
+pub trait Fed: Paged<Returns: Placed<In = <Self as Inference>::Region, Elem = u32>> {}
+
+impl<I> Fed for I where I: Paged<Returns: Placed<In = <I as Inference>::Region, Elem = u32>> {}
+
+/// What the engine is answered of a step, from what the step returned: the token its sampled
+/// row emitted. Each output a text inference ends in answers it from the value it returns
+/// under that name.
+pub trait Answered {
+    fn sampled(&self) -> Sampled;
+}
+
+impl<Logits, S, D> Answered for generate::Returned<'_, Logits, S, D>
+where
+    Logits: Placed,
+    S: SamplingFacts,
+    D: Device,
+    generate::Tokens<Logits, S, D>: Value<Elem = u32>,
+{
+    fn sampled(&self) -> Sampled {
+        Sampled(self.tokens[0])
+    }
+}
+
+impl<Logits, S, D> Answered for scored::Returned<'_, Logits, S, D>
+where
+    Logits: Placed,
+    S: SamplingFacts,
+    D: Device,
+    scored::Tokens<Logits, S, D>: Value<Elem = u32>,
+{
+    fn sampled(&self) -> Sampled {
+        Sampled(self.tokens[0])
+    }
+}
+
+/// How many of a row's most likely tokens a request asks scored beside the one the row emits:
+/// the request's `logprobs`, and no more than the kernels score (`logprobs::TOP`, which a
+/// request that asks more is answered, as main answers it).
+#[derive(Clone, Copy)]
+pub struct Top(usize);
+
+impl Top {
+    /// What `params` asks, where it asks for logprobs.
+    pub(crate) fn of(params: &SamplingParams) -> Option<Self> {
+        let asked = usize::try_from(params.logprobs?).unwrap_or(0);
+        Some(Self(asked.min(TOP as usize)))
+    }
+}
+
+/// What a request that asks for logprobs is answered of a step, from what the step returned:
+/// the score of the token its sampled row emitted, and those of the row's `top` most likely
+/// tokens, the likeliest first. An output answers it that returns, for each slot of the row
+/// (the emitted token's, then its most likely tokens'), the log-probability, the token and
+/// its rank.
+pub trait Scores {
+    fn scores(&self, top: Top) -> LogprobsOutput;
+}
+
+impl<Logits, S, D> Scores for scored::Returned<'_, Logits, S, D>
+where
+    Logits: Placed,
+    S: SamplingFacts,
+    D: Device,
+    scored::TopLogprobs<Logits, S, D>: Value<Elem = f32>,
+    scored::TopTokens<Logits, S, D>: Value<Elem = u32>,
+    scored::TopRanks<Logits, S, D>: Value<Elem = u32>,
+{
+    fn scores(&self, top: Top) -> LogprobsOutput {
+        let slot = |at: usize| TokenLogprob {
+            token_id: self.top_tokens[at],
+            logprob: self.top_logprobs[at],
+            rank: self.top_ranks[at],
+        };
+        LogprobsOutput {
+            sampled: slot(0),
+            top_logprobs: (1..=top.0).map(slot).collect(),
+        }
     }
 }
 
@@ -344,7 +427,7 @@ pub struct Flight<I> {
     of: std::marker::PhantomData<fn() -> I>,
 }
 
-impl<I: Paged> Chain<I> {
+impl<I: Fed> Chain<I> {
     /// Hold the chain on `gpu`, its pipelines among those `built` so far: two sets, each
     /// one's tokens held where the other's kernels write the token they sample.
     fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
@@ -418,7 +501,7 @@ pub trait Chained: Rungs {
     ) -> Result<Sampled, Failure>;
 }
 
-impl<I: Paged> Chained for Chain<I> {
+impl<I: Fed> Chained for Chain<I> {
     type Flight = Flight<I>;
 
     fn start(
@@ -552,8 +635,49 @@ impl<I: Paged> Rungs for Rung<I> {
     }
 }
 
+/// Rungs whose step scores the row it samples: what the row a request emits runs on where
+/// the request asks for logprobs.
+///
+/// ```
+/// use scratchy_target_metal_models::chat_scored::ChatScored;
+/// use scratchy_target_metal_models::scratchy_models::llama::Smollm2_135m;
+/// use scratchy_target_metal_models::scratchy_quantizations::Dense;
+/// use scratchy_target_metal_models::scratchy_target_metal_kernels::{AppleGpu, Step};
+/// use scratchy_target_metal_worker::{Rung, Scoring};
+///
+/// fn scores<R: Scoring>() {}
+/// scores::<Rung<ChatScored<Smollm2_135m, Dense, Step<1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// ```
+///
+/// A request that asks for scores is not run on an inference whose output returns none:
+/// `Chat` ends in `Generate`, which returns its tokens alone.
+///
+/// ```compile_fail,E0277
+/// use scratchy_target_metal_models::chat::Chat;
+/// use scratchy_target_metal_models::scratchy_models::llama::Smollm2_135m;
+/// use scratchy_target_metal_models::scratchy_quantizations::Dense;
+/// use scratchy_target_metal_models::scratchy_target_metal_kernels::{AppleGpu, Step};
+/// use scratchy_target_metal_worker::{Rung, Scoring};
+///
+/// fn scores<R: Scoring>() {}
+/// scores::<Rung<Chat<Smollm2_135m, Dense, Step<1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// ```
+pub trait Scoring: Rungs {
+    /// What a request that asks for `top` logprobs is answered of the last step.
+    fn scores(&self, top: Top) -> LogprobsOutput;
+}
+
+impl<I: Paged> Scoring for Rung<I>
+where
+    for<'r> I::Returned<'r>: Scores,
+{
+    fn scores(&self, top: Top) -> LogprobsOutput {
+        I::returned(&self.region).scores(top)
+    }
+}
+
 /// A chain is the narrowest rung: a step of one row, so any count of rows is run exactly.
-impl<I: Paged> Rungs for Chain<I> {
+impl<I: Fed> Rungs for Chain<I> {
     type Weights = I::Weights;
     type Kept = I::Kept;
 
@@ -741,7 +865,7 @@ mod tests {
     /// The tokens `STEPS` steps sample from `FIRST`, each waited for: the step at each
     /// position after the first is handed `token(sampled)` of the one before it, and each
     /// one's row is drawn as `draw` asks, where its point draws it.
-    fn waited<I: Paged>(
+    fn waited<I: Fed>(
         chain: &mut Chain<I>,
         on: &mut Shared<I::Weights, I::Kept>,
         draw: Draw,
@@ -762,7 +886,7 @@ mod tests {
         sampled
     }
 
-    fn a_chain_samples_what_waited_steps_do<I: Paged>(mut gpu: Gpu, files: &[&[u8]]) {
+    fn a_chain_samples_what_waited_steps_do<I: Fed>(mut gpu: Gpu, files: &[&[u8]]) {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
         let kept = I::keep(&gpu).expect("the pool");
         let mut chain = Chain::<I>::hold(&gpu, &mut Vec::new()).expect("the chain");
@@ -808,8 +932,8 @@ mod tests {
     /// distribution where its uniform falls is which it is.
     fn a_row_is_drawn_as_its_request_asks<I, Drawn>(mut gpu: Gpu, files: &[&[u8]])
     where
-        I: Paged,
-        Drawn: Paged<Weights = I::Weights, Kept = I::Kept>,
+        I: Fed,
+        Drawn: Fed<Weights = I::Weights, Kept = I::Kept>,
     {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
         let kept = I::keep(&gpu).expect("the pool");

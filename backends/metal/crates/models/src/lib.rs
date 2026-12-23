@@ -7,7 +7,7 @@
 
 mod instances;
 
-pub use scratchy_target_metal_inferences::{chat, generate, llama};
+pub use scratchy_target_metal_inferences::{chat, chat_scored, generate, llama, scored};
 
 /// What [`instances!`] names the build's scope and Metal's points through, for a crate that
 /// reads the instantiations.

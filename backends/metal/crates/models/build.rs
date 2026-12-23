@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use scratchy_target_metal_inferences::chat::Chat;
+use scratchy_target_metal_inferences::chat_scored::ChatScored;
 use scratchy_target_metal_kernels::{Inference, Key, bake};
 
 // `instances!` names the build's scope and Metal's points through its crate's root: here, as
@@ -24,8 +25,8 @@ fn main() {
     }
     let mut launched: Vec<Key> = Vec::new();
     macro_rules! launches {
-        ($checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {
-            for body in Chat::<$checkpoint, $quant, $point, $chip>::LAUNCHES {
+        ($inference:ident, $checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {
+            for body in $inference::<$checkpoint, $quant, $point, $chip>::LAUNCHES {
                 launched.extend(body.iter().filter(|(runs, _)| *runs).map(|(_, key)| *key));
             }
         };
@@ -46,8 +47,8 @@ fn main() {
     let serves = |config: &serde_json::Value| {
         let mut serves = false;
         macro_rules! is {
-            ($checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {
-                serves |= <Chat<$checkpoint, $quant, $point, $chip> as Inference>::is(config);
+            ($inference:ident, $checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {
+                serves |= <$inference<$checkpoint, $quant, $point, $chip> as Inference>::is(config);
             };
         }
         instances!(is);

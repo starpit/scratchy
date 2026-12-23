@@ -84,7 +84,12 @@
 //!   around the loop is one buffer. `PLACED` is each value's offset and the region's size, a
 //!   const of the instantiation, and the build fails where a kernel would write over a value
 //!   still to be read. Beside it: `LAUNCHES`, every launch as the device's compiler builds
-//!   it, and `BARRIERS`, the uses that wait, from the same offsets and the kernels' roles.
+//!   it, and `BARRIERS`, the uses that wait, from the same offsets and the kernels' roles;
+//! - **what it keeps, `Kept<C, W>`**: the buffers of each kind of its states that is kept
+//!   from step to step, each kind's under its name, woven with the checkpoint and a point of
+//!   the workload (`KeptAt<C, W>`, as `infer!` weaves a step's kinds), and `Kept::hold`. It is
+//!   the forward's, so every inference over the forward keeps the one type and steps one
+//!   pool.
 //!
 //! A name the forward reads that it does not write, take as a parameter or load as a weight is
 //! a fact of the checkpoint, `C::NAME`, which rustc resolves.
@@ -1750,6 +1755,85 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
         /// read may differ: a checkpoint that states another token id is the same forward.
         pub fn is<C: #checkpoint>(config: &::serde_json::Value) -> bool {
             true #(&& C::#reads(config))*
+        }
+    };
+    // What it keeps from step to step: each kind of its states that is kept, held once at the
+    // point every rung of a step shares. Every inference over this forward steps these.
+    let kinds = crate::state::kinds(&models.join("src"))?;
+    let of_point = crate::workload::facts(&kernels_dir)?;
+    let mut kept: Vec<(Ident, syn::Path)> = Vec::new();
+    for (_, path) in &forward.takes {
+        let held: syn::Path = syn::parse2(path.clone())?;
+        let last = held.segments.last().map(|last| last.ident.to_string());
+        let Some(kind) = last.as_deref().and_then(|last| last.strip_suffix("Held")) else {
+            continue;
+        };
+        let field = format_ident!("{}", crate::output::lower(kind));
+        let is_kept = kinds.iter().any(|reads| reads.kept && reads.kind == kind);
+        if is_kept && !kept.iter().any(|(seen, _)| *seen == field) {
+            kept.push((field, held));
+        }
+    }
+    let kept_at = format_ident!("KeptAt");
+    let named = |path: &syn::Path, suffix: &str| {
+        let last = path.segments.last().map(|last| last.ident.to_string());
+        let kind = last.as_deref().and_then(|last| last.strip_suffix("Held"));
+        beside(path, &format!("{}{suffix}", kind.unwrap_or_default()))
+    };
+    let kept_facts: Vec<TokenStream> = (kept.iter())
+        .map(|(_, path)| {
+            let facts = named(path, "Facts");
+            quote!(#facts)
+        })
+        .collect();
+    let (weaves, _) = crate::infer::weave(
+        &kept_at,
+        &kept_facts,
+        &kinds,
+        &of_point,
+        (checkpoint, kernels),
+        &models,
+        invocation.name.span(),
+    )?;
+    let kept_names: Vec<&Ident> = kept.iter().map(|(name, _)| name).collect();
+    let kept_paths: Vec<&syn::Path> = kept.iter().map(|(_, path)| path).collect();
+    // What is kept of each kept kind, every layer's: the pool's size.
+    let kept_stores = kept.iter().map(|(_, path)| named(path, "Stores"));
+    let weave_doc = format!(
+        "What the kinds `{arch}` keeps are woven with where they are held: a checkpoint and a \
+         point of the workload."
+    );
+    let kept_doc = format!(
+        "The buffers this target keeps the states of `{arch}` in from step to step, each \
+         kind's under its name: held once, and every rung of a step, of every inference over \
+         `{arch}`, steps them."
+    );
+    let tokens = quote! {
+        #tokens
+
+        #[doc = #weave_doc]
+        pub struct KeptAt<C, W>(::core::marker::PhantomData<(C, W)>);
+
+        #(#weaves)*
+
+        #[doc = #kept_doc]
+        pub struct Kept<C: #checkpoint, W: #kernels::Workload> {
+            #(pub #kept_names: #kept_paths<KeptAt<C, W>>,)*
+        }
+
+        impl<C: #checkpoint, W: #kernels::Workload> Kept<C, W> {
+            /// The size of what is kept, every kind's: what the pool holds.
+            pub const BYTES: #kernels::launch::Bytes =
+                #kernels::launch::Bytes::new(0 #(+ <#kept_stores<KeptAt<C, W>>>::KEPT)*);
+
+            /// Hold every kept kind's buffers on a device.
+            pub fn hold(
+                gpu: &#kernels::launch::Gpu,
+            ) -> ::core::result::Result<Self, #kernels::launch::Failure> {
+                Ok(Self {
+                    #(#kept_names: <#kept_paths<KeptAt<C, W>>>::hold(gpu)?,)*
+                })
+            }
         }
     };
     Ok(Expanded {

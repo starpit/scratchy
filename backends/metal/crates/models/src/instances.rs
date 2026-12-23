@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The build's instantiations of `Chat`, named once: the crate's build script lists their
-//! kernels from them, and what loads a checkpoint matches over them.
+//! The build's instantiations of `Chat` and `ChatScored`, named once: the crate's build script
+//! lists their kernels from them, and what loads a checkpoint matches over them.
 
 /// The build's instantiations of `Chat`:
 /// - each `llama` checkpoint the build selects (`scratchy-models`' features);
@@ -15,10 +15,15 @@
 /// - at a step of one row that draws it from its distribution, and at one that draws it under
 ///   penalties. A row is drawn at a step of its own: only a sequence's last row is.
 ///
-/// `instances!(each)` is `each! { C, Q, W, D }` once an instantiation. `instances!(ladders each)`
-/// is `each! { C, Q, D; W..; W; W }` once a checkpoint, quant and chip: the point of every
-/// rung, ascending, then the point that draws and the one that draws under penalties. What
-/// serves a model steps it at each of them.
+/// And those of `ChatScored`, which scores the row it samples, for the row a request that asks
+/// for logprobs emits: at a step of one row that takes its largest logit, at one that draws
+/// it, and at one that draws it under penalties.
+///
+/// `instances!(each)` is `each! { I, C, Q, W, D }` once an instantiation, `I` the inference by
+/// its name, which what visits them has in scope. `instances!(ladders each)` is
+/// `each! { C, Q, D; W..; W; W }` once a checkpoint, quant and chip: the point of every rung,
+/// ascending, then the point that draws and the one that draws under penalties. What serves a
+/// model steps it at each of them, and steps `ChatScored` at the narrowest and at those two.
 #[macro_export]
 macro_rules! instances {
     ($each:ident) => {
@@ -58,22 +63,25 @@ macro_rules! instances {
     (@chip [each $each:ident] $checkpoint:ty; $quant:ty; $chip:ty; $($tokens:literal)*) => {
         $(
             $each! {
+                Chat,
                 $checkpoint,
                 $quant,
                 $crate::scratchy_target_metal_kernels::Step<$tokens, 1, { $crate::instances!(@pages $checkpoint) }, 0, 0>,
                 $chip
             }
         )*
+        $crate::instances! { @row $each Chat, $checkpoint; $quant; $chip; 1, 0 }
+        $crate::instances! { @row $each Chat, $checkpoint; $quant; $chip; 1, 1 }
+        $crate::instances! { @row $each ChatScored, $checkpoint; $quant; $chip; 0, 0 }
+        $crate::instances! { @row $each ChatScored, $checkpoint; $quant; $chip; 1, 0 }
+        $crate::instances! { @row $each ChatScored, $checkpoint; $quant; $chip; 1, 1 }
+    };
+    (@row $each:ident $inference:ident, $checkpoint:ty; $quant:ty; $chip:ty; $drawn:literal, $penalized:literal) => {
         $each! {
+            $inference,
             $checkpoint,
             $quant,
-            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 0>,
-            $chip
-        }
-        $each! {
-            $checkpoint,
-            $quant,
-            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 1>,
+            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, $drawn, $penalized>,
             $chip
         }
     };

@@ -374,6 +374,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Held;
             /// What it returns, which lies in its region: the one value, or each of several.
             type Returns;
+            /// What the host reads of a step: each value its output returns, under the
+            /// value's name, where the kernels wrote it.
+            type Returned<'r>;
             /// Why a checkpoint is not its weights.
             type Refused: ::core::error::Error + Send + Sync + 'static;
 
@@ -408,6 +411,9 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 files: &[&[u8]],
                 into: &mut crate::launch::Buffer<Self::Weights>,
             ) -> Result<(), Self::Refused>;
+
+            /// What the step last launched in `region` returned.
+            fn returned(region: &crate::launch::Buffer<Self::Region>) -> Self::Returned<'_>;
 
             /// One step: the forward's launches, then the output's, over the pipelines of
             /// the launches that run.

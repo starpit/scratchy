@@ -3,15 +3,16 @@
 //! over the target's `Inference`, as a worker is: it names no arch, holds what the inference
 //! says it holds, and writes a step's values through the kinds the inference takes. `device!`
 //! states a test's checkpoint, how its weights are stored and the Hub repository its file is
-//! cached from (and, with `drawn: 1`, that a step draws the row it samples), and gives the test
-//! the point of the workload and the checkpoint's file.
+//! cached from (and, with `drawn: 1`, that a step draws the row it samples, and with `of:` the
+//! inference where it is not `chat::Chat`), and gives the test the point of the workload and
+//! the checkpoint's file.
 
 use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline};
 use scratchy_target_metal_kernels::state::{
     BlocksFacts, BlocksHeld, PositionsFacts, PositionsHeld, SamplingFacts, SamplingHeld,
     SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
-use scratchy_target_metal_kernels::{Inference, Key, Placed, Workload, bake};
+use scratchy_target_metal_kernels::{Inference, Key, Workload, bake};
 
 /// The device, holding one sequence of the inference `I`: its weights, its region, what it
 /// keeps from step to step, the buffers of a step's values and the pipelines of a step.
@@ -79,13 +80,12 @@ where
         + AsMut<SlotsHeld<I::Woven>>
         + AsMut<BlocksHeld<I::Woven>>
         + AsMut<SamplingHeld<I::Woven>>,
-    I::Returns: Placed<In = I::Region, Elem = u32>,
 {
     /// One step, exactly its point: `tokens`, a row each, from `position` of the sequence,
     /// which holds the rows before them and keeps row `r` at its place of page
-    /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled, and its
-    /// token is what is returned.
-    pub fn launch(&mut self, tokens: &[u32], position: u32) -> u32 {
+    /// `r / PAGE_ROWS`, the pool's page of that number; the last row is sampled. What the
+    /// step returns lies in the region.
+    pub fn run(&mut self, tokens: &[u32], position: u32) {
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let rows = <I::Point as Workload>::TOKENS as u32;
         let held = &mut self.held;
@@ -106,7 +106,6 @@ where
         (self.gpu)
             .step(|on| I::step(on, pipelines, region, weights, kept, held))
             .expect("a step");
-        self.region.read::<I::Returns>()[0]
     }
 }
 
@@ -118,6 +117,9 @@ macro_rules! device {
         device!($checkpoint, $quant, $repo, drawn: $drawn, penalized: 0);
     };
     ($checkpoint:ty, $quant:ty, $repo:literal, drawn: $drawn:literal, penalized: $penalized:literal) => {
+        device!($checkpoint, $quant, $repo, drawn: $drawn, penalized: $penalized, of: chat::Chat);
+    };
+    ($checkpoint:ty, $quant:ty, $repo:literal, drawn: $drawn:literal, penalized: $penalized:literal, of: $($inference:ident)::+) => {
         type C = $checkpoint;
         type Q = $quant;
         type D = ::scratchy_target_metal_kernels::AppleGpu<17, false>;
@@ -126,7 +128,8 @@ macro_rules! device {
         /// penalized.
         type W<const ROWS: u64> =
             ::scratchy_target_metal_kernels::Step<ROWS, 1, 128, $drawn, $penalized>;
-        type At<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Chat<C, Q, W<ROWS>, D>;
+        type At<const ROWS: u64> =
+            ::scratchy_target_metal_inferences::$($inference)::+<C, Q, W<ROWS>, D>;
 
         const REPO: &str = $repo;
 
@@ -146,5 +149,19 @@ macro_rules! device {
 
         /// The device at the point of `ROWS` rows a step.
         type Device<const ROWS: u64> = device::Device<At<ROWS>>;
+
+        /// One step of the device, and the token it sampled.
+        trait Launch {
+            fn launch(&mut self, tokens: &[u32], position: u32) -> u32;
+        }
+
+        impl<const ROWS: u64> Launch for Device<ROWS> {
+            /// One step, as `run`: the sampled row's token, as the inference returns it.
+            fn launch(&mut self, tokens: &[u32], position: u32) -> u32 {
+                self.run(tokens, position);
+                <At<ROWS> as ::scratchy_target_metal_kernels::Inference>::returned(&self.region)
+                    .tokens[0]
+            }
+        }
     };
 }

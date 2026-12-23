@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use rand::{Rng as _, SeedableRng as _};
-use scratchy_core_common::{RequestId, fnv_seed, seed_to_uniform};
+use scratchy_core_common::{LogprobsOutput, RequestId, fnv_seed, seed_to_uniform};
 use scratchy_serving_engine::core_client::DrainDoor;
 use scratchy_serving_engine::error::EngineError;
 use scratchy_serving_engine::executor::{KnockCell, ModelRunnerOutput, OwedPiece, StepAnswers};
@@ -25,7 +25,7 @@ use scratchy_serving_worker::input_batch::{InputBatch, ReqSlice};
 use scratchy_serving_worker::worker::{SequenceState, Worker};
 use scratchy_target_metal_kernels::launch::Failure;
 
-use crate::rungs::{Chained, Draw, Rows, Rungs, Shared};
+use crate::rungs::{Chained, Draw, Rows, Rungs, Sampled, Scoring, Shared, Top};
 
 /// How a request has the row it emits sampled: which of the build's rungs run that row.
 #[derive(Clone, Copy)]
@@ -140,22 +140,45 @@ fn hand<Ru: Chained>(
     Ok(())
 }
 
-/// What a request asks of the rows it emits, kept from its first step to its last.
+/// What a request asks of the rows it emits, kept from its first step to its last: how each
+/// is sampled, and how many of its most likely tokens are scored beside it, where the
+/// request asks for logprobs.
 struct Asked {
     request: RequestId,
     asks: Asks,
     draw: Draw,
+    scored: Option<Top>,
+}
+
+/// Run `rows` but the last on `rungs`, and the last, the row its request emits, as a step of
+/// its own on `emits`: the token that step sampled.
+fn emit<R, Emits>(
+    rungs: &mut R,
+    emits: &mut Emits,
+    on: &mut Shared<R::Weights, R::Kept>,
+    rows: Rows<'_>,
+) -> Result<Option<Sampled>, Failure>
+where
+    R: Rungs,
+    Emits: Rungs<Weights = R::Weights, Kept = R::Kept>,
+{
+    let (before, last) = rows.last();
+    let largest = rungs.run(on, before)?;
+    Ok(emits.run(on, last)?.or(largest))
 }
 
 /// The worker of one model on one chip, generic over its rungs: each a `Rung<I: Inference>`
 /// the build names. It holds the model once, and a step of the engine's is each scheduled
 /// request's rows run on the rungs, one request after another: on `rungs`, and the row a
-/// request emits on `drawn` or `penalized` where it asks to be drawn.
-pub struct GpuWorker<R: Chained, Drawn: Chained, Penalized> {
+/// request emits on `drawn` or `penalized` where it asks to be drawn. Where it asks for
+/// logprobs, that row runs on the one of `scored` that samples it so (its largest logit,
+/// drawn, drawn under penalties), which scores it too.
+pub struct GpuWorker<R: Chained, Drawn: Chained, Penalized, Largest, Draws, Penalizes> {
     on: Shared<R::Weights, R::Kept>,
     rungs: R,
     drawn: Drawn,
     penalized: Penalized,
+    scored: (Largest, Draws, Penalizes),
     batch: InputBatch,
     /// The steps of `rungs`, and of `drawn`, handed to the device whose tokens the host has
     /// not read, oldest first: one request's, on one of the two, and no more than two. Room
@@ -177,9 +200,13 @@ pub struct GpuWorker<R: Chained, Drawn: Chained, Penalized> {
     spent: ModelRunnerOutput,
     /// The token each request of a step emitted, in the step's order.
     emitted: Vec<Option<u32>>,
+    /// The scores of the token each request of a step emitted, in the step's order: none
+    /// where the request asked for none.
+    scores: Vec<Option<Vec<LogprobsOutput>>>,
 }
 
-impl<R, Drawn, Penalized> GpuWorker<R, Drawn, Penalized>
+impl<R, Drawn, Penalized, Largest, Draws, Penalizes>
+    GpuWorker<R, Drawn, Penalized, Largest, Draws, Penalizes>
 where
     R: Chained,
     Drawn: Chained<Weights = R::Weights, Kept = R::Kept>,
@@ -188,6 +215,7 @@ where
     pub fn new(
         on: Shared<R::Weights, R::Kept>,
         (rungs, drawn, penalized): (R, Drawn, Penalized),
+        scored: (Largest, Draws, Penalizes),
         block: scratchy_core_common::KvBlockTokens,
     ) -> Self {
         Self {
@@ -195,6 +223,7 @@ where
             rungs,
             drawn,
             penalized,
+            scored,
             batch: InputBatch::new(block),
             largest_ahead: VecDeque::with_capacity(2),
             drawn_ahead: VecDeque::with_capacity(2),
@@ -204,6 +233,7 @@ where
             seeded: Vec::with_capacity(R::SEQUENCES),
             spent: ModelRunnerOutput::empty(),
             emitted: Vec::new(),
+            scores: Vec::new(),
         }
     }
 
@@ -219,20 +249,24 @@ where
             let request = new.req_id;
             self.asked.retain(|asked| asked.request != request);
             self.seeded.retain(|(seeded, _)| *seeded != request);
-            // A request whose rows take their largest logit asks nothing, and draws nothing
-            // of a generator.
-            if params.is_greedy() {
-                continue;
-            }
-            let asks = match params.reads_history() {
-                false => Asks::Drawn,
-                true => Asks::Penalized,
+            // A request whose rows take their largest logit, unscored, asks nothing. One whose
+            // rows take their largest logit draws nothing of a generator.
+            let scored = Top::of(params);
+            let asks = match (params.is_greedy(), params.reads_history()) {
+                (true, _) if scored.is_none() => continue,
+                (true, _) => Asks::Largest,
+                (false, false) => Asks::Drawn,
+                (false, true) => Asks::Penalized,
             };
             self.asked.push(Asked {
                 request,
                 asks,
                 draw: Draw::of(params),
+                scored,
             });
+            if params.is_greedy() {
+                continue;
+            }
             if let Some(seed) = params.seed {
                 let generator = rand::rngs::StdRng::seed_from_u64(seed);
                 self.seeded.push((request, generator));
@@ -250,10 +284,11 @@ where
             return None;
         };
         let asked = self.asked.iter().find(|asked| asked.request == *request);
-        let chains = match asked.map(|asked| asked.asks) {
-            None | Some(Asks::Largest) => Chains::Largest,
-            Some(Asks::Drawn) => Chains::Drawn,
-            Some(Asks::Penalized) => return None,
+        // A step that scores its row is read before the next: its scores are the host's.
+        let chains = match asked.map(|asked| (asked.asks, asked.scored)) {
+            None | Some((Asks::Largest, None)) => Chains::Largest,
+            Some((Asks::Drawn, None)) => Chains::Drawn,
+            Some((Asks::Penalized, None) | (_, Some(_))) => return None,
         };
         Some((*request, chains, door.clone()))
     }
@@ -270,12 +305,16 @@ where
     /// is then its generator's next where it states a seed, and else a hash of the request
     /// and how many tokens it has generated, as on every backend. A chunk short of the
     /// request's history, and a request that asked nothing, take their largest logit, and
-    /// leave a generator where it is.
-    fn asked(&mut self, request: &ReqSlice) -> (Asks, Draw) {
+    /// leave a generator where it is. Beside them, how many of the row's most likely tokens
+    /// are scored with the one it emits, where the request asks for logprobs.
+    fn asked(&mut self, request: &ReqSlice) -> (Asks, Draw, Option<Top>) {
         let asked = (self.asked.iter()).find(|asked| asked.request == request.req_id);
         let Some(asked) = asked.filter(|_| request.emits_token) else {
-            return (Asks::Largest, Draw::of(&Default::default()));
+            return (Asks::Largest, Draw::of(&Default::default()), None);
         };
+        if let Asks::Largest = asked.asks {
+            return (Asks::Largest, asked.draw, asked.scored);
+        }
         let generator = (self.seeded.iter_mut()).find(|(seeded, _)| *seeded == request.req_id);
         let seed = match generator {
             Some((_, generator)) => generator.random::<u32>(),
@@ -284,15 +323,20 @@ where
                 self.batch.num_generated(request.req_id) as u32,
             ),
         };
-        (asked.asks, asked.draw.by(seed_to_uniform(seed)))
+        let draw = asked.draw.by(seed_to_uniform(seed));
+        (asked.asks, draw, asked.scored)
     }
 }
 
-impl<R, Drawn, Penalized> Worker for GpuWorker<R, Drawn, Penalized>
+impl<R, Drawn, Penalized, Largest, Draws, Penalizes> Worker
+    for GpuWorker<R, Drawn, Penalized, Largest, Draws, Penalizes>
 where
     R: Chained + Send,
     Drawn: Chained<Weights = R::Weights, Kept = R::Kept> + Send,
     Penalized: Rungs<Weights = R::Weights, Kept = R::Kept> + Send,
+    Largest: Scoring<Weights = R::Weights, Kept = R::Kept> + Send,
+    Draws: Scoring<Weights = R::Weights, Kept = R::Kept> + Send,
+    Penalizes: Scoring<Weights = R::Weights, Kept = R::Kept> + Send,
     R::Flight: Send,
     Drawn::Flight: Send,
     Shared<R::Weights, R::Kept>: Send,
@@ -354,7 +398,7 @@ where
         if let (Some((_, chains, door)), [request]) = (alone, &prepared.req_inputs[..])
             && request.emits_token
         {
-            let (_, draw) = self.asked(request);
+            let (_, draw, _) = self.asked(request);
             let (prompt, generated) = self.batch.history(request.req_id);
             let rows = Rows {
                 tokens: &prepared.flat_token_ids[request.token_start..][..request.token_count],
@@ -382,8 +426,9 @@ where
         // The step waits for the device: every step ahead is read before it runs.
         self.land_all();
         let requests = (prepared.req_inputs.iter()).zip(&prepared.attn_meta.block_ids);
+        self.scores.clear();
         for (request, pages) in requests {
-            let (asks, draw) = self.asked(request);
+            let (asks, draw, scored) = self.asked(request);
             let (prompt, generated) = self.batch.history(request.req_id);
             let rows = Rows {
                 tokens: &prepared.flat_token_ids[request.token_start..][..request.token_count],
@@ -393,16 +438,18 @@ where
                 prompt,
                 generated,
             };
-            // Rows whose sampled one takes its largest logit run whole. Where the row a
-            // request emits is drawn, the rows before it run so, and it is a step of its own
-            // on the rungs that draw it.
-            let (on, (before, last)) = (&mut self.on, rows.last());
-            let ran = match asks {
-                Asks::Largest => self.rungs.run(on, rows),
-                Asks::Drawn => (self.rungs.run(on, before))
-                    .and_then(|largest| Ok(self.drawn.run(on, last)?.or(largest))),
-                Asks::Penalized => (self.rungs.run(on, before))
-                    .and_then(|largest| Ok(self.penalized.run(on, last)?.or(largest))),
+            // Rows whose sampled one takes its largest logit, unscored, run whole. Where the
+            // row a request emits is drawn or scored, the rows before it run so, and it is a
+            // step of its own on the rungs that draw it, or that score it as they sample it.
+            let (on, rungs) = (&mut self.on, &mut self.rungs);
+            let (largest, draws, penalizes) = &mut self.scored;
+            let ran = match (asks, scored) {
+                (Asks::Largest, None) => rungs.run(on, rows),
+                (Asks::Drawn, None) => emit(rungs, &mut self.drawn, on, rows),
+                (Asks::Penalized, None) => emit(rungs, &mut self.penalized, on, rows),
+                (Asks::Largest, Some(_)) => emit(rungs, largest, on, rows),
+                (Asks::Drawn, Some(_)) => emit(rungs, draws, on, rows),
+                (Asks::Penalized, Some(_)) => emit(rungs, penalizes, on, rows),
             };
             let sampled =
                 ran.map_err(|failure| ExecutorError::WorkerExecution(failure.to_string()))?;
@@ -414,11 +461,23 @@ where
                 false,
             );
             self.emitted.push(emitted);
+            // The scores of the token it emitted, of the step that sampled it.
+            let scores = scored.filter(|_| emitted.is_some()).map(|top| match asks {
+                Asks::Largest => largest.scores(top),
+                Asks::Drawn => draws.scores(top),
+                Asks::Penalized => penalizes.scores(top),
+            });
+            self.scores.push(scores.map(|scores| vec![scores]));
         }
         output.refill_ordered(
             prepared.req_inputs.iter().map(|request| request.req_id),
             self.emitted.iter().copied(),
         );
+        // A step some request of which asked for logprobs answers them, a request each: a
+        // list of as many entries as the step has requests, which the engine keeps.
+        if self.scores.iter().any(Option::is_some) {
+            output.logprobs = Some(std::mem::take(&mut self.scores));
+        }
         self.batch.reclaim_buffers(prepared);
         Ok(output)
     }
@@ -638,13 +697,13 @@ mod tests {
         config.parent().expect("a file's directory").to_path_buf()
     }
 
-    /// A decode step of the worker allocates nothing, stepped as the engine steps it: one
-    /// request's prompt, then each of its tokens a step of one row, scheduled while the step
-    /// before it may still run and answered when the device has finished it. Counted is the
-    /// worker's whole step on the thread that steps it — what it asks of the engine's batch,
-    /// what it hands the device, and what it reads back.
-    #[test]
-    fn a_decode_step_allocates_nothing_as_the_engine_steps_it() {
+    /// The calls of the engine's executor, in order: the rows of each and its allocations.
+    type Calls = Arc<Mutex<Vec<(usize, u64)>>>;
+
+    /// The engine over the worker the factory makes of the cached checkpoint, as what serves
+    /// a model builds it, its pipeline started: a sequence at a time, steps handed to the
+    /// device without waiting.
+    fn serving() -> (InprocClient, Calls) {
         let dir = cached();
         let block = (MetalWorkerFactory.required_block_size()).expect("Metal states its block");
         let asked = WorkerCreateConfig {
@@ -706,10 +765,15 @@ mod tests {
         };
         let mut client = InprocClient::new(config, Box::new(counted));
         client.start_pipeline();
-        let params = SamplingParams {
-            max_tokens: Some(GENERATED),
-            ..Default::default()
-        };
+        (client, calls)
+    }
+
+    /// Run a request of `PROMPT` under `params` to its end: each token it emitted, and the
+    /// scores it was answered beside that token.
+    fn generate(
+        client: &mut InprocClient,
+        params: SamplingParams,
+    ) -> Vec<(u32, Option<LogprobsOutput>)> {
         let bound = (client.engine().token_window()).bound(PROMPT.len(), params.max_tokens, false);
         client.engine_mut().add_request(Request::new(
             RequestId::mint(),
@@ -721,18 +785,39 @@ mod tests {
             None,
             bound,
         ));
-        let mut generated = 0;
+        let mut generated = Vec::new();
         while client.has_unfinished_requests() {
             match client.get_output().expect("a step") {
                 StepOutcome::Progressed { outputs, .. } => {
-                    let tokens = (outputs.outputs.iter()).map(|each| each.new_token_ids.len());
-                    generated += tokens.sum::<usize>();
+                    for each in &outputs.outputs {
+                        let mut scores = each.new_logprobs.iter().flatten().cloned();
+                        for token in &each.new_token_ids {
+                            generated.push((*token, scores.next()));
+                        }
+                    }
                 }
                 StepOutcome::Stalled | StepOutcome::Idle => panic!("the request stalled"),
             }
         }
+        generated
+    }
+
+    /// A decode step of the worker allocates nothing, stepped as the engine steps it: one
+    /// request's prompt, then each of its tokens a step of one row, scheduled while the step
+    /// before it may still run and answered when the device has finished it. Counted is the
+    /// worker's whole step on the thread that steps it — what it asks of the engine's batch,
+    /// what it hands the device, and what it reads back.
+    #[test]
+    fn a_decode_step_allocates_nothing_as_the_engine_steps_it() {
+        let (mut client, calls) = serving();
+        let params = SamplingParams {
+            max_tokens: Some(GENERATED),
+            ..Default::default()
+        };
+        let generated = generate(&mut client, params);
         drop(client);
-        assert_eq!(generated, GENERATED as usize);
+        assert_eq!(generated.len(), GENERATED as usize);
+        assert!(generated.iter().all(|(_, scores)| scores.is_none()));
 
         // The calls from the request's first steps of one row on: those fill what a step
         // reuses.
@@ -747,5 +832,72 @@ mod tests {
             cfg!(debug_assertions) || steady.iter().all(|&(_, allocated)| allocated == 0),
             "(rows, allocations) of each call: {steady:?}"
         );
+    }
+
+    /// A request that asks for logprobs is answered, beside each token it emits, that token's
+    /// score and those of the row's most likely tokens, as many as it asks for: the same
+    /// tokens an unscored request emits, each the likeliest of its row where the request
+    /// takes its largest logit, and whichever it drew where it draws.
+    #[test]
+    fn a_request_that_asks_for_logprobs_is_answered_each_tokens_scores() {
+        const TOP: usize = 5;
+        let (mut client, _) = serving();
+        let largest = SamplingParams {
+            max_tokens: Some(GENERATED),
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let plain = generate(&mut client, largest.clone());
+        let scored = generate(
+            &mut client,
+            SamplingParams {
+                logprobs: Some(TOP as i32),
+                ..largest
+            },
+        );
+        assert_eq!(scored.len(), GENERATED as usize);
+        let tokens = |of: &[(u32, Option<LogprobsOutput>)]| -> Vec<u32> {
+            of.iter().map(|(token, _)| *token).collect()
+        };
+        assert_eq!(tokens(&scored), tokens(&plain));
+        for (token, scores) in &scored {
+            let scores = scores.as_ref().expect("each token's scores");
+            assert_eq!((scores.sampled.token_id, scores.sampled.rank), (*token, 1));
+            assert!(scores.sampled.logprob <= 0.0);
+            let top = &scores.top_logprobs;
+            assert_eq!(top.len(), TOP);
+            assert_eq!(top[0].token_id, *token);
+            assert_eq!(top[0].logprob, scores.sampled.logprob);
+            assert!(top.iter().map(|each| each.rank).eq(1..=TOP as u32));
+            assert!(
+                top.windows(2)
+                    .all(|pair| pair[0].logprob >= pair[1].logprob)
+            );
+        }
+
+        // A drawn token is scored at its own rank, and with no token beside it where the
+        // request asks for none.
+        let drawn = generate(
+            &mut client,
+            SamplingParams {
+                max_tokens: Some(GENERATED),
+                temperature: 1.5,
+                seed: Some(7),
+                logprobs: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(drawn.len(), GENERATED as usize);
+        for (token, scores) in &drawn {
+            let scores = scores.as_ref().expect("each token's scores");
+            assert_eq!(scores.sampled.token_id, *token);
+            assert!(scores.sampled.rank >= 1 && scores.sampled.logprob <= 0.0);
+            assert!(scores.top_logprobs.is_empty());
+        }
+        assert!(drawn.iter().any(|(_, scores)| {
+            scores
+                .as_ref()
+                .is_some_and(|scores| scores.sampled.rank > 1)
+        }));
     }
 }
