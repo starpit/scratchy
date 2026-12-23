@@ -2,6 +2,39 @@
 //! The buffers Metal's kernels hold each kind of state in, and each value the host writes a
 //! step: one `state!` per kind, which also names the kind here. The layouts are the shaders'
 //! own, so they are stated beside the kernels that read them.
+//!
+//! The host writes a step's values in place, through the held kind:
+//!
+//! ```no_run
+//! use scratchy_target_metal_kernels::state::{BlocksFacts, BlocksHeld};
+//! struct At;
+//! impl BlocksFacts for At {
+//!     const TOKENS: u64 = 8;
+//!     const SEQUENCES: u64 = 1;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const PAGE_ROWS: u64 = 16;
+//! }
+//! fn step(blocks: &mut BlocksHeld<At>) {
+//!     blocks.write_used_rows()[0] = 8;
+//! }
+//! ```
+//!
+//! A step's bounds are its point's, so they have no such door: a step whose bounds end before
+//! its rows, which the rows attention would walk past forever, cannot be written.
+//!
+//! ```compile_fail,E0599
+//! use scratchy_target_metal_kernels::state::{BlocksFacts, BlocksHeld};
+//! struct At;
+//! impl BlocksFacts for At {
+//!     const TOKENS: u64 = 8;
+//!     const SEQUENCES: u64 = 1;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const PAGE_ROWS: u64 = 16;
+//! }
+//! fn step(blocks: &mut BlocksHeld<At>) {
+//!     blocks.write_bounds_rows()[1] = 1;
+//! }
+//! ```
 
 /// The int8 KV codec's numbers (`scratchy_layers::kv_int8`, every target's), as the kernels of
 /// `shaders/kv_int8.h` read them: the sign hash's seed, its two rounds' shift and multiplier and
@@ -105,20 +138,20 @@ scratchy_inference_macros::state! {
 
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Tokens {
-        ids: { ids: [tokens] of u32 },
+        ids: { host ids: [tokens] of u32 },
     }
 }
 
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Positions {
-        at: { rows: [tokens] of u32 },
+        at: { host rows: [tokens] of u32 },
     }
 }
 
 // A row's slot is its page times the page's rows, plus its place in the page.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Slots {
-        rows: { mapping: [tokens] of u32 },
+        rows: { host mapping: [tokens] of u32 },
     }
 }
 
@@ -126,18 +159,18 @@ scratchy_inference_macros::state! {
 // the point fixes: no step writes them.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Blocks {
-        pages: { table: [sequences, sequence_pages] of u32 },
-        used: { rows: [sequences] of u32 },
+        pages: { host table: [sequences, sequence_pages] of u32 },
+        used: { host rows: [sequences] of u32 },
         bounds: { fixed rows: [sequences + 1] of u32 },
-        spans: { ids: [sequence_pages, page_rows] of u32 },
+        spans: { host ids: [sequence_pages, page_rows] of u32 },
     }
 }
 
 // The sampled rows, each as its row of the step, and their count.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Sampling {
-        rows: { indices: [sequences] of u32 },
-        count: { rows: [1] of u32 },
+        rows: { host indices: [sequences] of u32 },
+        count: { host rows: [1] of u32 },
     }
 }
 
@@ -146,8 +179,8 @@ scratchy_inference_macros::state! {
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Seats {
         record = seat + from + saves: {
-            indices: [sequences, 6] of i32,
-            step: [sequences] of u32,
+            host indices: [sequences, 6] of i32,
+            host step: [sequences] of u32,
         },
     }
 }
@@ -173,6 +206,20 @@ mod tests {
         (placed.iter().take(entries))
             .map(|entry| u32::from_ne_bytes(*entry))
             .collect()
+    }
+
+    /// The host writes a step's own values in place, each buffer at its declared extent.
+    #[test]
+    fn the_host_writes_a_steps_values_where_they_are_held() {
+        let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
+        let mut blocks = BlocksHeld::<At<Step<8, 2, 128>>>::hold(&gpu).expect("the blocks");
+        assert_eq!(blocks.write_used_rows().len(), 2);
+        assert_eq!(blocks.write_pages_table().len(), 2 * 128);
+        assert_eq!(blocks.write_spans_ids().len(), 128 * 16);
+        blocks.write_used_rows().copy_from_slice(&[5, 9]);
+        assert_eq!(blocks.write_used_rows(), [5, 9]);
+        // Writing them leaves the bounds the point's.
+        assert_eq!(bounds(&mut blocks), [0, 4, 8]);
     }
 
     /// Held, a step's bounds are already its point's: each sequence's equal share of the

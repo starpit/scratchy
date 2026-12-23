@@ -362,11 +362,41 @@ impl<Of> Buffer<Of> {
         fill(&mut self.bytes()[at..at + bytes]);
     }
 
+    /// What the buffer holds as entries of `E`, for the host to write a step's in place.
+    pub fn entries<E: Plain>(&mut self) -> &mut [E] {
+        let held = self.bytes();
+        // SAFETY: a buffer's contents are page-aligned shared memory, this buffer's alone
+        // while it is borrowed mutably, and every bit pattern is an `E` (`Plain`).
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                held.as_mut_ptr().cast::<E>(),
+                held.len() / size_of::<E>(),
+            )
+        }
+    }
+
     /// The buffer itself, for the host to write and read.
     pub fn shared(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.buffer
     }
 }
+
+/// An element whose every bit pattern is a value of it: what the host may write a buffer as.
+/// The elements a kernel reads, and no other type.
+pub trait Plain: plain::Sealed {}
+
+mod plain {
+    pub trait Sealed {}
+}
+
+impl plain::Sealed for u32 {}
+impl plain::Sealed for i32 {}
+impl plain::Sealed for u8 {}
+impl plain::Sealed for i8 {}
+impl plain::Sealed for f32 {}
+impl plain::Sealed for half::f16 {}
+impl plain::Sealed for half::bf16 {}
+impl<E: plain::Sealed> Plain for E {}
 
 /// `Of`'s rows, which a kernel binds as the table of their chunks' addresses, a table a layer.
 pub struct Chunked<Of> {

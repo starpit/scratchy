@@ -76,6 +76,10 @@
 //! - A buffer stated `by chunks of <rows>` (`scratch staged: [num_key_value_heads, head_dim] of
 //!   act by chunks of 128 * page_rows`) is one a kernel binds as the table of its chunks'
 //!   addresses, that many rows to a chunk, rather than as the buffer itself.
+//! - A buffer stated `host` (`ids: { host ids: [tokens] of u32 }`) holds a part of a `Step`
+//!   the host writes each step: the held kind gives its entries to write, in place
+//!   (`held.ids_ids()`), and no other buffer has that door. It is a build error unless the
+//!   buffers stated `host` are exactly those of the parts a step writes.
 //! - A buffer stated `fixed` (`bounds: { fixed rows: [sequences + 1] of u32 }`) holds a part
 //!   the point fixes: it is filled when the kind is held, from the kind's own function of the
 //!   entry, and the host is given no way to write it. It is a build error unless the buffers
@@ -151,6 +155,8 @@ struct StoreDecl {
     scratch: bool,
     /// It holds a part the point fixes: filled when the kind is held, never written after.
     fixed: bool,
+    /// It holds a part of a step's value the host writes each step.
+    host: bool,
     shape: Vec<Expr>,
     elem: Ident,
     /// The rows of a chunk, where a kernel binds it as the table of its chunks.
@@ -171,8 +177,8 @@ impl Parse for StoreDecl {
     fn parse(input: ParseStream) -> Result<Self> {
         let first: Ident = input.parse()?;
         let stated = |word: &str| first == word && input.peek(Ident);
-        let (scratch, fixed) = (stated("scratch"), stated("fixed"));
-        let name = match scratch || fixed {
+        let (scratch, fixed, host) = (stated("scratch"), stated("fixed"), stated("host"));
+        let name = match scratch || fixed || host {
             true => input.parse()?,
             false => first,
         };
@@ -199,6 +205,7 @@ impl Parse for StoreDecl {
             name,
             scratch,
             fixed,
+            host,
             shape,
             elem,
             chunks,
@@ -485,6 +492,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "WINDOW",
             "CHECKPOINTS",
             "FIXED",
+            "WRITTEN",
         ];
         if own.iter().any(|own| ident == own) {
             return Err(Error::new(
@@ -518,6 +526,11 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         });
     }
     let fixed = decl.fixed.len();
+    // The parts of a step's value the host writes each step: those its point does not fix.
+    let written = match decl.state {
+        Some(_) => 0,
+        None => decl.parts.len() - fixed,
+    };
 
     let mut elems: Vec<Ident> = Vec::new();
     // A step's value is held once, whole.
@@ -657,6 +670,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             pub const PARTS: usize = #parts;
             /// How many of them the point fixes: no step writes those.
             pub const FIXED: usize = #fixed;
+            /// How many of them the host writes each step: a state's are its kernels' to write.
+            pub const WRITTEN: usize = #written;
             /// How many layers each hold one. A step's value is held once.
             pub const LAYERS: u64 = #layers;
             /// The most rows of it that are held: for a state, every sequence's of a step (a
@@ -725,8 +740,26 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
     // The parts whose buffer is stated `fixed`: those the kind's point fixes, or the build fails.
     let mut fixed: Vec<&Ident> = Vec::new();
+    // The parts whose buffer is stated `host`: those a step writes, or the build fails.
+    let mut written = 0usize;
     for group in &stores.groups {
         let (part, buffers) = (&group.name, &group.stores);
+        if let Some(store) = buffers.iter().find(|store| store.host) {
+            let whole = buffers.iter().all(|store| store.host)
+                && !buffers
+                    .iter()
+                    .any(|store| store.scratch || store.chunks.is_some());
+            if !whole {
+                return Err(Error::new(
+                    store.name.span(),
+                    format!(
+                        "the host writes `{part}` each step: every buffer of it is `host`, \
+                         kept and unchunked"
+                    ),
+                ));
+            }
+            written += group.parts.len();
+        }
         if let Some(store) = buffers.iter().find(|store| store.fixed) {
             let alone = buffers.len() == 1 && group.parts.len() == 1 && group.parts[0] == *part;
             let whole = !store.scratch && store.chunks.is_none();
@@ -902,6 +935,22 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                             self.#field.layer::<#ty<F>>(layer)
                         }
                     });
+                    if store.host {
+                        let door = format_ident!("write_{field}");
+                        let doc = format!(
+                            "`{part}.{}`'s entries, for the host to write a step's in place: \
+                             where its kernels read them.",
+                            store.name
+                        );
+                        bound.push(quote! {
+                            #[doc = #doc]
+                            pub fn #door(&mut self) -> &mut [#elem] {
+                                let entries = (<#ty<F>>::BYTES as usize)
+                                    / ::core::mem::size_of::<#elem>();
+                                &mut self.#field.entries::<#elem>()[..entries]
+                            }
+                        });
+                    }
                 }
             }
             // A part held in one buffer is bound by the part's name alone.
@@ -927,6 +976,9 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
     let fixed_count = fixed.len();
+    let unwritten = format!(
+        "the buffers stated `host` are those of the parts of `{name}` a step writes, each of them"
+    );
     let unfixed = format!(
         "the buffers stated `fixed` are those of the parts `{name}`'s point fixes, each of them"
     );
@@ -948,6 +1000,9 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 // Each buffer stated `fixed` is of a part the kind has a function of, and
                 // every part the point fixes is held in one.
                 assert!(<#name<F>>::FIXED == #fixed_count, #unfixed);
+                // Each buffer stated `host` is of a part a step writes, and every such part
+                // is held in ones the host writes.
+                assert!(<#name<F>>::WRITTEN == #written, #unwritten);
                 0 #(+ #kept)*
             };
         }
@@ -1055,6 +1110,19 @@ mod tests {
             }
         });
         assert!(refused.contains("only a `Step` states a part the point fixes"));
+    }
+
+    /// The host's door is on a kept, unchunked buffer, and on every buffer of its part.
+    #[test]
+    fn the_host_writes_whole_parts() {
+        let refused = said(quote! {
+            stores of Tokens { ids: { host ids: [tokens] of u32, other: [tokens] of u32 } }
+        });
+        assert!(refused.contains("the host writes `ids` each step"));
+        let held = expand(quote! { stores of Tokens { ids: { host ids: [tokens] of u32 } } })
+            .expect("a step's buffer")
+            .to_string();
+        assert!(held.contains("pub fn write_ids_ids (& mut self) -> & mut [u32]"));
     }
 
     /// A fixed buffer is its part's alone, of whole numbers, kept and unchunked.
