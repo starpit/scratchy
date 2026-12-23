@@ -3,8 +3,8 @@
 //! tensor's bytes lie where the forward's kernels read them, the rotary table is filled, and a
 //! checkpoint that is not the forward's weights is refused at the door.
 //!
-//! `#[ignore]`d: it needs a Metal 4 GPU, for the buffer the weights are held in, and the
-//! checkpoint in the local Hub cache. Nothing is launched.
+//! It needs a Metal 4 GPU, for the buffer the weights are held in, and the checkpoint in the
+//! local Hub cache (`scr model pull`): without either it fails. Nothing is launched.
 
 use objc2_metal::MTLBuffer;
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
@@ -54,7 +54,6 @@ fn at<T: Layered<Held>>(layer: u64) -> usize {
 /// Each tensor is copied once, to where its layer of its weight lies, and the rotary table is
 /// each position's cos then sin at the checkpoint's base, in bf16.
 #[test]
-#[ignore = "needs a Metal 4 GPU and the checkpoint in the local Hub cache"]
 fn the_checkpoints_tensors_lie_where_the_kernels_read_them() {
     let file = checkpoint();
     let mut buffer = held();
@@ -95,7 +94,6 @@ fn the_checkpoints_tensors_lie_where_the_kernels_read_them() {
 /// The loader is the door: a checkpoint that lacks a weight, or holds one at another element,
 /// of other extents, or of a layer the forward does not have, is refused there.
 #[test]
-#[ignore = "needs a Metal 4 GPU and the checkpoint in the local Hub cache"]
 fn a_checkpoint_that_is_not_the_forwards_weights_is_refused() {
     let mut buffer = held();
     let one = |name: &str, dtype: Dtype, shape: Vec<usize>| {
