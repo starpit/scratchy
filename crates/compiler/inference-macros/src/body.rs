@@ -23,6 +23,8 @@ pub(crate) struct Weight {
     /// Whether the body reads it, and whether a layer at a time.
     pub(crate) read: bool,
     pub(crate) layered: bool,
+    /// Whether a kernel fills it at load, where the others are the checkpoint's tensors.
+    pub(crate) filled: bool,
 }
 
 /// One kernel that claims a use.
@@ -41,6 +43,15 @@ enum Written {
     State,
     /// A weight its kernel fills at load, by which of the body's weights it is.
     Filled(usize),
+}
+
+/// The operand of the claim a use hands for what a kernel reads: the operand itself, or the one
+/// a field is read of.
+fn claimed<'r>(operand: &'r String, reads: &'r Reads) -> &'r String {
+    match reads {
+        Reads::Field { of, .. } => of,
+        _ => operand,
+    }
 }
 
 /// A weight a kernel fills at load: which of the body's weights, the kernel's `REQUIRES`, and
@@ -263,13 +274,17 @@ impl<'a> Body<'a> {
         let path = name.path[0].clone();
         let stated = format!("{}, {}", quote!(#rows), quote!(#cols));
         if let Some(weight) = self.weights.iter().position(|w| w.path == path) {
-            let same = self.fills.iter().any(|fill| fill.weight == weight)
-                && self.weights[weight].stated == stated;
-            return match same {
-                true => Ok(weight),
-                false => Err(self.fail(format!(
-                    "{at} fills `{path}` as `[{stated}]`, and `{path}` is `[{}]`",
-                    self.weights[weight].stated
+            // Each kernel that may claim the use fills the same weight, at the same extents.
+            let Weight {
+                filled, stated: is, ..
+            } = &self.weights[weight];
+            return match (*filled, *is == stated) {
+                (true, true) => Ok(weight),
+                (true, false) => Err(self.fail(format!(
+                    "{at} fills `{path}` as `[{stated}]`, and `{path}` is filled as `[{is}]`"
+                ))),
+                (false, _) => Err(self.fail(format!(
+                    "{at} fills `{path}`, and `{path}` is a weight of the checkpoint, `[{is}]`"
                 ))),
             };
         }
@@ -286,6 +301,7 @@ impl<'a> Body<'a> {
             cols,
             read: true,
             layered: false,
+            filled: true,
         });
         Ok(self.weights.len() - 1)
     }
@@ -471,6 +487,18 @@ impl<'a> Body<'a> {
                 self.number = true;
                 Ok(quote!(Number<#bits>))
             }
+            // A field of a fact is the fact the two name: `rope_scaling`'s `factor` is the
+            // checkpoint's `rope_scaling_factor`.
+            (Reads::Field { field, .. }, Src::Name(name))
+                if name.path.len() == 1 && name.at.is_none() =>
+            {
+                let fact = format!("{}_{field}", name.path[0]);
+                let ty = format_ident!("{}", type_name(&fact));
+                if !self.scalars.contains(&fact) {
+                    self.scalars.push(fact);
+                }
+                Ok(quote!(#ty<C>))
+            }
             (Reads::State { kind, facts }, Src::Name(name)) => {
                 let param = self.params.iter().find(|(param, _)| *param == name.path[0]);
                 match param {
@@ -504,6 +532,10 @@ impl<'a> Body<'a> {
             ))),
             (Reads::Scalar, _) => Err(self.fail(format!(
                 "{at} is a scalar: a fact of the checkpoint, or a number"
+            ))),
+            (Reads::Field { of, field }, _) => Err(self.fail(format!(
+                "`{}` reads `{of}.{field}`, and `{of}` is no fact of the checkpoint here",
+                kernel.name
             ))),
             (Reads::State { kind, .. }, _) => Err(self.fail(format!(
                 "{at} is a `{kind}`: a parameter of the {}, or the state an op of it writes",
@@ -580,7 +612,7 @@ impl<'a> Body<'a> {
                     let module = self.module(decl);
                     let mut args = Vec::new();
                     for (operand, reads) in decl.reads()? {
-                        let src = (names.get(&operand))
+                        let src = (names.get(claimed(&operand, &reads)))
                             .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
                             .map(|(_, src)| src)
                             .ok_or_else(|| {
@@ -632,7 +664,7 @@ impl<'a> Body<'a> {
                     steps: Vec::new(),
                 };
                 for (operand, reads) in decl.reads()? {
-                    let src = (names.get(&operand))
+                    let src = (names.get(claimed(&operand, &reads)))
                         .and_then(|name| used.operands.iter().find(|(o, _)| o == name))
                         .map(|(_, src)| src)
                         .ok_or_else(|| {
@@ -641,7 +673,7 @@ impl<'a> Body<'a> {
                     let ty = self.read(decl, &operand, &reads, src, &site)?;
                     read.push(ty.clone());
                     match (&reads, src) {
-                        (Reads::Scalar, _) => {}
+                        (Reads::Scalar | Reads::Field { .. }, _) => {}
                         (Reads::State { kind, facts }, Src::Name(name)) => {
                             let taken = self.take(&name.path[0], kind, facts)?;
                             let layer = self.layer(name.at.as_ref());

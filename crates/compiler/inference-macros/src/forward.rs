@@ -223,6 +223,7 @@ impl Body<'_> {
                 cols,
                 read: false,
                 layered: false,
+                filled: false,
             });
         }
         Ok(())

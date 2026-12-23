@@ -192,6 +192,108 @@ fn the_rope_table_is_filled_from_the_checkpoints_base_and_head() {
     }
 }
 
+/// llama-3.2-1b's config scales its rope (`rope_scaling`: factor 32, low 1, high 4, a first
+/// context of 8192) at the base 500000 over a head of 64, to 131072 positions.
+mod stretched {
+    use super::{Checkpoint, Scalar, Value, metal};
+    pub type C = scratchy_models::llama::Llama3_2_1b;
+    pub struct Theta;
+    impl Scalar for Theta {
+        const VALUE: f64 = C::ROPE_THETA;
+    }
+    pub struct Head;
+    impl Scalar for Head {
+        const VALUE: f64 = C::HEAD_DIM as f64;
+    }
+    pub struct Scaling;
+    impl Scalar for Scaling {
+        const VALUE: f64 = C::ROPE_SCALING;
+    }
+    pub struct Low;
+    impl Scalar for Low {
+        const VALUE: f64 = C::ROPE_SCALING_LOW_FREQ_FACTOR;
+    }
+    pub struct High;
+    impl Scalar for High {
+        const VALUE: f64 = C::ROPE_SCALING_HIGH_FREQ_FACTOR;
+    }
+    pub struct First;
+    impl Scalar for First {
+        const VALUE: f64 = C::ROPE_SCALING_ORIGINAL_MAX_POSITION_EMBEDDINGS as f64;
+    }
+    pub struct Rotary;
+    impl Value for Rotary {
+        type Elem = <C as Checkpoint>::Elem;
+        const ROWS: metal::Rows = metal::Rows::new(C::MAX_POSITION_EMBEDDINGS);
+        const COLS: metal::Cols = metal::Cols::new(C::HEAD_DIM);
+    }
+}
+
+/// Exactly one of the two tables claims a checkpoint's: the stretched one llama-3.2-1b's, the
+/// plain one smollm2-135m's. The stretched table is filled as declared: every entry is the one
+/// transformers' `llama3` scaling gives it (`_compute_llama3_parameters`), which is main's
+/// loader's arithmetic, in bf16.
+#[test]
+fn the_rope_table_of_a_checkpoint_that_stretches_its_long_waves() {
+    use scratchy_target_metal_kernels::rope::{RopeTable, RopeTableStretched};
+    use stretched as s;
+    type Stretched =
+        RopeTableStretched<s::Theta, s::Head, s::Scaling, s::Low, s::High, s::First, s::Rotary>;
+    const { assert!(Stretched::REQUIRES) };
+    const { assert!(!RopeTable::<s::Theta, s::Head, s::Scaling, s::Rotary>::REQUIRES) };
+    // smollm2-135m states no scaling: its fields are 0, and the plain table is its.
+    struct Unstated;
+    impl Scalar for Unstated {
+        const VALUE: f64 = 0.0;
+    }
+    const {
+        assert!(
+            !RopeTableStretched::<Theta, Head, Scaling, Unstated, Unstated, Unstated, Rotary>::REQUIRES
+        )
+    };
+
+    let (rows, dim) = (131072usize, 64usize);
+    assert_eq!(<s::Rotary as Value>::ROWS.get(), rows as u64);
+    let (base, factor, low, high, first) = (500000.0_f64, 32.0_f64, 1.0_f64, 4.0_f64, 8192.0_f64);
+    let turns: Vec<f64> = (0..dim / 2)
+        .map(|i| {
+            let plain = 1.0 / base.powf(2.0 * i as f64 / dim as f64);
+            let wave = 2.0 * std::f64::consts::PI / plain;
+            let slowed = if wave > first / low {
+                plain / factor
+            } else {
+                plain
+            };
+            let smooth = (first / wave - low) / (high - low);
+            let medium = wave >= first / high && wave <= first / low;
+            match medium {
+                true => (1.0 - smooth) * slowed / factor + smooth * slowed,
+                false => slowed,
+            }
+        })
+        .collect();
+    // The three bands are all in the table: the test would not tell them apart otherwise.
+    let plain = |i: usize| 1.0 / base.powf(2.0 * i as f64 / dim as f64);
+    assert_eq!(turns[0], plain(0));
+    assert_eq!(turns[dim / 2 - 1], plain(dim / 2 - 1) / factor);
+    assert!((0..dim / 2).any(|i| turns[i] != plain(i) && turns[i] != plain(i) / factor));
+
+    let mut table = vec![half::bf16::ZERO; rows * dim];
+    Stretched::fill(&mut table);
+    let bf16 = |x: f64| half::bf16::from_f32(x as f32).to_bits();
+    for (pos, row) in table.chunks_exact(dim).enumerate() {
+        for (i, turn) in turns.iter().enumerate() {
+            let angle = pos as f64 * turn;
+            assert_eq!(row[i].to_bits(), bf16(angle.cos()), "cos at {pos}, {i}");
+            assert_eq!(
+                row[dim / 2 + i].to_bits(),
+                bf16(angle.sin()),
+                "sin at {pos}, {i}"
+            );
+        }
+    }
+}
+
 type D = AppleGpu<17, false>;
 /// The residual stream of a step of `ROWS` tokens.
 struct Stream<const ROWS: u64>;

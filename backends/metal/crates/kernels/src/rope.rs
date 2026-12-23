@@ -11,7 +11,8 @@ use crate::{CODED_HEAD_MAX, CODED_HEAD_MIN};
 // head's cos then its sin, at the activations' element. Every number it is made from is the
 // checkpoint's, so it is filled once, at load, where the kernels read it, and no step launches
 // anything for it. A checkpoint that scales no frequency has it from its base and its head
-// alone: pair `i` of a head turns by `pos / theta^(2i / head_dim)`.
+// alone: pair `i` of a head turns by `pos / theta^(2i / head_dim)`. Exactly one of the two
+// declarations claims a checkpoint's table, or its build fails.
 scratchy_inference_macros::kernel! {
     rope_table in "rope",
     claims: { table = rope_table(theta, head_dim, scaling) },
@@ -22,6 +23,48 @@ scratchy_inference_macros::kernel! {
         && cols(table) % 2 == 0,
     fills: {
         turn[lane] = 1.0 / pow(theta, float(2 * (lane % (cols(table) / 2))) / head_dim);
+        table[pos, lane] = select(
+            lane < cols(table) / 2,
+            cos(float(pos) * turn),
+            sin(float(pos) * turn),
+        )
+    },
+}
+
+/// A whole turn.
+const TURN: f64 = core::f64::consts::TAU;
+
+// The same table for a checkpoint that stretches its long waves (transformers' `llama3`
+// scaling): `scaling` is the factor, and its three fields say which waves. A pair whose wave
+// is shorter than the context the checkpoint was first trained at over `high_freq_factor`
+// turns as written; one longer than that context over `low_freq_factor` turns `scaling` times
+// slower; one between is the two blended, by where its wave count stands between the factors.
+scratchy_inference_macros::kernel! {
+    rope_table_stretched in "rope",
+    claims: { table = rope_table(theta, head_dim, scaling) },
+    shape: { table = [max_position_embeddings, head_dim] of act },
+    requires: scaling != 1.0
+        && scaling > 0.0
+        && scaling.low_freq_factor > 0.0
+        && scaling.high_freq_factor > scaling.low_freq_factor
+        && scaling.original_max_position_embeddings > 0.0
+        && theta > 0.0
+        && float(cols(table)) == head_dim
+        && cols(table) % 2 == 0,
+    fills: {
+        plain[lane] = 1.0 / pow(theta, float(2 * (lane % (cols(table) / 2))) / head_dim);
+        wave[lane] = TURN / plain;
+        blend[lane] = (scaling.original_max_position_embeddings / wave - scaling.low_freq_factor)
+            / (scaling.high_freq_factor - scaling.low_freq_factor);
+        turn[lane] = select(
+            wave < scaling.original_max_position_embeddings / scaling.high_freq_factor,
+            plain,
+            select(
+                wave > scaling.original_max_position_embeddings / scaling.low_freq_factor,
+                plain / scaling,
+                (1.0 - blend) * plain / scaling + blend * plain,
+            ),
+        );
         table[pos, lane] = select(
             lane < cols(table) / 2,
             cos(float(pos) * turn),

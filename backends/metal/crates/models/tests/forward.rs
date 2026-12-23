@@ -147,3 +147,30 @@ fn the_forward_and_its_loader_are_functions_of_the_instantiation() {
     let load = Weights::<C, Dense, D>::load as fn(_, _) -> _;
     std::hint::black_box((forward, load));
 }
+
+/// llama-3.2-1b's config scales its rope, so the table that stretches the long waves claims
+/// its `rope_table` and the plain one does not: the forward, its region and its loader are
+/// each a function of the instantiation, and the table is its 131072 positions of a head of 64.
+#[test]
+fn a_checkpoint_that_scales_its_rope_has_its_table_from_the_kernel_that_claims_it() {
+    use scratchy_models::llama::Llama3_2_1b;
+    use scratchy_target_metal_kernels::{Cols, Rows, Value};
+    use scratchy_target_metal_models::chat::Woven;
+    use scratchy_target_metal_models::llama::{Rotary, Weights, llama};
+    type D = AppleGpu<17, false>;
+    type Table = Rotary<Llama3_2_1b, Dense>;
+    assert_eq!(
+        (<Table as Value>::ROWS, <Table as Value>::COLS),
+        (Rows::new(131072), Cols::new(64))
+    );
+    let forward =
+        llama::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128>>, D> as fn(_, _, _, _, _);
+    let load = Weights::<Llama3_2_1b, Dense, D>::load as fn(_, _) -> _;
+    std::hint::black_box((forward, load));
+    let launches = Region::<Llama3_2_1b, Dense, Woven<Llama3_2_1b, Step<1, 1, 128>>, D>::LAUNCHES;
+    assert!(
+        launches
+            .iter()
+            .all(|(_, key)| !key.symbol.contains("rope_table"))
+    );
+}

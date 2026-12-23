@@ -31,5 +31,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 dispatch2 = "0.3"
 
 [dev-dependencies]
-# The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`).
-scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m"] }
+# The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`),
+# and the rope table that stretches its long waves at one whose config does (llama-3.2-1b).
+scratchy-models = { path = "../../../../crates/models/arch", default-features = false, features = ["smollm2-135m", "llama-3.2-1b"] }

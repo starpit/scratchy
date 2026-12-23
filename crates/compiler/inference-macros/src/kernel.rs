@@ -73,7 +73,14 @@
 //!   is a further launch toward the claim, run directly after the one before it: another kernel
 //!   of the same library, or with `then in "attention": {…}` of another, with its own symbol,
 //!   constants, buffers and grid. It reads what the launches before it wrote.
-//! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name,
+//! - **`fills`**, in place of every part of a launch: `fills: { turn[lane] = …; table[pos, lane]
+//!   = … }` states each entry of the one value the kernel claims, which the loader fills once
+//!   where the kernels read it. Before the entry, a fact of a column, shared by the column's
+//!   entries: it reads its column and the facts stated before it. What it reads are the
+//!   checkpoint's facts, and it emits `<Name<..>>::fill` and `REQUIRES` alone.
+//! - **Expressions:** `rows(v)` and `cols(v)` of a value operand, a scalar operand by its name
+//!   and a field of one as `scaling.factor` (a scalar a use hands the kernel after the claim's
+//!   own: of a checkpoint's fact `f`, its fact `f_factor`),
 //!   an earlier constant by its name, `D::FACT` of the device (the crate's `Device` trait),
 //!   integers and floats, `float(n)` (a count as a float), `rsqrt(n)` (a float, one over its
 //!   root), `+ - * / %`, comparisons with `&&` and `||`, `min`, `max`, `round_up`, `div_ceil`,
@@ -305,8 +312,12 @@ pub(crate) struct Decl {
     pub module: Vec<String>,
     library: LitStr,
     pub claim: Vec<Statement>,
-    /// The operands it reads, in the claim's order.
+    /// The operands it reads, in the claim's order, and then each field it reads of a scalar
+    /// one, a scalar of its own.
     operands: Vec<(Ident, Operand)>,
+    /// The fields it reads of its scalar operands, `scaling.factor`: the operand each is, the
+    /// operand it is a field of, and the field.
+    fields: Vec<(Ident, Ident, Ident)>,
     requires: Option<Expr>,
     /// The shapes it states of the values it writes.
     shapes: Vec<Shape>,
@@ -949,9 +960,34 @@ impl Parse for Decl {
         }
         let names = scratch.iter().map(|own| own.value.clone()).collect();
         shapes.extend(scratch);
+        // A field read of a scalar operand is a scalar the use hands it too, after the claim's.
+        let mut fields: Vec<(Ident, Ident, Ident)> = Vec::new();
+        {
+            let scalar = |name: &Ident| {
+                (operands.iter()).any(|(o, kind)| o == name && *kind == Operand::Scalar)
+            };
+            let mut read: Vec<&Expr> = requires.iter().collect();
+            for stage in &stages {
+                read.extend(stage.constants.iter().filter_map(|c| c.value.as_ref()));
+                read.extend(stage.instances.iter().chain(&stage.lanes));
+            }
+            if let Some(fills) = &fills {
+                read.extend(fills.of_col.iter().map(|(_, _, of)| of));
+                read.push(&fills.entry);
+            }
+            for e in read {
+                fields_read(e, &scalar, &mut fields);
+            }
+        }
+        operands.extend(
+            fields
+                .iter()
+                .map(|(own, _, _)| (own.clone(), Operand::Scalar)),
+        );
         Ok(Self {
             library,
             operands,
+            fields,
             claim,
             requires,
             shapes,
@@ -965,6 +1001,72 @@ impl Parse for Decl {
     }
 }
 
+/// The name of the scalar a field of a scalar operand is: `scaling.factor` is `scaling_factor`.
+fn field_operand(of: &Ident, field: &Ident) -> Ident {
+    format_ident!("{of}_{field}", span = field.span())
+}
+
+/// Whether `e` reads `name`.
+fn names(e: &Expr, name: &Ident) -> bool {
+    match e {
+        Expr::Path(p) => p.path.is_ident(name),
+        Expr::Field(read) => names(&read.base, name),
+        Expr::Binary(b) => names(&b.left, name) || names(&b.right, name),
+        Expr::Paren(inner) => names(&inner.expr, name),
+        Expr::Unary(inner) => names(&inner.expr, name),
+        Expr::Cast(inner) => names(&inner.expr, name),
+        Expr::Call(call) => call.args.iter().any(|arg| names(arg, name)),
+        Expr::MethodCall(call) => {
+            names(&call.receiver, name) || call.args.iter().any(|arg| names(arg, name))
+        }
+        Expr::Index(at) => names(&at.expr, name) || names(&at.index, name),
+        _ => false,
+    }
+}
+
+/// Each field `e` reads of an operand `scalar` holds for, once, in the order read.
+fn fields_read(e: &Expr, scalar: &dyn Fn(&Ident) -> bool, out: &mut Vec<(Ident, Ident, Ident)>) {
+    match e {
+        Expr::Field(read) => {
+            let of = match &*read.base {
+                Expr::Path(base) => base.path.get_ident().filter(|name| scalar(name)),
+                _ => None,
+            };
+            match (of, &read.member) {
+                (Some(of), syn::Member::Named(field)) => {
+                    let own = field_operand(of, field);
+                    if !out.iter().any(|(seen, _, _)| *seen == own) {
+                        out.push((own, of.clone(), field.clone()));
+                    }
+                }
+                _ => fields_read(&read.base, scalar, out),
+            }
+        }
+        Expr::Binary(b) => {
+            fields_read(&b.left, scalar, out);
+            fields_read(&b.right, scalar, out);
+        }
+        Expr::Paren(inner) => fields_read(&inner.expr, scalar, out),
+        Expr::Unary(inner) => fields_read(&inner.expr, scalar, out),
+        Expr::Cast(inner) => fields_read(&inner.expr, scalar, out),
+        Expr::Call(call) => call
+            .args
+            .iter()
+            .for_each(|arg| fields_read(arg, scalar, out)),
+        Expr::MethodCall(call) => {
+            fields_read(&call.receiver, scalar, out);
+            call.args
+                .iter()
+                .for_each(|arg| fields_read(arg, scalar, out));
+        }
+        Expr::Index(at) => {
+            fields_read(&at.expr, scalar, out);
+            fields_read(&at.index, scalar, out);
+        }
+        _ => {}
+    }
+}
+
 /// An operand's type parameter: its name in UpperCamelCase.
 fn param(operand: &Ident) -> Ident {
     format_ident!("{}", type_name(&operand.to_string()), span = operand.span())
@@ -974,6 +1076,11 @@ fn param(operand: &Ident) -> Ident {
 pub(crate) enum Reads {
     Value,
     Scalar,
+    /// The field `field` of the scalar operand `of`: the fact of that name of what `of` is.
+    Field {
+        of: String,
+        field: String,
+    },
     /// A state or a step's value of the kind named, and the trait of what it is woven with.
     State {
         kind: String,
@@ -986,9 +1093,16 @@ impl Decl {
     pub(crate) fn reads(&self) -> Result<Vec<(String, Reads)>> {
         (self.operands.iter())
             .map(|(name, kind)| {
+                let field = self.fields.iter().find(|(own, _, _)| own == name);
                 let reads = match kind {
                     Operand::Value => Reads::Value,
-                    Operand::Scalar => Reads::Scalar,
+                    Operand::Scalar => match field {
+                        Some((_, of, field)) => Reads::Field {
+                            of: of.to_string(),
+                            field: field.to_string(),
+                        },
+                        None => Reads::Scalar,
+                    },
                     Operand::State => {
                         let state = self.state(name)?;
                         Reads::State {
@@ -1177,15 +1291,27 @@ impl Decl {
     /// extent of one of its parts.
     fn of_state(&self, e: &Expr) -> Result<TokenStream> {
         match e {
-            // `kv.page`: a unit of a state's paging.
+            // `kv.page`: a unit of a state's paging. `scaling.factor`: a field of a scalar.
             Expr::Field(field) => {
                 let (Expr::Path(base), syn::Member::Named(unit)) = (&*field.base, &field.member)
                 else {
-                    return Err(Error::new_spanned(e, "a field is of a state: `s.page`"));
+                    return Err(Error::new_spanned(
+                        e,
+                        "a field is of a state or a scalar: `s.page`",
+                    ));
                 };
                 let Some(name) = base.path.get_ident() else {
-                    return Err(Error::new_spanned(e, "a field is of a state: `s.page`"));
+                    return Err(Error::new_spanned(
+                        e,
+                        "a field is of a state or a scalar: `s.page`",
+                    ));
                 };
+                if let Some((own, _, _)) =
+                    (self.fields.iter()).find(|(_, of, field)| of == name && field == unit)
+                {
+                    let ty = param(own);
+                    return Ok(quote!(<#ty as crate::Scalar>::VALUE));
+                }
                 let state = self.state(name)?;
                 let (ty, _) = self.generic(&state.operand, Operand::State)?;
                 let kind = &state.kind;
@@ -1771,18 +1897,33 @@ fn expand_fill(decl: &Decl, fills: &Fills) -> Result<TokenStream> {
         of_col,
         entry,
     } = fills;
-    // A fact of a column reads the column alone; an entry reads its row, its column and
-    // each of the column's facts.
-    let (mut facts, mut shared) = (Vec::new(), Vec::new());
+    // A fact of a column reads the column and the column's facts stated before it; an entry
+    // reads its row, its column and each of the column's facts.
+    let (mut facts, mut shared): (Vec<&Ident>, Vec<TokenStream>) = (Vec::new(), Vec::new());
     for (fact, column, of) in of_col {
-        facts.push(fact);
-        let of = decl.expr(&stage(Some(vec![column.clone()])), of)?;
+        let mut read = vec![column.clone()];
+        read.extend(facts.iter().map(|earlier| (*earlier).clone()));
+        // It holds each earlier fact it names, at its column.
+        let held: Vec<&Ident> = (facts.iter().copied())
+            .filter(|earlier| names(of, earlier))
+            .collect();
+        let of = decl.expr(&stage(Some(read)), of)?;
         shared.push(quote! {
-            let #fact: ::std::vec::Vec<f64> = (0..cols as u64).map(|#column| #of).collect();
+            let #fact: ::std::vec::Vec<f64> = (0..cols as u64)
+                .map(|#column| {
+                    #(let #held = #held[#column as usize];)*
+                    #of
+                })
+                .collect();
         });
+        facts.push(fact);
     }
     let mut read = vec![row.clone(), col.clone()];
     read.extend(facts.iter().map(|fact| (*fact).clone()));
+    // An entry holds each fact of its column it names.
+    let facts: Vec<&Ident> = (facts.into_iter())
+        .filter(|fact| names(entry, fact))
+        .collect();
     let entry = decl.expr(&stage(Some(read)), entry)?;
     let filled = decl.value(value)?;
     let fill_doc = format!(
@@ -2293,10 +2434,62 @@ mod tests {
         );
         // A fact of a column is computed once, and an entry reads its column's.
         assert!(
-            emitted.contains("map (| lane | f64 :: powf (< Base as crate :: Scalar > :: VALUE")
+            emitted.contains("map (| lane | { f64 :: powf (< Base as crate :: Scalar > :: VALUE")
         );
         assert!(emitted.contains("let turn = turn [at] ;"));
         assert!(emitted.contains("let real : f64 = f64 :: cos (((at) as f64) * turn) ;"));
+    }
+
+    /// A column's fact reads the facts stated before it, and a field of a scalar the kernel
+    /// claims is a scalar the use hands it, after the claim's own.
+    #[test]
+    fn a_fill_reads_a_scalars_fields_and_a_columns_earlier_facts() {
+        let decl: Decl = syn::parse_str(
+            r#"table_of in "lib",
+               claims: { table = table_of(base, stretch) },
+               shape: { table = [reach, head_dim] of act },
+               requires: stretch != 1.0 && stretch.low > 0.0,
+               fills: {
+                   plain[lane] = pow(base, float(lane));
+                   turn[lane] = select(plain < stretch.high, plain, plain / stretch);
+                   table[at, lane] = cos(float(at) * turn)
+               }"#,
+        )
+        .expect("parses");
+        let read: Vec<String> = decl.operands.iter().map(|(o, _)| o.to_string()).collect();
+        assert_eq!(read, ["base", "stretch", "stretch_low", "stretch_high"]);
+        let reads = decl.reads().expect("its operands");
+        assert!(matches!(
+            &reads[2],
+            (own, Reads::Field { of, field })
+                if own == "stretch_low" && of == "stretch" && field == "low"
+        ));
+        let fills = decl.fills.as_ref().expect("it fills");
+        let emitted = expand_fill(&decl, fills).expect("expands").to_string();
+        assert!(
+            emitted.contains(
+                "pub struct TableOf < Base , Stretch , StretchLow , StretchHigh , Table >"
+            )
+        );
+        assert!(emitted.contains("< StretchLow as crate :: Scalar > :: VALUE > 0.0"));
+        // The second fact reads the first at its column.
+        assert!(emitted.contains("map (| lane | { let plain = plain [lane as usize] ;"));
+        assert!(emitted.contains("< StretchHigh as crate :: Scalar > :: VALUE"));
+
+        // A field of what is no scalar of the claim is no state's either.
+        let refused = syn::parse_str::<Decl>(
+            r#"t in "lib",
+               claims: { table = table_of(base) },
+               shape: { table = [reach, head_dim] of act },
+               fills: { table[at, lane] = other.low }"#,
+        )
+        .and_then(|decl| expand_fill(&decl, decl.fills.as_ref().expect("it fills")));
+        assert!(
+            refused
+                .expect_err("`other` is nothing the kernel claims")
+                .to_string()
+                .contains("`other` is no state of the kernel")
+        );
     }
 
     /// What is filled at load states one claim, `fills` and `requires`: a launch's part beside
