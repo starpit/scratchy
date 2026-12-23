@@ -485,16 +485,19 @@ mod affine {
         );
     }
 
-    /// A step of 64 rows on a chip with the matrix unit: main's commands for its 64-row
-    /// bucket, less the ones it runs only at a step of fewer. An activation is quantized to
-    /// int8 once, a chunk of 64 inputs at its own scale, and each projection of it is the
-    /// unit's int8 matmul over the weight's signed codes: three after the first norm, one
-    /// after the attention, two after the add and its norm, one after the MLP's product, and
-    /// the head.
+    /// A step of 64 rows on a chip with the matrix unit: main's commands for a step of whole
+    /// tiles. An activation is quantized to int8 once, a chunk of 64 inputs at its own scale,
+    /// and each projection of it is the unit's int8 matmul over the weight's signed codes. A
+    /// norm whose rows only projections read writes those int8 rows itself (three projections
+    /// after the first norm and the one across the loop, two after the add within a layer,
+    /// the head after the last); the attention's output and the MLP's product are quantized by
+    /// the pre-pass.
     #[test]
     fn whole_tiles_of_rows_launch_the_matrix_units_int8_matmul() {
         const QUANT: &str = "affine_w4a8_quant_bf16";
         const MATMUL: &str = "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4";
+        const NORM_QUANT: &str = "rmsnorm_w4a8q_bf16_s_f16_specialized";
+        const ADD_NORM_QUANT: &str = "fused_add_rmsnorm_w4a8q_bf16_s_f16_specialized";
         const PREFILL: [&str; 5] = [
             "rope_append_bf16_specialized",
             "kv_stage_bf16",
@@ -504,28 +507,47 @@ mod affine {
         ];
         let all = rows::<64, 17>();
         let symbols: Vec<&str> = all.iter().map(|key| key.symbol).collect();
+        // A layer from its projections of the norm before it to the add and norm after it.
         let layer = [
-            &[QUANT, MATMUL, MATMUL, MATMUL][..],
+            &[MATMUL, MATMUL, MATMUL][..],
             &PREFILL,
-            &[QUANT, MATMUL, ADD_NORM],
-            &[QUANT, MATMUL, MATMUL, "silu_mul_bf16"],
-            &[QUANT, MATMUL, ADD_NORM],
+            &[QUANT, MATMUL, ADD_NORM_QUANT],
+            &[MATMUL, MATMUL, "silu_mul_bf16"],
+            &[QUANT, MATMUL, ADD_NORM_QUANT],
         ]
         .concat();
         let step = [
-            &["affine_embed_bf16_s_f16_gs_64_b_4", NORM][..],
+            &["affine_embed_bf16_s_f16_gs_64_b_4", NORM_QUANT][..],
             &layer,
             &layer,
-            &[QUANT, MATMUL],
+            &[MATMUL],
         ]
         .concat();
         assert_eq!(symbols, step);
-        // The pre-pass is built for the activation's width and the step's rows; a matmul for
-        // its weight's too.
+        // A quantizing norm is built as its plain one, and for the step's rows.
         let ints = |key: &Key| key.ints.to_vec();
-        assert_eq!(ints(&all[2]), [("QMM_K", 2048), ("QMM_M", 64)]);
         assert_eq!(
-            [3, 4, 5].map(|at| ints(&all[at])),
+            all[1].uints,
+            [
+                ("RMSNORM_M", 64),
+                ("RMSNORM_HIDDEN_SIZE", 2048),
+                ("RMSNORM_THREADS", 1024),
+                ("RMSNORM_W4A8_ROWS", 64)
+            ]
+        );
+        assert_eq!(
+            all[2 + layer.len() - 1].uints,
+            [
+                ("FUSED_ARN_M", 64),
+                ("FUSED_ARN_HIDDEN_SIZE", 2048),
+                ("FUSED_ARN_THREADS", 1024),
+                ("FUSED_ARN_W4A8_ROWS", 64)
+            ]
+        );
+        // A matmul is built for its weight's shape and the step's rows; the pre-pass for the
+        // activation's width.
+        assert_eq!(
+            [2, 3, 4].map(|at| ints(&all[at])),
             [2048, 512, 512].map(|n| vec![("QMM_K", 2048), ("QMM_N", n), ("QMM_M", 64)])
         );
         let down = &all[2 + layer.len() - 3..][..2];
@@ -538,7 +560,10 @@ mod affine {
             ints(&all[all.len() - 1]),
             [("QMM_K", 2048), ("QMM_N", 128_256), ("QMM_M", 64)]
         );
-        assert_eq!(Rows::<64, 17>::CUT, 1);
+        // The loop is cut after the attention: the norm that ends a layer writes the int8 rows
+        // the next layer's three projections read, and the appended keys and the attention
+        // read two of those projections rotated.
+        assert_eq!(Rows::<64, 17>::CUT, 2);
     }
 
     /// The same forward at the same checkpoint stored dense runs the kernels that read a norm

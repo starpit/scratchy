@@ -1321,11 +1321,6 @@ impl Body<'_> {
             }
         });
         let (values_held, values_shared) = (self.buffers.len(), shared.len());
-        if values_held > 128 {
-            return Err(self.fail(format!(
-                "`{name}` has {values_held} values: a {what} of at most 128 is colored"
-            )));
-        }
         // The values it takes are the first listed, each where the body that wrote it placed
         // it.
         let given =
@@ -1354,7 +1349,16 @@ impl Body<'_> {
         });
         let kernels_of = self.launches.len();
 
-        // What each kernel reads and writes, a bit a value and a bit a kind.
+        // What each kernel reads and writes: a bit a value, 64 a word of as many words as
+        // hold the body's values, and a bit a kind.
+        let words = values_held.div_ceil(64).max(1);
+        let set = |values: &[usize]| {
+            let mut held = vec![0u64; words];
+            for at in values {
+                held[at / 64] |= 1 << (at % 64);
+            }
+            quote!([#(#held),*])
+        };
         let mask =
             |bits: &mut dyn Iterator<Item = usize>| bits.fold(0u128, |mask, at| mask | 1 << at);
         let kind_of = |name: &String| (self.takes.iter()).position(|(taken, _)| taken == name);
@@ -1364,8 +1368,8 @@ impl Body<'_> {
                 Place::Buffer(buffer) => Some(*buffer),
                 Place::Carried(name) => first.get(name).copied(),
             });
-            let reads = mask(&mut reads.into_iter());
-            let writes = mask(&mut access.writes.iter().copied());
+            let reads = set(&reads.collect::<Vec<usize>>());
+            let writes = set(&access.writes);
             let states = mask(&mut access.states.iter().filter_map(kind_of));
             let steps = mask(&mut access.steps.iter().filter_map(kind_of));
             let (at, runs) = (access.at, &access.runs);
@@ -1542,7 +1546,8 @@ impl Body<'_> {
                 /// What each kernel of each use reads and writes: its use, whether it runs,
                 /// the values it reads and those it writes (a bit a value), the kinds it reads
                 /// and those it steps (a bit a kind).
-                pub const ACCESSES: [(u32, bool, u128, u128, u128, u128); #accessed] =
+                pub const ACCESSES: [(u32, bool, [u64; #words], [u64; #words], u128, u128);
+                    #accessed] =
                     [#(#accesses),*];
                 /// The uses that wait for what was launched before them, a bit a use: a use
                 /// that reads or writes what a launch since the last wait wrote, or writes

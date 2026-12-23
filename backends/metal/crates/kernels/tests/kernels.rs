@@ -1487,6 +1487,10 @@ fn a_step_with_unsampled_rows_gathers_the_sampled_first() {
 mod affine {
     use super::{Absent, D, Weave, baked, metal};
     use scratchy_models::llama::{Checkpoint, Llama3_2_1b};
+    use scratchy_target_metal_kernels::fused_add_rmsnorm::{
+        AddRmsnormW4a8qPair, AddRmsnormW4a8qPairNormed, AddRmsnormW4a8qPairThen,
+        AddRmsnormW4a8qPairThen3, AddRmsnormW4a8qPairXq,
+    };
     use scratchy_target_metal_kernels::fused_gate_up_silu_mul::GateUpRow;
     use scratchy_target_metal_kernels::gemm::Gemv;
     use scratchy_target_metal_kernels::quantized_dequantize::{AffineEmbed, AffineEmbedY};
@@ -1498,6 +1502,9 @@ mod affine {
     use scratchy_target_metal_kernels::quantized_qmv::{
         AffineQmvFast, AffineQmvFastAdded, AffineQmvFastNormed, AffineQmvFastY, AffineQmvGatedFast,
         AffineQmvGatedFastNormed, AffineQmvGatedFastY, AffineQmvWide, AffineQmvWideAdded,
+    };
+    use scratchy_target_metal_kernels::rmsnorm::{
+        RmsnormW4a8q, RmsnormW4a8qNormed, RmsnormW4a8qThen, RmsnormW4a8qXq,
     };
     use scratchy_target_metal_kernels::{Elem, Kernel, Step, Value};
     use std::marker::PhantomData;
@@ -2115,6 +2122,196 @@ mod affine {
                 (MATMUL, 512, [4, 2, 1]),
                 (MATMUL, 512, [4, 2, 1])
             ]
+        );
+    }
+
+    /// A norm whose rows only projections of whole tiles read writes their int8 rows itself, as
+    /// main's 512-row tape has it: the plain norm's kernel with the rows of the pre-pass's
+    /// value as one more constant, a threadgroup a row, and then each projection's int8 matmul.
+    /// The normed rows are a value of the kernel's own too.
+    #[test]
+    fn a_norm_only_projections_read_writes_their_int8_rows() {
+        type X = Rows<64, 2048>;
+        type W = Weight<2048, 2048>;
+        type Normed = RmsnormW4a8qNormed<
+            X,
+            Gain,
+            Eps,
+            W,
+            Codes<256, 2048>,
+            Groups<32, 2048>,
+            Groups<32, 2048>,
+        >;
+        type Xq =
+            RmsnormW4a8qXq<X, Gain, Eps, W, Codes<256, 2048>, Groups<32, 2048>, Groups<32, 2048>>;
+        assert_eq!(
+            [
+                (<Normed as Value>::ROWS.get(), <Normed as Value>::COLS.get()),
+                (<Xq as Value>::ROWS.get(), <Xq as Value>::COLS.get())
+            ],
+            [(64, 2048), (64, 2048 + 32 * 8)]
+        );
+        macro_rules! launch {
+            ($stage:ident) => {
+                $stage<
+                    X,
+                    Gain,
+                    Eps,
+                    W,
+                    Codes<256, 2048>,
+                    Groups<32, 2048>,
+                    Groups<32, 2048>,
+                    Rows<64, 2048>,
+                    Normed,
+                    Xq,
+                    D,
+                >
+            };
+        }
+        type Norm = launch!(RmsnormW4a8q);
+        const { assert!(<Norm as Kernel>::REQUIRES) }
+        baked::<Norm>();
+        let key = <Norm as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.uints, key.floats),
+            (
+                "rmsnorm",
+                "rmsnorm_w4a8q_bf16_s_f16_specialized",
+                &[
+                    ("RMSNORM_M", 64),
+                    ("RMSNORM_HIDDEN_SIZE", 2048),
+                    ("RMSNORM_THREADS", 1024),
+                    ("RMSNORM_W4A8_ROWS", 64)
+                ][..],
+                &[("RMSNORM_EPS", 1e-5), ("RMSNORM_WEIGHT_OFFSET", 0.0)][..]
+            )
+        );
+        assert_eq!(
+            (
+                <Norm as Kernel>::GRID.instances(),
+                <Norm as Kernel>::GRID.lanes()
+            ),
+            ([64, 1, 1], [1024, 1, 1])
+        );
+        type Matmul = launch!(RmsnormW4a8qThen);
+        baked::<Matmul>();
+        let key = <Matmul as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.ints),
+            (
+                "quantized_qmm_nax",
+                "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4",
+                &[("QMM_K", 2048), ("QMM_N", 2048), ("QMM_M", 64)][..]
+            )
+        );
+        assert_eq!(<Matmul as Kernel>::GRID.instances(), [16, 2, 1]);
+        // Rows that are not whole tiles, a chip without the unit, and a row too wide to sit
+        // beside the sum's partials in a threadgroup's memory are not its.
+        type At<
+            const ROWS: u64,
+            const INPUTS: u64,
+            const WORDS: u64,
+            const GROUPS: u64,
+            const GEN: u32,
+        > = RmsnormW4a8q<
+            Rows<ROWS, INPUTS>,
+            Of<1, INPUTS, half::f16>,
+            Eps,
+            Weight<INPUTS, 2048>,
+            Codes<WORDS, 2048>,
+            Groups<GROUPS, 2048>,
+            Groups<GROUPS, 2048>,
+            Rows<ROWS, 2048>,
+            Rows<ROWS, INPUTS>,
+            Of<ROWS, 1, i8>,
+            metal::AppleGpu<GEN, false>,
+        >;
+        const { assert!(<At<512, 8192, 1024, 128, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<40, 8192, 1024, 128, 17> as Kernel>::REQUIRES) }
+        const { assert!(!<At<512, 8192, 1024, 128, 16> as Kernel>::REQUIRES) }
+        const { assert!(!<At<512, 16_384, 2048, 256, 17> as Kernel>::REQUIRES) }
+    }
+
+    /// The add and norm that ends a layer's attention is read by two projections, and the one
+    /// that ends a layer by the next layer's three: main's `fused_add_rmsnorm_w4a8q`, the sum
+    /// written where the residual was and the normed rows where the addend was.
+    #[test]
+    fn an_add_and_norm_only_projections_read_writes_their_int8_rows() {
+        type X = Rows<64, 2048>;
+        type Up = Weight<2048, 8192>;
+        macro_rules! of {
+            ($stage:ident) => {
+                $stage<
+                    X,
+                    X,
+                    Gain,
+                    Eps,
+                    Up,
+                    Up,
+                    Codes<256, 8192>,
+                    Groups<32, 8192>,
+                    Groups<32, 8192>,
+                    Codes<256, 8192>,
+                    Groups<32, 8192>,
+                    Groups<32, 8192>,
+                >
+            };
+        }
+        type Normed = of!(AddRmsnormW4a8qPairNormed);
+        type Xq = of!(AddRmsnormW4a8qPairXq);
+        macro_rules! launch {
+            ($stage:ident) => {
+                $stage<
+                    X,
+                    X,
+                    Gain,
+                    Eps,
+                    Up,
+                    Up,
+                    Codes<256, 8192>,
+                    Groups<32, 8192>,
+                    Groups<32, 8192>,
+                    Codes<256, 8192>,
+                    Groups<32, 8192>,
+                    Groups<32, 8192>,
+                    X,
+                    Rows<64, 8192>,
+                    Rows<64, 8192>,
+                    Normed,
+                    Xq,
+                    D,
+                >
+            };
+        }
+        type Norm = launch!(AddRmsnormW4a8qPair);
+        const { assert!(<Norm as Kernel>::REQUIRES) }
+        baked::<Norm>();
+        let key = <Norm as Kernel>::KEY;
+        assert_eq!(
+            (key.library, key.symbol, key.uints),
+            (
+                "fused_add_rmsnorm",
+                "fused_add_rmsnorm_w4a8q_bf16_s_f16_specialized",
+                &[
+                    ("FUSED_ARN_M", 64),
+                    ("FUSED_ARN_HIDDEN_SIZE", 2048),
+                    ("FUSED_ARN_THREADS", 1024),
+                    ("FUSED_ARN_W4A8_ROWS", 64)
+                ][..]
+            )
+        );
+        assert_eq!(<Norm as Kernel>::GRID.instances(), [64, 1, 1]);
+        fn matmul<K: Kernel>() -> (&'static str, i64, [u64; 3]) {
+            baked::<K>();
+            (K::KEY.symbol, K::KEY.ints[1].1, K::GRID.instances())
+        }
+        const MATMUL: &str = "affine_qmm_w4a8_bf16_s_f16_gs_64_tn_128_nsg_4";
+        assert_eq!(
+            [
+                matmul::<launch!(AddRmsnormW4a8qPairThen)>(),
+                matmul::<launch!(AddRmsnormW4a8qPairThen3)>()
+            ],
+            [(MATMUL, 8192, [64, 2, 1]); 2]
         );
     }
 

@@ -284,20 +284,31 @@ pub(crate) fn functions(region: Region) -> TokenStream {
 
         #place
 
+        /// The values of `a` and those of `b`: a set of values is a bit a value, 64 a word.
+        const fn either<const W: usize>(a: [u64; W], b: [u64; W]) -> [u64; W] {
+            let mut both = a;
+            let mut word = 0;
+            while word < W {
+                both[word] |= b[word];
+                word += 1;
+            }
+            both
+        }
+
         /// Whether a value of `a` and a value of `b` share a byte of the region, among the
         /// values the instantiation has.
-        const fn meets<const N: usize>(
+        const fn meets<const N: usize, const W: usize>(
             placed: &[u64; N],
             buffers: &[(u64, u128, bool); N],
-            a: u128,
-            b: u128,
+            a: &[u64; W],
+            b: &[u64; W],
         ) -> bool {
             let mut i = 0;
             while i < N {
-                if a >> i & 1 == 1 && buffers[i].2 {
+                if a[i / 64] >> (i % 64) & 1 == 1 && buffers[i].2 {
                     let mut j = 0;
                     while j < N {
-                        if b >> j & 1 == 1
+                        if b[j / 64] >> (j % 64) & 1 == 1
                             && buffers[j].2
                             && placed[i] < placed[j] + buffers[j].0
                             && placed[j] < placed[i] + buffers[i].0
@@ -316,15 +327,16 @@ pub(crate) fn functions(region: Region) -> TokenStream {
         /// together, so a use waits where it reads or writes bytes a launch since the last
         /// wait wrote, or writes bytes one read; the same for a kind one of them steps. The
         /// first use that runs of each block in `firsts` waits for the block before it.
-        const fn barriers<const N: usize>(
+        const fn barriers<const N: usize, const W: usize>(
             placed: &[u64; N],
             buffers: &[(u64, u128, bool); N],
-            accesses: &[(u32, bool, u128, u128, u128, u128)],
+            accesses: &[(u32, bool, [u64; W], [u64; W], u128, u128)],
             firsts: &[u32],
         ) -> u128 {
             let mut waits = 0u128;
             // What has been read and written since the last wait: values, and kinds.
-            let (mut read, mut wrote, mut kinds, mut stepped) = (0u128, 0u128, 0u128, 0u128);
+            let (mut read, mut wrote) = ([0u64; W], [0u64; W]);
+            let (mut kinds, mut stepped) = (0u128, 0u128);
             // Whether a block has begun since the last use that ran, and the use before.
             let (mut first, mut before) = (false, 0u32);
             let mut at = 0;
@@ -338,13 +350,14 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                 }
                 before = used;
                 // The use's kernels follow one another: what the ones that run read and write.
-                let (mut reads, mut writes, mut of, mut steps) = (0u128, 0u128, 0u128, 0u128);
+                let (mut reads, mut writes) = ([0u64; W], [0u64; W]);
+                let (mut of, mut steps) = (0u128, 0u128);
                 let mut runs = false;
                 while at < accesses.len() && accesses[at].0 == used {
                     if accesses[at].1 {
                         runs = true;
-                        reads |= accesses[at].2;
-                        writes |= accesses[at].3;
+                        reads = Self::either(reads, accesses[at].2);
+                        writes = Self::either(writes, accesses[at].3);
                         of |= accesses[at].4;
                         steps |= accesses[at].5;
                     }
@@ -354,17 +367,17 @@ pub(crate) fn functions(region: Region) -> TokenStream {
                     continue;
                 }
                 let waited = first
-                    || Self::meets(placed, buffers, reads | writes, wrote)
-                    || Self::meets(placed, buffers, writes, read)
+                    || Self::meets(placed, buffers, &Self::either(reads, writes), &wrote)
+                    || Self::meets(placed, buffers, &writes, &read)
                     || (of | steps) & stepped != 0
                     || steps & kinds != 0;
                 if waited {
                     waits |= 1 << used;
-                    (read, wrote, kinds, stepped) = (0, 0, 0, 0);
+                    (read, wrote, kinds, stepped) = ([0; W], [0; W], 0, 0);
                 }
                 first = false;
-                read |= reads;
-                wrote |= writes;
+                read = Self::either(read, reads);
+                wrote = Self::either(wrote, writes);
                 kinds |= of;
                 stepped |= steps;
             }

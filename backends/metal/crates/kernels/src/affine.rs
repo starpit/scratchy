@@ -144,3 +144,12 @@ pub(crate) const fn int8_matmul(
         && outputs.is_multiple_of(64)
         && !narrow(rows, inputs, outputs, bits)
 }
+
+/// The threadgroup memory a quantizing norm's row may take.
+const NORM_ROW_BYTES: u64 = 32_768;
+
+/// Whether a threadgroup of `threads` that norms a row of `cols` holds it in threadgroup memory
+/// beside the partial sums of its squares: two bytes a value, four a thread.
+pub(crate) const fn norm_holds_row(cols: u64, threads: u64) -> bool {
+    2 * cols + 4 * threads <= NORM_ROW_BYTES
+}
