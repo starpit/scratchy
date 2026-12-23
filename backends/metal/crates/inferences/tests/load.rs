@@ -35,7 +35,7 @@ fn checkpoint() -> Vec<u8> {
 /// The weights' buffer on this machine's GPU, at the size the inference holds it at.
 fn held() -> Buffer<Held> {
     let gpu = Gpu::system().expect("a Metal 4 GPU");
-    Buffer::<Held>::hold::<At>(&gpu).expect("the weights' buffer")
+    Buffer::<Held>::stored::<At>(&gpu).expect("the weights' buffer")
 }
 
 /// What lies in the buffer.

@@ -796,7 +796,7 @@ impl<I: Paged> Rungs for Rung<I> {
     }
 
     fn load<Files: Stored>(gpu: &Gpu, files: &[Files]) -> anyhow::Result<Buffer<Self::Weights>> {
-        let mut weights = Buffer::<I::Weights>::hold::<I>(gpu).context("holding the weights")?;
+        let mut weights = Buffer::<I::Weights>::stored::<I>(gpu).context("holding the weights")?;
         I::load(files, &mut weights).context("the checkpoint is not the model's")?;
         Ok(weights)
     }

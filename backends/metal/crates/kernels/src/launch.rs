@@ -313,12 +313,17 @@ impl Committed {
 }
 
 /// The device: what buffers are held on and pipelines are made by, the one argument table
-/// every launch rebinds, and the residency set every step declares, whose buffers are wired.
+/// every launch rebinds, and the residency sets every step declares.
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
+    /// The set of the buffers the host and the kernels write ([`Buffer::hold`]): wired.
     residency: Residency,
+    /// The set of the buffers a checkpoint's bytes are stored in ([`Buffer::stored`]), which
+    /// nothing asks to be wired: a step declares it, so what it holds is in memory while the
+    /// step runs, and it is the system's to page out between steps, as main's weights are.
+    stored: Residency,
     /// The set of the buffers placed as they are reached ([`Sparse`]), apart from the
     /// others': what a growth places is wired as the growth commits this set, while the
     /// buffers held whole are wired on a thread of its own ([`Self::wire`]). A step declares
@@ -351,20 +356,21 @@ impl Drop for Gpu {
         // No step is the device's when what it reads and writes is released, however it went.
         let _ = self.finish(Committed(self.steps));
         let (set, reached) = (self.residency.0.as_ptr(), self.reached.0.as_ptr());
+        let stored = self.stored.0.as_ptr();
         let asked = self
             .wiring
             .drain(..)
             .filter_map(|wiring| wiring.join().ok());
         // SAFETY: the sets are owned here, and no thread but this one reaches them now;
         // these are `MTLResidencySet`'s own selectors. Each `endResidency` balances a
-        // request (a thread's of the one set, `system`'s of the other), and `release` the
-        // `new` that made the set.
+        // request (a thread's of the one set, `system`'s of the other; the stored bytes' set
+        // was asked for none), and `release` the `new` that made the set.
         unsafe {
             for () in asked {
                 let _: () = msg_send![set, endResidency];
             }
             let _: () = msg_send![reached, endResidency];
-            for set in [set, reached] {
+            for set in [set, reached, stored] {
                 let _: () = msg_send![set, removeAllAllocations];
                 let _: () = msg_send![set, commit];
                 let _: () = msg_send![set, release];
@@ -393,6 +399,7 @@ impl Gpu {
             .newArgumentTableWithDescriptor_error(&desc)
             .map_err(|_| Failure::ArgumentTable)?;
         let residency = Residency::new(&device)?;
+        let stored = Residency::new(&device)?;
         // Nothing is placed yet: the request wires what each growth commits from here on.
         let reached = Residency::new(&device)?;
         reached.request();
@@ -410,6 +417,7 @@ impl Gpu {
             compiler,
             arguments,
             residency,
+            stored,
             reached,
             queue,
             encoded,
@@ -435,23 +443,27 @@ impl Gpu {
         (generation.parse()).is_ok_and(|generation| D::is(generation, chip.ends_with('d')))
     }
 
-    /// Commit every buffer held so far to the set a step declares, and bind every place of
-    /// the argument table to `resident`, one of them: a kernel's signature may leave a place
-    /// unbound, and an unbound one faults on some drivers.
+    /// Commit every buffer held so far to the set a step declares it in, and bind every
+    /// place of the argument table to `resident`, one of them: a kernel's signature may leave
+    /// a place unbound, and an unbound one faults on some drivers.
     ///
-    /// The buffers are wired on a thread of its own while the load goes on, as main makes its
-    /// weights resident: a step that starts before it is done waits on the device for what it
-    /// declares, and no longer.
+    /// The buffers the host and the kernels write are wired, on a thread of its own while
+    /// the load goes on: a step that starts before it is done waits on the device for what it
+    /// declares, and no longer. A checkpoint's bytes are not, as main's are not: wiring
+    /// gigabytes of them for as long as the process lives is what starves the system of
+    /// memory under a large model.
     pub fn wire<Of>(&mut self, resident: &Buffer<Of>) {
-        // SAFETY: `commit` of `MTLResidencySet`, sent to the set.
+        // SAFETY: `commit` of `MTLResidencySet`, sent to each set.
         unsafe {
             let _: () = msg_send![self.residency.0.as_ptr(), commit];
+            let _: () = msg_send![self.stored.0.as_ptr(), commit];
         }
         let set = self.residency;
         let wiring = std::thread::Builder::new().name("resident".into());
         self.wiring.extend(wiring.spawn(move || set.request()));
         for index in 0..BINDS {
-            // SAFETY: the address of a live, wired buffer, at a place of the table.
+            // SAFETY: the address of a live buffer of a set a step declares, at a place of
+            // the table.
             unsafe {
                 self.arguments.setAddress_atIndex(resident.address, index);
             }
@@ -489,7 +501,7 @@ impl Gpu {
     /// one: no more than two steps are the device's at once. A step the device failed before
     /// this one fails it.
     pub fn commit(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<Committed, Failure> {
-        self.declaring(&[self.residency, self.reached], launch)
+        self.declaring(&[self.residency, self.stored, self.reached], launch)
     }
 
     /// Hand the device one step that declares `sets`: every buffer its kernels reach is in
@@ -729,7 +741,7 @@ impl Library {
 #[derive(Clone)]
 pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 
-/// A buffer the host and the kernels share, wired, held for `Of`: what lies in it, and
+/// A buffer the host and the kernels share, held for `Of`: what lies in it, and
 /// where, are consts of the types that say they lie in `Of`'s buffer. It is laid out as its
 /// fields are written, whatever `Of` is: a held kind is the same buffers under another weave.
 #[repr(C)]
@@ -749,12 +761,18 @@ pub struct Buffer<Of> {
 unsafe impl<Of> Send for Buffer<Of> {}
 
 impl<Of> Buffer<Of> {
-    /// `Of`'s buffer on `gpu`, at the size `By` holds it at.
+    /// `Of`'s buffer on `gpu`, at the size `By` holds it at: wired.
     pub fn hold<By: crate::Holds<Of>>(gpu: &Gpu) -> Result<Self, Failure> {
-        Self::sized(gpu, By::BYTES.0)
+        Self::sized(gpu, By::BYTES.0, gpu.residency)
     }
 
-    fn sized(gpu: &Gpu, bytes: u64) -> Result<Self, Failure> {
+    /// `Of`'s buffer on `gpu`, at the size `By` holds it at, for a checkpoint's bytes: in
+    /// memory while a step runs, and the system's to page out between steps.
+    pub fn stored<By: crate::Holds<Of>>(gpu: &Gpu) -> Result<Self, Failure> {
+        Self::sized(gpu, By::BYTES.0, gpu.stored)
+    }
+
+    fn sized(gpu: &Gpu, bytes: u64, set: Residency) -> Result<Self, Failure> {
         let buffer = gpu
             .device
             .newBufferWithLength_options(
@@ -764,7 +782,7 @@ impl<Of> Buffer<Of> {
             .ok_or(Failure::Buffer)?;
         // SAFETY: `addAllocation:` of `MTLResidencySet`, sent to the set with a live buffer.
         unsafe {
-            let _: () = msg_send![gpu.residency.0.as_ptr(), addAllocation: object(&buffer)];
+            let _: () = msg_send![set.0.as_ptr(), addAllocation: object(&buffer)];
         }
         let (address, size) = (buffer.gpuAddress(), buffer.length());
         Ok(Self {
@@ -1162,7 +1180,7 @@ impl<Of: crate::Chunks> Chunked<Of> {
     /// Each of `Of`'s layers holds its rows, addressed in its chunks, none of them placed.
     pub fn hold(gpu: &Gpu) -> Result<Self, Failure> {
         let rows = Sparse::<Of>::hold(gpu)?;
-        let table = Buffer::<Of>::sized(gpu, Of::LAYERS.0 * Self::TABLE)?;
+        let table = Buffer::<Of>::sized(gpu, Of::LAYERS.0 * Self::TABLE, gpu.residency)?;
         let entries = table.buffer.contents().as_ptr().cast::<u64>();
         for at in 0..Of::LAYERS.0 {
             for chunk in 0..Self::CHUNKS {

@@ -54,7 +54,7 @@ fn pipelines<I: Inference>(gpu: &Gpu) -> Vec<Pipeline> {
 impl<I: Inference> Device<I> {
     pub fn new(file: &[u8]) -> Self {
         let mut gpu = Gpu::system().expect("a Metal 4 GPU");
-        let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
+        let mut weights = Buffer::<I::Weights>::stored::<I>(&gpu).expect("the weights' buffer");
         I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
         let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
         let answer = Buffer::<I::Answer>::hold::<I>(&gpu).expect("what a step returns");
