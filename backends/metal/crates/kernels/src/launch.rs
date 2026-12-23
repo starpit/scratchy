@@ -251,6 +251,13 @@ impl Gpu {
             self.commands.endCommandBuffer();
             return Err(Failure::Encoder);
         };
+        // The event's wait puts this step after the one before it, and does not make that
+        // one's writes seen: a step reads the state the last one stepped.
+        encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
         launch(&mut Launcher {
             encoder: &encoder,
             arguments: &self.arguments,
