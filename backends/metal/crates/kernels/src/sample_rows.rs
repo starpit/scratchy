@@ -3,9 +3,9 @@
 
 use crate::argmax::ROW_THREADS;
 
-// The greedy sample of a step with rows it does not sample. The first launch swaps the sampled
-// rows' logits to the front, in their order, one thread a column; the second takes each one's
-// largest, as `argmax` does.
+// The sample of a step with rows it does not sample, which draws none. The first launch swaps
+// the sampled rows' logits to the front, in their order, one thread a column; the second takes
+// each one's largest, as `argmax` does.
 scratchy_inference_macros::kernel! {
     argmax_sampled_rows in "sample_rows",
     symbols: {
@@ -22,7 +22,7 @@ scratchy_inference_macros::kernel! {
         sampled = read params.rows,
         num_sampled_buf = read params.count,
     },
-    requires: rows(logits) > params.rows[0],
+    requires: rows(logits) > params.rows[0] && params.which[0] == 0,
     grid: [div_ceil(cols(logits), 256), 1, 1] of [256, 1, 1],
     then in "argmax": {
         symbols: {

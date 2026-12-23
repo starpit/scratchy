@@ -7,12 +7,26 @@
 //! [`Over`] is a rung over the narrower ones, and the narrowest, a step of one row, is a
 //! [`Rung`] alone. A sequence's rows run as steps of exactly a rung's rows, the widest that
 //! fits first: no step runs a row that is not the sequence's.
+//!
+//! What a request asks of the row a step samples selects the rungs its rows run on: those
+//! whose sampled row takes its largest logit, or those that draw it ([`Draw`]). A rung's point
+//! says how many rows it draws and how much history their penalties read, so each writes
+//! what its own kernels read of the request and nothing else.
+//!
+//! The narrowest rung may be a [`Chain`]: a step of one row whose token is the one the step
+//! before it samples reads it on the device, where that step's kernels write it, so it is
+//! handed to the device while that one still runs ([`Chained`]).
 
 use anyhow::Context as _;
-use scratchy_target_metal_kernels::launch::{Buffer, Bytes, Failure, Gpu, Pipeline};
+use scratchy_core_common::SamplingParams;
+use scratchy_target_metal_kernels::launch::{Buffer, Bytes, Committed, Failure, Gpu, Pipeline};
+use scratchy_target_metal_kernels::sampling::{
+    CANDIDATES, RECORD, RECORD_KEPT, RECORD_MIN_P, RECORD_TEMPERATURE, RECORD_TOP_K, RECORD_TOP_P,
+    RECORD_UNIFORM,
+};
 use scratchy_target_metal_kernels::state::{
-    BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, SamplingFacts, SamplingHeld,
-    SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
+    BlocksFacts, BlocksHeld, KvFacts, PositionsFacts, PositionsHeld, Sampling, SamplingFacts,
+    SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{Inference, Key, Placed, Workload};
 use scratchy_target_metal_models::Kernels;
@@ -25,16 +39,80 @@ pub struct Shared<Weights, Kept> {
     pub kept: Kept,
 }
 
+/// What a request asks of a row drawn from its distribution, as the sampler's kernels read
+/// each: its temperature, the cuts of its distribution, its penalties, and the uniform of
+/// the step.
+#[derive(Clone, Copy)]
+pub struct Draw {
+    temperature: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+    repetition: f32,
+    frequency: f32,
+    presence: f32,
+    uniform: f32,
+}
+
+impl Draw {
+    /// What `params` asks, as main's host hands it to the sampler: a temperature of no less
+    /// than 1e-7, and no top-k where it states none.
+    pub(crate) fn of(params: &SamplingParams) -> Self {
+        Self {
+            temperature: params.temperature.max(1e-7) as f32,
+            top_k: params.top_k.max(0) as u32,
+            top_p: params.top_p as f32,
+            min_p: params.min_p as f32,
+            repetition: params.repetition_penalty as f32,
+            frequency: params.frequency_penalty as f32,
+            presence: params.presence_penalty as f32,
+            uniform: 0.0,
+        }
+    }
+
+    /// The same, drawn by `uniform`.
+    pub(crate) fn by(self, uniform: f32) -> Self {
+        Self { uniform, ..self }
+    }
+
+    /// Write a drawn row's record where the sampler reads it (`shaders/sampling.metal`'s
+    /// `row_state`): the words that are the host's, of a vocabulary of `vocabulary` tokens.
+    /// The most tokens the row's top-k keeps is the request's, or the most candidates the
+    /// sampler draws among, and no more than there are.
+    fn record(self, record: &mut [u32; RECORD as usize], vocabulary: u64) {
+        let most = match self.top_k {
+            0 => CANDIDATES,
+            top_k => u64::from(top_k),
+        };
+        record[RECORD_TEMPERATURE] = self.temperature.to_bits();
+        record[RECORD_TOP_K] = self.top_k;
+        record[RECORD_TOP_P] = self.top_p.to_bits();
+        record[RECORD_MIN_P] = self.min_p.to_bits();
+        record[RECORD_UNIFORM] = self.uniform.to_bits();
+        record[RECORD_KEPT] = most.min(vocabulary) as u32;
+    }
+}
+
 /// Rows of one sequence, for a step or several to run: their tokens, the first one's position
-/// in the sequence, and the pool's pages the sequence holds, in its order.
+/// in the sequence, and the pool's pages the sequence holds, in its order. Beside them, what
+/// a step that draws its sampled row reads of the request: what it asks, and the tokens its
+/// penalties count, the prompt's and those generated.
 #[derive(Clone, Copy)]
 pub struct Rows<'s> {
     pub(crate) tokens: &'s [u32],
     pub(crate) position: u32,
     pub(crate) pages: &'s [usize],
+    pub(crate) draw: Draw,
+    pub(crate) prompt: &'s [u32],
+    pub(crate) generated: &'s [u32],
 }
 
 impl<'s> Rows<'s> {
+    /// All of them but the last, and the last.
+    pub(crate) fn last(self) -> (Self, Self) {
+        self.split_at(self.tokens.len().saturating_sub(1))
+    }
+
     /// The first `rows` of them, and the rest.
     fn split_at(self, rows: usize) -> (Self, Self) {
         let (first, rest) = self.tokens.split_at(rows);
@@ -67,14 +145,23 @@ impl Sampled {
 /// A text inference over one paged sequence a step, which samples its last row: what a worker
 /// steps. It is every `Inference` that takes a step's tokens, positions, slots, pages and
 /// sampled rows as those kinds, keeps a paged KV, and returns tokens.
-pub trait Paged: Inference {
+pub trait Paged: Inference<Returns: Placed<In = <Self as Inference>::Region, Elem = u32>> {
     /// The rows of a step.
     const ROWS: usize;
     /// The size of an element of its activations.
     const ELEM: usize;
 
-    /// Write a step's values where its kernels read them: `rows`, exactly a step's.
+    /// Write a step's tokens where its kernels read them: `rows`' own, exactly a step's.
+    fn tokens(held: &mut Self::Held, rows: Rows<'_>);
+
+    /// Write what the host states of a step beside its tokens where its kernels read it:
+    /// `rows`, exactly a step's.
     fn write(held: &mut Self::Held, rows: Rows<'_>);
+
+    /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
+    /// what a step of `From` samples, the next step of this reads where it was written. It
+    /// builds only where what `From` returns is a step's tokens of this: a row each.
+    fn feed<From: Paged>(held: &mut Self::Held, from: &Buffer<From::Region>);
 
     /// The token the step sampled, read where the kernels left it.
     fn sampled(region: &Buffer<Self::Region>) -> Sampled;
@@ -94,19 +181,31 @@ where
     const ROWS: usize = <I::Point as Workload>::TOKENS as usize;
     const ELEM: usize = size_of::<<I::Woven as KvFacts>::Act>();
 
-    /// What reaches the device from the host each step, copied: a token, a position and a
-    /// slot for each row (12 bytes a row), the sequence's pages (4 bytes a page it holds), its
-    /// rows used (4 bytes), and the sampled row and the count of them (8 bytes).
+    /// A step's tokens reach the device from the host copied, 4 bytes a row: but for a step
+    /// of a chain after its first, whose token is the device's already.
+    fn tokens(held: &mut Self::Held, rows: Rows<'_>) {
+        (AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()).copy_from_slice(rows.tokens);
+    }
+
+    /// What else reaches the device from the host each step, copied: a position and a slot
+    /// for each row (8 bytes a row), the sequence's pages (4 bytes a page it holds), its
+    /// rows used (4 bytes), and the sampled row and the count of them (8 bytes). At a point
+    /// that draws its sampled row, also which row that is, its record and its penalties (80
+    /// bytes), and at one whose penalties read a history, the prompt's ids and those
+    /// generated (8 bytes a token of history the point holds).
     fn write(held: &mut Self::Held, rows: Rows<'_>) {
         const {
             assert!(
                 <I::Point as Workload>::SEQUENCES == 1,
                 "the worker steps one sequence a step"
-            )
+            );
+            assert!(
+                <I::Point as Workload>::DRAWN <= 1,
+                "a step draws no row but the one it samples"
+            );
         };
         let page_rows = <I::Point as Workload>::PAGE_ROWS as u32;
         let step = Self::ROWS as u32;
-        (AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()).copy_from_slice(rows.tokens);
         let at = (rows.position..).take(Self::ROWS);
         let positions = AsMut::<PositionsHeld<I::Woven>>::as_mut(held).write_at_rows();
         for (row, at) in positions.iter_mut().zip(at.clone()) {
@@ -124,6 +223,31 @@ where
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
         sampling.write_rows_indices()[0] = step - 1;
         sampling.write_count_rows()[0] = 1;
+        // What the drawn row's kernels read of the request: the row is the one sampled, the
+        // first. A point that draws none holds no entry of these, so nothing is written.
+        let vocabulary = <Sampling<I::Woven>>::VOCABULARY;
+        sampling.write_which_indices().fill(0);
+        let (records, _) = sampling.write_row_state().as_chunks_mut();
+        for record in records {
+            rows.draw.record(record, vocabulary);
+        }
+        sampling.write_repetition_rows().fill(rows.draw.repetition);
+        sampling.write_frequency_rows().fill(rows.draw.frequency);
+        sampling.write_presence_rows().fill(rows.draw.presence);
+        // A history ends in ids one past the vocabulary's last, which count for no token.
+        let pad = std::iter::repeat(vocabulary as i32);
+        let prompt = rows.prompt.iter().map(|id| *id as i32).chain(pad.clone());
+        for (held, id) in sampling.write_prompt_ids().iter_mut().zip(prompt) {
+            *held = id;
+        }
+        let generated = rows.generated.iter().map(|id| *id as i32).chain(pad);
+        for (held, id) in sampling.write_generated_ids().iter_mut().zip(generated) {
+            *held = id;
+        }
+    }
+
+    fn feed<From: Paged>(held: &mut Self::Held, from: &Buffer<From::Region>) {
+        *AsMut::<TokensHeld<I::Woven>>::as_mut(held) = TokensHeld::fed::<From::Returns>(from);
     }
 
     fn sampled(region: &Buffer<Self::Region>) -> Sampled {
@@ -139,33 +263,40 @@ pub struct Rung<I: Inference> {
     pipelines: Vec<Pipeline>,
 }
 
-impl<I: Paged> Rung<I> {
-    /// Hold the rung on `gpu`. Each kernel's pipeline is built once, from what the build
-    /// baked for it: `built` is those built so far, which the rungs of a model share.
-    fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
-        let region = Buffer::<I::Region>::hold::<I>(gpu)?;
-        let held = I::hold(gpu)?;
-        let mut pipelines = Vec::new();
-        for (body, libraries) in I::LAUNCHES.iter().zip(I::built::<Kernels>()) {
-            for ((runs, key), library) in body.iter().zip(libraries) {
-                if !runs {
-                    continue;
-                }
-                let pipeline = match built.iter().find(|(seen, _)| seen == key) {
-                    Some((_, pipeline)) => pipeline.clone(),
-                    None => {
-                        let pipeline = gpu.built(*library, key)?;
-                        built.push((*key, pipeline.clone()));
-                        pipeline
-                    }
-                };
-                pipelines.push(pipeline);
+/// The pipeline of each launch of a step of `I` that runs, in order. Each kernel's is built
+/// once, from what the build baked for it: `built` is those built so far, which the rungs of
+/// a model share.
+fn pipelines<I: Paged>(
+    gpu: &Gpu,
+    built: &mut Vec<(Key, Pipeline)>,
+) -> Result<Vec<Pipeline>, Failure> {
+    let mut pipelines = Vec::new();
+    for (body, libraries) in I::LAUNCHES.iter().zip(I::built::<Kernels>()) {
+        for ((runs, key), library) in body.iter().zip(libraries) {
+            if !runs {
+                continue;
             }
+            let pipeline = match built.iter().find(|(seen, _)| seen == key) {
+                Some((_, pipeline)) => pipeline.clone(),
+                None => {
+                    let pipeline = gpu.built(*library, key)?;
+                    built.push((*key, pipeline.clone()));
+                    pipeline
+                }
+            };
+            pipelines.push(pipeline);
         }
+    }
+    Ok(pipelines)
+}
+
+impl<I: Paged> Rung<I> {
+    /// Hold the rung on `gpu`, its pipelines among those `built` so far.
+    fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
         Ok(Self {
-            region,
-            held,
-            pipelines,
+            region: Buffer::<I::Region>::hold::<I>(gpu)?,
+            held: I::hold(gpu)?,
+            pipelines: pipelines::<I>(gpu, built)?,
         })
     }
 
@@ -175,11 +306,159 @@ impl<I: Paged> Rung<I> {
         on: &mut Shared<I::Weights, I::Kept>,
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
+        I::tokens(&mut self.held, rows);
         I::write(&mut self.held, rows);
         let Shared { gpu, weights, kept } = on;
         let (pipelines, region, held) = (&self.pipelines, &mut self.region, &self.held);
         gpu.step(|launcher| I::step(launcher, pipelines, region, weights, kept, held))?;
         Ok(I::sampled(&self.region))
+    }
+}
+
+/// One of a chain's two sets: a region, the buffers of a step's values, and the step last
+/// handed to the device on them.
+struct Set<I: Inference> {
+    region: Buffer<I::Region>,
+    held: I::Held,
+    last: Committed,
+}
+
+/// The narrowest rung, held twice: a step of one row on one set reads its token where a step
+/// on the other writes the one it samples. So the step after one still running is handed to
+/// the device without the host reading that one's token, and the device runs one after the
+/// other with nothing between them.
+///
+/// It is held only at a point whose step is one row of one sequence: what a step returns is
+/// then exactly the next one's tokens, and at any other point this does not build
+/// (`TokensHeld::fed`).
+pub struct Chain<I: Inference> {
+    sets: [Set<I>; 2],
+    pipelines: Vec<Pipeline>,
+}
+
+/// A step of a chain handed to the device: the set it runs on, and the step. Landing it
+/// ([`Chained::land`]) is the one way to its token, and spends it.
+pub struct Flight<I> {
+    step: Committed,
+    set: usize,
+    of: std::marker::PhantomData<fn() -> I>,
+}
+
+impl<I: Paged> Chain<I> {
+    /// Hold the chain on `gpu`, its pipelines among those `built` so far: two sets, each
+    /// one's tokens held where the other's kernels write the token they sample.
+    fn hold_on(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
+        let set = || -> Result<Set<I>, Failure> {
+            Ok(Set {
+                region: Buffer::<I::Region>::hold::<I>(gpu)?,
+                held: I::hold(gpu)?,
+                last: Committed::NONE,
+            })
+        };
+        let [mut first, mut second] = [set()?, set()?];
+        I::feed::<I>(&mut first.held, &second.region);
+        I::feed::<I>(&mut second.held, &first.region);
+        Ok(Self {
+            sets: [first, second],
+            pipelines: pipelines::<I>(gpu, built)?,
+        })
+    }
+
+    /// Hand the device a step on the set `at`, whose values are written.
+    fn commit(
+        &mut self,
+        on: &mut Shared<I::Weights, I::Kept>,
+        at: usize,
+    ) -> Result<Flight<I>, Failure> {
+        let Shared { gpu, weights, kept } = on;
+        let set = &mut self.sets[at];
+        let (pipelines, region, held) = (&self.pipelines, &mut set.region, &set.held);
+        set.last =
+            gpu.commit(|launcher| I::step(launcher, pipelines, region, weights, kept, held))?;
+        Ok(Flight {
+            step: set.last,
+            set: at,
+            of: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Rungs whose narrowest is a [`Chain`]: a step of one row is handed to the device and not
+/// waited for, and the step after it reads its token on the device.
+pub trait Chained: Rungs {
+    /// A step of one row the device was handed.
+    type Flight;
+
+    /// Hand the device a step of `rows`, exactly one, whose token is the host's. The token
+    /// is written where the chain's other set writes the ones it samples, so the device has
+    /// finished every step of the chain before it is.
+    fn start(
+        &mut self,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        rows: Rows<'_>,
+    ) -> Result<Self::Flight, Failure>;
+
+    /// Hand the device the step after `after`, of `rows`, exactly one: its token is the one
+    /// `after` samples, read where `after` writes it, and `rows`' own is not read.
+    fn follow(
+        &mut self,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        after: &Self::Flight,
+        rows: Rows<'_>,
+    ) -> Result<Self::Flight, Failure>;
+
+    /// Whether the device has finished the step, without waiting for it.
+    fn landed(on: &Shared<Self::Weights, Self::Kept>, flight: &Self::Flight) -> bool;
+
+    /// The token the step sampled, once the device has finished it.
+    fn land(
+        &mut self,
+        on: &Shared<Self::Weights, Self::Kept>,
+        flight: Self::Flight,
+    ) -> Result<Sampled, Failure>;
+}
+
+impl<I: Paged> Chained for Chain<I> {
+    type Flight = Flight<I>;
+
+    fn start(
+        &mut self,
+        on: &mut Shared<I::Weights, I::Kept>,
+        rows: Rows<'_>,
+    ) -> Result<Flight<I>, Failure> {
+        for set in &self.sets {
+            on.gpu.finish(set.last)?;
+        }
+        let [first, _] = &mut self.sets;
+        I::tokens(&mut first.held, rows);
+        I::write(&mut first.held, rows);
+        self.commit(on, 0)
+    }
+
+    fn follow(
+        &mut self,
+        on: &mut Shared<I::Weights, I::Kept>,
+        after: &Flight<I>,
+        rows: Rows<'_>,
+    ) -> Result<Flight<I>, Failure> {
+        // The set `after` does not run on: its tokens are where `after` writes its own.
+        let at = 1 - after.set;
+        on.gpu.finish(self.sets[at].last)?;
+        I::write(&mut self.sets[at].held, rows);
+        self.commit(on, at)
+    }
+
+    fn landed(on: &Shared<I::Weights, I::Kept>, flight: &Flight<I>) -> bool {
+        on.gpu.finished(flight.step)
+    }
+
+    fn land(
+        &mut self,
+        on: &Shared<I::Weights, I::Kept>,
+        flight: Flight<I>,
+    ) -> Result<Sampled, Failure> {
+        on.gpu.finish(flight.step)?;
+        Ok(I::sampled(&self.sets[flight.set].region))
     }
 }
 
@@ -194,7 +473,9 @@ pub trait Rungs: Sized {
     const WIDEST: usize;
     /// The size of what is kept: the pool's.
     const KEPT: Bytes;
-    /// The pool's pages, the rows of a page, and the rows a sequence may hold.
+    /// The sequences the pool holds, its pages, the rows of a page, and the rows a sequence
+    /// may hold.
+    const SEQUENCES: usize;
     const PAGES: usize;
     const PAGE_ROWS: usize;
     const SEQUENCE_ROWS: usize;
@@ -229,6 +510,7 @@ impl<I: Paged> Rungs for Rung<I> {
 
     const WIDEST: usize = I::ROWS;
     const KEPT: Bytes = I::KEPT;
+    const SEQUENCES: usize = <I::Point as Workload>::SEQUENCES as usize;
     const PAGES: usize =
         (<I::Point as Workload>::SEQUENCES * <I::Point as Workload>::SEQUENCE_PAGES) as usize;
     const PAGE_ROWS: usize = <I::Point as Workload>::PAGE_ROWS as usize;
@@ -270,6 +552,53 @@ impl<I: Paged> Rungs for Rung<I> {
     }
 }
 
+/// A chain is the narrowest rung: a step of one row, so any count of rows is run exactly.
+impl<I: Paged> Rungs for Chain<I> {
+    type Weights = I::Weights;
+    type Kept = I::Kept;
+
+    const WIDEST: usize = I::ROWS;
+    const KEPT: Bytes = I::KEPT;
+    const SEQUENCES: usize = <Rung<I> as Rungs>::SEQUENCES;
+    const PAGES: usize = <Rung<I> as Rungs>::PAGES;
+    const PAGE_ROWS: usize = <Rung<I> as Rungs>::PAGE_ROWS;
+    const SEQUENCE_ROWS: usize = <Rung<I> as Rungs>::SEQUENCE_ROWS;
+    const ELEM: usize = I::ELEM;
+
+    fn is(config: &serde_json::Value) -> bool {
+        I::is(config)
+    }
+
+    fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>> {
+        <Rung<I> as Rungs>::load(gpu, files)
+    }
+
+    fn keep(gpu: &Gpu) -> Result<Self::Kept, Failure> {
+        I::keep(gpu)
+    }
+
+    fn hold(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure> {
+        Self::hold_on(gpu, built)
+    }
+
+    /// Each row is a step the device is handed and waited for.
+    fn run(
+        &mut self,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        mut rows: Rows<'_>,
+    ) -> Result<Option<Sampled>, Failure> {
+        const { assert!(I::ROWS == 1, "the narrowest rung is a step of one row") };
+        let mut sampled = None;
+        while !rows.tokens.is_empty() {
+            let (step, rest) = rows.split_at(I::ROWS);
+            let flight = self.start(on, step)?;
+            sampled = Some(self.land(on, flight)?);
+            rows = rest;
+        }
+        Ok(sampled)
+    }
+}
+
 /// A rung over the narrower ones of the same model: it runs the rows it takes whole steps of,
 /// and they run the rest.
 pub struct Over<I: Inference, Below> {
@@ -287,6 +616,7 @@ where
 
     const WIDEST: usize = I::ROWS;
     const KEPT: Bytes = Below::KEPT;
+    const SEQUENCES: usize = Below::SEQUENCES;
     const PAGES: usize = Below::PAGES;
     const PAGE_ROWS: usize = Below::PAGE_ROWS;
     const SEQUENCE_ROWS: usize = Below::SEQUENCE_ROWS;
@@ -329,5 +659,222 @@ where
             wide = later;
         }
         Ok(self.below.run(on, rest)?.or(sampled))
+    }
+}
+
+/// A rung over a chain is chained as the chain is: a step of one row is the narrowest's.
+impl<I, Below> Chained for Over<I, Below>
+where
+    I: Paged,
+    Below: Chained<Weights = I::Weights, Kept = I::Kept>,
+{
+    type Flight = Below::Flight;
+
+    fn start(
+        &mut self,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        rows: Rows<'_>,
+    ) -> Result<Self::Flight, Failure> {
+        self.below.start(on, rows)
+    }
+
+    fn follow(
+        &mut self,
+        on: &mut Shared<Self::Weights, Self::Kept>,
+        after: &Self::Flight,
+        rows: Rows<'_>,
+    ) -> Result<Self::Flight, Failure> {
+        self.below.follow(on, after, rows)
+    }
+
+    fn landed(on: &Shared<Self::Weights, Self::Kept>, flight: &Self::Flight) -> bool {
+        Below::landed(on, flight)
+    }
+
+    fn land(
+        &mut self,
+        on: &Shared<Self::Weights, Self::Kept>,
+        flight: Self::Flight,
+    ) -> Result<Sampled, Failure> {
+        self.below.land(on, flight)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A chain's steps on the device, at the scope the build names
+    //! (`--features scratchy-models/smollm2-135m`). They need a Metal 4 GPU and the checkpoint
+    //! in the local Hub cache (`scr model pull`).
+
+    use scratchy_target_metal_models::chat::Chat;
+
+    use super::*;
+    use crate::counted::allocations;
+
+    const REPO: &str = "HuggingFaceTB/SmolLM2-135M-Instruct";
+    /// The token the steps start from, and one no step is handed by the device.
+    const FIRST: u32 = 26843;
+    const OTHER: u32 = 1;
+    const STEPS: u32 = 8;
+
+    /// The checkpoint's directory in the local Hub cache.
+    fn cached() -> std::path::PathBuf {
+        let root = hf_hub_downloader::cache::default_root();
+        let config = hf_hub_downloader::cache::cached_path(&root, REPO, "main", "config.json")
+            .unwrap_or_else(|| panic!("{REPO}: not in the local Hub cache (`scr model pull`)"));
+        config.parent().expect("a file's directory").to_path_buf()
+    }
+
+    /// One row at `position` of a sequence on the pool's first page, sampled by its largest
+    /// logit.
+    fn row<'s>(token: &'s [u32], position: u32, pages: &'s [usize]) -> Rows<'s> {
+        Rows {
+            tokens: token,
+            position,
+            pages,
+            draw: Draw::of(&Default::default()),
+            prompt: &[],
+            generated: &[],
+        }
+    }
+
+    /// The tokens `STEPS` steps sample from `FIRST`, each waited for: the step at each
+    /// position after the first is handed `token(sampled)` of the one before it, and each
+    /// one's row is drawn as `draw` asks, where its point draws it.
+    fn waited<I: Paged>(
+        chain: &mut Chain<I>,
+        on: &mut Shared<I::Weights, I::Kept>,
+        draw: Draw,
+        token: impl Fn(u32) -> u32,
+    ) -> Vec<u32> {
+        let (mut sampled, mut next) = (Vec::new(), FIRST);
+        for position in 0..STEPS {
+            let handed = [next];
+            let rows = Rows {
+                draw,
+                ..row(&handed, position, &[0])
+            };
+            let ran = chain.run(on, rows);
+            let id = ran.expect("a step").expect("its token").id();
+            sampled.push(id);
+            next = token(id);
+        }
+        sampled
+    }
+
+    fn a_chain_samples_what_waited_steps_do<I: Paged>(mut gpu: Gpu, files: &[&[u8]]) {
+        let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
+        let kept = I::keep(&gpu).expect("the pool");
+        let mut chain = Chain::<I>::hold(&gpu, &mut Vec::new()).expect("the chain");
+        gpu.wire(&weights);
+        let mut on = Shared { gpu, weights, kept };
+
+        // Each step waited for, its token the one before it sampled, written by the host.
+        let asks = Draw::of(&Default::default());
+        let each = waited(&mut chain, &mut on, asks, |sampled| sampled);
+        // A step handed `OTHER` where its token goes samples otherwise: what a step is
+        // handed is what it reads.
+        let other = waited(&mut chain, &mut on, asks, |_| OTHER);
+        assert_ne!(other[1..], each[1..]);
+
+        // The same steps, each handed to the device while the one before it may still run.
+        // Its row states `OTHER`, which it does not read: its token is the one the step
+        // before it wrote, where that step wrote it.
+        let mut ahead = (chain.start(&mut on, row(&[FIRST], 0, &[0]))).expect("the first step");
+        let mut chained = [0; STEPS as usize];
+        let (ahead, allocated) = allocations(|| {
+            for position in 1..STEPS {
+                let next = chain.follow(&mut on, &ahead, row(&[OTHER], position, &[0]));
+                chained[position as usize - 1] = chain.land(&on, ahead).expect("its token").id();
+                ahead = next.expect("the step after it");
+            }
+            ahead
+        });
+        chained[STEPS as usize - 1] = chain.land(&on, ahead).expect("the last token").id();
+        assert_eq!(chained[..], each[..]);
+        // Handing the device a step and reading the token of the one before it allocate
+        // nothing in a build that serves. Under debug assertions objc2 checks each message it
+        // sends against the method's encoding, which it allocates to parse: that build's
+        // count is objc2's.
+        assert!(
+            cfg!(debug_assertions) || allocated == 0,
+            "{allocated} allocations in {} steps",
+            STEPS - 1
+        );
+    }
+
+    /// A row is drawn as its request asks, by the record the worker writes of it: among its
+    /// one largest it is its largest, wherever its uniform falls, and among all of its
+    /// distribution where its uniform falls is which it is.
+    fn a_row_is_drawn_as_its_request_asks<I, Drawn>(mut gpu: Gpu, files: &[&[u8]])
+    where
+        I: Paged,
+        Drawn: Paged<Weights = I::Weights, Kept = I::Kept>,
+    {
+        let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
+        let kept = I::keep(&gpu).expect("the pool");
+        let mut built = Vec::new();
+        let mut largest = Chain::<I>::hold(&gpu, &mut built).expect("the chain");
+        let mut drawing = Chain::<Drawn>::hold(&gpu, &mut built).expect("the chain that draws");
+        gpu.wire(&weights);
+        let mut on = Shared { gpu, weights, kept };
+
+        let all = SamplingParams::default();
+        let one = SamplingParams {
+            top_k: 1,
+            ..SamplingParams::default()
+        };
+        let each = waited(&mut largest, &mut on, Draw::of(&all), |sampled| sampled);
+        for uniform in [0.1, 0.9] {
+            let asks = Draw::of(&one).by(uniform);
+            let drawn = waited(&mut drawing, &mut on, asks, |sampled| sampled);
+            assert_eq!(drawn, each, "among its one largest, at {uniform}");
+        }
+        let [low, high] = [0.1, 0.9].map(|uniform| {
+            let asks = Draw::of(&all).by(uniform);
+            waited(&mut drawing, &mut on, asks, |sampled| sampled)
+        });
+        assert_ne!(low, high, "among all of its distribution");
+    }
+
+    #[test]
+    fn a_step_reads_its_token_where_the_step_before_wrote_it() {
+        let dir = cached();
+        let config = std::fs::read(dir.join("config.json")).expect("the config");
+        let config: serde_json::Value = serde_json::from_slice(&config).expect("JSON");
+        let gpu = Gpu::system().expect("a Metal 4 GPU");
+        macro_rules! at {
+            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
+                type I = Chat<$c, $q, $narrowest, $d>;
+                if gpu.is::<$d>() && <I as Inference>::is(&config) {
+                    let files = crate::factory::files(&dir).expect("the checkpoint's files");
+                    let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
+                    return a_chain_samples_what_waited_steps_do::<I>(gpu, &files);
+                }
+            }};
+        }
+        scratchy_target_metal_models::instances!(ladders at);
+        panic!("the build names no instantiation of {REPO} on this chip");
+    }
+
+    #[test]
+    fn a_request_that_asks_for_its_one_largest_is_drawn_it() {
+        let dir = cached();
+        let config = std::fs::read(dir.join("config.json")).expect("the config");
+        let config: serde_json::Value = serde_json::from_slice(&config).expect("JSON");
+        let gpu = Gpu::system().expect("a Metal 4 GPU");
+        macro_rules! at {
+            ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*; $drawn:ty; $penalized:ty) => {{
+                type I = Chat<$c, $q, $narrowest, $d>;
+                type Drawn = Chat<$c, $q, $drawn, $d>;
+                if gpu.is::<$d>() && <I as Inference>::is(&config) {
+                    let files = crate::factory::files(&dir).expect("the checkpoint's files");
+                    let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
+                    return a_row_is_drawn_as_its_request_asks::<I, Drawn>(gpu, &files);
+                }
+            }};
+        }
+        scratchy_target_metal_models::instances!(ladders at);
+        panic!("the build names no instantiation of {REPO} on this chip");
     }
 }

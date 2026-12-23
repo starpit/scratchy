@@ -14,17 +14,18 @@ use scratchy_target_metal_kernels::launch::Gpu;
 use scratchy_target_metal_kernels::{Step, Workload};
 use scratchy_target_metal_models::chat::Chat;
 
-use crate::rungs::{Over, Rung, Rungs, Shared};
+use crate::rungs::{Chain, Chained, Over, Rung, Rungs, Shared};
 use crate::worker::GpuWorker;
 
 /// The Metal backend's factory: the one this binary serves through.
 pub struct MetalWorkerFactory;
 
 /// The rungs of the model `C` stored as `Q` on the chip `D`: the rung at each point, ascending,
-/// as the list a worker steps, widest first.
+/// as the list a worker steps, widest first. The narrowest is a `Rung`, or a `Chain`, whose
+/// step is handed to the device and not waited for.
 macro_rules! rungs {
-    ($c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*) => {
-        rungs!(@over [Rung<Chat<$c, $q, $narrowest, $d>>] $c, $q, $d; $($wider),*)
+    ($held:ident, $c:ty, $q:ty, $d:ty; $narrowest:ty $(, $wider:ty)*) => {
+        rungs!(@over [$held<Chat<$c, $q, $narrowest, $d>>] $c, $q, $d; $($wider),*)
     };
     (@over [$below:ty] $c:ty, $q:ty, $d:ty; ) => { $below };
     (@over [$below:ty] $c:ty, $q:ty, $d:ty; $next:ty $(, $wider:ty)*) => {
@@ -33,7 +34,7 @@ macro_rules! rungs {
 }
 
 /// The checkpoint's files, each mapped: its shards as its index lists them, or its one file.
-fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
+pub(crate) fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
     let index = dir.join("model.safetensors.index.json");
     let names = match index.is_file() {
         true => SafeTensorsIndex::from_file(&index)?.shard_files(),
@@ -52,17 +53,30 @@ fn files(dir: &Path) -> anyhow::Result<Vec<memmap2::Mmap>> {
         .collect()
 }
 
-/// The worker of the rungs `R`, the model on this chip: the weights loaded from `files`, the
-/// pool and every rung held, and every buffer wired.
-fn serve<R>(gpu: Gpu, files: &[&[u8]], block: KvBlockTokens) -> anyhow::Result<GpuWorker<R>>
+/// The worker of the rungs `R`, the model on this chip, and of those that draw the row a
+/// request emits, with and without penalties: the weights loaded from `files`, the pool and
+/// every rung held, and every buffer wired. The rungs are one model's: they read the one
+/// buffer of weights and step the one pool.
+fn serve<R, Drawn, Penalized>(
+    mut gpu: Gpu,
+    files: &[&[u8]],
+    block: KvBlockTokens,
+) -> anyhow::Result<GpuWorker<R, Drawn, Penalized>>
 where
-    R: Rungs,
+    R: Chained,
+    Drawn: Chained<Weights = R::Weights, Kept = R::Kept>,
+    Penalized: Rungs<Weights = R::Weights, Kept = R::Kept>,
 {
     let weights = R::load(&gpu, files)?;
     let kept = R::keep(&gpu).context("holding the pool")?;
-    let rungs = R::hold(&gpu, &mut Vec::new()).context("holding the rungs")?;
+    let mut built = Vec::new();
+    let rungs = R::hold(&gpu, &mut built).context("holding the rungs")?;
+    let drawn = Drawn::hold(&gpu, &mut built).context("holding the rungs that draw")?;
+    let penalized = (Penalized::hold(&gpu, &mut built))
+        .context("holding the rungs that draw under penalties")?;
     gpu.wire(&weights);
-    Ok(GpuWorker::new(Shared { gpu, weights, kept }, rungs, block))
+    let on = Shared { gpu, weights, kept };
+    Ok(GpuWorker::new(on, (rungs, drawn, penalized), block))
 }
 
 impl WorkerFactory for MetalWorkerFactory {
@@ -82,12 +96,15 @@ impl WorkerFactory for MetalWorkerFactory {
         .with_context(|| format!("parsing {}", path.display()))?;
         let gpu = Gpu::system().context("no Metal 4")?;
         macro_rules! serve {
-            ($c:ty, $q:ty, $d:ty; $($point:ty),*) => {{
-                type Model = rungs!($c, $q, $d; $($point),*);
+            ($c:ty, $q:ty, $d:ty; $($point:ty),*; $drawn:ty; $penalized:ty) => {{
+                type Model = rungs!(Chain, $c, $q, $d; $($point),*);
+                type Drawn = rungs!(Chain, $c, $q, $d; $drawn);
+                type Penalized = rungs!(Rung, $c, $q, $d; $penalized);
                 if gpu.is::<$d>() && <Model as Rungs>::is(&written) {
                     let files = files(&dir)?;
                     let files: Vec<&[u8]> = files.iter().map(|file| &file[..]).collect();
-                    let worker = serve::<Model>(gpu, &files, config.block_size)?;
+                    let worker =
+                        serve::<Model, Drawn, Penalized>(gpu, &files, config.block_size)?;
                     return Ok((Box::new(worker), stated, Some(dir), <Model as Rungs>::ELEM));
                 }
             }};
@@ -99,15 +116,16 @@ impl WorkerFactory for MetalWorkerFactory {
 
     /// A block is a page of the pool, the same at every point of Metal's workload.
     fn required_block_size(&self) -> Option<KvBlockTokens> {
-        KvBlockTokens::new(<Step<1, 1, 1> as Workload>::PAGE_ROWS as usize)
+        KvBlockTokens::new(<Step<1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize)
     }
 
-    /// A step's output ends in the argmax of its sampled row: greedy decoding, of as many
-    /// completions as a request asks for.
+    /// A step's output ends in the sample of its sampled row: its largest logit, or a draw
+    /// from its distribution, cut and penalized as the request asks, of as many completions
+    /// as it asks for.
     fn served(&self) -> Served {
         Served {
-            sampling: false,
-            penalties: false,
+            sampling: true,
+            penalties: true,
             completions: true,
             logprobs: false,
             logit_transforms: false,

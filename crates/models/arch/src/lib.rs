@@ -41,12 +41,33 @@ pub mod state {
     }
 
     // Which rows of the step are sampled, one a sequence and in order, and how many: each
-    // sequence's last row.
+    // sequence's last row. A sampled row takes its largest logit, but for `drawn` of them, which
+    // are drawn from their distributions. Of each of those:
+    // - `which` sampled row it is;
+    // - its `temperature`;
+    // - the cuts of its distribution: the most tokens kept (`top_k`, none where zero), the
+    //   mass kept (`top_p`), and the least a kept token has of the largest's (`min_p`);
+    // - its `draw`, a uniform in [0, 1);
+    // - its penalties, the `repetition`, the `frequency` and the `presence`, and the `history`
+    //   tokens of its sequence they read: the `prompt`'s and those `generated`, each row of
+    //   ids ending in ids one past the vocabulary's last.
     scratchy_inference_macros::state! {
         Sampling: Step {
+            vocabulary: vocab_size,
             parts: {
                 rows: [sequences],
                 count: [1],
+                which: [drawn],
+                temperature: [drawn],
+                top_k: [drawn],
+                top_p: [drawn],
+                min_p: [drawn],
+                draw: [drawn],
+                repetition: [drawn],
+                frequency: [drawn],
+                presence: [drawn],
+                prompt: [drawn, history],
+                generated: [drawn, history],
             },
         }
     }

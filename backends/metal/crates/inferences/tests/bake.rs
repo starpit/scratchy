@@ -9,7 +9,8 @@ use scratchy_target_metal_inferences::chat::Chat;
 use scratchy_target_metal_kernels::bake::bake;
 use scratchy_target_metal_kernels::{AppleGpu, Key, Step};
 
-type At<const TOKENS: u64> = Chat<Smollm2_135m, Dense, Step<TOKENS, 1, 128>, AppleGpu<17, false>>;
+type At<const TOKENS: u64> =
+    Chat<Smollm2_135m, Dense, Step<TOKENS, 1, 128, 0, 0>, AppleGpu<17, false>>;
 
 /// The distinct kernels of the launches that run at a step.
 fn compiled<const TOKENS: u64>() -> Vec<Key> {

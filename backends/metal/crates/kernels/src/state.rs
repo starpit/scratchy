@@ -78,6 +78,90 @@
 //! }
 //! let _ = step as fn(_) -> _;
 //! ```
+//!
+//! What one inference returns is what the next takes, read where the kernels wrote it: a
+//! step's tokens are held at the place of a value of their element and their size, in the
+//! region of the inference that returns it.
+//!
+//! ```no_run
+//! use scratchy_target_metal_kernels::launch::{Buffer, Bytes};
+//! use scratchy_target_metal_kernels::state::{TokensFacts, TokensHeld};
+//! use scratchy_target_metal_kernels::{Cols, Placed, Rows, Value};
+//! struct At;
+//! impl TokensFacts for At {
+//!     const TOKENS: u64 = 1;
+//! }
+//! struct Region;
+//! struct Sampled;
+//! impl Value for Sampled {
+//!     type Elem = u32;
+//!     const ROWS: Rows = Rows::new(1);
+//!     const COLS: Cols = Cols::new(1);
+//! }
+//! impl Placed for Sampled {
+//!     type In = Region;
+//!     const AT: Bytes = Bytes::new(64);
+//! }
+//! fn next(from: &Buffer<Region>) -> TokensHeld<At> {
+//!     TokensHeld::fed::<Sampled>(from)
+//! }
+//! let _ = next as fn(_) -> _;
+//! ```
+//!
+//! A value of another size is not the next one's tokens: a step of two rows is not fed the
+//! one token a step returns.
+//!
+//! ```compile_fail,E0080
+//! use scratchy_target_metal_kernels::launch::{Buffer, Bytes};
+//! use scratchy_target_metal_kernels::state::{TokensFacts, TokensHeld};
+//! use scratchy_target_metal_kernels::{Cols, Placed, Rows, Value};
+//! struct At;
+//! impl TokensFacts for At {
+//!     const TOKENS: u64 = 2;
+//! }
+//! struct Region;
+//! struct Sampled;
+//! impl Value for Sampled {
+//!     type Elem = u32;
+//!     const ROWS: Rows = Rows::new(1);
+//!     const COLS: Cols = Cols::new(1);
+//! }
+//! impl Placed for Sampled {
+//!     type In = Region;
+//!     const AT: Bytes = Bytes::new(64);
+//! }
+//! fn next(from: &Buffer<Region>) -> TokensHeld<At> {
+//!     TokensHeld::fed::<Sampled>(from)
+//! }
+//! let _ = next as fn(_) -> _;
+//! ```
+//!
+//! Nor is a value of another element: a row of logits is no step's tokens.
+//!
+//! ```compile_fail,E0271
+//! use scratchy_target_metal_kernels::launch::{Buffer, Bytes};
+//! use scratchy_target_metal_kernels::state::{TokensFacts, TokensHeld};
+//! use scratchy_target_metal_kernels::{Cols, Placed, Rows, Value};
+//! struct At;
+//! impl TokensFacts for At {
+//!     const TOKENS: u64 = 1;
+//! }
+//! struct Region;
+//! struct Logits;
+//! impl Value for Logits {
+//!     type Elem = f32;
+//!     const ROWS: Rows = Rows::new(1);
+//!     const COLS: Cols = Cols::new(1);
+//! }
+//! impl Placed for Logits {
+//!     type In = Region;
+//!     const AT: Bytes = Bytes::new(64);
+//! }
+//! fn next(from: &Buffer<Region>) -> TokensHeld<At> {
+//!     TokensHeld::fed::<Logits>(from)
+//! }
+//! let _ = next as fn(_) -> _;
+//! ```
 
 /// The int8 KV codec's numbers (`scratchy_layers::kv_int8`, every target's), as the kernels of
 /// `shaders/kv_int8.h` read them: the sign hash's seed, its two rounds' shift and multiplier and
@@ -209,11 +293,28 @@ scratchy_inference_macros::state! {
     }
 }
 
-// The sampled rows, each as its row of the step, and their count.
+// The sampled rows, each as its row of the step, and their count. Then the drawn ones as
+// `shaders/sampling.metal` reads them: which sampled row each is; a record of
+// `sampling::RECORD` words a row, which the host writes its temperature, its cuts and its draw
+// in and the kernels the rest; each penalty; and each history, a row of ids. What the
+// sampler reads of the point, its `consts`, is the point's: no step writes it. How often a
+// penalized row's history holds each token is the kernels' own to count, in `seen`: the
+// thread that reads a count clears it, so it is zero from step to step, as Metal makes it.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Sampling {
         rows: { host indices: [sequences] of u32 },
         count: { host rows: [1] of u32 },
+        which: { host indices: [drawn] of u32 },
+        row = temperature + top_k + top_p + min_p + draw: {
+            host state: [drawn, crate::sampling::RECORD] of u32,
+        },
+        repetition: { host rows: [drawn] of f32 },
+        frequency: { host rows: [drawn] of f32 },
+        presence: { host rows: [drawn] of f32 },
+        prompt: { host ids: [drawn, history] of i32 },
+        generated: { host ids: [drawn, history] of i32 },
+        fixed consts: [4] of u32 = crate::sampling::consts(at, drawn, history),
+        own seen: [crate::sampling::penalized(drawn, history), vocab_size] of u32,
     }
 }
 
@@ -255,7 +356,7 @@ mod tests {
     #[test]
     fn the_host_writes_a_steps_values_where_they_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
-        let mut blocks = BlocksHeld::<At<Step<8, 2, 128>>>::hold(&gpu).expect("the blocks");
+        let mut blocks = BlocksHeld::<At<Step<8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(blocks.write_used_rows().len(), 2);
         assert_eq!(blocks.write_pages_table().len(), 2 * 128);
         assert_eq!(blocks.write_spans_ids().len(), 128 * 16);
@@ -271,11 +372,11 @@ mod tests {
     #[test]
     fn a_steps_bounds_are_placed_when_its_blocks_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
-        let mut one = BlocksHeld::<At<Step<8, 1, 128>>>::hold(&gpu).expect("the blocks");
+        let mut one = BlocksHeld::<At<Step<8, 1, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut one), [0, 8]);
-        let mut each = BlocksHeld::<At<Step<8, 8, 128>>>::hold(&gpu).expect("the blocks");
+        let mut each = BlocksHeld::<At<Step<8, 8, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut each), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut lanes = BlocksHeld::<At<Step<8, 2, 128>>>::hold(&gpu).expect("the blocks");
+        let mut lanes = BlocksHeld::<At<Step<8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut lanes), [0, 4, 8]);
     }
 }

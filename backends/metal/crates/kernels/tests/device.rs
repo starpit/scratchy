@@ -40,9 +40,9 @@ const _: () = {
 /// A point is a type at one value of each axis; its pages are 16 rows at every point. The rows
 /// a step runs at are the rungs of main's default ladder.
 const _: () = {
-    assert!(<Step<64, 1, 128> as Workload>::TOKENS == 64);
-    assert!(<Step<64, 1, 128> as Workload>::SEQUENCES == 1);
-    assert!(<Step<64, 1, 128> as Workload>::SEQUENCE_PAGES == 128);
-    assert!(<Step<64, 1, 128> as Workload>::PAGE_ROWS == 16);
+    assert!(<Step<64, 1, 128, 0, 0> as Workload>::TOKENS == 64);
+    assert!(<Step<64, 1, 128, 0, 0> as Workload>::SEQUENCES == 1);
+    assert!(<Step<64, 1, 128, 0, 0> as Workload>::SEQUENCE_PAGES == 128);
+    assert!(<Step<64, 1, 128, 0, 0> as Workload>::PAGE_ROWS == 16);
     assert!(TOKENS_RUNGS.len() == 9 && TOKENS_RUNGS[0] == 1 && TOKENS_RUNGS[8] == 4096);
 };

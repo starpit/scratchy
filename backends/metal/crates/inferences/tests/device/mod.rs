@@ -3,7 +3,8 @@
 //! over the target's `Inference`, as a worker is: it names no arch, holds what the inference
 //! says it holds, and writes a step's values through the kinds the inference takes. `device!`
 //! states a test's checkpoint, how its weights are stored and the Hub repository its file is
-//! cached from, and gives the test the point of the workload and the checkpoint's file.
+//! cached from (and, with `drawn: 1`, that a step draws the row it samples), and gives the test
+//! the point of the workload and the checkpoint's file.
 
 use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline};
 use scratchy_target_metal_kernels::state::{
@@ -19,7 +20,7 @@ pub struct Device<I: Inference> {
     weights: Buffer<I::Weights>,
     pub region: Buffer<I::Region>,
     kept: I::Kept,
-    held: I::Held,
+    pub held: I::Held,
     pipelines: Vec<Pipeline>,
 }
 
@@ -48,7 +49,7 @@ fn pipelines<I: Inference>(gpu: &Gpu) -> Vec<Pipeline> {
 
 impl<I: Inference> Device<I> {
     pub fn new(file: &[u8]) -> Self {
-        let gpu = Gpu::system().expect("a Metal 4 GPU");
+        let mut gpu = Gpu::system().expect("a Metal 4 GPU");
         let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
         I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
         let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
@@ -111,11 +112,20 @@ where
 
 macro_rules! device {
     ($checkpoint:ty, $quant:ty, $repo:literal) => {
+        device!($checkpoint, $quant, $repo, drawn: 0);
+    };
+    ($checkpoint:ty, $quant:ty, $repo:literal, drawn: $drawn:literal) => {
+        device!($checkpoint, $quant, $repo, drawn: $drawn, penalized: 0);
+    };
+    ($checkpoint:ty, $quant:ty, $repo:literal, drawn: $drawn:literal, penalized: $penalized:literal) => {
         type C = $checkpoint;
         type Q = $quant;
         type D = ::scratchy_target_metal_kernels::AppleGpu<17, false>;
-        /// A step of `ROWS` rows of one sequence of 128 pages.
-        type W<const ROWS: u64> = ::scratchy_target_metal_kernels::Step<ROWS, 1, 128>;
+        /// A step of `ROWS` rows of one sequence of 128 pages, which draws that many of the
+        /// rows it samples, under penalties that read the sequence's history where it is
+        /// penalized.
+        type W<const ROWS: u64> =
+            ::scratchy_target_metal_kernels::Step<ROWS, 1, 128, $drawn, $penalized>;
         type At<const ROWS: u64> = ::scratchy_target_metal_inferences::chat::Chat<C, Q, W<ROWS>, D>;
 
         const REPO: &str = $repo;

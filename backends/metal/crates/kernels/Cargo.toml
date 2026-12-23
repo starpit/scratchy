@@ -25,12 +25,15 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "MTLAllocation", "MTLBuffer", "MTLCommandEncoder", "MTLComputePipeline", "MTLDevice",
     "MTLLibrary", "MTLResource", "MTLTypes",
     "MTL4ArgumentTable", "MTL4CommandAllocator", "MTL4CommandBuffer", "MTL4CommandEncoder",
-    "MTL4CommandQueue", "MTL4Compiler", "MTL4ComputeCommandEncoder", "MTLEvent",
+    "MTL4CommandQueue", "MTL4CommitFeedback", "MTL4Compiler", "MTL4ComputeCommandEncoder",
+    "MTLEvent",
     "MTL4ComputePipeline", "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor",
     "MTL4PipelineState",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
 dispatch2 = "0.3"
+# The block the device says how a step went to.
+block2 = "0.6"
 
 [dev-dependencies]
 # The kernel tests instantiate each kernel at a real checkpoint's config (`tests/kernels.rs`),

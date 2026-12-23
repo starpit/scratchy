@@ -6,7 +6,9 @@
 
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use block2::RcBlock;
 use dispatch2::DispatchData;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
@@ -14,14 +16,15 @@ use objc2::{class, msg_send, sel};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
-    MTL4CommandEncoder, MTL4CommandQueue, MTL4Compiler, MTL4CompilerDescriptor,
-    MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor, MTL4FunctionDescriptor,
-    MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions, MTLSharedEvent, MTLSize,
-    MTLStages,
+    MTL4CommandEncoder, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions, MTL4Compiler,
+    MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
+    MTL4FunctionDescriptor, MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
+    MTLSharedEvent, MTLSize, MTLStages,
 };
 
-/// What Metal refused: the call that returned nothing.
+/// What Metal refused: the call that returned nothing, or a step the device was handed and
+/// did not run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Failure {
     Device,
@@ -36,6 +39,7 @@ pub enum Failure {
     Event,
     CommandBuffer,
     Encoder,
+    Step,
 }
 
 impl std::fmt::Display for Failure {
@@ -53,6 +57,7 @@ impl std::fmt::Display for Failure {
             Self::Event => "no shared event",
             Self::CommandBuffer => "no command buffer",
             Self::Encoder => "no compute encoder",
+            Self::Step => "nothing of a step: the device failed it",
         };
         write!(f, "Metal made {made}")
     }
@@ -134,7 +139,12 @@ fn object<T: ?Sized + objc2::Message>(it: &Retained<T>) -> *mut AnyObject {
 
 /// A residency set. Metal 4 tracks no resources, so every buffer a kernel reaches is in a
 /// committed set its command buffer declares.
+#[derive(Clone, Copy)]
 struct Residency(NonNull<AnyObject>);
+
+// SAFETY: a residency set is one Metal lets any thread send to; the thread that asks for its
+// residency ([`Gpu::wire`]) is joined before the set is released ([`Gpu`]'s drop).
+unsafe impl Send for Residency {}
 
 impl Residency {
     fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self, Failure> {
@@ -157,46 +167,173 @@ impl Residency {
             let set: *mut AnyObject =
                 msg_send![device, newResidencySetWithDescriptor: desc, error: &mut error];
             let set = NonNull::new(set).ok_or(Failure::ResidencySet)?;
-            let _: () = msg_send![set.as_ptr(), requestResidency];
             Ok(Self(set))
         }
     }
-}
 
-impl Drop for Residency {
-    fn drop(&mut self) {
-        // SAFETY: the set is owned here; these are `MTLResidencySet`'s own selectors, and
-        // `release` balances the `new` that made it.
+    /// Ask that what the set holds be wired, and wait until it is.
+    fn request(self) {
+        // SAFETY: `requestResidency` of `MTLResidencySet`, sent to the set.
         unsafe {
-            let _: () = msg_send![self.0.as_ptr(), removeAllAllocations];
-            let _: () = msg_send![self.0.as_ptr(), commit];
-            let _: () = msg_send![self.0.as_ptr(), endResidency];
-            let _: () = msg_send![self.0.as_ptr(), release];
+            let _: () = msg_send![self.0.as_ptr(), requestResidency];
         }
     }
 }
 
+/// What the device has said of the steps it was handed. It says how a step went on a thread of
+/// its own, in no order against the event it signals as the step ends, and a step it failed
+/// leaves what it wrote unwritten: a wait for a step is for the event and then for this.
+#[derive(Default)]
+struct Said {
+    spoken: Mutex<Spoken>,
+    arrived: Condvar,
+}
+
+/// Of the steps encoded in each of the two memories: the last one handed to the device and
+/// the last one it has spoken of, and whether it failed any of them.
+#[derive(Default)]
+struct Spoken {
+    handed: [u64; 2],
+    steps: [u64; 2],
+    failed: bool,
+}
+
+/// What the device says how a step went to.
+type Handler = RcBlock<dyn Fn(NonNull<ProtocolObject<dyn MTL4CommitFeedback>>)>;
+
+impl Said {
+    fn spoken(&self) -> MutexGuard<'_, Spoken> {
+        (self.spoken.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `step`, encoded in the memory `at`, is handed to the device.
+    fn hand(&self, at: usize, step: Committed) {
+        self.spoken().handed[at] = step.0;
+    }
+
+    /// The device speaks of the step last handed to it of the memory `at`, how it `went`: one
+    /// step encoded there is the device's at a time.
+    fn say(&self, at: usize, went: Result<(), Failure>) {
+        let mut spoken = self.spoken();
+        spoken.steps[at] = spoken.handed[at];
+        spoken.failed |= went.is_err();
+        self.arrived.notify_all();
+    }
+
+    /// Wait until the device has spoken of `step`. `Err`: it failed a step, this one or
+    /// another.
+    fn of(&self, step: Committed) -> Result<(), Failure> {
+        // The steps are encoded in the two memories in turn, the first in the first.
+        let at = ((step.0 + 1) % 2) as usize;
+        let mut spoken = self.spoken();
+        while spoken.steps[at] < step.0 {
+            spoken = (self.arrived.wait(spoken)).unwrap_or_else(PoisonError::into_inner);
+        }
+        match spoken.failed {
+            true => Err(Failure::Step),
+            false => Ok(()),
+        }
+    }
+}
+
+/// The memory a step is encoded in, the command buffer it is encoded as, and what it is
+/// committed with: the options, and the handler the device says how it went to. Each is made
+/// once. The options hold the handler for one commit, so each step's adds it again.
+struct Encoded {
+    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
+    commands: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    feedback: Retained<MTL4CommitOptions>,
+    handler: Handler,
+}
+
+impl Encoded {
+    /// The memory `at` of the two, whose steps the device speaks of to `said`.
+    fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        at: usize,
+        said: &Arc<Said>,
+    ) -> Result<Self, Failure> {
+        let said = Arc::clone(said);
+        let handler = RcBlock::new(
+            move |feedback: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+                // SAFETY: the feedback Metal hands its handler is alive for the call.
+                let error = unsafe { feedback.as_ref() }.error();
+                if let Some(error) = &error {
+                    eprintln!("Metal failed a step: {error}");
+                }
+                said.say(at, error.map_or(Ok(()), |_| Err(Failure::Step)));
+            },
+        );
+        Ok(Self {
+            allocator: device.newCommandAllocator().ok_or(Failure::Allocator)?,
+            commands: device.newCommandBuffer().ok_or(Failure::CommandBuffer)?,
+            feedback: MTL4CommitOptions::new(),
+            handler,
+        })
+    }
+}
+
+/// A step handed to the device, which may still be running it: the value the device's event
+/// reaches as it finishes the step. Only [`Gpu::commit`] makes one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Committed(u64);
+
+impl Committed {
+    /// The step before any: the device has finished it.
+    pub const NONE: Self = Self(0);
+}
+
 /// The device: what buffers are held on and pipelines are made by, the one argument table
-/// every launch rebinds, and the residency set that keeps every held buffer wired.
+/// every launch rebinds, and the residency set every step declares, whose buffers are wired.
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     residency: Residency,
-    /// What a step is committed to, the memory it is encoded in, the one command buffer every
-    /// step is encoded as, and the event the device signals as it finishes each.
+    /// What a step is committed to, and the event the device signals as it finishes each.
     queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
-    allocator: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
-    commands: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
+    /// The memory a step is encoded in and the command buffer it is encoded as, of two: a
+    /// step takes the one the step before the last took, so one may be encoded while the
+    /// device runs the one before it.
+    encoded: [Encoded; 2],
     done: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    /// What the device has said of the steps committed.
+    said: Arc<Said>,
     /// How many steps have been committed: the value `done` reaches at the last one's end.
     steps: u64,
+    /// The requests that the set's buffers be wired, each on a thread of its own while the
+    /// load goes on ([`Self::wire`]): joined, and each ended, as the device drops.
+    wiring: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // No step is the device's when what it reads and writes is released, however it went.
+        let _ = self.finish(Committed(self.steps));
+        let set = self.residency.0.as_ptr();
+        let asked = self
+            .wiring
+            .drain(..)
+            .filter_map(|wiring| wiring.join().ok());
+        // SAFETY: the set is owned here, and no thread but this one reaches it now; these are
+        // `MTLResidencySet`'s own selectors. Each `endResidency` balances a request a thread
+        // made, and `release` the `new` that made the set.
+        unsafe {
+            for () in asked {
+                let _: () = msg_send![set, endResidency];
+            }
+            let _: () = msg_send![set, removeAllAllocations];
+            let _: () = msg_send![set, commit];
+            let _: () = msg_send![set, release];
+        }
+    }
 }
 
 // SAFETY: every object here is one Metal lets any thread use, one thread at a time. The ones
 // that are not for several threads at once (the argument table, the allocator, the command
-// buffer, the residency set) are reached only through the `Gpu`, which is not `Sync`: moving
-// it moves their one user.
+// buffer, the commit options, the residency set) are reached only through the `Gpu`, which is
+// not `Sync`: moving it moves their one user. A handler is run by a thread of Metal's, and
+// reaches only what the device has said, behind its mutex.
 unsafe impl Send for Gpu {}
 
 impl Gpu {
@@ -213,8 +350,11 @@ impl Gpu {
             .map_err(|_| Failure::ArgumentTable)?;
         let residency = Residency::new(&device)?;
         let queue = device.newMTL4CommandQueue().ok_or(Failure::Queue)?;
-        let allocator = device.newCommandAllocator().ok_or(Failure::Allocator)?;
-        let commands = device.newCommandBuffer().ok_or(Failure::CommandBuffer)?;
+        let said = Arc::new(Said::default());
+        let encoded = [
+            Encoded::new(&device, 0, &said)?,
+            Encoded::new(&device, 1, &said)?,
+        ];
         let done = device.newSharedEvent().ok_or(Failure::Event)?;
         Ok(Self {
             device,
@@ -222,10 +362,11 @@ impl Gpu {
             arguments,
             residency,
             queue,
-            allocator,
-            commands,
+            encoded,
             done,
+            said,
             steps: 0,
+            wiring: Vec::new(),
         })
     }
 
@@ -241,14 +382,21 @@ impl Gpu {
         (generation.parse()).is_ok_and(|generation| D::is(generation, chip.ends_with('d')))
     }
 
-    /// Wire every buffer held so far, and bind every place of the argument table to
-    /// `resident`, one of them: a kernel's signature may leave a place unbound, and an unbound
-    /// one faults on some drivers.
-    pub fn wire<Of>(&self, resident: &Buffer<Of>) {
+    /// Commit every buffer held so far to the set a step declares, and bind every place of
+    /// the argument table to `resident`, one of them: a kernel's signature may leave a place
+    /// unbound, and an unbound one faults on some drivers.
+    ///
+    /// The buffers are wired on a thread of its own while the load goes on, as main makes its
+    /// weights resident: a step that starts before it is done waits on the device for what it
+    /// declares, and no longer.
+    pub fn wire<Of>(&mut self, resident: &Buffer<Of>) {
         // SAFETY: `commit` of `MTLResidencySet`, sent to the set.
         unsafe {
             let _: () = msg_send![self.residency.0.as_ptr(), commit];
         }
+        let set = self.residency;
+        let wiring = std::thread::Builder::new().name("resident".into());
+        self.wiring.extend(wiring.spawn(move || set.request()));
         for index in 0..BINDS {
             // SAFETY: the address of a live, wired buffer, at a place of the table.
             unsafe {
@@ -280,24 +428,35 @@ impl Gpu {
             .map_err(|_| Failure::Pipeline)
     }
 
-    /// Run one step: `launch` encodes its kernels, in order, and the device has finished them
-    /// all when this returns. The buffers they reach are the ones wired ([`Self::wire`]).
-    pub fn step(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {
-        self.allocator.reset();
-        self.commands
-            .beginCommandBufferWithAllocator(&self.allocator);
+    /// Hand the device one step, and do not wait for it: `launch` encodes its kernels, in
+    /// order, and the device runs them after every step committed before. The buffers they
+    /// reach are the ones wired ([`Self::wire`]).
+    ///
+    /// The step is encoded in the memory the step before the last was, so it waits for that
+    /// one: no more than two steps are the device's at once. A step the device failed before
+    /// this one fails it.
+    pub fn commit(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<Committed, Failure> {
+        self.finish(Committed(self.steps.saturating_sub(1)))?;
+        let at = (self.steps % 2) as usize;
+        let Encoded {
+            allocator,
+            commands,
+            feedback,
+            handler,
+        } = &self.encoded[at];
+        allocator.reset();
+        commands.beginCommandBufferWithAllocator(allocator);
         // SAFETY: `useResidencySet:` of `MTL4CommandBuffer`, sent to the command buffer while
         // it records, with the committed set.
         unsafe {
-            let _: () =
-                msg_send![object(&self.commands), useResidencySet: self.residency.0.as_ptr()];
+            let _: () = msg_send![object(commands), useResidencySet: self.residency.0.as_ptr()];
         }
-        let Some(encoder) = self.commands.computeCommandEncoder() else {
-            self.commands.endCommandBuffer();
+        let Some(encoder) = commands.computeCommandEncoder() else {
+            commands.endCommandBuffer();
             return Err(Failure::Encoder);
         };
-        // The event's wait puts this step after the one before it, and does not make that
-        // one's writes seen: a step reads the state the last one stepped.
+        // The step is after the ones committed before it, and sees what they wrote: a step
+        // reads the state the last one stepped, and what the last one returned.
         encoder.barrierAfterQueueStages_beforeStages_visibilityOptions(
             MTLStages::Dispatch,
             MTLStages::Dispatch,
@@ -308,21 +467,41 @@ impl Gpu {
             arguments: &self.arguments,
         });
         encoder.endEncoding();
-        self.commands.endCommandBuffer();
+        commands.endCommandBuffer();
         self.steps += 1;
-        let commands: &ProtocolObject<dyn MTL4CommandBuffer> = &self.commands;
+        self.said.hand(at, Committed(self.steps));
+        let commands: &ProtocolObject<dyn MTL4CommandBuffer> = commands;
         let mut committed = [NonNull::from(commands)];
-        // SAFETY: `committed` is one command buffer, ended, alive until the device is done.
+        // SAFETY: `handler` is a block of the handler's signature, which the options retain.
+        // `committed` is one command buffer, ended, alive until the device is done: it is not
+        // recorded again before the device has finished it (the wait above), and no other
+        // step is committed with its options before the device has spoken of it.
         unsafe {
-            self.queue.commit_count(NonNull::from(&mut committed[0]), 1);
+            feedback.addFeedbackHandler(RcBlock::as_ptr(handler));
+            (self.queue).commit_count_options(NonNull::from(&mut committed[0]), 1, feedback);
         }
         self.queue
             .signalEvent_value(ProtocolObject::from_ref(&*self.done), self.steps);
-        while !self
-            .done
-            .waitUntilSignaledValue_timeoutMS(self.steps, 60_000)
-        {}
-        Ok(())
+        Ok(Committed(self.steps))
+    }
+
+    /// Wait until the device has finished `step` and said how it went. `Err`: it failed a
+    /// step, this one or another, and what the steps wrote is not theirs.
+    pub fn finish(&self, step: Committed) -> Result<(), Failure> {
+        while !self.finished(step) && !self.done.waitUntilSignaledValue_timeoutMS(step.0, 60_000) {}
+        self.said.of(step)
+    }
+
+    /// Whether the device has finished `step`, without waiting for it.
+    pub fn finished(&self, step: Committed) -> bool {
+        self.done.signaledValue() >= step.0
+    }
+
+    /// Run one step: `launch` encodes its kernels, in order, and the device has finished them
+    /// all when this returns.
+    pub fn step(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {
+        let step = self.commit(launch)?;
+        self.finish(step)
     }
 }
 
@@ -374,6 +553,10 @@ pub struct Pipeline(Retained<ProtocolObject<dyn MTLComputePipelineState>>);
 pub struct Buffer<Of> {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     address: u64,
+    /// Where it starts in what Metal holds, and its size: all of that, or the part of it
+    /// where a value of another buffer lies ([`Self::part`]).
+    start: usize,
+    size: usize,
     of: PhantomData<fn() -> Of>,
 }
 
@@ -400,12 +583,27 @@ impl<Of> Buffer<Of> {
         unsafe {
             let _: () = msg_send![gpu.residency.0.as_ptr(), addAllocation: object(&buffer)];
         }
-        let address = buffer.gpuAddress();
+        let (address, size) = (buffer.gpuAddress(), buffer.length());
         Ok(Self {
             buffer,
             address,
+            start: 0,
+            size,
             of: PhantomData,
         })
+    }
+
+    /// Where the value `T` lies, as the buffer of `As`: the same bytes, held for the kernels
+    /// that read them as `As`. What a kernel writes as `T`, one that binds `As`'s buffer
+    /// reads where it was written: nothing is copied from one to the other.
+    pub fn part<T: crate::Placed<In = Of>, As>(&self) -> Buffer<As> {
+        Buffer {
+            buffer: self.buffer.clone(),
+            address: self.address + T::AT.0,
+            start: self.start + T::AT.0 as usize,
+            size: (T::ROWS.get() * T::COLS.get()) as usize * size_of::<T::Elem>(),
+            of: PhantomData,
+        }
     }
 
     /// Where the value `T` lies.
@@ -443,12 +641,12 @@ impl<Of> Buffer<Of> {
     /// What the buffer holds, for the host to write: what is placed at load, and what the
     /// point of a step fixes.
     pub fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the buffer's contents are `length` bytes of shared memory, and this buffer's
-        // alone for as long as it is borrowed mutably.
+        // SAFETY: the buffer is `size` bytes from `start` of Metal's shared memory, inside
+        // it (`sized`, `part`), and the host's through this borrow for as long as it lives.
         unsafe {
             std::slice::from_raw_parts_mut(
-                self.buffer.contents().as_ptr().cast::<u8>(),
-                self.buffer.length(),
+                self.buffer.contents().as_ptr().cast::<u8>().add(self.start),
+                self.size,
             )
         }
     }
@@ -504,13 +702,13 @@ impl<Of> Buffer<Of> {
         };
         let entries = (T::ROWS.get() * T::COLS.get()) as usize;
         let at = T::AT.0 as usize;
-        // SAFETY: the buffer's contents are `length` bytes of shared memory, live while this
-        // buffer is. The device writes a value only in a step, and a step borrows the buffer
-        // its values lie in mutably: none runs while this borrow lives.
+        // SAFETY: the buffer is `size` bytes from `start` of Metal's shared memory, inside
+        // it (`sized`, `part`), live while this buffer is. The device writes a value only in
+        // a step: it is the step's once the device has finished that one ([`Gpu::finish`]).
         let held = unsafe {
             std::slice::from_raw_parts(
-                self.buffer.contents().as_ptr().cast::<u8>(),
-                self.buffer.length(),
+                self.buffer.contents().as_ptr().cast::<u8>().add(self.start),
+                self.size,
             )
         };
         let held = &held[at..at + entries * size_of::<T::Elem>()];
@@ -637,5 +835,58 @@ impl Launcher<'_> {
                 MTLStages::Dispatch,
                 MTL4VisibilityOptions::Device,
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{Committed, Failure, Said};
+
+    /// A wait that starts before the device has spoken of its step, as it can once the event
+    /// has fired, gets the device's word, and of its own step: the two steps the device holds
+    /// are encoded in two memories, and it speaks of each to its own.
+    #[test]
+    fn a_wait_before_the_device_speaks_gets_its_word() {
+        let said = Arc::new(Said::default());
+        said.hand(0, Committed(1));
+        said.hand(1, Committed(2));
+        let speaks = {
+            let said = Arc::clone(&said);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                said.say(0, Ok(()));
+                std::thread::sleep(Duration::from_millis(20));
+                assert_eq!(
+                    said.spoken().steps,
+                    [1, 0],
+                    "the second step is not spoken of"
+                );
+                said.say(1, Ok(()));
+            })
+        };
+        assert_eq!(said.of(Committed(2)), Ok(()));
+        assert_eq!(said.spoken().steps, [1, 2]);
+        assert_eq!(said.of(Committed(1)), Ok(()), "a later wait");
+        speaks.join().expect("the thread that speaks");
+    }
+
+    /// A step the device failed fails its wait, and every wait after it: what the steps after
+    /// it read is not what a step wrote.
+    #[test]
+    fn a_step_the_device_failed_fails_every_wait_from_it() {
+        let said = Said::default();
+        said.hand(0, Committed(1));
+        said.say(0, Ok(()));
+        assert_eq!(said.of(Committed(1)), Ok(()));
+        said.hand(1, Committed(2));
+        said.say(1, Err(Failure::Step));
+        assert_eq!(said.of(Committed(2)), Err(Failure::Step));
+        said.hand(0, Committed(3));
+        said.say(0, Ok(()));
+        assert_eq!(said.of(Committed(3)), Err(Failure::Step));
+        assert_eq!(said.of(Committed::NONE), Err(Failure::Step));
     }
 }

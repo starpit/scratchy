@@ -206,10 +206,14 @@ pub struct InputBatch {
     query_start_loc_buf: Vec<usize>,
     q_lens_buf: Vec<usize>,
     seq_lens_buf: Vec<usize>,
+    /// A step's block tables, a row a request. A row keeps its room from step to step, and takes
+    /// it at its request's table's bound, so a table that grows a block is written into the row
+    /// its step before used.
     block_ids_buf: Vec<Vec<usize>>,
     tokens_before_buf: Vec<usize>,
     is_prefill_buf: Vec<bool>,
     req_ids_buf: Vec<RequestId>,
+    pending_buf: Vec<PendingInput>,
 }
 
 impl InputBatch {
@@ -246,6 +250,7 @@ impl InputBatch {
             tokens_before_buf: Vec::new(),
             is_prefill_buf: Vec::new(),
             req_ids_buf: Vec::new(),
+            pending_buf: Vec::new(),
         }
     }
 
@@ -331,20 +336,24 @@ impl InputBatch {
     /// request whose last step opened and never committed was scheduled behind a step that failed:
     /// refused, naming it, with no slot changed.
     pub fn open_step(&mut self, sched: &SchedulerOutput) -> Result<(), FailedPredecessor> {
-        let slots: Vec<usize> = (sched.num_scheduled_tokens.iter())
-            .filter(|&(_, &n)| n > 0)
-            .filter_map(|(req_id, _)| self.req_id_to_slot.get(req_id).copied())
-            .collect();
-        if let Some(&slot) = slots.iter().find(|&&s| self.step[s] == StepState::Open) {
+        // The step's slots, read off the schedule each time they are walked: no list of them is
+        // made.
+        let slot_of = &self.req_id_to_slot;
+        let slots = || {
+            (sched.num_scheduled_tokens.iter())
+                .filter(|&(_, &n)| n > 0)
+                .filter_map(|(req_id, _)| slot_of.get(req_id).copied())
+        };
+        if let Some(slot) = slots().find(|&s| self.step[s] == StepState::Open) {
             let req_id = self.req_ids[slot];
-            for &s in &slots {
+            for s in slots() {
                 if self.step[s] != StepState::Open {
                     self.step[s] = StepState::Refused;
                 }
             }
             return Err(FailedPredecessor { req_id });
         }
-        for slot in slots {
+        for slot in slots() {
             if self.step[slot] != StepState::Refused {
                 self.step[slot] = StepState::Open;
             }
@@ -556,19 +565,20 @@ impl InputBatch {
         q_lens.clear();
         let mut seq_lens = std::mem::take(&mut self.seq_lens_buf);
         seq_lens.clear();
+        // Its rows are written over below, each in the room it has, and cut to the step's.
         let mut batch_block_ids = std::mem::take(&mut self.block_ids_buf);
-        batch_block_ids.clear();
         let mut batch_tokens_before = std::mem::take(&mut self.tokens_before_buf);
         batch_tokens_before.clear();
         let mut is_prefill_vec = std::mem::take(&mut self.is_prefill_buf);
         is_prefill_vec.clear();
         let mut batch_req_ids = std::mem::take(&mut self.req_ids_buf);
         batch_req_ids.clear();
-        let mut pending = Vec::new();
+        let mut pending = std::mem::take(&mut self.pending_buf);
+        pending.clear();
 
         let mut offset = 0usize;
 
-        for &(slot, num_computed, num_scheduled) in &rows {
+        for (row, &(slot, num_computed, num_scheduled)) in rows.iter().enumerate() {
             let req_id = self.req_ids[slot];
             let drafts = sched
                 .scheduled_spec_decode_tokens
@@ -608,7 +618,14 @@ impl InputBatch {
             query_start_loc.push(offset);
             q_lens.push(num_scheduled);
             seq_lens.push(num_computed + num_scheduled);
-            batch_block_ids.push(self.block_tables[slot].to_vec());
+            let table = &self.block_tables[slot];
+            if row == batch_block_ids.len() {
+                batch_block_ids.push(Vec::new());
+            }
+            let held = &mut batch_block_ids[row];
+            held.clear();
+            held.reserve(table.bound().get());
+            held.extend_from_slice(table);
             batch_tokens_before.push(num_computed);
             is_prefill_vec.push(num_computed < prompt.len());
             batch_req_ids.push(req_id);
@@ -625,6 +642,7 @@ impl InputBatch {
             offset += num_scheduled;
         }
         query_start_loc.push(offset);
+        batch_block_ids.truncate(num_reqs);
 
         // Sliding KV-cache GROUPS (gemma4 SWA): transpose the per-request,
         // per-group tables to [sliding_group][req][block] in the same row
@@ -831,6 +849,7 @@ impl InputBatch {
         self.tokens_before_buf = meta.tokens_before;
         self.is_prefill_buf = meta.is_prefill;
         self.req_ids_buf = meta.req_ids;
+        self.pending_buf = prepared.pending;
     }
 }
 

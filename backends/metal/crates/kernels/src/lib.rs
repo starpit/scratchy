@@ -20,6 +20,7 @@ pub mod rmsnorm;
 pub mod rope;
 pub mod row_program;
 pub mod sample_rows;
+pub mod sampling;
 pub mod silu_mul;
 pub mod state;
 
@@ -38,12 +39,18 @@ scratchy_inference_macros::device! {
 }
 
 // A step's rows, the sequences they are of, and the pages a sequence may hold, each of 16 rows.
+// Then what a request asks of the rows a step samples: how many of them are drawn from their
+// distributions, where the rest take their largest logit, and how many of those are drawn
+// under penalties, which read the tokens of their sequence: as many as its pages hold.
 scratchy_inference_macros::workload! {
     Step {
         TOKENS: [1, 2, 4, 8, 64, 512, 1024, 2048, 4096],
         SEQUENCES,
         SEQUENCE_PAGES,
+        DRAWN: [0, 1],
+        PENALIZED: [0, 1],
         PAGE_ROWS = 16,
+        HISTORY = (PENALIZED != 0) as u64 * SEQUENCE_PAGES * 16,
     }
 }
 

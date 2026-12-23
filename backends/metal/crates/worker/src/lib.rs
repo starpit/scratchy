@@ -8,10 +8,12 @@
 //! - [`factory`] is the load: the checkpoint's `config.json` and the chip are matched once
 //!   against the build's instantiations, and the worker of the one they are is made.
 
+#[cfg(test)]
+mod counted;
 mod factory;
 mod rungs;
 mod worker;
 
 pub use factory::MetalWorkerFactory;
-pub use rungs::{Over, Paged, Rows, Rung, Rungs, Sampled, Shared};
+pub use rungs::{Chain, Chained, Flight, Over, Paged, Rows, Rung, Rungs, Sampled, Shared};
 pub use worker::GpuWorker;

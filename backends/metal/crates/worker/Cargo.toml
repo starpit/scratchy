@@ -18,6 +18,8 @@ scratchy-serving-engine = { workspace = true }
 scratchy-serving-scheduler = { workspace = true }
 scratchy-core-common = { workspace = true }
 scratchy-core-model = { workspace = true }
+# A seeded request's uniforms are its own generator's.
+rand = { workspace = true }
 anyhow = { workspace = true }
 inventory = { workspace = true }
 # A checkpoint's files are mapped, and its `config.json` is read as it is written.
@@ -29,3 +31,5 @@ serde_json = { workspace = true }
 # the build does not name.
 hf-hub-downloader = { workspace = true }
 tempfile = { workspace = true }
+# The worker's step test builds the engine's scheduler as what serves a model does.
+scratchy-core-config = { workspace = true }

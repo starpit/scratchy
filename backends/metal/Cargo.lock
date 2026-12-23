@@ -2860,6 +2860,7 @@ dependencies = [
 name = "scratchy-target-metal-kernels"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "dispatch2",
  "half",
  "objc2",
@@ -2889,7 +2890,9 @@ dependencies = [
  "anyhow",
  "inventory",
  "memmap2",
+ "rand",
  "scratchy-core-common",
+ "scratchy-core-config",
  "scratchy-core-model",
  "scratchy-hf-hub-downloader",
  "scratchy-serving-engine",

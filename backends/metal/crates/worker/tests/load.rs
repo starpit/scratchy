@@ -54,7 +54,7 @@ fn cached() -> std::path::PathBuf {
 /// A block is a page of Metal's pool.
 #[test]
 fn the_engines_block_is_the_pools_page() {
-    let page = <Step<1, 1, 1> as Workload>::PAGE_ROWS as usize;
+    let page = <Step<1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize;
     assert_eq!(
         MetalWorkerFactory.required_block_size(),
         KvBlockTokens::new(page)

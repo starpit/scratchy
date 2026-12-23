@@ -28,6 +28,36 @@ pub mod generate {
 }
 
 /// A text inference: `llama`, then the tokens sampled from its logits.
+///
+/// `infer!` hands the output each value it takes at the type the forward returns under that
+/// name. `Generate` takes `logits`, which `llama` returns:
+///
+/// ```
+/// use scratchy_models::llama::Smollm2_135m;
+/// use scratchy_quantizations::Dense;
+/// use scratchy_target_metal_inferences::{chat, generate, llama};
+/// use scratchy_target_metal_kernels::{AppleGpu, Step};
+///
+/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
+/// type D = AppleGpu<17, false>;
+/// let output = generate::generate::<llama::Logits<Smollm2_135m, Dense, S, D>, S, D>;
+/// std::hint::black_box(output as fn(_, _, _, _));
+/// ```
+///
+/// An output that takes a value its forward does not return does not compile: `llama`
+/// returns no `hidden`.
+///
+/// ```compile_fail,E0412
+/// use scratchy_models::llama::Smollm2_135m;
+/// use scratchy_quantizations::Dense;
+/// use scratchy_target_metal_inferences::{chat, generate, llama};
+/// use scratchy_target_metal_kernels::{AppleGpu, Step};
+///
+/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
+/// type D = AppleGpu<17, false>;
+/// let output = generate::generate::<llama::Hidden<Smollm2_135m, Dense, S, D>, S, D>;
+/// std::hint::black_box(output as fn(_, _, _, _));
+/// ```
 pub mod chat {
     scratchy_inference_macros::infer! { Chat = llama o Generate }
 }

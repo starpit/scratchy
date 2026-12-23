@@ -22,13 +22,17 @@
 //!
 //! - **Kind:** `Rows`, a state a step appends rows to; `Fixed`, a state of one value per
 //!   sequence; or `Step`, a value the host writes each step (the step's tokens, where a state's
-//!   rows are written). A `Step` states its parts and nothing else.
+//!   rows are written). A `Step` states its parts, and the vocabulary its ids are of where a
+//!   target reads one.
 //! - **Parts:** each part's shape: one row's for `Rows`, the whole value's otherwise.
 //! - **A part the point fixes**, of a `Step`: `bounds: [sequences + 1] = at * tokens /
 //!   sequences` states the part's value, entry `at` of it as an expression of the kind's facts.
 //!   A step is exactly its point, so such a part is the same at every step of it: it is placed
 //!   once, when the kind is held, and nothing writes it after. The kind has it as a const
 //!   function of the entry, by the part's name (`bounds(at)`).
+//! - **Vocabulary** of a `Step`, optional: `vocabulary: vocab_size` says the ids its parts
+//!   hold are of a vocabulary of that many tokens, a const of the kind (`VOCABULARY`): what
+//!   writes them reads one past the last id there.
 //! - **Elem:** the name of the element its values have before a storage narrows them. The state
 //!   is woven with it (`act`: `KvFacts::Act`), and a target's buffers may be `of` it.
 //! - **Paging** of a `Rows` state, `paging: { page: <rows>, sequence: <pages> }`: its rows are
@@ -84,6 +88,14 @@
 //!   the point fixes: it is filled when the kind is held, from the kind's own function of the
 //!   entry, and the host is given no way to write it. It is a build error unless the buffers
 //!   stated `fixed` are exactly those of the parts the kind fixes.
+//! - A buffer stated `fixed` beside the parts (`fixed consts: [4] of u32 = crate::consts(at,
+//!   drawn)`) is the target's own: it holds no part of the kind, but what this target's
+//!   kernels read of the point where their source reads it from a buffer. Entry `at` of it is
+//!   an expression of the kind's facts, which may call a `const fn` by its path. It is filled
+//!   when the kind is held, and the host is given no way to write it.
+//! - A buffer stated `own` beside the parts (`own seen: [drawn, vocab_size] of u32`) is the
+//!   target's kernels' alone: it holds no part of the kind, and only they write and read it.
+//!   It is held zeroed and kept from step to step, with no door for the host.
 //! - A buffer is kept from one step to the next, each layer its own. A `scratch` one holds the
 //!   part within one layer of one step: that layer's kernels write and read it, and the next
 //!   layer is free to take its place, so coloring places it with the forward's values. A `Step`
@@ -100,7 +112,10 @@
 //! - `KvHeld<F>`, the buffers themselves, one field each, made by the target's own primitive
 //!   (`crate::launch`): what a forward takes as its `Kv`. A kernel that claims a `Kv` takes this
 //!   type and binds each buffer by its name (`held.keys_codes(layer)`), so a state of another
-//!   kind does not compile there.
+//!   kind does not compile there. A kind held in one buffer, which the host writes, is also
+//!   held where another inference's kernels write a value of its element and its size
+//!   (`TokensHeld::fed`): what one inference returns is then what the next takes, read where
+//!   it was written, and a value of another element or size does not compile there.
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -118,6 +133,8 @@ struct Decl {
     parts: Vec<(Ident, Vec<Expr>)>,
     /// Each part of a `Step` the point fixes, with entry `at` of it.
     fixed: Vec<(Ident, Expr)>,
+    /// How many tokens the vocabulary its ids are of has, where a `Step` states one.
+    vocabulary: Option<Expr>,
     /// What a state states beside its parts. A `Step` states none of it.
     state: Option<StateDecl>,
 }
@@ -139,6 +156,51 @@ struct StateDecl {
 struct Stores {
     kind: syn::Path,
     groups: Vec<Group>,
+    /// The buffers of the target's own, which the point fixes.
+    own: Vec<Own>,
+}
+
+/// A buffer of the target's own: `fixed name: [shape] of elem = <entry>`, which the point
+/// fixes, or `own name: [shape] of elem`, which its kernels alone write.
+struct Own {
+    name: Ident,
+    shape: Vec<Expr>,
+    elem: Ident,
+    /// Entry `at` of one the point fixes.
+    entry: Option<Expr>,
+}
+
+impl Parse for Own {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let stated: Ident = input.parse()?;
+        let name: Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let shape = parse_shape(input, &name)?;
+        let of: Ident = input.parse()?;
+        if of != "of" {
+            return Err(Error::new(of.span(), "a buffer is `[shape] of <element>`"));
+        }
+        let elem: Ident = input.parse()?;
+        let entry = match stated == "fixed" {
+            true => {
+                if !["u32", "i32"].contains(&elem.to_string().as_str()) {
+                    return Err(Error::new(
+                        elem.span(),
+                        format!("`{name}` is fixed by the point: it is of `u32` or `i32`"),
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                Some(input.parse()?)
+            }
+            false => None,
+        };
+        Ok(Self {
+            name,
+            shape,
+            elem,
+            entry,
+        })
+    }
 }
 
 /// The buffers that hold one part, or several parts together: `keys: { … }`, or
@@ -240,7 +302,27 @@ impl Parse for Stores {
         let body;
         braced!(body in input);
         let mut groups: Vec<Group> = Vec::new();
+        let mut own: Vec<Own> = Vec::new();
         while !body.is_empty() {
+            // `fixed consts: …` or `own seen: …`: a buffer of the target's own.
+            let leads = body.fork();
+            let stated = leads.parse::<Ident>();
+            if stated.is_ok_and(|word| word == "fixed" || word == "own") && leads.peek(Ident) {
+                let buffer: Own = body.parse()?;
+                let taken = groups.iter().any(|g| g.name == buffer.name)
+                    || own.iter().any(|o| o.name == buffer.name);
+                if taken {
+                    return Err(Error::new(
+                        buffer.name.span(),
+                        format!("`{}` is stated twice", buffer.name),
+                    ));
+                }
+                own.push(buffer);
+                if !body.is_empty() {
+                    body.parse::<Token![,]>()?;
+                }
+                continue;
+            }
             let name: Ident = body.parse()?;
             // `row = latent + rope`: buffers that hold several parts together.
             let parts = match body.peek(Token![=]) {
@@ -259,7 +341,7 @@ impl Parse for Stores {
             if let Some(twice) = parts.iter().find(|part| seen(part)) {
                 return Err(Error::new(twice.span(), format!("`{twice}` is held twice")));
             }
-            if groups.iter().any(|g| g.name == name) {
+            if groups.iter().any(|g| g.name == name) || own.iter().any(|o| o.name == name) {
                 return Err(Error::new(name.span(), format!("`{name}` is stated twice")));
             }
             body.parse::<Token![:]>()?;
@@ -287,7 +369,7 @@ impl Parse for Stores {
         if groups.is_empty() {
             return Err(Error::new_spanned(&kind, "it holds no part"));
         }
-        Ok(Self { kind, groups })
+        Ok(Self { kind, groups, own })
     }
 }
 
@@ -309,6 +391,7 @@ impl Parse for Decl {
             (None, None, None, None, None, None);
         let mut paging: Option<Vec<(Ident, Expr)>> = None;
         let mut fixed: Vec<(Ident, Expr)> = Vec::new();
+        let mut vocabulary: Option<Expr> = None;
         while !body.is_empty() {
             let key: Ident = body.parse()?;
             body.parse::<Token![:]>()?;
@@ -316,13 +399,25 @@ impl Parse for Decl {
                 true => Err(Error::new(key.span(), format!("`{key}` is stated twice"))),
                 false => Ok(()),
             };
-            if kind == "Step" && key != "parts" {
+            if kind == "Step" && key != "parts" && key != "vocabulary" {
                 return Err(Error::new(
                     key.span(),
-                    "a `Step` is written whole each step: it states its `parts` and nothing else",
+                    "a `Step` is written whole each step: it states its `parts` and the \
+                     `vocabulary` of its ids, and nothing else",
+                ));
+            }
+            if kind != "Step" && key == "vocabulary" {
+                return Err(Error::new(
+                    key.span(),
+                    "a state's rows are its kernels' to write: only a `Step` states the \
+                     `vocabulary` of its ids",
                 ));
             }
             match key.to_string().as_str() {
+                "vocabulary" => {
+                    twice(vocabulary.is_some())?;
+                    vocabulary = Some(body.parse()?);
+                }
                 "layers" => {
                     twice(layers.is_some())?;
                     layers = Some(body.parse()?);
@@ -409,8 +504,8 @@ impl Parse for Decl {
                     return Err(Error::new(
                         key.span(),
                         format!(
-                            "`{key}` is not part of a state: layers, elem, parts, paging, \
-                             storage, retention, rollback"
+                            "`{key}` is not part of a kind: layers, elem, parts, paging, \
+                             storage, retention, rollback, vocabulary"
                         ),
                     ));
                 }
@@ -440,6 +535,7 @@ impl Parse for Decl {
             kind,
             parts,
             fixed,
+            vocabulary,
             state,
         })
     }
@@ -493,6 +589,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "CHECKPOINTS",
             "FIXED",
             "WRITTEN",
+            "VOCABULARY",
         ];
         if own.iter().any(|own| ident == own) {
             return Err(Error::new(
@@ -523,6 +620,13 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             pub const fn #part(at: u64) -> u64 {
                 #value
             }
+        });
+    }
+    if let Some(tokens) = &decl.vocabulary {
+        let tokens = of_facts(tokens, &quote!(F), &mut reads)?;
+        named.push(quote! {
+            /// How many tokens the vocabulary its ids are of has: one past the last id.
+            pub const VOCABULARY: u64 = #tokens;
         });
     }
     let fixed = decl.fixed.len();
@@ -741,6 +845,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     // The buffers themselves: a field each, how each is made, and where a kernel binds it.
     let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
+    // Each buffer the host writes a step's values in: its field, its type and its element.
+    let mut written_in = Vec::new();
     let unlike = format!(
         "`{name}` is held alike at each point that steps it: a buffer of it differs between \
          the two weaves"
@@ -965,6 +1071,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         }
                     });
                     if store.host {
+                        written_in.push((field.clone(), ty.clone(), elem.clone()));
                         let door = format_ident!("write_{field}");
                         let doc = format!(
                             "`{part}.{}`'s entries, for the host to write a step's in place: \
@@ -994,6 +1101,148 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
             }
         }
     }
+
+    // The target's own buffers: each filled once, when the kind is held, from its entries.
+    for Own {
+        name: buffer,
+        shape,
+        elem,
+        entry,
+    } in &stores.own
+    {
+        let ty = Ident::new(
+            &format!("{name}{}", type_name(&buffer.to_string())),
+            buffer.span(),
+        );
+        let dims = (shape.iter())
+            .map(|dim| of_facts(dim, &woven, &mut Vec::new()))
+            .collect::<Result<Vec<_>>>()?;
+        let rank = dims.len();
+        let elem = crate::kernel::elem_type(elem)?;
+        alike.push(quote!(assert!(<#ty<F>>::BYTES == <#ty<G>>::BYTES, #unlike);));
+        // What the point fixes is placed once, when the kind is held: each entry is the
+        // buffer's own function of it. One the kernels write is held as it is made, zeroed.
+        let (doc, entries, held) = match entry {
+            Some(entry) => {
+                let at = format_ident!("at");
+                let value = of_facts_at(entry, &woven, &mut Vec::new(), Some(&at))?;
+                alike.push(quote! {
+                    let mut at = 0;
+                    while at < <#ty<F>>::BYTES / ::core::mem::size_of::<#elem>() as u64 {
+                        assert!(<#ty<F>>::entry(at) == <#ty<G>>::entry(at), #unlike);
+                        at += 1;
+                    }
+                });
+                let doc = format!(
+                    "`{name}`'s `{buffer}`, this target's own: what its kernels read of the \
+                     point, fixed by it."
+                );
+                let entries = quote! {
+                    /// Entry `at` of it.
+                    pub const fn entry(at: u64) -> u64 {
+                        #value
+                    }
+                };
+                let held = quote! {
+                    #buffer: {
+                        let mut held = crate::launch::Buffer::hold::<#ty<F>>(gpu)?;
+                        let each = ::core::mem::size_of::<#elem>();
+                        let entries = (<#ty<F>>::BYTES as usize) / each;
+                        let placed = held.bytes().chunks_exact_mut(each).take(entries);
+                        for (at, entry) in placed.enumerate() {
+                            let value = <#ty<F>>::entry(at as u64) as #elem;
+                            entry.copy_from_slice(&value.to_ne_bytes());
+                        }
+                        held
+                    }
+                };
+                (doc, entries, held)
+            }
+            None => {
+                let doc = format!(
+                    "`{name}`'s `{buffer}`, this target's own: its kernels alone write and \
+                     read it, from step to step."
+                );
+                let held = quote!(#buffer: crate::launch::Buffer::hold::<#ty<F>>(gpu)?);
+                (doc, quote!(), held)
+            }
+        };
+        stored.push(quote! {
+            #[doc = #doc]
+            pub struct #ty<F>(::core::marker::PhantomData<F>);
+            impl<F: #facts> #ty<F> {
+                /// Its shape.
+                pub const SHAPE: [u64; #rank] = [#(#dims),*];
+                /// Its size.
+                pub const BYTES: u64 = {
+                    let (mut bytes, mut axis) = (::core::mem::size_of::<#elem>() as u64, 0);
+                    while axis < #rank {
+                        bytes *= Self::SHAPE[axis];
+                        axis += 1;
+                    }
+                    bytes
+                };
+
+                #entries
+            }
+
+            impl<F: #facts> crate::Holds<#ty<F>> for #ty<F> {
+                const BYTES: crate::launch::Bytes = crate::launch::Bytes::new(<#ty<F>>::BYTES);
+            }
+
+            impl<F: #facts> crate::Layered<#ty<F>> for #ty<F> {
+                const AT: crate::launch::Bytes = crate::launch::Bytes::new(0);
+                const STRIDE: crate::launch::Bytes = crate::launch::Bytes::new(0);
+            }
+        });
+        fields.push(quote!(#buffer: crate::launch::Buffer<#ty<F>>));
+        made.push(held);
+        let doc = format!("Where a kernel binds `{buffer}`, the same at every layer.");
+        bound.push(quote! {
+            #[doc = #doc]
+            pub fn #buffer(&self, layer: crate::launch::Layer) -> crate::launch::Address {
+                self.#buffer.layer::<#ty<F>>(layer)
+            }
+        });
+    }
+
+    // A kind held in one buffer, which the host writes, is also held where another
+    // inference's kernels write a value of its element and its size: that value is this
+    // kind there, read where it was written.
+    let fed = match (&written_in[..], fields.len()) {
+        ([(field, ty, elem)], 1) => {
+            let unlike = format!(
+                "a value fed as `{name}` is of its size: what one inference returns is what \
+                 the next takes"
+            );
+            let doc = format!(
+                "`{name}` held where the kernels of another inference write the value `T`, in \
+                 `from`: what that one returns as `T`, the one that takes this reads where it \
+                 was written, and nothing is copied. `T` is of `{name}`'s element and its \
+                 size, or this does not build."
+            );
+            quote! {
+                #[doc = #doc]
+                pub fn fed<T>(from: &crate::launch::Buffer<T::In>) -> Self
+                where
+                    T: crate::Placed + crate::Value<Elem = #elem>,
+                {
+                    const {
+                        assert!(
+                            T::ROWS.get() * T::COLS.get() * ::core::mem::size_of::<#elem>() as u64
+                                == <#ty<F>>::LAYERS * <#ty<F>>::BYTES,
+                            #unlike
+                        );
+                    }
+                    Self {
+                        #field: from.part::<T, #ty<F>>(),
+                        woven: ::core::marker::PhantomData,
+                    }
+                }
+            }
+        }
+        _ => quote!(),
+    };
 
     let same_elems = match own_elems.is_empty() {
         true => quote!(),
@@ -1072,6 +1321,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                 unsafe { &*::core::ptr::from_ref(self).cast::<#held_ty<G>>() }
             }
 
+            #fed
+
             #(#bound)*
         }
     })
@@ -1108,6 +1359,15 @@ fn of_facts_at(
             let inner = of_facts_at(&inner.expr, woven, reads, entry)?;
             Ok(quote!((#inner)))
         }
+        // A call of a const fn the invoking crate names by its path.
+        Expr::Call(call) if matches!(&*call.func, Expr::Path(p) if p.qself.is_none() && p.path.segments.len() > 1) =>
+        {
+            let func = &call.func;
+            let args = (call.args.iter())
+                .map(|arg| of_facts_at(arg, woven, reads, entry))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(quote!(#func(#(#args),*)))
+        }
         Expr::Binary(b)
             if matches!(
                 b.op,
@@ -1123,7 +1383,8 @@ fn of_facts_at(
         }
         other => Err(Error::new_spanned(
             other,
-            "an extent is a name, a const's path, an integer, or `+ - * /` over them",
+            "an extent is a name, a const's path, an integer, `+ - * /` over them, or a call \
+             of a `const fn` by its path",
         )),
     }
 }
@@ -1175,6 +1436,32 @@ mod tests {
         assert!(held.contains("pub fn write_ids_ids (& mut self) -> & mut [u32]"));
     }
 
+    /// A kind the host writes in one buffer is also held where another inference's kernels
+    /// write it; one held in several buffers, or in one no step writes, is not.
+    #[test]
+    fn a_kind_of_one_written_buffer_is_fed() {
+        let held = expand(quote! { stores of Tokens { ids: { host ids: [tokens] of u32 } } })
+            .expect("a step's buffer")
+            .to_string();
+        assert!(
+            held.contains(
+                "pub fn fed < T > (from : & crate :: launch :: Buffer < T :: In >) -> Self"
+            )
+        );
+        assert!(held.contains("T : crate :: Placed + crate :: Value < Elem = u32 >"));
+        let several = expand(quote! {
+            stores of Blocks {
+                pages: { host table: [sequences, sequence_pages] of u32 },
+                used: { host rows: [sequences] of u32 },
+                bounds: { fixed rows: [sequences + 1] of u32 },
+                spans: { host ids: [sequence_pages, page_rows] of u32 },
+            }
+        })
+        .expect("a step's buffers")
+        .to_string();
+        assert!(!several.contains("pub fn fed"));
+    }
+
     /// A fixed buffer is its part's alone, of whole numbers, kept and unchunked.
     #[test]
     fn a_fixed_buffer_is_its_parts_one_buffer() {
@@ -1188,5 +1475,75 @@ mod tests {
             }
         });
         assert!(refused.contains("`bounds` is fixed by the point"));
+    }
+
+    /// A target's own buffer is fixed by the point, entry by entry, and has no door.
+    #[test]
+    fn a_targets_own_buffer_is_fixed_by_the_point() {
+        let held = expand(quote! {
+            stores of Sampling {
+                rows: { host indices: [sequences] of u32 },
+                fixed consts: [2] of u32 = crate::consts(at, drawn),
+            }
+        })
+        .expect("a buffer of the target's own")
+        .to_string();
+        assert!(held.contains("pub struct SamplingConsts"));
+        assert!(held.contains("crate :: consts (at , < F as SamplingFacts > :: DRAWN)"));
+        assert!(held.contains("pub fn consts (& self"));
+        assert!(!held.contains("write_consts"));
+        let refused = said(quote! {
+            stores of Sampling {
+                rows: { host indices: [sequences] of u32 },
+                fixed consts: [2] of f32 = at,
+            }
+        });
+        assert!(refused.contains("`consts` is fixed by the point"));
+        let refused = said(quote! {
+            stores of Sampling {
+                rows: { host indices: [sequences] of u32 },
+                fixed rows: [2] of u32 = at,
+            }
+        });
+        assert!(refused.contains("`rows` is stated twice"));
+        // One its kernels write has no entries and no door either.
+        let held = expand(quote! {
+            stores of Sampling {
+                rows: { host indices: [sequences] of u32 },
+                own seen: [drawn, vocab_size] of u32,
+            }
+        })
+        .expect("a buffer of the target's kernels")
+        .to_string();
+        assert!(held.contains("pub struct SamplingSeen"));
+        assert!(!held.contains("fn entry"));
+        assert!(!held.contains("write_seen"));
+    }
+
+    /// A step's ids are of a vocabulary where it states one; a state's rows are no ids.
+    #[test]
+    fn a_step_states_the_vocabulary_of_its_ids() {
+        let stated = expand(quote! {
+            Sampling: Step { vocabulary: vocab_size, parts: { rows: [sequences] } }
+        })
+        .expect("a step's vocabulary")
+        .to_string();
+        assert!(stated.contains("pub const VOCABULARY : u64 = F :: VOCAB_SIZE"));
+        assert!(stated.contains("const VOCAB_SIZE : u64"));
+        let unstated = expand(quote! { Tokens: Step { parts: { ids: [tokens] } } })
+            .expect("a step")
+            .to_string();
+        assert!(!unstated.contains("VOCABULARY"));
+        let refused = said(quote! {
+            Kv: Rows {
+                layers: num_hidden_layers,
+                elem: act,
+                vocabulary: vocab_size,
+                parts: { keys: [head_dim] },
+                storage: Narrowest,
+                rollback: Truncate,
+            }
+        });
+        assert!(refused.contains("only a `Step` states the `vocabulary`"));
     }
 }

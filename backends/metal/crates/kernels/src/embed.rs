@@ -1,5 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The kernels of `shaders/embed.metal`.
+//!
+//! The gather claims a step's `Tokens`: where it lies, its ids are that kind's held buffers.
+//!
+//! ```no_run
+//! use scratchy_target_metal_kernels::embed::EmbedLies;
+//! use scratchy_target_metal_kernels::launch::{Address, Layer};
+//! use scratchy_target_metal_kernels::state::{TokensFacts, TokensHeld};
+//! fn lies<S: TokensFacts>(y: Address, codes: Address, ids: &TokensHeld<S>) -> EmbedLies<'_, S> {
+//!     EmbedLies { y, table_codes: codes, ids, ids_layer: Layer::new(0) }
+//! }
+//! ```
+//!
+//! A state of another kind is not passed where it claims that one: a step's positions are
+//! not its tokens.
+//!
+//! ```compile_fail,E0308
+//! use scratchy_target_metal_kernels::embed::EmbedLies;
+//! use scratchy_target_metal_kernels::launch::{Address, Layer};
+//! use scratchy_target_metal_kernels::state::{PositionsFacts, PositionsHeld, TokensFacts};
+//! fn lies<S: TokensFacts + PositionsFacts>(
+//!     y: Address,
+//!     codes: Address,
+//!     ids: &PositionsHeld<S>,
+//! ) -> EmbedLies<'_, S> {
+//!     EmbedLies { y, table_codes: codes, ids, ids_layer: Layer::new(0) }
+//! }
+//! ```
 
 // A gather: each token's row of the table.
 scratchy_inference_macros::kernel! {
