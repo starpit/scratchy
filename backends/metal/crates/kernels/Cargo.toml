@@ -24,13 +24,15 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "std", "block2", "dispatch2",
     "MTLAllocation", "MTLBuffer", "MTLCommandEncoder", "MTLComputePipeline", "MTLDevice",
     "MTLLibrary", "MTLResource", "MTLTypes",
+    # A kept state's buffers are placed in memory as their rows are reached (`launch::Sparse`).
+    "MTLHeap", "MTLResourceStateCommandEncoder",
     "MTL4ArgumentTable", "MTL4CommandAllocator", "MTL4CommandBuffer", "MTL4CommandEncoder",
     "MTL4CommandQueue", "MTL4CommitFeedback", "MTL4Compiler", "MTL4ComputeCommandEncoder",
     "MTLEvent",
     "MTL4ComputePipeline", "MTL4FunctionDescriptor", "MTL4LibraryFunctionDescriptor",
     "MTL4PipelineState",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSRange"] }
 dispatch2 = "0.3"
 # The block the device says how a step went to.
 block2 = "0.6"

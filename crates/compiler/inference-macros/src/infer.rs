@@ -469,9 +469,17 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const KEPT: #kernels::launch::Bytes = #forward_mod::Kept::<C, W::Kept>::BYTES;
 
             fn keep(
-                gpu: &#kernels::launch::Gpu,
+                gpu: &mut #kernels::launch::Gpu,
             ) -> ::core::result::Result<Self::Kept, #kernels::launch::Failure> {
                 #forward_mod::Kept::hold(gpu)
+            }
+
+            fn reach(
+                gpu: &mut #kernels::launch::Gpu,
+                kept: &mut Self::Kept,
+                through: #kernels::launch::Reach,
+            ) -> ::core::result::Result<(), #kernels::launch::Failure> {
+                kept.reach(gpu, through)
             }
 
             fn hold(

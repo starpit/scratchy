@@ -23,7 +23,9 @@
 
 use anyhow::Context as _;
 use scratchy_core_common::{LogprobsOutput, SamplingParams, TokenLogprob};
-use scratchy_target_metal_kernels::launch::{Buffer, Bytes, Committed, Failure, Gpu, Pipeline};
+use scratchy_target_metal_kernels::launch::{
+    Buffer, Bytes, Committed, Failure, Gpu, Pipeline, Reach,
+};
 use scratchy_target_metal_kernels::logprobs::TOP;
 use scratchy_target_metal_kernels::sampling::{
     CANDIDATES, RECORD, RECORD_KEPT, RECORD_MIN_P, RECORD_TEMPERATURE, RECORD_TOP_K, RECORD_TOP_P,
@@ -201,7 +203,11 @@ pub trait Paged: Inference {
     /// pages end (`kv_stage` stages a row written nowhere from the store, into the staged
     /// keys of the page its table names: a page of the sequence's own would lose the keys
     /// the step just wrote there).
-    fn write(held: &mut Self::Held, rows: Rows<'_>);
+    ///
+    /// It returns how far the step reaches into what is kept: through the last page it
+    /// names. Those rows are placed before the step is handed to the device
+    /// (`Inference::reach`).
+    fn write(held: &mut Self::Held, rows: Rows<'_>) -> Reach;
 
     /// Hold a step's tokens where `From`'s kernels write the tokens it returns, in `from`:
     /// what a step of `From` samples, the next step of this reads where it was written. It
@@ -248,7 +254,7 @@ where
     /// that draws its sampled row, also which row that is, its record and its penalties (80
     /// bytes), and at one whose penalties read a history, the prompt's ids and those
     /// generated (8 bytes a token of history the point holds).
-    fn write(held: &mut Self::Held, rows: Rows<'_>) {
+    fn write(held: &mut Self::Held, rows: Rows<'_>) -> Reach {
         const {
             assert!(
                 <I::Point as Workload>::SEQUENCES == 1,
@@ -280,8 +286,10 @@ where
         }
         let blocks = AsMut::<BlocksHeld<I::Woven>>::as_mut(held);
         let table = &mut blocks.write_pages_table()[..(first + step).div_ceil(page_rows) as usize];
+        let mut last = 0;
         for (entry, page) in table.iter_mut().zip(rows.pages) {
             *entry = *page as u32;
+            last = last.max(*entry);
         }
         // Rows past the sequence's last page lie in a page it does not hold: the first of
         // the pool's it has none of, which is one of the pool's while its own are fewer
@@ -293,6 +301,7 @@ where
                 apart += 1;
             }
             past.fill(apart as u32);
+            last = last.max(apart as u32);
         }
         blocks.write_used_rows()[0] = first + step;
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
@@ -319,6 +328,7 @@ where
         for (held, id) in sampling.write_generated_ids().iter_mut().zip(generated) {
             *held = id;
         }
+        Reach::new((u64::from(last) + 1) * u64::from(page_rows))
     }
 
     fn feed<From: Fed>(held: &mut Self::Held, from: &Buffer<From::Region>) {
@@ -465,8 +475,9 @@ impl<I: Paged> Rung<I> {
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure> {
         I::tokens(&mut self.held, rows);
-        I::write(&mut self.held, rows);
+        let through = I::write(&mut self.held, rows);
         let Shared { gpu, weights, kept } = on;
+        I::reach(gpu, kept, through)?;
         let (pipelines, region, held) = (&self.pipelines, &mut self.region, &self.held);
         gpu.step(|launcher| I::step(launcher, pipelines, region, weights, kept, held))?;
         Ok(I::sampled(&self.region))
@@ -589,7 +600,8 @@ impl<I: Fed> Chained for Chain<I> {
         }
         let [first, _] = &mut self.sets;
         I::tokens(&mut first.held, rows);
-        I::write(&mut first.held, rows);
+        let through = I::write(&mut first.held, rows);
+        I::reach(&mut on.gpu, &mut on.kept, through)?;
         self.commit(on, 0)
     }
 
@@ -602,7 +614,8 @@ impl<I: Fed> Chained for Chain<I> {
         // The set `after` does not run on: its tokens are where `after` writes its own.
         let at = 1 - after.set;
         on.gpu.finish(self.sets[at].last)?;
-        I::write(&mut self.sets[at].held, rows);
+        let through = I::write(&mut self.sets[at].held, rows);
+        I::reach(&mut on.gpu, &mut on.kept, through)?;
         self.commit(on, at)
     }
 
@@ -646,8 +659,8 @@ pub trait Rungs: Sized {
     /// Hold the weights on `gpu` and load the checkpoint's files into them.
     fn load(gpu: &Gpu, files: &[&[u8]]) -> anyhow::Result<Buffer<Self::Weights>>;
 
-    /// Hold what is kept from step to step on `gpu`.
-    fn keep(gpu: &Gpu) -> Result<Self::Kept, Failure>;
+    /// Hold what is kept from step to step on `gpu`, the rows held before any step placed.
+    fn keep(gpu: &mut Gpu) -> Result<Self::Kept, Failure>;
 
     /// Hold every rung on `gpu`.
     fn hold(gpu: &Gpu, built: &mut Vec<(Key, Pipeline)>) -> Result<Self, Failure>;
@@ -705,7 +718,7 @@ impl<I: Paged> Rungs for Rung<I> {
         Ok(weights)
     }
 
-    fn keep(gpu: &Gpu) -> Result<Self::Kept, Failure> {
+    fn keep(gpu: &mut Gpu) -> Result<Self::Kept, Failure> {
         I::keep(gpu)
     }
 
@@ -786,7 +799,7 @@ impl<I: Fed> Rungs for Chain<I> {
         <Rung<I> as Rungs>::load(gpu, files)
     }
 
-    fn keep(gpu: &Gpu) -> Result<Self::Kept, Failure> {
+    fn keep(gpu: &mut Gpu) -> Result<Self::Kept, Failure> {
         I::keep(gpu)
     }
 
@@ -838,7 +851,7 @@ where
         Below::load(gpu, files)
     }
 
-    fn keep(gpu: &Gpu) -> Result<Self::Kept, Failure> {
+    fn keep(gpu: &mut Gpu) -> Result<Self::Kept, Failure> {
         Below::keep(gpu)
     }
 
@@ -971,7 +984,7 @@ mod tests {
 
     fn a_chain_samples_what_waited_steps_do<I: Fed>(mut gpu: Gpu, files: &[&[u8]]) {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
-        let kept = I::keep(&gpu).expect("the pool");
+        let kept = I::keep(&mut gpu).expect("the pool");
         let mut chain = Chain::<I>::hold(&gpu, &mut Vec::new()).expect("the chain");
         gpu.wire(&weights);
         let mut on = Shared { gpu, weights, kept };
@@ -1019,7 +1032,7 @@ mod tests {
         Drawn: Fed<Weights = I::Weights, Kept = I::Kept>,
     {
         let weights = <Chain<I> as Rungs>::load(&gpu, files).expect("the weights");
-        let kept = I::keep(&gpu).expect("the pool");
+        let kept = I::keep(&mut gpu).expect("the pool");
         let mut built = Vec::new();
         let mut largest = Chain::<I>::hold(&gpu, &mut built).expect("the chain");
         let mut drawing = Chain::<Drawn>::hold(&gpu, &mut built).expect("the chain that draws");

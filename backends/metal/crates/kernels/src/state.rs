@@ -182,15 +182,20 @@ pub const CHUNK_PAGES: u64 = 128;
 // they share. A layer's kernels also hold the rows a step reads at the activations' element,
 // which the next layer overwrites; they bind those as the table of their chunks
 // (`shaders/rope.metal`'s `kv_cache_k`, a `uint64_t` a chunk).
+//
+// A scale reads zero until its row is written: decode reads every key of the pages a step
+// names, and one no kernel wrote yet decodes to zero. So do the staged rows, which attention
+// stages just past the rows a sequence holds. A code is read times its scale, so the codes
+// are `raw`: whatever lay there times zero is zero.
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::Kv {
         keys: {
-            codes: [num_key_value_heads, head_dim] of i8,
+            raw codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
             scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
         values: {
-            codes: [num_key_value_heads, head_dim] of i8,
+            raw codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
             scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
@@ -201,12 +206,12 @@ scratchy_inference_macros::state! {
 scratchy_inference_macros::state! {
     stores of scratchy_models::state::KvWindow {
         keys: {
-            codes: [num_key_value_heads, head_dim] of i8,
+            raw codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
             scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },
         values: {
-            codes: [num_key_value_heads, head_dim] of i8,
+            raw codes: [num_key_value_heads, head_dim] of i8,
             scales: [num_key_value_heads] of f32,
             scratch staged: [num_key_value_heads, head_dim] of act by chunks of crate::state::CHUNK_PAGES * page_rows,
         },

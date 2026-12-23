@@ -7,7 +7,7 @@
 //! inference where it is not `chat::Chat`), and gives the test the point of the workload and
 //! the checkpoint's file.
 
-use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline};
+use scratchy_target_metal_kernels::launch::{Buffer, Gpu, Pipeline, Reach};
 use scratchy_target_metal_kernels::state::{
     BlocksFacts, BlocksHeld, PositionsFacts, PositionsHeld, SamplingFacts, SamplingHeld,
     SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
@@ -54,7 +54,7 @@ impl<I: Inference> Device<I> {
         let mut weights = Buffer::<I::Weights>::hold::<I>(&gpu).expect("the weights' buffer");
         I::load(&[file], &mut weights).expect("the checkpoint is the inference's weights");
         let region = Buffer::<I::Region>::hold::<I>(&gpu).expect("the region");
-        let kept = I::keep(&gpu).expect("the kept states' buffers");
+        let kept = I::keep(&mut gpu).expect("the kept states' buffers");
         let held = I::hold(&gpu).expect("the buffers of a step's values");
         let pipelines = pipelines::<I>(&gpu);
         gpu.wire(&region);
@@ -129,6 +129,10 @@ where
         let sampling = AsMut::<SamplingHeld<I::Woven>>::as_mut(held);
         sampling.write_rows_indices()[0] = sampled;
         sampling.write_count_rows()[0] = 1;
+        // The step names the pages of its rows, and page `apart` where it has rows past them.
+        let pages = (last_page + 1).max(apart + 1);
+        let through = Reach::new(u64::from(pages) * u64::from(page_rows));
+        I::reach(&mut self.gpu, &mut self.kept, through).expect("the rows the step reaches");
         let (pipelines, region, weights) = (&self.pipelines, &mut self.region, &self.weights);
         let (kept, held) = (&self.kept, &self.held);
         (self.gpu)

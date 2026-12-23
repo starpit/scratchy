@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Metal's launch primitive: the one piece of this target written by hand. A generated shim
 //! sets a kernel's pipeline, binds each buffer of its signature to an address and runs it over
-//! a grid ([`Launcher`]); a generated state holds its buffers here ([`Buffer`], [`Chunked`]).
+//! a grid ([`Launcher`]); a generated state holds its buffers here ([`Buffer`], [`Sparse`],
+//! [`Chunked`]).
 //! Everything that says which kernel, which address and which grid is generated.
 
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -13,14 +15,15 @@ use dispatch2::DispatchData;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{class, msg_send, sel};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
     MTL4CommandEncoder, MTL4CommandQueue, MTL4CommitFeedback, MTL4CommitOptions, MTL4Compiler,
     MTL4CompilerDescriptor, MTL4ComputeCommandEncoder, MTL4ComputePipelineDescriptor,
-    MTL4FunctionDescriptor, MTL4LibraryFunctionDescriptor, MTL4VisibilityOptions, MTLBuffer,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
-    MTLSharedEvent, MTLSize, MTLStages,
+    MTL4FunctionDescriptor, MTL4LibraryFunctionDescriptor, MTL4UpdateSparseBufferMappingOperation,
+    MTL4VisibilityOptions, MTLBuffer, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLHeap, MTLHeapDescriptor, MTLHeapType, MTLResourceOptions, MTLSharedEvent,
+    MTLSize, MTLSparsePageSize, MTLSparseTextureMappingMode, MTLStages, MTLStorageMode,
 };
 
 /// What Metal refused: the call that returned nothing, or a step the device was handed and
@@ -31,6 +34,7 @@ pub enum Failure {
     ArgumentTable,
     ResidencySet,
     Buffer,
+    Heap,
     Compiler,
     Library,
     Pipeline,
@@ -49,6 +53,7 @@ impl std::fmt::Display for Failure {
             Self::ArgumentTable => "no argument table",
             Self::ResidencySet => "no residency set",
             Self::Buffer => "no buffer",
+            Self::Heap => "no heap",
             Self::Compiler => "no compiler",
             Self::Library => "no library",
             Self::Pipeline => "no pipeline",
@@ -99,6 +104,17 @@ impl Layer {
     }
 }
 
+/// How far a step reaches into what is kept: every row before this one, of the rows a kind
+/// holds for every sequence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reach(u64);
+
+impl Reach {
+    pub const fn new(rows: u64) -> Self {
+        Self(rows)
+    }
+}
+
 /// Where a kernel reads or writes: an address inside a buffer held here, wired for as long as
 /// the buffer lives. Only a held buffer gives one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,6 +148,11 @@ const BINDS: usize = 31;
 
 /// The smallest buffer Metal makes.
 const SMALLEST: u64 = 16;
+
+/// The pages a buffer placed as it is reached ([`Sparse`]) is placed in, and the size of one
+/// tile of them: what is placed, and what a heap backs, is whole tiles.
+const PAGE: MTLSparsePageSize = MTLSparsePageSize::Size64;
+const TILE: u64 = 64 << 10;
 
 fn object<T: ?Sized + objc2::Message>(it: &Retained<T>) -> *mut AnyObject {
     Retained::as_ptr(it) as *const AnyObject as *mut AnyObject
@@ -290,6 +311,11 @@ pub struct Gpu {
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     arguments: Retained<ProtocolObject<dyn MTL4ArgumentTable>>,
     residency: Residency,
+    /// The set of the buffers placed as they are reached ([`Sparse`]), apart from the
+    /// others': what a growth places is wired as the growth commits this set, while the
+    /// buffers held whole are wired on a thread of its own ([`Self::wire`]). A step declares
+    /// both.
+    reached: Residency,
     /// What a step is committed to, and the event the device signals as it finishes each.
     queue: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
     /// The memory a step is encoded in and the command buffer it is encoded as, of two: a
@@ -301,6 +327,12 @@ pub struct Gpu {
     said: Arc<Said>,
     /// How many steps have been committed: the value `done` reaches at the last one's end.
     steps: u64,
+    /// What a placement is queued on, apart from the steps: a step the device still runs
+    /// names nothing a placement after it places. And the event the device signals as the
+    /// placements queued so far are in place, with how many times it was asked to.
+    placer: Retained<ProtocolObject<dyn MTL4CommandQueue>>,
+    placed: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    placements: u64,
     /// The requests that the set's buffers be wired, each on a thread of its own while the
     /// load goes on ([`Self::wire`]): joined, and each ended, as the device drops.
     wiring: Vec<std::thread::JoinHandle<()>>,
@@ -310,21 +342,25 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         // No step is the device's when what it reads and writes is released, however it went.
         let _ = self.finish(Committed(self.steps));
-        let set = self.residency.0.as_ptr();
+        let (set, reached) = (self.residency.0.as_ptr(), self.reached.0.as_ptr());
         let asked = self
             .wiring
             .drain(..)
             .filter_map(|wiring| wiring.join().ok());
-        // SAFETY: the set is owned here, and no thread but this one reaches it now; these are
-        // `MTLResidencySet`'s own selectors. Each `endResidency` balances a request a thread
-        // made, and `release` the `new` that made the set.
+        // SAFETY: the sets are owned here, and no thread but this one reaches them now;
+        // these are `MTLResidencySet`'s own selectors. Each `endResidency` balances a
+        // request (a thread's of the one set, `system`'s of the other), and `release` the
+        // `new` that made the set.
         unsafe {
             for () in asked {
                 let _: () = msg_send![set, endResidency];
             }
-            let _: () = msg_send![set, removeAllAllocations];
-            let _: () = msg_send![set, commit];
-            let _: () = msg_send![set, release];
+            let _: () = msg_send![reached, endResidency];
+            for set in [set, reached] {
+                let _: () = msg_send![set, removeAllAllocations];
+                let _: () = msg_send![set, commit];
+                let _: () = msg_send![set, release];
+            }
         }
     }
 }
@@ -349,6 +385,9 @@ impl Gpu {
             .newArgumentTableWithDescriptor_error(&desc)
             .map_err(|_| Failure::ArgumentTable)?;
         let residency = Residency::new(&device)?;
+        // Nothing is placed yet: the request wires what each growth commits from here on.
+        let reached = Residency::new(&device)?;
+        reached.request();
         let queue = device.newMTL4CommandQueue().ok_or(Failure::Queue)?;
         let said = Arc::new(Said::default());
         let encoded = [
@@ -356,16 +395,22 @@ impl Gpu {
             Encoded::new(&device, 1, &said)?,
         ];
         let done = device.newSharedEvent().ok_or(Failure::Event)?;
+        let placer = device.newMTL4CommandQueue().ok_or(Failure::Queue)?;
+        let placed = device.newSharedEvent().ok_or(Failure::Event)?;
         Ok(Self {
             device,
             compiler,
             arguments,
             residency,
+            reached,
             queue,
             encoded,
             done,
             said,
             steps: 0,
+            placer,
+            placed,
+            placements: 0,
             wiring: Vec::new(),
         })
     }
@@ -436,6 +481,16 @@ impl Gpu {
     /// one: no more than two steps are the device's at once. A step the device failed before
     /// this one fails it.
     pub fn commit(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<Committed, Failure> {
+        self.declaring(&[self.residency, self.reached], launch)
+    }
+
+    /// Hand the device one step that declares `sets`: every buffer its kernels reach is in
+    /// one of them.
+    fn declaring(
+        &mut self,
+        sets: &[Residency],
+        launch: impl FnOnce(&mut Launcher<'_>),
+    ) -> Result<Committed, Failure> {
         self.finish(Committed(self.steps.saturating_sub(1)))?;
         let at = (self.steps % 2) as usize;
         let Encoded {
@@ -446,10 +501,12 @@ impl Gpu {
         } = &self.encoded[at];
         allocator.reset();
         commands.beginCommandBufferWithAllocator(allocator);
-        // SAFETY: `useResidencySet:` of `MTL4CommandBuffer`, sent to the command buffer while
-        // it records, with the committed set.
-        unsafe {
-            let _: () = msg_send![object(commands), useResidencySet: self.residency.0.as_ptr()];
+        for set in sets {
+            // SAFETY: `useResidencySet:` of `MTL4CommandBuffer`, sent to the command buffer
+            // while it records, with a committed set.
+            unsafe {
+                let _: () = msg_send![object(commands), useResidencySet: set.0.as_ptr()];
+            }
         }
         let Some(encoder) = commands.computeCommandEncoder() else {
             commands.endCommandBuffer();
@@ -502,6 +559,111 @@ impl Gpu {
     pub fn step(&mut self, launch: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {
         let step = self.commit(launch)?;
         self.finish(step)
+    }
+
+    /// A heap of `tiles` tiles: what one growth of a kind's buffers is placed in. A growth
+    /// whose rows the tiles placed before it all hold takes a heap of one tile it places
+    /// nothing in: Metal makes no heap of none.
+    pub fn placing(&self, tiles: Tiles) -> Result<Placing, Failure> {
+        let desc = MTLHeapDescriptor::new();
+        desc.setType(MTLHeapType::Placement);
+        desc.setStorageMode(MTLStorageMode::Private);
+        desc.setSize((tiles.0.max(1) * TILE) as usize);
+        desc.setMaxCompatiblePlacementSparsePageSize(PAGE);
+        let heap = (self.device.newHeapWithDescriptor(&desc)).ok_or(Failure::Heap)?;
+        Ok(Placing { heap, taken: 0 })
+    }
+
+    /// Wait until every tile queued to be placed is in place, and wired; then have `zero`
+    /// encode the rows among them that read zero until a kernel writes them, as one step,
+    /// and wait for it. No step the device still runs names a row placed here, so this
+    /// races none.
+    pub fn place(&mut self, zero: impl FnOnce(&mut Launcher<'_>)) -> Result<(), Failure> {
+        self.placements += 1;
+        self.placer
+            .signalEvent_value(ProtocolObject::from_ref(&*self.placed), self.placements);
+        while !(self.placed).waitUntilSignaledValue_timeoutMS(self.placements, 60_000) {}
+        // SAFETY: `commit` of `MTLResidencySet`, sent to the set: what was placed is wired
+        // through the buffers the set holds.
+        unsafe {
+            let _: () = msg_send![self.reached.0.as_ptr(), commit];
+        }
+        // The step that zeroes them reaches no other buffer, and declares no other set: it
+        // waits for no buffer held whole to be wired.
+        let step = self.declaring(&[self.reached], zero)?;
+        self.finish(step)
+    }
+}
+
+/// A count of tiles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tiles(u64);
+
+impl Tiles {
+    pub const NONE: Self = Self(0);
+}
+
+impl std::ops::Add for Tiles {
+    type Output = Self;
+
+    fn add(self, more: Self) -> Self {
+        Self(self.0 + more.0)
+    }
+}
+
+/// One growth of a kind's buffers: the heap that backs it, and the tiles of it taken so far.
+pub struct Placing {
+    heap: Retained<ProtocolObject<dyn MTLHeap>>,
+    taken: u64,
+}
+
+/// The rows one growth places, of the rows a kind holds for every sequence: from the last
+/// row placed before it to the last it places. Only [`Mapped::grown`] makes one.
+pub struct Growth(Range<u64>);
+
+impl Growth {
+    /// Whether it places no row: the rows a step reaches are placed already.
+    pub fn places_none(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// How far a kind's buffers are placed, in the rows it holds for every sequence, and the
+/// heaps that back them: one a growth, held for as long as the buffers are.
+pub struct Mapped {
+    rows: u64,
+    heaps: Vec<Retained<ProtocolObject<dyn MTLHeap>>>,
+}
+
+// SAFETY: a heap is one any thread may hold; nothing is sent to it once it backs a growth.
+unsafe impl Send for Mapped {}
+
+impl Mapped {
+    /// Nothing placed. A growth at least doubles the rows placed, so there are no more of
+    /// them than a count of rows has bits, and one: the heaps are held without growing.
+    pub fn none() -> Self {
+        Self {
+            rows: 0,
+            heaps: Vec::with_capacity(u64::BITS as usize + 1),
+        }
+    }
+
+    /// The rows a growth places for a step that reaches `through`: none where they are
+    /// placed already. Else from the last row placed, a whole number of `granule`s and at
+    /// least as many rows again as are placed, so reaching `n` rows takes O(log n) growths;
+    /// and no more than the `held` rows there are.
+    pub fn grown(&self, through: Reach, granule: crate::Rows, held: crate::Rows) -> Growth {
+        if through.0 <= self.rows {
+            return Growth(self.rows..self.rows);
+        }
+        let to = (through.0.next_multiple_of(granule.get())).max(2 * self.rows);
+        Growth(self.rows..to.min(held.get()))
+    }
+
+    /// The growth `placing` backs is in place.
+    pub fn took(&mut self, placing: Placing, growth: Growth) {
+        self.heaps.push(placing.heap);
+        self.rows = growth.0.end;
     }
 }
 
@@ -742,48 +904,169 @@ impl plain::Sealed for half::bf16 {}
 impl plain::Sealed for crate::Unstated {}
 impl<E: plain::Sealed> Plain for E {}
 
+/// `Of`'s rows, which the kernels alone read and write: one buffer of every layer's, a
+/// layer's rows after the last's, whose memory is placed as a step reaches its rows
+/// ([`Mapped`]). Until then it takes none: a buffer held whole is wired whole. The host has
+/// no door to it. It is laid out as its fields are written, whatever `Of` is, as a
+/// [`Buffer`] is.
+#[repr(C)]
+pub struct Sparse<Of> {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    address: u64,
+    of: PhantomData<fn() -> Of>,
+}
+
+// SAFETY: a Metal buffer is one any thread may use, and the host reaches no byte of this one.
+unsafe impl<Of> Send for Sparse<Of> {}
+
+impl<Of: crate::Reached> Sparse<Of> {
+    /// The size of one layer: its rows', in whole tiles, so that a layer's rows are placed
+    /// apart from the next layer's.
+    const STRIDE: u64 = (Of::ROWS.get() * Of::ROW.0).next_multiple_of(TILE);
+
+    /// Where the tiles that hold a layer's rows before `row` end, from the layer's first.
+    /// The last of them may hold rows from `row` on too, which the growth that reaches
+    /// them finds placed: and zeroed, where they read zero, as a growth zeroes whole tiles.
+    const fn through(row: u64) -> u64 {
+        (row * Of::ROW.0).next_multiple_of(TILE)
+    }
+
+    /// Every layer's rows on `gpu`, none of them placed.
+    pub fn hold(gpu: &Gpu) -> Result<Self, Failure> {
+        let bytes = (Of::LAYERS.0 * Self::STRIDE).max(TILE) as usize;
+        let private = MTLResourceOptions::StorageModePrivate;
+        // SAFETY: a new buffer of whole tiles, none placed: nothing reads it before a growth
+        // places the rows read and is waited for ([`Gpu::place`]).
+        let buffer = unsafe {
+            (gpu.device).newBufferWithLength_options_placementSparsePageSize(bytes, private, PAGE)
+        };
+        let buffer = buffer.ok_or(Failure::Buffer)?;
+        // SAFETY: `addAllocation:` of `MTLResidencySet`, sent to the set with a live buffer.
+        unsafe {
+            let _: () = msg_send![gpu.reached.0.as_ptr(), addAllocation: object(&buffer)];
+        }
+        let address = buffer.gpuAddress();
+        Ok(Self {
+            buffer,
+            address,
+            of: PhantomData,
+        })
+    }
+
+    /// Where `layer`'s rows lie.
+    pub fn layer(&self, layer: Layer) -> Address {
+        Address(self.address + layer.0 * Self::STRIDE)
+    }
+
+    /// The tiles `growth` places, every layer's.
+    pub fn tiles(&self, growth: &Growth) -> Tiles {
+        let Range { start, end } = growth.0;
+        Tiles(Of::LAYERS.0 * (Self::through(end) - Self::through(start)) / TILE)
+    }
+
+    /// Queue `growth`'s rows of every layer to be placed, in the next tiles of `into`.
+    pub fn place(&self, gpu: &Gpu, into: &mut Placing, growth: &Growth) {
+        let from = Self::through(growth.0.start);
+        let tiles = (Self::through(growth.0.end) - from) / TILE;
+        // Rows the last growth's last tile holds are placed.
+        if tiles == 0 {
+            return;
+        }
+        for layer in 0..Of::LAYERS.0 {
+            let at = (layer * Self::STRIDE + from) / TILE;
+            let op = MTL4UpdateSparseBufferMappingOperation {
+                mode: MTLSparseTextureMappingMode::Map,
+                bufferRange: NSRange::new(at as usize, tiles as usize),
+                heapOffset: into.taken as usize,
+            };
+            // SAFETY: `op` maps whole tiles of this buffer, inside it and placed by no
+            // growth before (a growth starts at the tile the last one ended at), from the
+            // heap's next `tiles`: a heap is made of the tiles its growth places
+            // ([`Gpu::placing`]).
+            unsafe {
+                (gpu.placer).updateBufferMappings_heap_operations_count(
+                    &self.buffer,
+                    Some(&into.heap),
+                    NonNull::from(&op),
+                    1,
+                );
+            }
+            into.taken += tiles;
+        }
+    }
+
+    /// Encode the zeroing of the tiles `growth` placed, where `Of`'s rows read zero until a
+    /// kernel writes them.
+    pub fn zero(&self, on: &mut Launcher<'_>, growth: &Growth) {
+        let from = Self::through(growth.0.start);
+        let bytes = Self::through(growth.0.end) - from;
+        if !Of::ZEROED || bytes == 0 {
+            return;
+        }
+        for layer in 0..Of::LAYERS.0 {
+            let range = NSRange::new((layer * Self::STRIDE + from) as usize, bytes as usize);
+            // SAFETY: the range is tiles of this buffer that are placed and wired
+            // ([`Gpu::place`]), which no step names yet.
+            unsafe {
+                (on.encoder).fillBuffer_range_value(&self.buffer, range, 0);
+            }
+        }
+    }
+}
+
 /// `Of`'s rows, which a kernel binds as the table of their chunks' addresses, a table a layer.
 /// It is laid out as its fields are written, whatever `Of` is, as a [`Buffer`] is.
 #[repr(C)]
 pub struct Chunked<Of> {
     /// Held for the addresses its table names.
-    _rows: Buffer<Of>,
+    rows: Sparse<Of>,
     table: Buffer<Of>,
-    /// The size of one layer's table.
-    layer: u64,
 }
 
 impl<Of: crate::Chunks> Chunked<Of> {
-    /// Each of `Of`'s layers holds its bytes, addressed in its chunks.
+    /// The chunks of one layer, and the size of the table of their addresses.
+    const CHUNKS: u64 = (Of::ROWS.get() * Of::ROW.0).div_ceil(Of::CHUNK.0);
+    const TABLE: u64 = Self::CHUNKS * size_of::<u64>() as u64;
+
+    /// Each of `Of`'s layers holds its rows, addressed in its chunks, none of them placed.
     pub fn hold(gpu: &Gpu) -> Result<Self, Failure> {
-        let (layers, bytes, chunk) = (Of::LAYERS.0, Of::BYTES.0, Of::CHUNK.0);
-        let chunks = bytes.div_ceil(chunk);
-        let layer = chunks * size_of::<u64>() as u64;
-        let rows = Buffer::<Of>::sized(gpu, layers * bytes)?;
-        let table = Buffer::<Of>::sized(gpu, layers * layer)?;
+        let rows = Sparse::<Of>::hold(gpu)?;
+        let table = Buffer::<Of>::sized(gpu, Of::LAYERS.0 * Self::TABLE)?;
         let entries = table.buffer.contents().as_ptr().cast::<u64>();
-        for at in 0..layers {
-            for chunk_at in 0..chunks {
-                let address = rows.address + at * bytes + chunk_at * chunk;
-                // SAFETY: the entry lies inside the table, which holds `chunks` addresses a
+        for at in 0..Of::LAYERS.0 {
+            for chunk in 0..Self::CHUNKS {
+                let address = rows.address + at * Sparse::<Of>::STRIDE + chunk * Of::CHUNK.0;
+                // SAFETY: the entry lies inside the table, which holds `CHUNKS` addresses a
                 // layer and is shared memory aligned for one.
                 unsafe {
                     entries
-                        .add((at * chunks + chunk_at) as usize)
+                        .add((at * Self::CHUNKS + chunk) as usize)
                         .write(address);
                 }
             }
         }
-        Ok(Self {
-            _rows: rows,
-            table,
-            layer,
-        })
+        Ok(Self { rows, table })
     }
 
     /// The table of `layer`'s chunks.
     pub fn table(&self, layer: Layer) -> Address {
-        Address(self.table.address + layer.0 * self.layer)
+        Address(self.table.address + layer.0 * Self::TABLE)
+    }
+
+    /// The tiles `growth` places, every layer's.
+    pub fn tiles(&self, growth: &Growth) -> Tiles {
+        self.rows.tiles(growth)
+    }
+
+    /// Queue `growth`'s rows of every layer to be placed, in the next tiles of `into`.
+    pub fn place(&self, gpu: &Gpu, into: &mut Placing, growth: &Growth) {
+        self.rows.place(gpu, into, growth);
+    }
+
+    /// Encode the zeroing of the tiles `growth` placed, where `Of`'s rows read zero until a
+    /// kernel writes them.
+    pub fn zero(&self, on: &mut Launcher<'_>, growth: &Growth) {
+        self.rows.zero(on, growth);
     }
 }
 
@@ -843,7 +1126,50 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Committed, Failure, Said};
+    use objc2_metal::MTLDevice;
+
+    use super::{Committed, Failure, Gpu, Mapped, PAGE, Reach, Said, TILE};
+
+    /// A tile of the pages a buffer is placed in is the size the placements are counted in.
+    /// Needs a Metal 4 GPU, to ask; nothing is launched.
+    #[test]
+    fn a_tile_is_the_size_placements_count_in() {
+        let gpu = Gpu::system().expect("a Metal 4 GPU");
+        let tile = gpu.device.sparseTileSizeInBytesForSparsePageSize(PAGE);
+        assert_eq!(tile as u64, TILE);
+    }
+
+    /// A growth places whole granules, at least as many rows again as are placed and no
+    /// more than there are, and a step that reaches rows already placed places none.
+    #[test]
+    fn a_growth_at_least_doubles_the_rows_placed() {
+        let mut mapped = Mapped::none();
+        let (granule, held) = (crate::Rows::new(2048), crate::Rows::new(131_072));
+        let grow = |mapped: &mut Mapped, through: u64| {
+            let growth = mapped.grown(Reach::new(through), granule, held);
+            assert_eq!(growth.places_none(), growth.0.is_empty());
+            mapped.rows = growth.0.end;
+            growth.0
+        };
+        assert_eq!(grow(&mut mapped, 0), 0..0, "nothing reached");
+        assert_eq!(grow(&mut mapped, 1), 0..2048, "a granule");
+        assert_eq!(grow(&mut mapped, 2048), 2048..2048, "placed already");
+        assert_eq!(grow(&mut mapped, 2049), 2048..4096);
+        assert_eq!(grow(&mut mapped, 4097), 4096..8192, "twice what is placed");
+        assert_eq!(
+            grow(&mut mapped, 30_000),
+            8192..30_720,
+            "past twice: whole granules"
+        );
+        assert_eq!(grow(&mut mapped, 30_721), 30_720..61_440);
+        assert_eq!(grow(&mut mapped, 61_441), 61_440..122_880);
+        assert_eq!(
+            grow(&mut mapped, 122_881),
+            122_880..131_072,
+            "no more than are held"
+        );
+        assert_eq!(grow(&mut mapped, 131_072), 131_072..131_072);
+    }
 
     /// A wait that starts before the device has spoken of its step, as it can once the event
     /// has fired, gets the device's word, and of its own step: the two steps the device holds

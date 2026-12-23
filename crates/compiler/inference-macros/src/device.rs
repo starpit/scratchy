@@ -268,11 +268,18 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             const BYTES: crate::launch::Bytes;
         }
 
-        /// What is held a layer at a time and bound by the table of its chunks' addresses:
-        /// its layers, a layer's size and a chunk's.
-        pub trait Chunks {
+        /// What the kernels alone hold, a layer at a time, and is held as a step reaches
+        /// its rows: its layers, the rows of each and a row's size, and whether a row reads
+        /// zero until a kernel writes it.
+        pub trait Reached {
             const LAYERS: crate::launch::Layers;
-            const BYTES: crate::launch::Bytes;
+            const ROWS: Rows;
+            const ROW: crate::launch::Bytes;
+            const ZEROED: bool;
+        }
+
+        /// What is bound by the table of its chunks' addresses: a chunk's size.
+        pub trait Chunks: Reached {
             const CHUNK: crate::launch::Bytes;
         }
 
@@ -399,8 +406,19 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             /// The size of what it keeps from step to step: what the pool holds.
             const KEPT: crate::launch::Bytes;
 
-            /// Hold what it keeps from step to step on a device.
-            fn keep(gpu: &crate::launch::Gpu) -> Result<Self::Kept, crate::launch::Failure>;
+            /// Hold what it keeps from step to step on a device, the rows held before any
+            /// step placed.
+            fn keep(gpu: &mut crate::launch::Gpu)
+            -> Result<Self::Kept, crate::launch::Failure>;
+
+            /// Place the rows a step reaches of what is kept, where they are not placed:
+            /// every row before `through`, of the rows held for every sequence. What a step
+            /// names is placed before the step is handed to the device.
+            fn reach(
+                gpu: &mut crate::launch::Gpu,
+                kept: &mut Self::Kept,
+                through: crate::launch::Reach,
+            ) -> Result<(), crate::launch::Failure>;
 
             /// Hold the buffers of a step's values on a device.
             fn hold(gpu: &crate::launch::Gpu) -> Result<Self::Held, crate::launch::Failure>;

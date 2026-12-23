@@ -52,9 +52,11 @@
 //!   and the workload;
 //! - `Kv<F: KvFacts>`, the kind's type. Each part's shape is a const named after the part
 //!   (`KEYS`), and so are its paging (`PAGE`, `SEQUENCE`), its layers (`LAYERS`), the most rows
-//!   of it that are held (`HELD`), the rows a windowed one keeps (`WINDOW`) and the checkpoints
-//!   one that cannot be truncated keeps (`CHECKPOINTS`). A kind that states no window has no
-//!   `WINDOW`: what reads one does not compile against it.
+//!   of it that are held (`HELD`), those of them held before any step (`FIRST`: every row, or
+//!   the first of a paged one, whose pages are held as a step reaches them), the rows a
+//!   windowed one keeps (`WINDOW`) and the checkpoints one that cannot be truncated keeps
+//!   (`CHECKPOINTS`). A kind that states no window has no `WINDOW`: what reads one does not
+//!   compile against it.
 //!
 //! A kind says nothing of buffers. The kernels that read and write it are a target's, and so
 //! is the layout they agree on, so each target states it beside its kernels:
@@ -63,7 +65,7 @@
 //! state! {
 //!     stores of scratchy_models::state::Kv {
 //!         keys: {
-//!             codes: [num_key_value_heads, head_dim] of i8,
+//!             raw codes: [num_key_value_heads, head_dim] of i8,
 //!             scales: [num_key_value_heads] of f32,
 //!             scratch staged: [num_key_value_heads, head_dim] of act,
 //!         },
@@ -100,6 +102,11 @@
 //!   part within one layer of one step: that layer's kernels write and read it, and the next
 //!   layer is free to take its place, so coloring places it with the forward's values. A `Step`
 //!   kind's buffers are the ones the host writes each step.
+//! - A state's buffers are its kernels' alone, and take memory as a step reaches their rows
+//!   (`held.reach(gpu, through)`): a row reads zero until a kernel writes it. A buffer stated
+//!   `raw` (`raw codes: [num_key_value_heads, head_dim] of i8`) reads whatever lay there
+//!   instead, and is not zeroed: one whose rows a kernel reads only under another buffer's
+//!   that reads zero, as a code is read times its scale.
 //!
 //! It emits, in the target's crate:
 //! - the kind and its facts again (`pub use`), so the target's kernels name both in one place;
@@ -112,7 +119,10 @@
 //! - `KvHeld<F>`, the buffers themselves, one field each, made by the target's own primitive
 //!   (`crate::launch`): what a forward takes as its `Kv`. A kernel that claims a `Kv` takes this
 //!   type and binds each buffer by its name (`held.keys_codes(layer)`), so a state of another
-//!   kind does not compile there. A kind held in one buffer, which the host writes, is also
+//!   kind does not compile there. A state's buffers are held with the kind's first rows
+//!   placed, and `held.reach(gpu, through)` places the rows a step reaches, all its buffers'
+//!   in one growth: at least as many rows again as are placed, and a whole number of chunks
+//!   where a buffer of the kind is bound by its chunks. A kind held in one buffer, which the host writes, is also
 //!   held where another inference's kernels write a value of its element and its size
 //!   (`TokensHeld::fed`): what one inference returns is then what the next takes, read where
 //!   it was written, and a value of another element or size does not compile there.
@@ -211,10 +221,13 @@ struct Group {
     stores: Vec<StoreDecl>,
 }
 
-/// One buffer of a part: `[scratch] name: [shape] of elem [by chunks]`.
+/// One buffer of a part: `[scratch | raw | fixed | host] name: [shape] of elem [by chunks]`.
 struct StoreDecl {
     name: Ident,
     scratch: bool,
+    /// Whether its rows read whatever lay there until a kernel writes them, where another's
+    /// read zero.
+    raw: bool,
     /// It holds a part the point fixes: filled when the kind is held, never written after.
     fixed: bool,
     /// It holds a part of a step's value the host writes each step.
@@ -240,7 +253,8 @@ impl Parse for StoreDecl {
         let first: Ident = input.parse()?;
         let stated = |word: &str| first == word && input.peek(Ident);
         let (scratch, fixed, host) = (stated("scratch"), stated("fixed"), stated("host"));
-        let name = match scratch || fixed || host {
+        let raw = stated("raw");
+        let name = match scratch || fixed || host || raw {
             true => input.parse()?,
             false => first,
         };
@@ -266,6 +280,7 @@ impl Parse for StoreDecl {
         Ok(Self {
             name,
             scratch,
+            raw,
             fixed,
             host,
             shape,
@@ -583,6 +598,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "PARTS",
             "LAYERS",
             "HELD",
+            "FIRST",
             "PAGE",
             "SEQUENCE",
             "WINDOW",
@@ -639,6 +655,8 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
     let mut elems: Vec<Ident> = Vec::new();
     // A step's value is held once, whole.
     let (mut layers, mut rows) = (quote!(1), quote!(1));
+    // Every row is held before any step, but those of a paged state.
+    let mut first = quote!(Self::HELD);
     if let Some(state) = &decl.state {
         layers = of_facts(&state.layers, &quote!(F), &mut reads)?;
         elems.push(Ident::new(
@@ -716,7 +734,10 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         rows = sequences.clone();
         if kind == "Rows" {
             let each = match (state.paging.is_empty(), window) {
-                (false, _) => quote!(Self::PAGE * Self::SEQUENCE),
+                (false, _) => {
+                    first = quote!(1);
+                    quote!(Self::PAGE * Self::SEQUENCE)
+                }
                 (true, Some(_)) => quote!(Self::WINDOW),
                 (true, None) => {
                     return Err(Error::new(
@@ -782,6 +803,9 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             /// paged one's pages times a page's rows, a windowed one's window, one for a
             /// `Fixed` one's value). One for a step's value, held whole.
             pub const HELD: u64 = #rows;
+            /// The rows of it that are held before any step: every row of it, or the first
+            /// of one held a page at a time, whose pages are held as a step reaches them.
+            pub const FIRST: u64 = #first;
         }
     };
     let reads = Reads {
@@ -845,6 +869,9 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let (mut stored, mut held, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     // The buffers themselves: a field each, how each is made, and where a kernel binds it.
     let (mut fields, mut made, mut bound) = (Vec::new(), Vec::new(), Vec::new());
+    // The buffers that take memory as a step reaches their rows, a state's: each one's field,
+    // and the type of each that is bound by its chunks.
+    let (mut reached, mut chunked_tys) = (Vec::new(), Vec::new());
     // Each buffer the host writes a step's values in: its field, its type and its element.
     let mut written_in = Vec::new();
     let unlike = format!(
@@ -1000,14 +1027,25 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                  the one the layers share where it is scratch.",
                 store.name
             );
+            // A state's buffer is its kernels' alone: it takes memory as a step reaches
+            // its rows.
+            let zeroed = !store.raw;
+            let reaches = quote! {
+                impl<F: #facts> crate::Reached for #ty<F> {
+                    const LAYERS: crate::launch::Layers =
+                        crate::launch::Layers::new(<#ty<F>>::LAYERS);
+                    const ROWS: crate::Rows = crate::Rows::new(<#ty<F>>::ROWS);
+                    const ROW: crate::launch::Bytes =
+                        crate::launch::Bytes::new(<#ty<F>>::ROW_BYTES);
+                    const ZEROED: bool = #zeroed;
+                }
+            };
             match store.chunks {
                 Some(_) => {
                     stored.push(quote! {
+                        #reaches
+
                         impl<F: #facts> crate::Chunks for #ty<F> {
-                            const LAYERS: crate::launch::Layers =
-                                crate::launch::Layers::new(<#ty<F>>::LAYERS);
-                            const BYTES: crate::launch::Bytes =
-                                crate::launch::Bytes::new(<#ty<F>>::BYTES);
                             const CHUNK: crate::launch::Bytes = crate::launch::Bytes::new(
                                 <#ty<F>>::CHUNK * <#ty<F>>::ROW_BYTES,
                             );
@@ -1015,6 +1053,8 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                     });
                     fields.push(quote!(#field: crate::launch::Chunked<#ty<F>>));
                     made.push(quote!(#field: crate::launch::Chunked::hold(gpu)?));
+                    reached.push(field.clone());
+                    chunked_tys.push(ty.clone());
                     // The layers share a scratch buffer's one table.
                     let (taken, layer) = match store.scratch {
                         true => (quote!(_layer), quote!(crate::launch::Layer::new(0))),
@@ -1027,12 +1067,25 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         }
                     });
                 }
-                None => {
+                None if !(store.fixed || store.host) => {
                     // The layers share a scratch buffer, so its one place is every layer's.
-                    let stride = match store.scratch {
-                        true => quote!(0),
-                        false => quote!(<#ty<F>>::BYTES),
+                    let (taken, layer) = match store.scratch {
+                        true => (quote!(_layer), quote!(crate::launch::Layer::new(0))),
+                        false => (quote!(layer), quote!(layer)),
                     };
+                    stored.push(reaches);
+                    fields.push(quote!(#field: crate::launch::Sparse<#ty<F>>));
+                    made.push(quote!(#field: crate::launch::Sparse::hold(gpu)?));
+                    reached.push(field.clone());
+                    bound.push(quote! {
+                        #[doc = #doc]
+                        pub fn #field(&self, #taken: crate::launch::Layer) -> crate::launch::Address {
+                            self.#field.layer(#layer)
+                        }
+                    });
+                }
+                None => {
+                    // A step's value is held once: its one place is every layer's.
                     stored.push(quote! {
                         impl<F: #facts> crate::Holds<#ty<F>> for #ty<F> {
                             const BYTES: crate::launch::Bytes =
@@ -1042,7 +1095,7 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
                         impl<F: #facts> crate::Layered<#ty<F>> for #ty<F> {
                             const AT: crate::launch::Bytes = crate::launch::Bytes::new(0);
                             const STRIDE: crate::launch::Bytes =
-                                crate::launch::Bytes::new(#stride);
+                                crate::launch::Bytes::new(<#ty<F>>::BYTES);
                         }
                     });
                     fields.push(quote!(#field: crate::launch::Buffer<#ty<F>>));
@@ -1258,6 +1311,82 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
     let doc = format!("The buffers this target holds `{name}` in.");
     let short = format!("`{name}` has a part these buffers do not hold");
     let fixed_count = fixed.len();
+    // A state is held with its first rows placed, and places the rows a step reaches: every
+    // buffer's in one growth. A step's value is held whole, as it is made.
+    let (mapped_field, hold, reach) = match reached.is_empty() {
+        true => (
+            quote!(),
+            quote! {
+                /// Hold each buffer on `gpu`, at the sizes the kind is woven with.
+                pub fn hold(gpu: &crate::launch::Gpu) -> Result<Self, crate::launch::Failure> {
+                    Ok(Self {
+                        #(#made,)*
+                        woven: ::core::marker::PhantomData,
+                    })
+                }
+            },
+            quote!(),
+        ),
+        false => (
+            quote! {
+                /// How far its buffers are placed, and the heaps that back them.
+                mapped: crate::launch::Mapped,
+            },
+            quote! {
+                /// Hold each buffer on `gpu`, at the sizes the kind is woven with, the rows
+                /// held before any step placed.
+                pub fn hold(
+                    gpu: &mut crate::launch::Gpu,
+                ) -> Result<Self, crate::launch::Failure> {
+                    let mut held = Self {
+                        #(#made,)*
+                        mapped: crate::launch::Mapped::none(),
+                        woven: ::core::marker::PhantomData,
+                    };
+                    held.reach(gpu, crate::launch::Reach::new(<#name<F>>::FIRST))?;
+                    Ok(held)
+                }
+            },
+            quote! {
+                /// The rows a growth places at the least: a chunk's, where a buffer of the
+                /// kind is bound by its chunks.
+                const GRANULE: u64 = {
+                    let mut rows = 1;
+                    #(if <#chunked_tys<F>>::CHUNK > rows {
+                        rows = <#chunked_tys<F>>::CHUNK;
+                    })*
+                    rows
+                };
+
+                /// Place the rows a step reaches, where they are not placed: every buffer's
+                /// in one growth, backed by one heap, in place and wired when this returns,
+                /// and zeroed where a buffer's rows read zero until a kernel writes them.
+                /// No step the device still runs names a row placed here.
+                pub fn reach(
+                    &mut self,
+                    gpu: &mut crate::launch::Gpu,
+                    through: crate::launch::Reach,
+                ) -> Result<(), crate::launch::Failure> {
+                    let growth = self.mapped.grown(
+                        through,
+                        crate::Rows::new(Self::GRANULE),
+                        crate::Rows::new(<#name<F>>::HELD),
+                    );
+                    if growth.places_none() {
+                        return Ok(());
+                    }
+                    let tiles = crate::launch::Tiles::NONE #(+ self.#reached.tiles(&growth))*;
+                    let mut placing = gpu.placing(tiles)?;
+                    #(self.#reached.place(gpu, &mut placing, &growth);)*
+                    gpu.place(|on| {
+                        #(self.#reached.zero(on, &growth);)*
+                    })?;
+                    self.mapped.took(placing, growth);
+                    Ok(())
+                }
+            },
+        ),
+    };
     let unwritten = format!(
         "the buffers stated `host` are those of the parts of `{name}` a step writes, each of them"
     );
@@ -1293,17 +1422,14 @@ fn expand_stores(stores: &Stores) -> Result<TokenStream> {
         #[repr(C)]
         pub struct #held_ty<F> {
             #(#fields,)*
+            #mapped_field
             woven: ::core::marker::PhantomData<F>,
         }
 
         impl<F: #facts> #held_ty<F> {
-            /// Hold each buffer on `gpu`, at the sizes the kind is woven with.
-            pub fn hold(gpu: &crate::launch::Gpu) -> Result<Self, crate::launch::Failure> {
-                Ok(Self {
-                    #(#made,)*
-                    woven: ::core::marker::PhantomData,
-                })
-            }
+            #hold
+
+            #reach
 
             /// These buffers as the kind woven with `G` holds them: the same buffers, where
             /// each is the same under `G`: its element, its shape, its rows, and how many of

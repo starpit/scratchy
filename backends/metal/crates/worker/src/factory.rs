@@ -72,7 +72,7 @@ where
     Penalizes: Scoring<Weights = R::Weights, Kept = R::Kept>,
 {
     let weights = R::load(&gpu, files)?;
-    let kept = R::keep(&gpu).context("holding the pool")?;
+    let kept = R::keep(&mut gpu).context("holding the pool")?;
     let mut built = Vec::new();
     let rungs = R::hold(&gpu, &mut built).context("holding the rungs")?;
     let drawn = Drawn::hold(&gpu, &mut built).context("holding the rungs that draw")?;

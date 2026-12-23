@@ -1826,13 +1826,24 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             pub const BYTES: #kernels::launch::Bytes =
                 #kernels::launch::Bytes::new(0 #(+ <#kept_stores<KeptAt<C, W>>>::KEPT)*);
 
-            /// Hold every kept kind's buffers on a device.
+            /// Hold every kept kind's buffers on a device, the rows each holds before any
+            /// step placed.
             pub fn hold(
-                gpu: &#kernels::launch::Gpu,
+                gpu: &mut #kernels::launch::Gpu,
             ) -> ::core::result::Result<Self, #kernels::launch::Failure> {
                 Ok(Self {
                     #(#kept_names: <#kept_paths<KeptAt<C, W>>>::hold(gpu)?,)*
                 })
+            }
+
+            /// Place the rows a step reaches of every kept kind, where they are not placed.
+            pub fn reach(
+                &mut self,
+                gpu: &mut #kernels::launch::Gpu,
+                through: #kernels::launch::Reach,
+            ) -> ::core::result::Result<(), #kernels::launch::Failure> {
+                #(self.#kept_names.reach(gpu, through)?;)*
+                Ok(())
             }
         }
     };
