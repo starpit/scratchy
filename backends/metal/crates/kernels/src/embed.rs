@@ -39,11 +39,12 @@ scratchy_inference_macros::kernel! {
     stored: { table: table },
     claims: { y = embed(ids, table) },
     gathers: y,
-    shape: { y = [ids.ids[0], cols(table)] of elem(table) },
+    shape: { y = [ids.ids[0], cols(table)] of elem(table) live ids },
     const: {
         EMBED_M = ids.ids[0],
         EMBED_HIDDEN_SIZE = cols(table),
     },
     bind: { out = write y, table = read table.codes, indices = read ids.ids },
     grid: [div_ceil(ids.ids[0], 256), 1, 1] of [256, 1, 1],
+    live: [y],
 }

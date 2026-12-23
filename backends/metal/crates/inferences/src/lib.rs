@@ -55,7 +55,7 @@ pub mod scored {
 /// use scratchy_target_metal_kernels::launch::Buffer;
 /// use scratchy_target_metal_kernels::{AppleGpu, Step};
 ///
-/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
+/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 1, 128, 0, 0>>;
 /// type D = AppleGpu<17, false>;
 /// let output = generate::generate::<llama::Logits<Smollm2_135m, Dense, S, D>, S, D, Buffer<_>>;
 /// std::hint::black_box(output as fn(_, _, _, _, _));
@@ -71,7 +71,7 @@ pub mod scored {
 /// use scratchy_target_metal_kernels::launch::Buffer;
 /// use scratchy_target_metal_kernels::{AppleGpu, Step};
 ///
-/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 128, 0, 0>>;
+/// type S = chat::Woven<Smollm2_135m, Step<1, 1, 1, 128, 0, 0>>;
 /// type D = AppleGpu<17, false>;
 /// let output = generate::generate::<llama::Hidden<Smollm2_135m, Dense, S, D>, S, D, Buffer<_>>;
 /// std::hint::black_box(output as fn(_, _, _, _, _));

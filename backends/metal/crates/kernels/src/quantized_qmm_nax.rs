@@ -55,6 +55,7 @@ scratchy_inference_macros::kernel! {
         && small_tile(D::SIGNED_CODES, rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))),
     grid: [cols(w) / SMALL_TILE_OUTPUTS, div_ceil(rows(x), tile_rows(rows(x))), 1]
         of [128, 1, 1],
+    live: [_, x],
 }
 
 // Rows of a tile of the unit's or more that are not whole tiles of the int8 matmul's, or whose
@@ -140,6 +141,7 @@ scratchy_inference_macros::kernel! {
             select(unit_simdgroups(rows(x), cols(x), cols(w)) == UNIT_AHEAD, UNIT_AHEAD, 2),
             select(unit_simdgroups(rows(x), cols(x), cols(w)) == UNIT_AHEAD, 1, 2)
         ],
+    live: [_, x],
 }
 
 // Whole tiles of 32 rows: the first launch quantizes each chunk of 64 inputs of a row to int8
@@ -172,6 +174,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(w.scale))
         ),
     grid: [div_ceil(cols(x) / INT8_CHUNK, 16), rows(x), 1] of [128, 1, 1],
+    live: [_, x],
     then: {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -200,6 +203,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(w) / int8_tile(cols(w)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(w)), 1, 1],
+        live: [_, x],
     },
 }
 
@@ -238,6 +242,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(wb.scale))
         ),
     grid: [div_ceil(cols(x) / INT8_CHUNK, 16), rows(x), 1] of [128, 1, 1],
+    live: [_, x],
     then: {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -266,6 +271,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wa) / int8_tile(cols(wa)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wa)), 1, 1],
+        live: [_, x],
     },
     then: {
         build: crate::launch::Build::PRIMITIVES,
@@ -295,6 +301,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wb) / int8_tile(cols(wb)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wb)), 1, 1],
+        live: [_, x],
     },
 }
 
@@ -341,6 +348,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(wc.scale))
         ),
     grid: [div_ceil(cols(x) / INT8_CHUNK, 16), rows(x), 1] of [128, 1, 1],
+    live: [_, x],
     then: {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -369,6 +377,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wa) / int8_tile(cols(wa)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wa)), 1, 1],
+        live: [_, x],
     },
     then: {
         build: crate::launch::Build::PRIMITIVES,
@@ -398,6 +407,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wb) / int8_tile(cols(wb)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wb)), 1, 1],
+        live: [_, x],
     },
     then: {
         build: crate::launch::Build::PRIMITIVES,
@@ -427,5 +437,6 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wc) / int8_tile(cols(wc)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wc)), 1, 1],
+        live: [_, x],
     },
 }

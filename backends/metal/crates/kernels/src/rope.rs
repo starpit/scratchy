@@ -132,4 +132,5 @@ scratchy_inference_macros::kernel! {
         && kv.keys[1] <= CODED_HEAD_MAX
         && next_power_of_two(kv.keys[1]) == kv.keys[1],
     grid: [rows(q), cols(q) / kv.keys[1], 1] of [kv.keys[1], 1, 1],
+    live: [q],
 }

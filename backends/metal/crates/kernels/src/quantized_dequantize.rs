@@ -22,7 +22,7 @@ scratchy_inference_macros::kernel! {
     stored: { table: table },
     claims: { y = embed(ids, table) },
     gathers: y,
-    shape: { y = [ids.ids[0], cols(table)] of elem(table) },
+    shape: { y = [ids.ids[0], cols(table)] of elem(table) live ids },
     const: {
         AFFINE_EMBED_HIDDEN_SIZE = cols(table),
         AFFINE_CODES_OFFSET8: bool =
@@ -40,4 +40,5 @@ scratchy_inference_macros::kernel! {
         ids.ids[0],
         1,
     ] of [256, 1, 1],
+    live: [_, y],
 }

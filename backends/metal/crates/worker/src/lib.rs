@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The Metal worker: the engine's `Worker` over the build's instantiations.
 //!
-//! - [`rungs`] is what one model on one chip is stepped at: each rung of a step's rows is an
-//!   `Inference` the build names, and a sequence's rows run as steps of exactly a rung's rows.
+//! - [`rungs`] is what one model on one chip is stepped at: each rung of the rows a step runs
+//!   is an `Inference` the build names, and a count of rows is one step of the narrowest
+//!   rung that holds it, on the kernels of the rung of a step's tokens it lies in.
 //! - [`worker`] is the engine's half: [`GpuWorker`] takes what the scheduler scheduled, runs
 //!   each request's rows on its rungs and answers with the tokens they sampled.
 //! - [`factory`] is the load: the checkpoint's `config.json` and the chip are matched once

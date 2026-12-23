@@ -29,6 +29,7 @@ scratchy_inference_macros::kernel! {
     bind: { residual = write r in b, delta = write y in a, weight = read w },
     requires: rows(a) > ROW_PROGRAM_ROWS || gathered(a) || gathered(b),
     grid: [rows(a), 1, 1] of [FUSED_ARN_THREADS, 1, 1],
+    live: [a],
 }
 
 // The add and the norm of its sum whose one reader is the matrix unit's int8 matmul: the
@@ -75,6 +76,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(w.scale))
         ),
     grid: [rows(x), 1, 1] of [FUSED_ARN_THREADS, 1, 1],
+    live: [x],
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -103,6 +105,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(w) / int8_tile(cols(w)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(w)), 1, 1],
+        live: [_, x],
     },
 }
 
@@ -155,6 +158,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(wb.scale))
         ),
     grid: [rows(x), 1, 1] of [FUSED_ARN_THREADS, 1, 1],
+    live: [x],
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -183,6 +187,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wa) / int8_tile(cols(wa)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wa)), 1, 1],
+        live: [_, x],
     },
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
@@ -212,6 +217,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wb) / int8_tile(cols(wb)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wb)), 1, 1],
+        live: [_, x],
     },
 }
 
@@ -272,6 +278,7 @@ scratchy_inference_macros::kernel! {
             group(cols(x), cols(wc.scale))
         ),
     grid: [rows(x), 1, 1] of [FUSED_ARN_THREADS, 1, 1],
+    live: [x],
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
         symbols: {
@@ -300,6 +307,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wa) / int8_tile(cols(wa)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wa)), 1, 1],
+        live: [_, x],
     },
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
@@ -329,6 +337,7 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wb) / int8_tile(cols(wb)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wb)), 1, 1],
+        live: [_, x],
     },
     then in "quantized_qmm_nax": {
         build: crate::launch::Build::PRIMITIVES,
@@ -358,5 +367,6 @@ scratchy_inference_macros::kernel! {
         },
         grid: [cols(wc) / int8_tile(cols(wc)), rows(x) / INT8_TILE_ROWS, 1]
             of [int8_tile(cols(wc)), 1, 1],
+        live: [_, x],
     },
 }

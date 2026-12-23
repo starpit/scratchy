@@ -159,7 +159,7 @@ impl WorkerFactory for MetalWorkerFactory {
 
     /// A block is a page of the pool, the same at every point of Metal's workload.
     fn required_block_size(&self) -> Option<KvBlockTokens> {
-        KvBlockTokens::new(<Step<1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize)
+        KvBlockTokens::new(<Step<1, 1, 1, 1, 0, 0> as Workload>::PAGE_ROWS as usize)
     }
 
     /// A step's output ends in the sample of its sampled row: its largest logit, or a draw

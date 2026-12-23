@@ -54,4 +54,5 @@ scratchy_inference_macros::kernel! {
     bind: { output = write y, input = read x, weight = read gate.codes + up.codes },
     requires: rows(x) > 1 && cols(x) % TILE_COLUMNS == 0,
     grid: [div_ceil(cols(gate), TILE_OUTPUTS), div_ceil(rows(x), TILE_ROWS), 1] of [128, 1, 1],
+    live: [_, x],
 }

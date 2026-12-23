@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The rungs of one model on one chip.
 //!
-//! A build names an instantiation at each rung of a step's rows. They are one checkpoint's, so
-//! they read one buffer of weights, and what they keep from step to step is one type
-//! (`Workload::Kept`), so they step one pool. [`Rungs`] is the list of them, widest first:
-//! [`Over`] is a rung over the narrower ones, and the narrowest, a step of one row, is a
-//! [`Rung`] alone. A sequence's rows run as steps of exactly a rung's rows, the steps Metal's
-//! workload covers their count with: the ones that cost the least by the objective it states.
-//! A step wider than the rows left runs rows beside them too, each written nowhere: the rows
-//! before them, as many as the sequence holds, and past them rows that are no sequence's.
-//! Main runs a prompt of fewer rows than a rung so: on the rung's own kernels, whose rows
-//! past the prompt's it leaves as they lie. A row's logits are then main's, bit for bit.
+//! A build names an instantiation at each rung of the rows a step runs. They are one
+//! checkpoint's, so they read one buffer of weights, and what they keep from step to step is
+//! one type (`Workload::Kept`), so they step one pool. [`Rungs`] is the list of them, widest
+//! first: [`Over`] is a rung over the narrower ones, and the narrowest, a step of one row, is
+//! a [`Rung`] alone. A count of rows up to the widest rung is one step, of the narrowest rung
+//! that holds it, as Metal's workload covers it. A rung's point also says which of main's
+//! rungs of a step's tokens it lies in (`TOKENS`), and its kernels are that one's: the
+//! kernels main runs a step of as many rows on, over a grid cut to the rows it runs.
+//! A step of more rows than the rows left runs rows beside them too, each written nowhere:
+//! the rows before them, as many as the sequence holds, and past them rows that are no
+//! sequence's. A row's logits are then main's, bit for bit.
 //!
 //! What a request asks of the row a step samples selects the rungs its rows run on: those
 //! whose sampled row takes its largest logit, or those that draw it ([`Draw`]). A rung's point
@@ -36,7 +37,7 @@ use scratchy_target_metal_kernels::state::{
     SamplingHeld, SlotsFacts, SlotsHeld, TokensFacts, TokensHeld,
 };
 use scratchy_target_metal_kernels::{
-    Device, Holds, Inference, Key, Placed, Stored, TOKENS_COVER, Value, Workload,
+    Device, Holds, Inference, Key, LIVE_COVER, Placed, Stored, Value, Workload,
 };
 use scratchy_target_metal_models::{Kernels, generate, scored};
 
@@ -148,10 +149,10 @@ impl<'s> Rows<'s> {
     }
 
     /// The rung of the first step that runs them, as Metal's workload covers their count
-    /// (`TOKENS_COVER`). A rung wider than them runs rows beside them too.
+    /// (`LIVE_COVER`). A rung wider than them runs rows beside them too.
     fn first(&self) -> Width {
-        let count = self.tokens.len().min(TOKENS_COVER.len() - 1);
-        Width(TOKENS_COVER[count] as usize)
+        let count = self.tokens.len().min(LIVE_COVER.len() - 1);
+        Width(LIVE_COVER[count] as usize)
     }
 
     /// Of the rows a step of `step` rows runs beside these, how many are the sequence's
@@ -201,7 +202,7 @@ impl Sampled {
 /// steps. It is every `Inference` that takes a step's tokens, positions, slots, pages and
 /// sampled rows as those kinds, keeps a paged KV, and returns tokens.
 pub trait Paged: Inference {
-    /// The rows of a step.
+    /// The rows a step runs: the first so many of those its point holds.
     const ROWS: usize;
     /// The size of an element of its activations.
     const ELEM: usize;
@@ -246,13 +247,14 @@ where
         + AsMut<SamplingHeld<I::Woven>>,
     for<'r> I::Returned<'r>: Answered,
 {
-    const ROWS: usize = <I::Point as Workload>::TOKENS as usize;
+    const ROWS: usize = <I::Point as Workload>::LIVE as usize;
     const ELEM: usize = size_of::<<I::Woven as KvFacts>::Act>();
 
     /// A step's tokens reach the device from the host copied, 4 bytes a row: but for a step
     /// of a chain after its first, whose token is the device's already.
     fn tokens(held: &mut Self::Held, rows: Rows<'_>) {
-        let ids = AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids();
+        // The rows past those the step runs are read by no kernel it launches.
+        let ids = &mut AsMut::<TokensHeld<I::Woven>>::as_mut(held).write_ids_ids()[..Self::ROWS];
         let already = rows.held(Self::ROWS);
         let (before, rest) = ids.split_at_mut(already);
         let (own, past) = rest.split_at_mut(rows.tokens.len());
@@ -728,9 +730,10 @@ pub trait Rungs: Sized {
         rows: Rows<'_>,
     ) -> Result<Sampled, Failure>;
 
-    /// Run `rows` as steps, each exactly a rung's rows, as Metal's workload covers their
-    /// count: the steps that cost the least, by its stated objective. The token the last
-    /// step sampled, at the last of `rows`: none where `rows` is none.
+    /// Run `rows` as steps, each of a rung's rows, as Metal's workload covers their count:
+    /// one step of the narrowest rung that holds them, after a step of the widest for each
+    /// of its rows they are past it. The token the last step sampled, at the last of
+    /// `rows`: none where `rows` is none.
     fn run<M: Widest>(
         &mut self,
         on: &mut Shared<Self::Weights, Self::Kept, M>,
@@ -803,7 +806,7 @@ impl<I: Paged> Rungs for Rung<I> {
 /// use scratchy_target_metal_worker::{Rung, Scoring};
 ///
 /// fn scores<R: Scoring>() {}
-/// scores::<Rung<ChatScored<Smollm2_135m, Dense, Step<1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// scores::<Rung<ChatScored<Smollm2_135m, Dense, Step<1, 1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
 /// ```
 ///
 /// A request that asks for scores is not run on an inference whose output returns none:
@@ -817,7 +820,7 @@ impl<I: Paged> Rungs for Rung<I> {
 /// use scratchy_target_metal_worker::{Rung, Scoring};
 ///
 /// fn scores<R: Scoring>() {}
-/// scores::<Rung<Chat<Smollm2_135m, Dense, Step<1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
+/// scores::<Rung<Chat<Smollm2_135m, Dense, Step<1, 1, 1, 128, 0, 0>, AppleGpu<17, false>>>>();
 /// ```
 pub trait Scoring: Rungs {
     /// What a request that asks for `top` logprobs is answered of the last step.
@@ -983,7 +986,7 @@ mod tests {
 
     use scratchy_target_metal_models::chat::Chat;
 
-    use scratchy_target_metal_kernels::TOKENS_RUNGS;
+    use scratchy_target_metal_kernels::LIVE_RUNGS;
 
     use super::*;
     use crate::counted::allocations;
@@ -1189,13 +1192,13 @@ mod tests {
         // A rung's own count is that rung.
         assert_eq!(first(8, 0), 8);
         assert_eq!(first(64, 0), 64);
-        // Sixty-three rows: the rung of 64, at a sequence's start too. Nine: the rung of 16
-        // once, cheaper than 8 then 1. Sixty-five: 64 then 1, cheaper than the rung of 128.
+        // Sixty-three rows: the rung of 64, at a sequence's start too. Nine: the rung of 16.
+        // Sixty-five: the rung of 128, one step on the kernels main runs 65 rows on.
         assert_eq!(first(63, 0), 64);
         assert_eq!(first(9, 0), 16);
-        assert_eq!(first(65, 0), 64);
+        assert_eq!(first(65, 0), 128);
         // More rows than the widest rung's run on it first.
-        let widest = *TOKENS_RUNGS.last().expect("a rung");
+        let widest = *LIVE_RUNGS.last().expect("a rung");
         assert_eq!(first(widest as usize + 5, 0), widest as usize);
     }
 }

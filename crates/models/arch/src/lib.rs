@@ -26,8 +26,9 @@ pub mod state {
     // kernels read them in are that target's.
 
     // The step's token ids, one a row: what a text forward takes, and what sampling returns.
+    // A step runs the first `live` of its rows: a step of fewer rows than its point holds.
     scratchy_inference_macros::state! {
-        Tokens: Step { parts: { ids: [tokens] } }
+        Tokens: Step { live: live, parts: { ids: [tokens] } }
     }
 
     // Each row's position in its sequence.
@@ -87,16 +88,16 @@ pub mod state {
 
     // What each sequence of the step holds of a `Rows` state: its pages in order, how many rows
     // of them it has written, and which rows of the step are its own (sequence `s` has the
-    // rows from `bounds[s]` to `bounds[s + 1]`). A step is exactly its point, so its rows are
-    // its sequences' in equal shares and the point fixes `bounds`: they end at the step's
-    // last row, at every step. `spans` marks, a row of a lone sequence, the span it attends
+    // rows from `bounds[s]` to `bounds[s + 1]`). A step is exactly its point, so the rows it
+    // runs are its sequences' in equal shares and the point fixes `bounds`: they end at the
+    // last row the step runs, at every step. `spans` marks, a row of a lone sequence, the span it attends
     // within: its first row and one, or zero where it attends every row.
     scratchy_inference_macros::state! {
         Blocks: Step {
             parts: {
                 pages: [sequences, sequence_pages],
                 used: [sequences],
-                bounds: [sequences + 1] = at * tokens / sequences,
+                bounds: [sequences + 1] = at * live / sequences,
                 spans: [sequence_pages, page_rows],
             },
         }

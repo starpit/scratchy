@@ -1,5 +1,101 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The kernels of `shaders/attention.metal`.
+//!
+//! A row of a step of several finds its sequence by walking the step's bounds until one is
+//! past it (`while (cu_seqlens_q[seq_idx + 1] <= row)`), so the walk ends only where the
+//! bounds end at the rows the launch's grid runs. That is the launch's law (`holds`), and
+//! where it holds the launch builds:
+//!
+//! ```no_run
+//! use scratchy_models::llama::{Checkpoint, Smollm2_135m as C};
+//! use scratchy_target_metal_kernels::attention::AttentionDecodeRowsThen;
+//! use scratchy_target_metal_kernels::state::{BlocksFacts, KvFacts, PositionsFacts, SlotsFacts};
+//! use scratchy_target_metal_kernels::{AppleGpu, Cols, Kernel, Rows, Value};
+//! /// A value of a step of eight rows, all of which it runs.
+//! struct Of<const COLS: u64>;
+//! impl<const COLS: u64> Value for Of<COLS> {
+//!     type Elem = <C as Checkpoint>::Elem;
+//!     const ROWS: Rows = Rows::new(8);
+//!     const COLS: Cols = Cols::new(COLS);
+//! }
+//! /// The step's values, its bounds ending at `LIVE` rows.
+//! struct At<const LIVE: u64>;
+//! impl<const LIVE: u64> PositionsFacts for At<LIVE> {
+//!     const TOKENS: u64 = 8;
+//! }
+//! impl<const LIVE: u64> SlotsFacts for At<LIVE> {
+//!     const TOKENS: u64 = 8;
+//! }
+//! impl<const LIVE: u64> BlocksFacts for At<LIVE> {
+//!     const LIVE: u64 = LIVE;
+//!     const SEQUENCES: u64 = 1;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const PAGE_ROWS: u64 = 16;
+//! }
+//! impl<const LIVE: u64> KvFacts for At<LIVE> {
+//!     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+//!     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+//!     const HEAD_DIM: u64 = C::HEAD_DIM;
+//!     type Act = <C as Checkpoint>::Elem;
+//!     const PAGE_ROWS: u64 = 16;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const SEQUENCES: u64 = 1;
+//! }
+//! /// The launch that scores each row: the queries, the positions, the rope table, the keys,
+//! /// the state, the values, the slots and the blocks; then what the kernel writes.
+//! type Scored<S> = AttentionDecodeRowsThen<
+//!     Of<576>, S, Of<64>, Of<192>, S, Of<192>, S, S,
+//!     Of<576>, Of<192>, Of<576>, Of<4752>, AppleGpu<17, false>,
+//! >;
+//! const _: [u64; 3] = <Scored<At<8>> as Kernel>::GRID.instances();
+//! ```
+//!
+//! Where the bounds end short of the rows the grid runs, here at four of eight, the walk of
+//! rows 4 to 7 would never end, and the launch does not build:
+//!
+//! ```compile_fail,E0080
+//! use scratchy_models::llama::{Checkpoint, Smollm2_135m as C};
+//! use scratchy_target_metal_kernels::attention::AttentionDecodeRowsThen;
+//! use scratchy_target_metal_kernels::state::{BlocksFacts, KvFacts, PositionsFacts, SlotsFacts};
+//! use scratchy_target_metal_kernels::{AppleGpu, Cols, Kernel, Rows, Value};
+//! /// A value of a step of eight rows, all of which it runs.
+//! struct Of<const COLS: u64>;
+//! impl<const COLS: u64> Value for Of<COLS> {
+//!     type Elem = <C as Checkpoint>::Elem;
+//!     const ROWS: Rows = Rows::new(8);
+//!     const COLS: Cols = Cols::new(COLS);
+//! }
+//! /// The step's values, its bounds ending at `LIVE` rows.
+//! struct At<const LIVE: u64>;
+//! impl<const LIVE: u64> PositionsFacts for At<LIVE> {
+//!     const TOKENS: u64 = 8;
+//! }
+//! impl<const LIVE: u64> SlotsFacts for At<LIVE> {
+//!     const TOKENS: u64 = 8;
+//! }
+//! impl<const LIVE: u64> BlocksFacts for At<LIVE> {
+//!     const LIVE: u64 = LIVE;
+//!     const SEQUENCES: u64 = 1;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const PAGE_ROWS: u64 = 16;
+//! }
+//! impl<const LIVE: u64> KvFacts for At<LIVE> {
+//!     const NUM_HIDDEN_LAYERS: u64 = C::NUM_HIDDEN_LAYERS;
+//!     const NUM_KEY_VALUE_HEADS: u64 = C::NUM_KEY_VALUE_HEADS;
+//!     const HEAD_DIM: u64 = C::HEAD_DIM;
+//!     type Act = <C as Checkpoint>::Elem;
+//!     const PAGE_ROWS: u64 = 16;
+//!     const SEQUENCE_PAGES: u64 = 128;
+//!     const SEQUENCES: u64 = 1;
+//! }
+//! /// The launch that scores each row: the queries, the positions, the rope table, the keys,
+//! /// the state, the values, the slots and the blocks; then what the kernel writes.
+//! type Scored<S> = AttentionDecodeRowsThen<
+//!     Of<576>, S, Of<64>, Of<192>, S, Of<192>, S, S,
+//!     Of<576>, Of<192>, Of<576>, Of<4752>, AppleGpu<17, false>,
+//! >;
+//! const _: [u64; 3] = <Scored<At<4>> as Kernel>::GRID.instances();
+//! ```
 
 use crate::state::{
     CHUNK_PAGES, CODEC_MAX_CODE, CODEC_MIN_CODE, CODEC_SIGN_LAST_SHIFT, CODEC_SIGN_MUL_1,
@@ -154,6 +250,7 @@ scratchy_inference_macros::kernel! {
             attn_partials @ 16 = read partials,
         },
         grid: [rows(q), cols(q) / kv.keys[1], 1] of [32 * ATTN_COMBINE_GROUPS_FC, 1, 1],
+        live: [q],
     },
 }
 
@@ -224,17 +321,13 @@ scratchy_inference_macros::kernel! {
         kv_codes_v = write next.values.codes,
         kv_scales_v = write next.values.scales,
     },
-    // Each row finds its sequence by walking the step's bounds until one is past it
-    // (`shaders/attention.metal`'s `while (cu_seqlens_q[seq_idx + 1] <= row)`), so the walk
-    // ends only where the bounds end at the step's rows: a use they fall short of is none this
-    // kernel takes, and nothing else takes it either.
     requires: rows(q) > 1
         && (rows(q) <= VERIFY_ROWS || rows(q) == blocks.used[0])
-        && blocks.bounds(blocks.bounds[0] - 1) == rows(q)
         && kv.keys[1] >= CODED_HEAD_MIN
         && kv.keys[1] <= CODED_HEAD_MAX
         && next_power_of_two(kv.keys[1]) == kv.keys[1],
     grid: [rows(q), cols(q) / kv.keys[1], 1] of [kv.keys[1], 1, 1],
+    live: [q],
     then in "attention": {
         symbols: {
             elem(q) = f16 => attention_decode_gqa_int8_f16_specialized,
@@ -287,6 +380,11 @@ scratchy_inference_macros::kernel! {
         },
         grid: [rows(q), cols(q) / kv.keys[1] / ATTN_DECODE_HEADS_FC, ATTN_SPLITS_FC]
             of [kv.keys[1], 1, 1],
+        live: [q],
+        // Each row finds its sequence by walking the step's bounds until one is past it
+        // (`shaders/attention.metal`'s `while (cu_seqlens_q[seq_idx + 1] <= row)`), so the
+        // walk ends only where the bounds end at the rows the grid runs.
+        holds: live(q) == blocks.bounds(blocks.bounds[0] - 1),
     },
     then in "attention": {
         symbols: {
@@ -326,6 +424,7 @@ scratchy_inference_macros::kernel! {
             attn_partials @ 16 = read partials,
         },
         grid: [rows(q), cols(q) / kv.keys[1], 1] of [32 * ATTN_COMBINE_GROUPS_FC, 1, 1],
+        live: [q],
     },
 }
 
@@ -401,17 +500,15 @@ scratchy_inference_macros::kernel! {
         kv_codes_v = write next.values.codes,
         kv_scales_v = write next.values.scales,
     },
-    // Its launches attend the rows the step's bounds give its one sequence, so the bounds end
-    // at the step's rows.
     requires: rows(q) > VERIFY_ROWS
         && blocks.used[0] == 1
-        && blocks.bounds(blocks.bounds[0] - 1) == rows(q)
         && D::NAX
         && kv.keys[1] >= CODED_HEAD_MIN
         && kv.keys[1] <= NAX_TILE_HEAD
         && next_power_of_two(kv.keys[1]) == kv.keys[1]
         && kv.page == 16,
     grid: [rows(q), cols(q) / kv.keys[1], 1] of [kv.keys[1], 1, 1],
+    live: [q],
     then in "attention": {
         symbols: {
             elem(q) = f16 => kv_stage_f16,
@@ -547,5 +644,9 @@ scratchy_inference_macros::kernel! {
         },
         grid: [div_ceil(rows(q), NAX_TILE_ROWS), cols(q) / kv.keys[1], blocks.used[0]]
             of [NAX_TILE_ROW_WARPS * 32, 1, 1],
+        live: [q],
+        // It attends the rows the step's bounds give its one sequence, so the bounds end at
+        // the rows the step runs.
+        holds: live(q) == blocks.bounds(blocks.bounds[0] - 1),
     },
 }

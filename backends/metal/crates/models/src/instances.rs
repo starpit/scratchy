@@ -9,9 +9,10 @@
 /// - on each generation of chip whose every step has kernels that cover it, plain and ultra:
 ///   generation 17. A chip without the matrix unit has no kernel for the attention of a step
 ///   past 32 rows, so an instantiation at one does not build;
-/// - at each rung of a step's tokens Metal's workload states, of one sequence of as many pages
-///   as hold the checkpoint's positions (`max_position_embeddings`), where the row a step
-///   samples takes its largest logit;
+/// - at each rung of the rows a step runs that Metal's workload states, at the rung of a
+///   step's tokens it lies in, of one sequence of as many pages as hold the checkpoint's
+///   positions (`max_position_embeddings`), where the row a step samples takes its largest
+///   logit;
 /// - at a step of one row that draws it from its distribution, and at one that draws it under
 ///   penalties. A row is drawn at a step of its own: only a sequence's last row is.
 ///
@@ -35,7 +36,7 @@ macro_rules! instances {
     (@pages $checkpoint:ty) => {
         <$checkpoint as $crate::scratchy_models::llama::Checkpoint>::MAX_POSITION_EMBEDDINGS
             .div_ceil(
-                <$crate::scratchy_target_metal_kernels::Step<1, 1, 1, 0, 0>
+                <$crate::scratchy_target_metal_kernels::Step<1, 1, 1, 1, 0, 0>
                     as $crate::scratchy_target_metal_kernels::Workload>::PAGE_ROWS,
             )
     };
@@ -46,27 +47,27 @@ macro_rules! instances {
         $crate::scratchy_quantizations::quants! { $crate::instances! { @rungs $visit $checkpoint; } }
     };
     (@rungs $visit:tt $checkpoint:ty; $quant:ty) => {
-        $crate::scratchy_target_metal_kernels::tokens_rungs! {
+        $crate::scratchy_target_metal_kernels::live_rungs! {
             $crate::instances! { @chips $visit $checkpoint; $quant; }
         }
     };
-    (@chips $visit:tt $checkpoint:ty; $quant:ty; $($tokens:literal)*) => {
+    (@chips $visit:tt $checkpoint:ty; $quant:ty; $(($tokens:literal $live:literal))*) => {
         $crate::instances! {
             @chip $visit $checkpoint; $quant;
-            $crate::scratchy_target_metal_kernels::AppleGpu<17, false>; $($tokens)*
+            $crate::scratchy_target_metal_kernels::AppleGpu<17, false>; $(($tokens $live))*
         }
         $crate::instances! {
             @chip $visit $checkpoint; $quant;
-            $crate::scratchy_target_metal_kernels::AppleGpu<17, true>; $($tokens)*
+            $crate::scratchy_target_metal_kernels::AppleGpu<17, true>; $(($tokens $live))*
         }
     };
-    (@chip [each $each:ident] $checkpoint:ty; $quant:ty; $chip:ty; $($tokens:literal)*) => {
+    (@chip [each $each:ident] $checkpoint:ty; $quant:ty; $chip:ty; $(($tokens:literal $live:literal))*) => {
         $(
             $each! {
                 Chat,
                 $checkpoint,
                 $quant,
-                $crate::scratchy_target_metal_kernels::Step<$tokens, 1, { $crate::instances!(@pages $checkpoint) }, 0, 0>,
+                $crate::scratchy_target_metal_kernels::Step<$tokens, $live, 1, { $crate::instances!(@pages $checkpoint) }, 0, 0>,
                 $chip
             }
         )*
@@ -81,18 +82,18 @@ macro_rules! instances {
             $inference,
             $checkpoint,
             $quant,
-            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, $drawn, $penalized>,
+            $crate::scratchy_target_metal_kernels::Step<1, 1, 1, { $crate::instances!(@pages $checkpoint) }, $drawn, $penalized>,
             $chip
         }
     };
-    (@chip [ladder $each:ident] $checkpoint:ty; $quant:ty; $chip:ty; $($tokens:literal)*) => {
+    (@chip [ladder $each:ident] $checkpoint:ty; $quant:ty; $chip:ty; $(($tokens:literal $live:literal))*) => {
         $each! {
             $checkpoint,
             $quant,
             $chip;
-            $($crate::scratchy_target_metal_kernels::Step<$tokens, 1, { $crate::instances!(@pages $checkpoint) }, 0, 0>),*;
-            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 0>;
-            $crate::scratchy_target_metal_kernels::Step<1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 1>
+            $($crate::scratchy_target_metal_kernels::Step<$tokens, $live, 1, { $crate::instances!(@pages $checkpoint) }, 0, 0>),*;
+            $crate::scratchy_target_metal_kernels::Step<1, 1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 0>;
+            $crate::scratchy_target_metal_kernels::Step<1, 1, 1, { $crate::instances!(@pages $checkpoint) }, 1, 1>
         }
     };
 }

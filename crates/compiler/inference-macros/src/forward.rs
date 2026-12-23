@@ -1714,6 +1714,10 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
             let of = of(cut);
             quote!(<#of as #kernels::Value>::COLS)
         });
+        let live = of_cut(&|cut| {
+            let of = of(cut);
+            quote!(<#of as #kernels::Value>::LIVE)
+        });
         let lies = of_cut(&|cut| {
             let of = of(cut);
             quote!(<#of as #kernels::Placed>::AT)
@@ -1737,6 +1741,7 @@ pub(crate) fn expanded(invocation: &Invocation) -> Result<Expanded> {
                 type Elem = <#value as #kernels::Value>::Elem;
                 const ROWS: #kernels::Rows = #rows;
                 const COLS: #kernels::Cols = #cols;
+                const LIVE: #kernels::Rows = #live;
             }
 
             impl<C, Q, S, D> #kernels::Placed for #alias<C, Q, S, D>

@@ -1228,6 +1228,7 @@ impl Body<'_> {
                     type Elem = <#shape as #kernels::Value>::Elem;
                     const ROWS: #kernels::Rows = <#shape as #kernels::Value>::ROWS;
                     const COLS: #kernels::Cols = <#shape as #kernels::Value>::COLS;
+                    const LIVE: #kernels::Rows = <#shape as #kernels::Value>::LIVE;
                     const GATHERED: bool = <#shape as #kernels::Value>::GATHERED;
                 }
 

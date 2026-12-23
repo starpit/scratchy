@@ -36,6 +36,7 @@ scratchy_inference_macros::kernel! {
     bind: { output = write y, input = read x, weight = read w.codes },
     requires: rows(x) <= GEMV_MAX_ROWS && cols(w) >= GEMV_OUTPUTS,
     grid: [div_ceil(cols(w), GEMV_OUTPUTS), div_ceil(rows(x), GEMV_CHUNK_ROWS), 1] of [256, 1, 1],
+    live: [_, x],
 }
 
 // The matrix unit's 64-by-64 tiles, on a chip that has it.

@@ -74,6 +74,20 @@
 //!   and after `of` the lanes each instance runs (`[rows(x), 1, 1] of [THREADS, 1, 1]`: one
 //!   group of `THREADS` threads a row). An axis left out is 1, and a kernel whose instance is
 //!   one program states no lanes: `grid: [1]`.
+//! - **`live`**, optional: `live: [x]`, `live: [_, x]`: the value whose rows an axis of the
+//!   grid covers. A step that runs fewer of the value's rows than it has (`Value::LIVE`)
+//!   launches as many fewer instances along that axis, rounded up: `grid * live / rows`. An
+//!   axis that covers no value's rows (`_`, or left out) runs its grid whatever the step runs.
+//!   Nothing else a kernel states reads the rows a step runs: its symbol, its constants and
+//!   whether it claims a use are of the rows its values have. A value written from no
+//!   value's rows states whose it runs in its shape: `y = [s.ids[0], n] of elem(t) live s`,
+//!   `s` a state of a kind that says how many of its rows a step runs.
+//! - **`holds`**, optional, of a launch: a law of its grid, which a build that launches the
+//!   kernel where it is false fails by. It alone reads the rows a step runs, `live(x)`, and
+//!   `blocks.bounds(n)`, entry `n` of a part of a step's value its point fixes: `holds:
+//!   live(q) == blocks.bounds(blocks.bounds[0] - 1)` is of a shader whose rows walk the
+//!   bounds until one is past them, so the rows its grid runs end where the bounds do.
+//!   Whether a kernel claims a use reads none of it.
 //! - **`state`**, optional: `kv: path::Kv` says the operand `kv` is of the kind `Kv`, as
 //!   `state!` declares it: a state, or a value the host writes each step (`positions:
 //!   path::Positions`). `kv: path::Kv => next` also says the claim's `next` is that state a step
@@ -82,8 +96,7 @@
 //!   that declaration gives them, `read kv.keys.codes` or `write next.keys.codes`, each the
 //!   type `state!` emits for it (`KvKeysCodes`), and a part held in one buffer by the part
 //!   alone, `read positions.at`: a kind with no such buffer does not compile here. In an
-//!   expression `kv.keys[1]` is an extent of a part, `kv.page` a unit of its paging, and
-//!   `blocks.bounds(n)` entry `n` of a part of a step's value its point fixes. The
+//!   expression `kv.keys[1]` is an extent of a part and `kv.page` a unit of its paging. The
 //!   kernel's type takes what the kind is woven with (`KvAt: KvFacts`) where a value operand's
 //!   type would stand, and its `STORES` lists each buffer it binds.
 //! - **`requires`**, optional: a condition of the use under which the kernel claims it.
@@ -343,12 +356,14 @@ struct Bind {
     store: Option<(Ident, Option<Ident>)>,
 }
 
-/// `y = [rows, cols] of elem(x)`: a written value's extents and whose element it has.
+/// `y = [rows, cols] of elem(x)`: a written value's extents and whose element it has. Then,
+/// where its rows are read from no value, the state a step runs as many of them as: `live s`.
 struct Shape {
     value: Ident,
     rows: Expr,
     cols: Expr,
     elem: ElemOf,
+    live: Option<Ident>,
 }
 
 /// A stated element: an operand's, or the type itself.
@@ -375,11 +390,25 @@ fn parse_shapes(input: ParseStream) -> Result<Vec<Shape>> {
             }
             other => ElemOf::Operand(elem_of(&other)?),
         };
+        let live = match input.peek(Ident) {
+            true => {
+                let word: Ident = input.parse()?;
+                if word != "live" {
+                    return Err(Error::new(
+                        word.span(),
+                        "expected `[rows, cols] of elem(x) live s`, `s` a state",
+                    ));
+                }
+                Some(input.parse()?)
+            }
+            false => None,
+        };
         shapes.push(Shape {
             value,
             rows,
             cols,
             elem,
+            live,
         });
         if !input.is_empty() {
             input.parse::<Token![,]>()?;
@@ -408,6 +437,11 @@ struct Stage {
     binds: Vec<Bind>,
     instances: Vec<Expr>,
     lanes: Vec<Expr>,
+    /// The value whose rows each axis of the grid covers, where it covers one's: a step
+    /// that runs fewer of the value's rows launches as many fewer instances along it.
+    live: Vec<Option<Ident>>,
+    /// The law of its grid: what holds of the rows it runs wherever the kernel is launched.
+    holds: Option<Expr>,
     /// The names an entry reads, where what is translated is of an entry of what the kernel
     /// fills: its row, its column, a fact of its column. Nothing a launch states reads them.
     entry: Option<Vec<Ident>>,
@@ -468,6 +502,8 @@ struct StageParts {
     constants: Option<Vec<Const>>,
     binds: Option<Vec<Bind>>,
     grid: Option<(Vec<Expr>, Vec<Expr>)>,
+    live: Option<Vec<Option<Ident>>>,
+    holds: Option<Expr>,
 }
 
 impl StageParts {
@@ -478,6 +514,8 @@ impl StageParts {
             && self.constants.is_none()
             && self.binds.is_none()
             && self.grid.is_none()
+            && self.live.is_none()
+            && self.holds.is_none()
     }
 
     /// Parse `key`'s value if it is a part of a launch; whether it was.
@@ -525,6 +563,29 @@ impl StageParts {
                 };
                 self.grid = Some((instances, axes(key, lanes)?));
             }
+            "live" => {
+                twice(self.live.is_some())?;
+                let mut live = (exprs(input)?.iter())
+                    .map(|axis| match axis {
+                        Expr::Infer(_) => Ok(None),
+                        other => value_ref(other).map(Some).ok_or_else(|| {
+                            Error::new_spanned(
+                                other,
+                                "an axis covers a value's rows, `x`, or none's, `_`",
+                            )
+                        }),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if live.len() > 3 {
+                    return Err(Error::new(key.span(), "a grid has at most three axes"));
+                }
+                live.resize(3, None);
+                self.live = Some(live);
+            }
+            "holds" => {
+                twice(self.holds.is_some())?;
+                self.holds = Some(input.parse()?);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -541,6 +602,8 @@ impl StageParts {
             binds: self.binds.ok_or_else(|| need("bind"))?,
             instances,
             lanes,
+            live: self.live.unwrap_or_else(|| vec![None; 3]),
+            holds: self.holds,
             entry: None,
         })
     }
@@ -1150,8 +1213,8 @@ impl Parse for Decl {
                             key.span(),
                             format!(
                                 "`{key}` is not part of a kernel: symbols, claims, state, stored, \
-                                 gathers, shape, scratch, const, bind, requires, grid, then, \
-                                 fills"
+                                 gathers, shape, scratch, const, bind, requires, grid, live, \
+                                 holds, then, fills"
                             ),
                         ));
                     }
@@ -1708,6 +1771,16 @@ impl Decl {
                     let ty = param(own);
                     return Ok(quote!(<#ty as crate::Scalar>::VALUE));
                 }
+                // How many rows a step runs reaches a kernel through its values alone, and
+                // there only how far a launch's grid goes.
+                if unit == "live" {
+                    return Err(Error::new(
+                        unit.span(),
+                        "the rows a step runs are no fact a kernel is picked or built by: a \
+                         written value states them (`shape: y = [..] of elem(x) live s`) and a \
+                         grid's axis covers them (`live: [y]`)",
+                    ));
+                }
                 let state = self.state(name)?;
                 let (ty, _) = self.generic(&state.operand, Operand::State)?;
                 let kind = &state.kind;
@@ -1749,6 +1822,55 @@ impl Decl {
         }
     }
 
+    /// A launch's law: an expression that may also read the rows of a value a step runs,
+    /// `live(x)`, and an entry of a part of a step's value its point fixes, `s.part(n)`.
+    fn law(&self, stage: &Stage, e: &Expr) -> Result<TokenStream> {
+        match e {
+            Expr::Paren(inner) => {
+                let inner = self.law(stage, &inner.expr)?;
+                Ok(quote!((#inner)))
+            }
+            Expr::Binary(b) => {
+                let (lhs, rhs) = (self.law(stage, &b.left)?, self.law(stage, &b.right)?);
+                let op = &b.op;
+                Ok(quote!(#lhs #op #rhs))
+            }
+            Expr::Call(call) => {
+                let args: Vec<&Expr> = call.args.iter().collect();
+                match (&*call.func, args.as_slice()) {
+                    (Expr::Path(func), [v])
+                        if func.path.is_ident("live") && value_ref(v).is_some() =>
+                    {
+                        let ty = self.value(&value_ref(v).expect("it names a value"))?;
+                        Ok(quote!(<#ty as crate::Value>::LIVE.get()))
+                    }
+                    _ => self.expr(stage, e),
+                }
+            }
+            Expr::MethodCall(call) => {
+                let args: Vec<&Expr> = call.args.iter().collect();
+                let (Expr::Path(base), [entry]) = (&*call.receiver, args.as_slice()) else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
+                    ));
+                };
+                let Some(name) = base.path.get_ident() else {
+                    return Err(Error::new_spanned(
+                        e,
+                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
+                    ));
+                };
+                let state = self.state(name)?;
+                let (ty, _) = self.generic(&state.operand, Operand::State)?;
+                let (kind, part) = (&state.kind, &call.method);
+                let entry = self.expr(stage, entry)?;
+                Ok(quote!(<#kind<#ty>>::#part(#entry)))
+            }
+            other => self.expr(stage, other),
+        }
+    }
+
     /// An expression of the claimed values, the device and the launch's earlier constants.
     fn expr(&self, stage: &Stage, e: &Expr) -> Result<TokenStream> {
         use syn::BinOp;
@@ -1785,27 +1907,13 @@ impl Decl {
                 Ok(quote!(#lhs #op #rhs))
             }
             Expr::Field(_) | Expr::Index(_) => self.of_state(e),
-            // `blocks.bounds(n)`: entry `n` of a part the point of a step fixes.
-            Expr::MethodCall(call) => {
-                let args: Vec<&Expr> = call.args.iter().collect();
-                let (Expr::Path(base), [entry]) = (&*call.receiver, args.as_slice()) else {
-                    return Err(Error::new_spanned(
-                        e,
-                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
-                    ));
-                };
-                let Some(name) = base.path.get_ident() else {
-                    return Err(Error::new_spanned(
-                        e,
-                        "a call on a state is an entry of a part its point fixes: `s.part(n)`",
-                    ));
-                };
-                let state = self.state(name)?;
-                let (ty, _) = self.generic(&state.operand, Operand::State)?;
-                let (kind, part) = (&state.kind, &call.method);
-                let entry = self.expr(stage, entry)?;
-                Ok(quote!(<#kind<#ty>>::#part(#entry)))
-            }
+            // What a step's point fixes of a value may be of the rows the step runs, which
+            // no kernel is picked or built by.
+            Expr::MethodCall(call) => Err(Error::new_spanned(
+                call,
+                "an entry of a part a step's point fixes is read by a launch's law alone: \
+                 `holds: live(q) == s.part(n)`",
+            )),
             Expr::Path(p) if p.qself.is_none() => match p.path.segments.len() {
                 1 => {
                     let name = &p.path.segments[0].ident;
@@ -1908,6 +2016,12 @@ impl Decl {
                              `select(condition, a, b)`",
                         ))
                     }
+                    // The rows a step runs are no fact a kernel is picked or built by.
+                    ("live", _) => Err(Error::new_spanned(
+                        call,
+                        "the rows of a value a step runs, `live(x)`, are read by a launch's \
+                         law alone: `holds: live(q) == s.part(n)`",
+                    )),
                     // Any other function is a `const fn` of the declaration's own file: a law
                     // of the target's that no expression here states.
                     _ => {
@@ -2226,12 +2340,46 @@ fn expand_stage(
     let later: Vec<TokenStream> = (later.iter())
         .map(|later| quote!(<#later<#(#params,)* D>>::PICKED.1))
         .collect();
-    let instances = (stage.instances.iter())
-        .map(|e| decl.expr(stage, e))
+    // An axis that covers a value's rows runs as many of its instances as cover the rows a
+    // step runs: all of them where the step runs every row.
+    let instances = (stage.instances.iter().zip(&stage.live))
+        .map(|(e, live)| {
+            let every = decl.expr(stage, e)?;
+            match live {
+                Some(of) => {
+                    let ty = decl.value(of)?;
+                    Ok(quote! {
+                        ((#every) * <#ty as crate::Value>::LIVE.get())
+                            .div_ceil(<#ty as crate::Value>::ROWS.get())
+                    })
+                }
+                None => Ok(every),
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     let lanes = (stage.lanes.iter())
         .map(|e| decl.expr(stage, e))
         .collect::<Result<Vec<_>>>()?;
+    // The law of the grid holds wherever the kernel takes a use: its first launch says
+    // whether it does.
+    let holds = match &stage.holds {
+        Some(law) => {
+            let first = decl.type_ident();
+            let message = format!(
+                "`{}` is launched where its law does not hold: `{}`",
+                decl.name,
+                quote!(#law)
+            );
+            let law = decl.law(stage, law)?;
+            quote! {
+                assert!(
+                    !<#first<#(#params,)* D> as crate::Kernel>::REQUIRES || (#law),
+                    #message
+                );
+            }
+        }
+        None => quote!(),
+    };
 
     Ok(quote! {
         #[doc = #doc]
@@ -2263,8 +2411,10 @@ fn expand_stage(
             };
             const REQUIRES: bool =
                 Self::PICKED.1 #(&& #later)* #requires;
-            const GRID: crate::launch::Grid =
-                crate::launch::Grid::new([#(#instances),*], [#(#lanes),*]);
+            const GRID: crate::launch::Grid = {
+                #holds
+                crate::launch::Grid::new([#(#instances),*], [#(#lanes),*])
+            };
         }
     })
 }
@@ -2299,6 +2449,8 @@ fn expand_fill(decl: &Decl, fills: &Fills) -> Result<TokenStream> {
         binds: Vec::new(),
         instances: Vec::new(),
         lanes: Vec::new(),
+        live: Vec::new(),
+        holds: None,
         entry,
     };
     let requires = match &decl.requires {
@@ -2469,7 +2621,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
     let mut shapes = Vec::new();
     for written in decl.written() {
         let shape = shape_ty(written);
-        let (elem, rows, cols) = match decl.shapes.iter().find(|s| s.value == *written) {
+        let (elem, rows, cols, live) = match decl.shapes.iter().find(|s| s.value == *written) {
             Some(stated) => {
                 let elem = match &stated.elem {
                     ElemOf::Type(elem) => elem_type(elem)?,
@@ -2478,9 +2630,20 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                         quote!(<#of as crate::Value>::Elem)
                     }
                 };
-                let rows = shape_expr(&decl, &stated.rows, &shaped)?;
-                let cols = shape_expr(&decl, &stated.cols, &shaped)?;
-                (elem, rows, cols)
+                let rows = shape_expr(&decl, &stated.rows, &shaped, Run::Every)?;
+                let cols = shape_expr(&decl, &stated.cols, &shaped, Run::Every)?;
+                // The rows a step runs: as stated, or the value's rows of the rows run of
+                // each value they are read from.
+                let live = match &stated.live {
+                    Some(of) => {
+                        let state = decl.state(of)?;
+                        let (ty, _) = decl.generic(&state.operand, Operand::State)?;
+                        let kind = &state.kind;
+                        quote!(<#kind<#ty>>::LIVE)
+                    }
+                    None => shape_expr(&decl, &stated.rows, &shaped, Run::Live)?,
+                };
+                (elem, rows, cols, live)
             }
             None => {
                 let statement = decl.claim.iter().find(|s| s.writes == *written);
@@ -2503,6 +2666,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                     quote!(<#of as crate::Value>::Elem),
                     quote!(<#of as crate::Value>::ROWS.get()),
                     quote!(<#of as crate::Value>::COLS.get()),
+                    quote!(<#of as crate::Value>::LIVE.get()),
                 )
             }
         };
@@ -2519,6 +2683,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
                 type Elem = #elem;
                 const ROWS: crate::Rows = crate::Rows::new(#rows);
                 const COLS: crate::Cols = crate::Cols::new(#cols);
+                const LIVE: crate::Rows = crate::Rows::new(#live);
                 const GATHERED: bool = #gathered;
             }
         });
@@ -2690,6 +2855,14 @@ fn spell(writes: &Ident, op: &Op) -> String {
     format!("{writes} = {}", call(op))
 }
 
+/// Which of a value's rows an extent reads where it reads `rows(v)`: all it has, or those a
+/// step runs.
+#[derive(Clone, Copy)]
+enum Run {
+    Every,
+    Live,
+}
+
 /// A shape's extent: integers, `+ - * /`, parentheses, `rows(v)` and `cols(v)` of a value the
 /// kernel reads or writes, an extent of a state (`s.page`, `s.part[n]`), a const of the
 /// declaration's file, `min`, `max`, `round_up`, `div_ceil`, `clamp`, and a `const fn` of the
@@ -2698,6 +2871,7 @@ fn shape_expr(
     decl: &Decl,
     e: &Expr,
     shaped: &dyn Fn(&Ident) -> Result<TokenStream>,
+    run: Run,
 ) -> Result<TokenStream> {
     use syn::BinOp;
     match e {
@@ -2710,7 +2884,7 @@ fn shape_expr(
         }
         Expr::Lit(lit) if matches!(lit.lit, Lit::Int(_)) => Ok(quote!(#lit)),
         Expr::Paren(inner) => {
-            let inner = shape_expr(decl, &inner.expr, shaped)?;
+            let inner = shape_expr(decl, &inner.expr, shaped, run)?;
             Ok(quote!((#inner)))
         }
         Expr::Binary(b)
@@ -2720,8 +2894,8 @@ fn shape_expr(
             ) =>
         {
             let (lhs, rhs) = (
-                shape_expr(decl, &b.left, shaped)?,
-                shape_expr(decl, &b.right, shaped)?,
+                shape_expr(decl, &b.left, shaped, run)?,
+                shape_expr(decl, &b.right, shaped, run)?,
             );
             let op = &b.op;
             Ok(quote!(#lhs #op #rhs))
@@ -2740,12 +2914,15 @@ fn shape_expr(
             match (func.to_string().as_str(), args.as_slice()) {
                 (extent @ ("rows" | "cols"), [v]) if value_ref(v).is_some() => {
                     let of = shaped(&value_ref(v).expect("it names a value"))?;
-                    let extent = format_ident!("{}", extent.to_uppercase());
+                    let extent = match (extent, run) {
+                        ("rows", Run::Live) => format_ident!("LIVE"),
+                        _ => format_ident!("{}", extent.to_uppercase()),
+                    };
                     Ok(quote!(<#of as crate::Value>::#extent.get()))
                 }
                 ("min" | "max" | "round_up" | "div_ceil", [_, _]) | ("clamp", [_, _, _]) => {
                     let args = (args.iter())
-                        .map(|a| shape_expr(decl, a, shaped))
+                        .map(|a| shape_expr(decl, a, shaped, run))
                         .collect::<Result<Vec<_>>>()?;
                     math(func, &args)
                 }
@@ -2760,7 +2937,7 @@ fn shape_expr(
                 // launch's expressions: an extent a law of the target's fixes.
                 _ => {
                     let args = (args.iter())
-                        .map(|a| shape_expr(decl, a, shaped))
+                        .map(|a| shape_expr(decl, a, shaped, run))
                         .collect::<Result<Vec<_>>>()?;
                     Ok(quote!(#func(#(#args),*)))
                 }
@@ -2937,6 +3114,60 @@ mod tests {
             "stretches (< X as crate :: Value > :: ROWS . get () , < W as crate :: Value > :: \
              COLS . get ()) * < X as crate :: Value > :: ROWS . get ()"
         ));
+    }
+
+    /// The rows a step runs reach a launch's grid and its law, and nothing a kernel is picked
+    /// or built by: an axis that covers a value's rows is cut to those run, a written value
+    /// runs as many rows as what its rows are read from, and a constant, a condition or a
+    /// grid that would read them does not parse.
+    #[test]
+    fn the_rows_a_step_runs_cut_a_grid_and_pick_nothing() {
+        let stated = |constant: &str, requires: &str, holds: &str| {
+            let source = format!(
+                "attend in \"lib\",
+                symbols: {{ elem(q) = bf16 => attend_bf16 }},
+                state: {{ ids: crate::state::Tokens, blocks: crate::state::Blocks }},
+                claims: {{ y = attention(q, ids, blocks) }},
+                shape: {{ y = [rows(q), cols(q)] of elem(q) }},
+                const: {{ M = {constant} }},
+                bind: {{ q = read q, bounds = read blocks.bounds, ids = read ids.ids, y = write y }},
+                requires: {requires},
+                grid: [cols(q), rows(q), 1] of [32, 1, 1],
+                live: [_, q],
+                holds: {holds},"
+            );
+            expand(source.parse().expect("tokens")).map(|emitted| emitted.to_string())
+        };
+        let law = "live(q) == blocks.bounds(blocks.bounds[0] - 1)";
+        let emitted = stated("rows(q)", "rows(q) > 1", law).expect("it expands");
+        // The axis that covers `q`'s rows runs the instances that cover those a step runs.
+        assert!(emitted.contains(
+            "((< Q as crate :: Value > :: ROWS . get ()) * < Q as crate :: Value > :: LIVE . \
+             get ()) . div_ceil (< Q as crate :: Value > :: ROWS . get ())"
+        ));
+        // What it writes runs as many rows as the value its rows are read from.
+        assert!(emitted.contains(
+            "const LIVE : crate :: Rows = crate :: Rows :: new (< Q as crate :: Value > :: LIVE \
+             . get ()) ;"
+        ));
+        // Its law fails the build wherever the kernel takes a use it does not hold at.
+        assert!(emitted.contains(
+            "assert ! (! < Attend < Q , IdsAt , BlocksAt , Y , D > as crate :: Kernel > :: \
+             REQUIRES || (< Q as crate :: Value > :: LIVE . get () == < crate :: state :: Blocks \
+             < BlocksAt >> :: bounds ("
+        ));
+        let refused = |constant: &str, requires: &str| match stated(constant, requires, law) {
+            Ok(_) => panic!("`{constant}`, `{requires}` expands"),
+            Err(refused) => refused.to_string(),
+        };
+        assert!(refused("ids.live", "rows(q) > 1").contains("no fact a kernel is picked or built"));
+        assert!(refused("rows(q)", "ids.live > 1").contains("no fact a kernel is picked or built"));
+        assert!(
+            refused("rows(q)", "blocks.bounds(1) == rows(q)")
+                .contains("is read by a launch's law alone")
+        );
+        assert!(refused("live(q)", "rows(q) > 1").contains("are read by a launch's law alone"));
+        assert!(refused("rows(q)", "live(q) > 1").contains("are read by a launch's law alone"));
     }
 
     /// A line of `symbols` that states alternatives states every choice of them, each spelled

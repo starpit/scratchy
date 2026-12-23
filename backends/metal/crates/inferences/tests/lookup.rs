@@ -13,7 +13,7 @@ use scratchy_target_metal_inferences::chat::Chat;
 use scratchy_target_metal_kernels::{AppleGpu, Inference, Step};
 use serde_json::{Value, json};
 
-type At<C, Q> = Chat<C, Q, Step<1, 1, 128, 0, 0>, AppleGpu<17, false>>;
+type At<C, Q> = Chat<C, Q, Step<1, 1, 1, 128, 0, 0>, AppleGpu<17, false>>;
 
 const SMOLLM2_135M: &str =
     include_str!("../../../../../crates/models/arch/configs/llama/smollm2-135m.json");

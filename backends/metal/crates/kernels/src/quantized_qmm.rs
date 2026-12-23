@@ -78,6 +78,7 @@ scratchy_inference_macros::kernel! {
             bits(cols(x), cols(w.codes))
         ) == 1,
     grid: [div_ceil(cols(w), MATMUL_TILE), div_ceil(rows(x), MATMUL_TILE), 1] of [32, 2, 2],
+    live: [_, x],
 }
 
 // The same rows of a matmul of few tiles: its inputs are split into stretches, each summed by
@@ -161,6 +162,7 @@ scratchy_inference_macros::kernel! {
             bits(cols(x), cols(w.codes))
         )
     ] of [32, 2, 2],
+    live: [_, x],
     then in "quantized_splitk_reduce": {
         symbols: {
             elem(x) = f16 => splitk_reduce_sum_f16,
@@ -179,6 +181,7 @@ scratchy_inference_macros::kernel! {
         },
         bind: { out = write y, in = read parts },
         grid: [div_ceil(rows(x) * cols(w), REDUCE_LANES), 1, 1] of [REDUCE_LANES, 1, 1],
+        live: [x],
     },
 }
 

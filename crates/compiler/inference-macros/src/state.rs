@@ -25,7 +25,7 @@
 //!   rows are written). A `Step` states its parts, and the vocabulary its ids are of where a
 //!   target reads one.
 //! - **Parts:** each part's shape: one row's for `Rows`, the whole value's otherwise.
-//! - **A part the point fixes**, of a `Step`: `bounds: [sequences + 1] = at * tokens /
+//! - **A part the point fixes**, of a `Step`: `bounds: [sequences + 1] = at * live /
 //!   sequences` states the part's value, entry `at` of it as an expression of the kind's facts.
 //!   A step is exactly its point, so such a part is the same at every step of it: it is placed
 //!   once, when the kind is held, and nothing writes it after. The kind has it as a const
@@ -33,6 +33,9 @@
 //! - **Vocabulary** of a `Step`, optional: `vocabulary: vocab_size` says the ids its parts
 //!   hold are of a vocabulary of that many tokens, a const of the kind (`VOCABULARY`): what
 //!   writes them reads one past the last id there.
+//! - **Live** of a `Step`, optional: `live: live` says how many of its rows a step runs, the
+//!   first so many, a const of the kind (`LIVE`): a kernel whose value takes its rows from
+//!   the kind states that it runs so many of them.
 //! - **Elem:** the name of the element its values have before a storage narrows them. The state
 //!   is woven with it (`act`: `KvFacts::Act`), and a target's buffers may be `of` it.
 //! - **Paging** of a `Rows` state, `paging: { page: <rows>, sequence: <pages> }`: its rows are
@@ -145,6 +148,8 @@ struct Decl {
     fixed: Vec<(Ident, Expr)>,
     /// How many tokens the vocabulary its ids are of has, where a `Step` states one.
     vocabulary: Option<Expr>,
+    /// How many of its rows a step runs, where a `Step` states it.
+    live: Option<Expr>,
     /// What a state states beside its parts. A `Step` states none of it.
     state: Option<StateDecl>,
 }
@@ -407,6 +412,7 @@ impl Parse for Decl {
         let mut paging: Option<Vec<(Ident, Expr)>> = None;
         let mut fixed: Vec<(Ident, Expr)> = Vec::new();
         let mut vocabulary: Option<Expr> = None;
+        let mut live: Option<Expr> = None;
         while !body.is_empty() {
             let key: Ident = body.parse()?;
             body.parse::<Token![:]>()?;
@@ -414,11 +420,19 @@ impl Parse for Decl {
                 true => Err(Error::new(key.span(), format!("`{key}` is stated twice"))),
                 false => Ok(()),
             };
-            if kind == "Step" && key != "parts" && key != "vocabulary" {
+            if kind == "Step" && key != "parts" && key != "vocabulary" && key != "live" {
                 return Err(Error::new(
                     key.span(),
-                    "a `Step` is written whole each step: it states its `parts` and the \
-                     `vocabulary` of its ids, and nothing else",
+                    "a `Step` is written whole each step: it states its `parts`, the \
+                     `vocabulary` of its ids and the rows of it that are `live`, and nothing \
+                     else",
+                ));
+            }
+            if kind != "Step" && key == "live" {
+                return Err(Error::new(
+                    key.span(),
+                    "a state's rows are its kernels' to write: only a `Step` states how many \
+                     of its rows are `live`",
                 ));
             }
             if kind != "Step" && key == "vocabulary" {
@@ -432,6 +446,10 @@ impl Parse for Decl {
                 "vocabulary" => {
                     twice(vocabulary.is_some())?;
                     vocabulary = Some(body.parse()?);
+                }
+                "live" => {
+                    twice(live.is_some())?;
+                    live = Some(body.parse()?);
                 }
                 "layers" => {
                     twice(layers.is_some())?;
@@ -520,7 +538,7 @@ impl Parse for Decl {
                         key.span(),
                         format!(
                             "`{key}` is not part of a kind: layers, elem, parts, paging, \
-                             storage, retention, rollback, vocabulary"
+                             storage, retention, rollback, vocabulary, live"
                         ),
                     ));
                 }
@@ -551,6 +569,7 @@ impl Parse for Decl {
             parts,
             fixed,
             vocabulary,
+            live,
             state,
         })
     }
@@ -606,6 +625,7 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
             "FIXED",
             "WRITTEN",
             "VOCABULARY",
+            "LIVE",
         ];
         if own.iter().any(|own| ident == own) {
             return Err(Error::new(
@@ -643,6 +663,13 @@ fn kind(decl: &Decl) -> Result<(TokenStream, Reads)> {
         named.push(quote! {
             /// How many tokens the vocabulary its ids are of has: one past the last id.
             pub const VOCABULARY: u64 = #tokens;
+        });
+    }
+    if let Some(live) = &decl.live {
+        let live = of_facts(live, &quote!(F), &mut reads)?;
+        named.push(quote! {
+            /// How many of its rows a step runs: the first so many.
+            pub const LIVE: u64 = #live;
         });
     }
     let fixed = decl.fixed.len();

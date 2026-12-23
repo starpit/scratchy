@@ -64,4 +64,5 @@ scratchy_inference_macros::kernel! {
     },
     requires: rows(a) <= ROW_PROGRAM_ROWS && !gathered(a) && !gathered(b),
     grid: [rows(a), 1, 1] of [D::MAX_THREADS, 1, 1],
+    live: [a],
 }

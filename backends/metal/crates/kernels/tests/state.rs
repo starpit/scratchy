@@ -58,6 +58,7 @@ impl KvFacts for Llama {
 }
 impl TokensFacts for Llama {
     const TOKENS: u64 = 8;
+    const LIVE: u64 = 8;
 }
 impl PositionsFacts for Llama {
     const TOKENS: u64 = 8;
@@ -66,7 +67,7 @@ impl SlotsFacts for Llama {
     const TOKENS: u64 = 8;
 }
 impl BlocksFacts for Llama {
-    const TOKENS: u64 = 8;
+    const LIVE: u64 = 8;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;
@@ -365,7 +366,7 @@ impl KvFacts for Two {
     const SEQUENCES: u64 = 2;
 }
 impl BlocksFacts for Two {
-    const TOKENS: u64 = 2;
+    const LIVE: u64 = 2;
     const SEQUENCES: u64 = 2;
     const SEQUENCE_PAGES: u64 = 128;
     const PAGE_ROWS: u64 = 16;

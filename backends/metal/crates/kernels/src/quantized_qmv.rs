@@ -59,6 +59,7 @@ scratchy_inference_macros::kernel! {
     requires: (rows(x) == 1 || D::NAX && narrow(rows(x), cols(x), cols(w), bits(cols(x), cols(w.codes))))
         && fast(cols(x), cols(w), bits(cols(x), cols(w.codes))),
     grid: [rows(x), div_ceil(cols(w), TILE_OUTPUTS), 1] of [32, 2, 1],
+    live: [x],
 }
 
 // The same row over the norm of what it reads: each lane dots the inputs times the norm's gain,

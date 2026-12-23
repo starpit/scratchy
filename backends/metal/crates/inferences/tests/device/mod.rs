@@ -164,7 +164,7 @@ macro_rules! device {
         /// rows it samples, under penalties that read the sequence's history where it is
         /// penalized.
         type W<const ROWS: u64> =
-            ::scratchy_target_metal_kernels::Step<ROWS, 1, 128, $drawn, $penalized>;
+            ::scratchy_target_metal_kernels::Step<ROWS, ROWS, 1, 128, $drawn, $penalized>;
         type At<const ROWS: u64> =
             ::scratchy_target_metal_inferences::$($inference)::+<C, Q, W<ROWS>, D>;
 

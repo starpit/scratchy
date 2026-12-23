@@ -9,7 +9,7 @@
 //! use scratchy_target_metal_kernels::state::{BlocksFacts, BlocksHeld};
 //! struct At;
 //! impl BlocksFacts for At {
-//!     const TOKENS: u64 = 8;
+//!     const LIVE: u64 = 8;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
 //!     const PAGE_ROWS: u64 = 16;
@@ -26,7 +26,7 @@
 //! use scratchy_target_metal_kernels::state::{BlocksFacts, BlocksHeld};
 //! struct At;
 //! impl BlocksFacts for At {
-//!     const TOKENS: u64 = 8;
+//!     const LIVE: u64 = 8;
 //!     const SEQUENCES: u64 = 1;
 //!     const SEQUENCE_PAGES: u64 = 128;
 //!     const PAGE_ROWS: u64 = 16;
@@ -90,6 +90,7 @@
 //! struct At;
 //! impl TokensFacts for At {
 //!     const TOKENS: u64 = 1;
+//!     const LIVE: u64 = 1;
 //! }
 //! struct Region;
 //! struct Sampled;
@@ -118,6 +119,7 @@
 //! struct At;
 //! impl TokensFacts for At {
 //!     const TOKENS: u64 = 2;
+//!     const LIVE: u64 = 2;
 //! }
 //! struct Region;
 //! struct Sampled;
@@ -145,6 +147,7 @@
 //! struct At;
 //! impl TokensFacts for At {
 //!     const TOKENS: u64 = 1;
+//!     const LIVE: u64 = 1;
 //! }
 //! struct Region;
 //! struct Logits;
@@ -342,7 +345,7 @@ mod tests {
     /// The blocks of a step at a point of the workload.
     struct At<W>(core::marker::PhantomData<W>);
     impl<W: Workload> BlocksFacts for At<W> {
-        const TOKENS: u64 = W::TOKENS;
+        const LIVE: u64 = W::LIVE;
         const SEQUENCES: u64 = W::SEQUENCES;
         const SEQUENCE_PAGES: u64 = W::SEQUENCE_PAGES;
         const PAGE_ROWS: u64 = W::PAGE_ROWS;
@@ -361,7 +364,8 @@ mod tests {
     #[test]
     fn the_host_writes_a_steps_values_where_they_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
-        let mut blocks = BlocksHeld::<At<Step<8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut blocks =
+            BlocksHeld::<At<Step<8, 8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(blocks.write_used_rows().len(), 2);
         assert_eq!(blocks.write_pages_table().len(), 2 * 128);
         assert_eq!(blocks.write_spans_ids().len(), 128 * 16);
@@ -377,11 +381,11 @@ mod tests {
     #[test]
     fn a_steps_bounds_are_placed_when_its_blocks_are_held() {
         let gpu = crate::launch::Gpu::system().expect("a Metal 4 GPU");
-        let mut one = BlocksHeld::<At<Step<8, 1, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut one = BlocksHeld::<At<Step<8, 8, 1, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut one), [0, 8]);
-        let mut each = BlocksHeld::<At<Step<8, 8, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut each = BlocksHeld::<At<Step<8, 8, 8, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut each), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut lanes = BlocksHeld::<At<Step<8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
+        let mut lanes = BlocksHeld::<At<Step<8, 8, 2, 128, 0, 0>>>::hold(&gpu).expect("the blocks");
         assert_eq!(bounds(&mut lanes), [0, 4, 8]);
     }
 }

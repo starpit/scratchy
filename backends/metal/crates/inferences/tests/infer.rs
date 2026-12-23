@@ -15,7 +15,7 @@ use scratchy_target_metal_kernels::{AppleGpu, Holds, Inference, Key, Step};
 type C = Smollm2_135m;
 type D = AppleGpu<17, false>;
 /// A step of `TOKENS` rows of one sequence of 128 pages.
-type Point<const TOKENS: u64> = Step<TOKENS, 1, 128, 0, 0>;
+type Point<const TOKENS: u64> = Step<TOKENS, TOKENS, 1, 128, 0, 0>;
 type At<const TOKENS: u64> = Chat<C, Dense, Point<TOKENS>, D>;
 type Weave<const TOKENS: u64> = Woven<C, Point<TOKENS>>;
 
@@ -73,7 +73,7 @@ fn every_rung_keeps_the_same_state() {
 /// Each fact a kind reads is the point's where the workload states it, else the checkpoint's.
 #[test]
 fn the_kinds_are_woven_with_the_checkpoint_and_the_point() {
-    type W = Woven<C, Step<8, 2, 128, 0, 0>>;
+    type W = Woven<C, Step<8, 8, 2, 128, 0, 0>>;
     const {
         assert!(<W as TokensFacts>::TOKENS == 8);
         assert!(<W as BlocksFacts>::SEQUENCES == 2);

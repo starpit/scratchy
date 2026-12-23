@@ -13,4 +13,5 @@ scratchy_inference_macros::kernel! {
     const: {},
     bind: { residual = write y in residual, delta = read delta },
     grid: [div_ceil(rows(residual) * cols(residual), 256), 1, 1] of [256, 1, 1],
+    live: [residual],
 }

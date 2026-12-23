@@ -225,6 +225,10 @@ pub fn expand(input: TokenStream) -> Result<TokenStream> {
             type Elem: Elem;
             const ROWS: Rows;
             const COLS: Cols;
+            /// How many of its rows a step runs: all of them, but for a value of a step that
+            /// runs fewer rows than its point holds. A kernel's symbol, constants and whether
+            /// it claims a use read none of this: only how far a launch's grid runs does.
+            const LIVE: Rows = Self::ROWS;
             /// Whether its rows are gathered from a table, a row a token: rows no kernel
             /// computed from other rows. The kernel that writes it says so (`gathers`).
             const GATHERED: bool = false;
