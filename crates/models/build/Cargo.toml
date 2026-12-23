@@ -1,0 +1,13 @@
+[package]
+name = "scratchy-models-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "What a target's models crate bakes at build time beside its kernels: the tokenizers of the checkpoints the build serves"
+
+# A build-dependency of each target's models crate, never linked into a binary. Target-neutral:
+# the target is the match the calling build script hands it.
+[dependencies]
+scratchy-core-model = { workspace = true }
+serde_json = { workspace = true }

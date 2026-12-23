@@ -22,6 +22,7 @@ members = [
     "crates/layers",
     "crates/state/decoder/gdn",
     "crates/models/arch",
+    "crates/models/build",
     "crates/models/vision",
     "crates/models/quantization",
     "crates/models/spec",

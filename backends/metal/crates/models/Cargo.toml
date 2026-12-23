@@ -17,6 +17,9 @@ scratchy-quantizations = { workspace = true }
 # The inferences the build instantiates, and the kernels they launch.
 scratchy-target-metal-inferences = { path = "../inferences" }
 scratchy-target-metal-kernels = { path = "../kernels" }
+# The `BakedTokenizer`s the build bakes, and the registry they are submitted to.
+scratchy-core-model = { workspace = true }
+inventory = { workspace = true }
 
 [build-dependencies]
 # The same inferences, compiled for the host: the build script lists every instantiation's
@@ -25,3 +28,8 @@ scratchy-models = { path = "../../../../crates/models/arch", default-features = 
 scratchy-quantizations = { workspace = true }
 scratchy-target-metal-inferences = { path = "../inferences" }
 scratchy-target-metal-kernels = { path = "../kernels" }
+# The tokenizers of the build's checkpoints, baked from the Hub cache, which holds a
+# `config.json` beside each: the script hands the bake the match an instantiation makes of one.
+scratchy-models-build = { path = "../../../../crates/models/build" }
+hf-hub-downloader = { workspace = true }
+serde_json = { workspace = true }

@@ -2698,6 +2698,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-models-build"
+version = "0.1.0"
+dependencies = [
+ "scratchy-core-model",
+ "serde_json",
+]
+
+[[package]]
 name = "scratchy-power-sampler"
 version = "0.1.0"
 
@@ -2877,10 +2885,15 @@ dependencies = [
 name = "scratchy-target-metal-models"
 version = "0.1.0"
 dependencies = [
+ "inventory",
+ "scratchy-core-model",
+ "scratchy-hf-hub-downloader",
  "scratchy-models",
+ "scratchy-models-build",
  "scratchy-quantizations",
  "scratchy-target-metal-inferences",
  "scratchy-target-metal-kernels",
+ "serde_json",
 ]
 
 [[package]]

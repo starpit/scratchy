@@ -3056,6 +3056,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-models-build"
+version = "0.1.0"
+dependencies = [
+ "scratchy-core-model",
+ "serde_json",
+]
+
+[[package]]
 name = "scratchy-purity"
 version = "0.1.0"
 dependencies = [

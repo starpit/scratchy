@@ -2,11 +2,12 @@
 //! The bake hand-off. The inferences are compiled for the host as this script's dependency;
 //! it lists the kernels every instantiation the build names launches, each key as rustc
 //! evaluated it, bakes exactly those, and writes the build's table for the crate to include.
+//! It bakes the tokenizers of the checkpoints those instantiations are, too.
 
 use std::path::PathBuf;
 
 use scratchy_target_metal_inferences::chat::Chat;
-use scratchy_target_metal_kernels::{Key, bake};
+use scratchy_target_metal_kernels::{Inference, Key, bake};
 
 // `instances!` names the build's scope and Metal's points through its crate's root: here, as
 // the library does.
@@ -40,4 +41,18 @@ fn main() {
         refused.is_empty(),
         "the Metal compiler built no kernel from these keys: {refused:#?}"
     );
+    // The tokenizer of each checkpoint in the Hub cache that an instantiation is: the match
+    // the load makes of a `config.json`, made here of every one the cache holds.
+    let serves = |config: &serde_json::Value| {
+        let mut serves = false;
+        macro_rules! is {
+            ($checkpoint:ty, $quant:ty, $point:ty, $chip:ty) => {
+                serves |= <Chat<$checkpoint, $quant, $point, $chip> as Inference>::is(config);
+            };
+        }
+        instances!(is);
+        serves
+    };
+    let cache = hf_hub_downloader::cache::default_root();
+    scratchy_models_build::bake_tokenizers(&cache, &out, serves);
 }
